@@ -4,6 +4,30 @@ import ConfigurableKit
 import Storage
 import UIKit
 
+extension DataAreaSwitchOutcome {
+    /// What is said after the iCloud Sync switch was used and something is missing in the list since. What waits for a
+    /// download when sync is turned on is in the list, as downloading, and gets no notice. What could not be read or stored
+    /// goes first: what is said of it is true of what is not downloaded, too.
+    var notice: (title: String.LocalizationValue, message: String.LocalizationValue)? {
+        guard case let .switched(area, report) = self else { return nil }
+        if area.kind == .iCloud {
+            guard !report.failedItems.isEmpty else { return nil }
+            return (
+                "Some Items Could Not Be Moved to iCloud",
+                "They are still on this device, but won't appear for now. FlowDown will try again automatically."
+            )
+        }
+        if !report.failedItems.isEmpty {
+            return ("Some Items Could Not Be Copied", "They are still in iCloud. Turn iCloud Sync back on to see them.")
+        }
+        guard !report.waitingForDownload.isEmpty else { return nil }
+        return (
+            "Some Items Could Not Be Copied",
+            "Some items in iCloud have not finished downloading and were not copied to this device. Turn iCloud Sync back on while online to access them."
+        )
+    }
+}
+
 extension SettingController.SettingContent {
     class DataControlController: SettingPageController {
         weak var syncToggleRow: ConfigurableToggleActionView?
@@ -39,6 +63,22 @@ extension SettingController.SettingContent {
             ).createView())
         }
 
+        func setSync(_ enabled: Bool) {
+            Indicator.progress(title: "Updating iCloud Sync...", controller: self) { [weak self] completion in
+                do {
+                    let outcome = try await DataAreaSwitchCoordinator.shared.setSyncEnabled(enabled)
+                    await completion { [weak self] in
+                        self?.syncToggleRow?.boolValue = SyncSettings.isSyncEnabled
+                        guard let notice = outcome.notice else { return }
+                        self?.presentSettingAlert(title: notice.title, message: notice.message, allowSimpleDispose: true)
+                    }
+                } catch {
+                    await MainActor.run { [weak self] in self?.syncToggleRow?.boolValue = SyncSettings.isSyncEnabled }
+                    throw error
+                }
+            }
+        }
+
         private func setupDataAreaSyncSection() {
             DataAreaSyncStatusMonitor.shared.start()
 
@@ -52,44 +92,14 @@ extension SettingController.SettingContent {
             syncToggle.actionBlock = { [weak self, weak syncToggle] value in
                 guard let self else { return }
                 if value {
-                    Indicator.progress(title: "Updating iCloud Sync...", controller: self) { completion in
-                        do {
-                            _ = try await DataAreaSwitchCoordinator.shared.setSyncEnabled(true)
-                            await completion { [weak syncToggle] in
-                                syncToggle?.boolValue = SyncSettings.isSyncEnabled
-                            }
-                        } catch {
-                            await MainActor.run { syncToggle?.boolValue = SyncSettings.isSyncEnabled }
-                            throw error
-                        }
-                    }
+                    setSync(true)
                 } else {
                     presentSettingAlert(
                         title: "Disable iCloud Sync",
                         message: "Your data will be kept on this device. Existing iCloud data will not be deleted.",
                         confirmTitle: "Disable", cancelTitle: "Keep Enabled",
                         onCancel: { syncToggle?.boolValue = true },
-                        onConfirm: { [weak self, weak syncToggle] in
-                            guard let self else { return }
-                            Indicator.progress(title: "Updating iCloud Sync...", controller: self) { completion in
-                                do {
-                                    let outcome = try await DataAreaSwitchCoordinator.shared.setSyncEnabled(false)
-                                    await completion { [weak self, weak syncToggle] in
-                                        syncToggle?.boolValue = SyncSettings.isSyncEnabled
-                                        if case let .switched(_, report) = outcome, !report.waitingForDownload.isEmpty {
-                                            self?.presentSettingAlert(
-                                                title: "Some Items Could Not Be Copied",
-                                                message: "Some items in iCloud have not finished downloading and were not copied to this device. Turn iCloud Sync back on while online to access them.",
-                                                allowSimpleDispose: true,
-                                            )
-                                        }
-                                    }
-                                } catch {
-                                    await MainActor.run { syncToggle?.boolValue = SyncSettings.isSyncEnabled }
-                                    throw error
-                                }
-                            }
-                        },
+                        onConfirm: { [weak self] in self?.setSync(false) },
                     )
                 }
             }

@@ -156,6 +156,29 @@ public final class FDConvStore {
         set { runtimeState.withLock { $0.onUnwrittenChanged = newValue } }
     }
 
+    /// Writes what is shown but not in the file once more, after every write handed to the queue before. Throws when the
+    /// file still refuses something the person would miss. Nothing while the package is gone.
+    @MainActor
+    public func writeUnwritten() async throws {
+        let id = conversationId
+        let location = location
+        let unwritten = unwritten
+        let storeRef = StoreBox(self)
+        try await queue.perform {
+            guard !unwritten.isEmpty, !location.isMissing else { return }
+            defer { storeRef.store?.tellUnwrittenChange() }
+            do {
+                try Self.asyncWriteRules.withLock { $0.beforeWrite }?(id, 1)
+                try location.withPackage {
+                    try unwritten.write(to: ConversationPackage.jsonlURL(package: $0), filePresenter: storeRef.store?.ownFilePresenter)
+                }
+            } catch {
+                Logger.database.errorFile("[KWWK] still cannot write \(unwritten.lines.count) records to the file of conversation \(id): \(error)")
+                if unwritten.error != nil, !location.isMissing { throw error }
+            }
+        }
+    }
+
     /// How many times a failing async file write (`appendWithoutWaiting`, `eraseInFile`) is retried before reloading
     /// from disk (at least 1 retry = 2 total attempts; Ato 5738 item 1).
     public static var asyncWriteRetryCount: Int {
@@ -1561,9 +1584,11 @@ public final class FDConvStore {
     }
 
     /// Those of `ids` without a package under `root`. One the app named counts by its name, downloaded or not. Nil when that
-    /// cannot be told: a folder cannot be looked into, or a package that is not downloaded has a name the user gave it. For
-    /// callers off the main thread.
-    public static func idsWithoutPackage(_ ids: Set<String>, root: URL) -> Set<String>? {
+    /// cannot be told: a folder cannot be looked into, or a package that is not downloaded has a name the user gave it, and
+    /// `idOfRenamed` does not know whose it is. For callers off the main thread.
+    public static func idsWithoutPackage(
+        _ ids: Set<String>, root: URL, idOfRenamed: (URL) -> String? = { _ in nil },
+    ) -> Set<String>? {
         func folders(in parents: [URL]) -> [URL]? {
             guard let items = try? parents.flatMap(DataAreaItems.contents(of:)), items.allSatisfy({ $0.status == .downloaded }) else { return nil }
             return items.filter(\.isDirectory).map(\.url)
@@ -1584,7 +1609,7 @@ public final class FDConvStore {
             if ConversationPackage.isAppGivenName(name) {
                 shortIds.insert(String(name.suffix(8)))
             } else {
-                guard item.status == .downloaded, let id = conversationId(ofPackage: item.url) else { return nil }
+                guard let id = item.status == .downloaded ? conversationId(ofPackage: item.url) : idOfRenamed(item.url) else { return nil }
                 renamedIds.insert(id)
             }
         }

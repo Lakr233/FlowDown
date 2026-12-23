@@ -1805,9 +1805,11 @@ extension ConversationManager {
         }
     }
 
-    /// Waits, without holding the main thread, until the launch has loaded the initial conversation index.
+    /// Waits, without holding the main thread, until the launch has loaded the initial conversation index, and until a
+    /// switch of the data area is over.
     func conversationFilesListed() async {
         await withCheckedContinuation { continuation in whenConversationFilesListed { continuation.resume() } }
+        await DataAreaSwitchCoordinator.shared.chatsGoOn()
     }
 
     /// Whether the conversation list is not whole yet: the launch is opening the data area / loading the initial index.
@@ -1815,13 +1817,13 @@ extension ConversationManager {
 
     /// A new conversation in a data area: no row (step 3). What `block` sets beyond a new conversation's
     /// defaults (a template's title and avatar) is written to its file on the conversation's queue without the main
-    /// thread waiting, and its metadata is recorded in the index asynchronously.
-    func makeConversationInDataArea(root: URL?, _ block: Storage.ConversationMakeInitDataBlock?) -> Conversation {
+    /// thread waiting, and its metadata is recorded in the index asynchronously. `made`: the conversation is known already.
+    func makeConversationInDataArea(root: URL?, made: Conversation? = nil, _ block: Storage.ConversationMakeInitDataBlock?) -> Conversation {
         let now = ConversationTimestamp.milliseconds(of: Date())
         let initialCreation = Date(timeIntervalSince1970: TimeInterval(now) / 1000)
-        let conversation = Conversation.inMemory(id: FDConvStore.newId(), creation: initialCreation)
+        let conversation = made ?? Conversation.inMemory(id: FDConvStore.newId(), creation: initialCreation)
         let defaultTitle = String(localized: "Conversation")
-        conversation.update(\.title, to: defaultTitle)
+        if made == nil { conversation.update(\.title, to: defaultTitle) }
         block?(conversation)
         let createdMs = ConversationTimestamp.milliseconds(of: conversation.creation)
         let creation = Date(timeIntervalSince1970: TimeInterval(createdMs) / 1000)
@@ -1837,6 +1839,14 @@ extension ConversationManager {
         if conversation.isFavorite { info.isFavorite = true }
         if !conversation.shouldAutoRename { info.autoRename = false }
         let relPath = ConversationPackage.relativePath(conversationId: conversation.id, creationMilliseconds: createdMs)
+        if DataAreaSwitchCoordinator.shared.isHoldingChats {
+            // Its file is made in the data area switched to.
+            files.made(conversation, info: info, packagePath: relPath, hasChatMessages: false)
+            DataAreaSwitchCoordinator.shared.whenChatsGoOn { [self] in
+                _ = makeConversationInDataArea(root: dataAreaConversationsRoot(), made: conversation, nil)
+            }
+            return conversation
+        }
         let reconciler = files.activeReconciler
         let fileList = files
         let convId = conversation.id

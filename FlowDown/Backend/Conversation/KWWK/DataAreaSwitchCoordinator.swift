@@ -126,6 +126,11 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
 
     private let waitingMove = OSAllocatedUnfairLock<WaitingMove?>(initialState: nil)
 
+    /// Conversations opened, made or written to during a switch wait here for the data area that follows.
+    private let chatsLock = NSLock()
+    private var holdsChats = false
+    private var waitingChats: [() -> Void] = []
+
     private init() {}
 
     /// True while a serialized data-area switch, live account change, erase, delete, or reset is running.
@@ -154,6 +159,36 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
                 MainActor.assumeIsolated { work() }
             }
         }
+    }
+
+    /// Whether the open conversations are being closed, and their files moved or left: what is written to one now may be lost
+    /// (`whenChatsGoOn`). Not at every return to the app, when the account is only looked at.
+    var isHoldingChats: Bool { chatsLock.withLock { holdsChats } }
+
+    /// Runs `work` once the data area that follows is in use with its list, in the order asked for; at once when no switch
+    /// runs. On the main thread.
+    func whenChatsGoOn(_ work: @escaping () -> Void) {
+        assert(Thread.isMainThread)
+        let waits = chatsLock.withLock { () -> Bool in
+            if holdsChats { waitingChats.append(work) }
+            return holdsChats
+        }
+        if !waits { work() }
+    }
+
+    @MainActor
+    func chatsGoOn() async {
+        await withCheckedContinuation { continuation in whenChatsGoOn { continuation.resume() } }
+    }
+
+    @MainActor
+    private func letChatsGoOn() {
+        let waiting = chatsLock.withLock { () -> [() -> Void] in
+            holdsChats = false
+            defer { waitingChats = [] }
+            return waitingChats
+        }
+        for work in waiting { work() }
     }
 
     /// Runs `operation` mutually exclusively with all sync toggles, live account switches, and maintenance actions.
@@ -248,7 +283,19 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
             Logger.app.infoFile("[DataAreaSwitch] live account change detected: \(current.state.identity) -> \(chosen.identity)")
             await DataAreaSyncStatusMonitor.shared.setSwitching(true)
 
-            let previousSelection = await stopActiveSessionsAndWatchers()
+            let previousSelection: Conversation.ID?
+            do {
+                // The iCloud of an account that is gone cannot stay in use.
+                previousSelection = try await stopBeforeSwitch(evenIfNotStored: current.area.kind == .iCloud)
+            } catch {
+                Logger.app.errorFile("[DataAreaSwitch] cannot store what was said last, staying on this device: \(error)")
+                await goOn(in: current.area)
+                await MainActor.run {
+                    DataAreaSyncStatusMonitor.shared.setSwitching(false, triggerRefresh: false)
+                }
+                _ = await DataAreaSyncStatusMonitor.shared.refreshNow()
+                return
+            }
             if current.area.kind == .iCloud {
                 DataAreaStorageQuotaTracker.shared.clear(forAreaRoot: current.area.rootURL)
             }
@@ -344,7 +391,14 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
             return .alreadyActive(area: active)
         }
 
-        let previousSelection = await stopActiveSessionsAndWatchers()
+        let previousSelection: Conversation.ID?
+        do {
+            previousSelection = try await stopBeforeSwitch()
+        } catch {
+            SyncSettings.setSyncEnabled(previousSyncEnabled)
+            await goOn(in: previousArea)
+            throw error
+        }
 
         var undoMove: (@Sendable () throws -> Void)?
         do {
@@ -371,6 +425,8 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
             }
             if let previousArea {
                 await activateArea(previousArea, preferredSelection: previousSelection)
+            } else {
+                await letChatsGoOn()
             }
             throw error
         }
@@ -395,17 +451,30 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
         // when sync is on again.
         await FilesRequestRunner.shared.run(whileSwitching: true, waitingAtMost: 10)
         let files = ConversationManager.shared.files
+        // What was deleted in Files right after the start is only known to be gone once iCloud has listed its packages.
+        if let reconciler = files.activeReconciler, !reconciler.hasListed,
+           await (try? DataAreaQueue.shared.perform({ DataAreaMigrationCoordinator.shared.mayHaveDeletedSinceMoved(in: iCloudArea) })) == true
+        {
+            await reconciler.waitForListing(timeout: 10)
+        }
         let hasListed = files.activeReconciler?.hasListed == true
         // What that listing changed is on its way to the main thread.
         await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
-        let notDownloaded = files.shortIdsNotDownloaded
-        let previousSelection = await stopActiveSessionsAndWatchers()
+        let notDownloaded = files.shortIdsNotDownloaded, index = files.activeIndex
+        // Before iCloud has listed its packages, nothing that is not here counts as deleted.
+        let deleted = !hasListed ? [:] : await (try? DataAreaQueue.shared.perform {
+            DataAreaMigrationCoordinator.shared.conversationsDeletedSinceMoved(in: iCloudArea, notDownloaded: notDownloaded, index: index)
+        }) ?? [:]
+        let previousSelection: Conversation.ID?
+        do {
+            previousSelection = try await stopBeforeSwitch()
+        } catch {
+            SyncSettings.setSyncEnabled(previousSyncEnabled)
+            await goOn(in: iCloudArea)
+            throw error
+        }
 
         do {
-            // Before iCloud has listed its packages, nothing that is not here counts as deleted.
-            let deleted = !hasListed ? [:] : try await DataAreaQueue.shared.perform {
-                DataAreaMigrationCoordinator.shared.conversationsDeletedSinceMoved(in: iCloudArea, notDownloaded: notDownloaded)
-            }
             let report = try await DataAreaQueue.shared.perform {
                 try directories.prepare()
                 let versions = FDConvDataArea.versionProviderFactory()
@@ -652,10 +721,50 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
     func stopActiveSessionsAndWatchers() async -> Conversation.ID? {
         await DataAreaMigrationCoordinator.shared.stopAndWait()
         _ = await ConversationManager.shared.endAllRepliesBeforeErase()
+        return await closeSessionsAndWatchers()
+    }
+
+    /// The same before a switch, once everything shown in the open conversations is in their files. Throws when a file does
+    /// not take it, with nothing closed (`goOn(in:)`), unless `evenIfNotStored`.
+    private func stopBeforeSwitch(evenIfNotStored: Bool = false) async throws -> Conversation.ID? {
+        await DataAreaMigrationCoordinator.shared.stopAndWait()
+        await holdChatsAndEndReplies()
+        do {
+            try await storeOpenConversations()
+        } catch where evenIfNotStored {
+            Logger.app.errorFile("[DataAreaSwitch] cannot store what was said last: \(error)")
+        }
+        return await closeSessionsAndWatchers(keepingDrafts: true)
+    }
+
+    @MainActor
+    private func holdChatsAndEndReplies() async {
+        chatsLock.withLock { holdsChats = true }
+        ConversationManager.shared.dataAreaSwitchBegins()
+        _ = await ConversationManager.shared.endAllRepliesBeforeErase()
+    }
+
+    /// Each of them, also after one that failed.
+    @MainActor
+    private func storeOpenConversations() async throws {
+        var failure: Error?
+        for session in ConversationSessionManager.shared.cachedSessions {
+            do { try await session.engine?.storeBeforeClosing() } catch { failure = failure ?? error }
+        }
+        if let failure { throw failure }
+    }
+
+    /// The switch did not begin: `area` stays in use.
+    private func goOn(in area: (any DataArea)?) async {
+        if let area { DataAreaMigrationCoordinator.shared.handleActiveAreaChanged(to: area) }
+        await letChatsGoOn()
+    }
+
+    private func closeSessionsAndWatchers(keepingDrafts: Bool = false) async -> Conversation.ID? {
         let previousSelection = await MainActor.run { () -> Conversation.ID? in
             let current = ChatSelection.shared.latestSelection.identifier
             ChatSelection.shared.select(.none)
-            ConversationSessionManager.shared.closeAndInvalidateAllSessions()
+            ConversationSessionManager.shared.closeAndInvalidateAllSessions(keepingDrafts: keepingDrafts)
             return current
         }
         await ConversationManager.shared.files.resetAndStopReconciler(holdingList: true)
@@ -666,8 +775,9 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
 
     func activateArea(_ area: any DataArea, preferredSelection: Conversation.ID? = nil) async {
         await MainActor.run {
-            // A chat opened during the switch still has its file in the data area that is left: moved away, or written to unseen.
-            ConversationSessionManager.shared.closeAndInvalidateAllSessions()
+            // A chat opened while iCloud data is deleted still has its file in the data area that is left: moved away, or
+            // written to unseen. During a switch it waits.
+            ConversationSessionManager.shared.closeAndInvalidateAllSessions(keepingDrafts: true)
         }
         await ConversationManager.switchDataArea(to: area)
         await SmallFilesCoordinator.shared.activate(area: area)
@@ -678,6 +788,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
         )
         await MainActor.run {
             ConversationManager.shared.scanAll()
+            letChatsGoOn()
             if let preferredSelection, ConversationManager.shared.conversationExists(preferredSelection) {
                 ChatSelection.shared.select(preferredSelection)
             } else if let selected = ChatSelection.shared.latestSelection.identifier,

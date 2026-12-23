@@ -161,7 +161,8 @@ enum DataMaintenance {
 
             await MainActor.run {
                 ChatSelection.shared.select(.none)
-                ConversationSessionManager.shared.closeAndInvalidateAllSessions()
+                // Until everything is erased, which takes the drafts with it.
+                ConversationSessionManager.shared.closeAndInvalidateAllSessions(keepingDrafts: true)
             }
             await ConversationManager.shared.files.resetAndStopReconciler()
             await SmallFilesCoordinator.shared.deactivate()
@@ -170,7 +171,7 @@ enum DataMaintenance {
             if let activeArea, case let .readOnly(version) = activeArea.access {
                 await ConversationManager.switchDataArea(to: activeArea)
                 await SmallFilesCoordinator.shared.activate(area: activeArea)
-                await reloadAfterErase(erasedConversations: [])
+                await reloadAfterErase(erasedConversations: [], isErased: false)
                 throw DataAreaError.readOnly(path: activeArea.rootURL.path, formatVersion: version)
             }
 
@@ -183,12 +184,13 @@ enum DataMaintenance {
             do {
                 if let area = activeArea {
                     try await DataAreaQueue.shared.perform {
-                        try DataAreaMigrationCoordinator.shared.endLegacyPullBeforeEraseOnQueue(for: area)
-                        // Before the first file goes: when the app is closed halfway, or the rest cannot be erased, what is gone
-                        // would come back from the old database once sync is on.
-                        let takeBackErasedMark = try DataAreaMigrationCoordinator.shared.markOldDatabaseErasedOnQueue(for: area)
+                        let takeBackEndOfPull = try DataAreaMigrationCoordinator.shared.endLegacyPullBeforeEraseOnQueue(for: area)
+                        var takeBackErasedMark = {}
                         var isAnythingErased = false
                         do {
+                            // Before the first file goes: when the app is closed halfway, or the rest cannot be erased, what is
+                            // gone would come back from the old database once sync is on.
+                            takeBackErasedMark = try DataAreaMigrationCoordinator.shared.markOldDatabaseErasedOnQueue(for: area)
                             // What waits to go into iCloud goes first: when the app is closed halfway, the next launch would put
                             // it there. On this device it goes with the rest, and what is left is known to wait until then.
                             if area.kind == .iCloud {
@@ -203,8 +205,11 @@ enum DataMaintenance {
                             ) { isAnythingErased = true }
                             if area.kind == .local { try DataAreaSwitchCoordinator.shared.eraseWaitingMoveOnQueue(for: area) }
                         } catch {
-                            // Everything is still there, and so is what only the old database has.
-                            if !isAnythingErased { takeBackErasedMark() }
+                            // Everything is still there, and so is what only the old database or the previous iCloud has.
+                            if !isAnythingErased {
+                                takeBackErasedMark()
+                                takeBackEndOfPull()
+                            }
                             throw error
                         }
                         DataAreaMigrationCoordinator.shared.markMigrationCompletedAfterEraseOnQueue(for: area)
@@ -230,7 +235,9 @@ enum DataMaintenance {
                     await ConversationManager.switchDataArea(to: area)
                     await SmallFilesCoordinator.shared.activate(area: area)
                 }
-                await reloadAfterErase(erasedConversations: erased)
+                await reloadAfterErase(erasedConversations: erased, isErased: false)
+                // Goes on with what was stopped above, as the next launch would.
+                if let area = activeArea { DataAreaMigrationCoordinator.shared.handleActiveAreaChanged(to: area) }
                 _ = await DataAreaSyncStatusMonitor.shared.refreshNow()
                 throw error
             }
@@ -251,8 +258,8 @@ enum DataMaintenance {
     }
 
     @MainActor
-    private static func reloadAfterErase(erasedConversations: [Conversation.ID]) {
-        ConversationManager.shared.didEraseAllData(erasedConversations: erasedConversations)
+    private static func reloadAfterErase(erasedConversations: [Conversation.ID], isErased: Bool = true) {
+        ConversationManager.shared.didEraseAllData(erasedConversations: erasedConversations, keepsUnsent: !isErased)
         ModelManager.shared.localModels.send(ModelManager.shared.scanLocalModels())
         ModelManager.shared.cloudModels.send(ModelManager.shared.scanCloudModels())
         MCPService.shared.updateFromDatabase()

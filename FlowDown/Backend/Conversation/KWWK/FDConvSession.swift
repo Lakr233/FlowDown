@@ -222,6 +222,11 @@ final class FDConvSession: @unchecked Sendable {
     /// The package is being opened on the conversation's queue (step 3, commit 3.5): the activity row shows, rows added
     /// meanwhile are written once it is open (`afterOpening`), and a send starts then (`waitUntilOpen`).
     private(set) var isOpening = false
+    /// Its opening waits for a switch of the data area (`DataAreaSwitchCoordinator.whenChatsGoOn`).
+    private(set) var waitsForSwitch = false
+    /// What its file says meanwhile: shown, never written to. What is done to these rows waits until the file is open.
+    private var treeWhileWaiting: ConversationTree?
+    private var actionsAfterOpening: [() -> Void] = []
     private var afterOpening: [OpeningWork] = []
     private let openWaiters = OSAllocatedUnfairLock(initialState: OpenWaiters())
     /// Atomic closed/cancelled flag read by queued background work (`startOpening`, `waitForDownload`) so a closed or
@@ -264,6 +269,10 @@ final class FDConvSession: @unchecked Sendable {
     private(set) var foreignReloads = 0
     /// The conversation is being deleted (`close()`).
     private(set) var isDeleted = false
+    /// The file was closed, and the conversation goes on in another session, which the draft is then for.
+    private var leavesDraft = false
+    /// The messages whose turn has not come: a reply before them has not stopped, or the file is not open yet.
+    private var waitingMessages: [UUID] = []
     /// The user message Redo (Edit) took back to the composer: the next send writes the message beside it.
     private var resending: String?
     /// The rows are shown up to this one only (including it or not), until the send that replaces what follows it ends:
@@ -310,6 +319,8 @@ final class FDConvSession: @unchecked Sendable {
         var resendsLastMessage = false
         /// The records the send wrote, in order.
         var written: [String] = []
+        /// The message it writes, kept until then (`ConversationManager.keepUntilWritten`).
+        var unwrittenMessage: UUID?
 
         init(modelID: ModelManager.ModelIdentifier) { self.modelID = modelID }
 
@@ -364,6 +375,12 @@ final class FDConvSession: @unchecked Sendable {
                 ?? FDConvStore.packageURL(conversationId: id, creation: creation, root: root)
         } ?? FileManager.default.temporaryDirectory.appendingPathComponent("opening-\(id.lowercased()).fdconv", isDirectory: true)
         let engine = FDConvSession(session: session, store: FDConvStore.unavailable(conversationId: id, packageURL: package), openError: nil, opening: true)
+        if DataAreaSwitchCoordinator.shared.isHoldingChats {
+            engine.waitsForSwitch = true
+            DataAreaSwitchCoordinator.shared.whenChatsGoOn { [weak engine] in engine?.openAfterSwitch() }
+            if ConversationIndex.packageProblem(ofRowId: id) == nil { engine.readWhileWaiting(package) }
+            return engine
+        }
         // The opened conversation's package is asked for first (Ato 6193), before the open waits for its queue, which
         // migration writes may hold: a package that is not here is requested at once, off the main thread.
         ConversationDownloadFailures.shared.install()
@@ -372,6 +389,42 @@ final class FDConvSession: @unchecked Sendable {
         }
         engine.startOpening(creation: creation, packageRelativePath: relPath)
         return engine
+    }
+
+    /// The switch is over: opened in the data area that followed, unless that does not have the conversation. It is not made
+    /// there then: it is in the iCloud of the account that was left.
+    private func openAfterSwitch() {
+        waitsForSwitch = false
+        guard !isDeleted else { return }
+        let manager = ConversationManager.shared
+        let creation = manager.conversation(identifier: conversationId)?.creation ?? Date()
+        guard manager.conversationExists(conversationId) else {
+            let unavailable = FDConvStore.unavailable(conversationId: conversationId, packageURL: store.packageURL, root: Self.packageRootWithoutWaiting())
+            return finishOpening(
+                .unavailable(unavailable, FDConvStore.StoreError.missingPackage(conversationId)), creation: creation, packageRelativePath: nil,
+            )
+        }
+        startOpening(creation: creation, packageRelativePath: manager.packageRelativePath(for: conversationId))
+    }
+
+    /// Reads the file where it was before the switch. One that was moved already shows once the switch is over.
+    private func readWhileWaiting(_ package: URL) {
+        let id = conversationId
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard FDConvStore.packageStatus(of: package) == .downloaded,
+                  let data = try? Data(contentsOf: ConversationPackage.jsonlURL(package: package))
+            else { return }
+            let tree = ConversationTree(data: data)
+            let attachments = AttachmentsBox(Self.shownAttachments(of: tree, conversationId: id) { name in
+                try? Data(contentsOf: ConversationPackage.attachmentURL(package: package, fileName: name))
+            })
+            DispatchQueue.main.async { [weak self] in
+                guard let self, isOpening, !isDeleted else { return }
+                treeWhileWaiting = tree
+                attachmentCache.merge(attachments.found) { known, _ in known }
+                rebuild()
+            }
+        }
     }
 
     /// What opening the package on the conversation's queue came to (`open(for:)`).
@@ -586,7 +639,7 @@ final class FDConvSession: @unchecked Sendable {
             )
             Logger.app.infoFile("[KWWK] conversation \(id) opened from \(store.packageURL.lastPathComponent)")
             recoverReplyDraft(in: store)
-            return .opened(store, attachments: shownAttachments(of: store, conversationId: id))
+            return .opened(store, attachments: shownAttachments(of: store.tree, conversationId: id, read: store.attachmentData))
         } catch {
             if let areaError = error as? DataAreaError, case .readOnly = areaError {
                 let unavailable = FDConvStore.unavailable(conversationId: id, packageURL: package, root: root)
@@ -631,16 +684,16 @@ final class FDConvSession: @unchecked Sendable {
         }
     }
 
-    /// The bytes of the attachment files the rows of `store` show, read on its queue (the open).
-    private static func shownAttachments(of store: FDConvStore, conversationId: Conversation.ID) -> [String: Data] {
+    /// The bytes of the attachment files the rows of `tree` show.
+    private static func shownAttachments(of tree: ConversationTree, conversationId: Conversation.ID, read: (String) -> Data?) -> [String: Data] {
         var names: Set<String> = []
-        _ = FDConvDisplayRows.rows(of: store.tree, conversationId: conversationId, attachmentData: { name in
+        _ = FDConvDisplayRows.rows(of: tree, conversationId: conversationId, attachmentData: { name in
             names.insert(name)
             return nil
         })
         var found: [String: Data] = [:]
         for name in names.sorted() {
-            if let data = store.attachmentData(name) { found[name] = data }
+            if let data = read(name) { found[name] = data }
         }
         return found
     }
@@ -652,6 +705,9 @@ final class FDConvSession: @unchecked Sendable {
         isOpening = false
         let work = afterOpening
         afterOpening = []
+        let actions = actionsAfterOpening
+        actionsAfterOpening = []
+        treeWhileWaiting = nil
         let maxDescribeGen = Self.maxQueuedDescribeGeneration(in: work)
         defer { resumeOpenWaiters() }
         guard !isDeleted, let session else {
@@ -717,6 +773,7 @@ final class FDConvSession: @unchecked Sendable {
         }
         if !isWaitingForDownload { session.endActivity() }
         session.refreshContentsFromDatabase()
+        for action in actions { action() }
     }
 
     /// Waits until the package is open (at once when it is), or until the awaiting task is cancelled (step 3, commit
@@ -1181,7 +1238,7 @@ final class FDConvSession: @unchecked Sendable {
                             createIfMissing: false,
                         )
                         Self.recoverReplyDraft(in: store)
-                        look = .opened(OpenedStore(store, attachments: Self.shownAttachments(of: store, conversationId: id)))
+                        look = .opened(OpenedStore(store, attachments: Self.shownAttachments(of: store.tree, conversationId: id, read: store.attachmentData)))
                     } catch let storeError as FDConvStore.StoreError where storeError == .conversationDeleted(id.lowercased()) {
                         look = .deleted(storeError)
                     } catch let areaError as DataAreaError {
@@ -1360,10 +1417,13 @@ final class FDConvSession: @unchecked Sendable {
         if isOpening {
             // Being opened (step 3, commit 3.5): the rows added meanwhile, and nothing in place of the file's rows (Ato
             // 6170: never a reply's "Thinking…" row, which no reply is behind); the list says so when it takes long.
-            baseRows = []
-            baseAttachments = [:]
+            let read = treeWhileWaiting.map { tree in
+                FDConvDisplayRows.rows(of: tree, conversationId: conversationId, emptyMessage: String(localized: "Empty message.")) { attachmentCache[$0] }
+            }
+            baseRows = read?.messages ?? []
+            baseAttachments = read?.attachments ?? [:]
             show()
-            publishLoadState(isOpeningSlowly ? .loadingSlowly : .loading)
+            publishLoadState(read != nil ? .loaded : isOpeningSlowly ? .loadingSlowly : .loading)
             return
         }
         if isWaitingForDownload {
@@ -1795,6 +1855,9 @@ final class FDConvSession: @unchecked Sendable {
     /// composer's settings at the time of the retry (`retry(byClearAfter:)`), so a retry after the tools were switched
     /// writes a system record on its branch.
     func retry(from messageIdentifier: Row.ID, modelID: ModelManager.ModelIdentifier?, object: RichEditorView.Object) {
+        if treeWhileWaiting != nil {
+            return actionsAfterOpening.append { [weak self] in self?.retry(from: messageIdentifier, modelID: modelID, object: object) }
+        }
         clearRedo()
         let shown = session?.nearestUserMessage(beforeOrEqual: messageIdentifier)?.objectId
         guard let modelID, let user = userMessage(atOrBefore: messageIdentifier) ?? shown.flatMap({ store.tree.entry(id: $0) != nil ? $0 : nil }) else {
@@ -1834,14 +1897,20 @@ final class FDConvSession: @unchecked Sendable {
     }
 
     /// Closes the conversation's file (the conversation is being deleted): a send still ending writes nothing more, and
-    /// puts nothing back in the composer.
-    func close() {
+    /// puts nothing back in the composer. `keepingDraft`: the data area is switched, and the conversation stays. What waits
+    /// for a reply to stop goes back to the composer at once then: that reply may run on for long.
+    func close(keepingDraft: Bool = false) {
         closedState.withLock { $0 = true }
         isDeleted = true
+        leavesDraft = keepingDraft
+        if keepingDraft { waitingMessages.forEach(ConversationManager.shared.putBackUnwrittenMessage) }
+        waitingMessages = []
         stopWaitingForDownload()
         if isOpening {
             isOpening = false
             afterOpening = []
+            treeWhileWaiting = nil
+            actionsAfterOpening = []
             resumeOpenWaiters()
         }
         store.ownFilePresenter = nil
@@ -2150,16 +2219,33 @@ final class FDConvSession: @unchecked Sendable {
     ///
     /// While the package is being opened (step 3, commit 3.5) the send waits for it in its task, without the main thread
     /// waiting; when the session went on today's path meanwhile (no file could be made), the send goes there.
-    func send(modelID: ModelManager.ModelIdentifier, object: RichEditorView.Object, retrying: String? = nil, completion: @escaping () -> Void) {
+    ///
+    /// `message`: kept already (`keepUntilWritten`), by a send that waited for a switch of the data area.
+    func send(
+        modelID: ModelManager.ModelIdentifier, object: RichEditorView.Object, message: UUID? = nil, retrying: String? = nil, completion: @escaping () -> Void,
+    ) {
         assert(Thread.isMainThread)
         guard let session else { return }
-        if let openError { return refuseSend(openError, object: object, retrying: retrying, completion: completion) }
+        if DataAreaSwitchCoordinator.shared.isHoldingChats, !waitsForSwitch {
+            // This session is closed by the switch: the send goes to the one after it.
+            let resending = resending, message = message ?? keepUntilWritten(object, retrying: retrying)
+            return DataAreaSwitchCoordinator.shared.whenChatsGoOn { [self] in
+                sendAfterSwitch(modelID: modelID, object: object, message: message, retrying: retrying, resending: resending, completion: completion)
+            }
+        }
+        if let openError { return refuseSend(openError, object: object, message: message, retrying: retrying, completion: completion) }
         session.resendsLastMessageOnNextSend = false
         let previous = session.currentTask
         previous?.cancel()
         let sendId = UUID()
         latestSendId = sendId
+        let message = message ?? keepUntilWritten(object, retrying: retrying)
+        if let message { waitingMessages.append(message) }
         session.currentTask = Task { @MainActor [weak self, weak session] in
+            defer {
+                if self?.leavesDraft == true { ConversationManager.shared.putBackUnwrittenMessage(message) }
+                ConversationManager.shared.forgetUnwrittenMessage(message)
+            }
             if let previous {
                 Logger.app.infoFile("[KWWK] a send in \(String(describing: session?.id)) waits for the one before it to stop")
                 await previous.value
@@ -2169,12 +2255,13 @@ final class FDConvSession: @unchecked Sendable {
                 Logger.app.infoFile("[KWWK] a send in \(conversationId) waits for its file to open")
                 await waitUntilOpen()
             }
+            waitingMessages.removeAll { $0 == message }
             var backgroundTask: UIBackgroundTaskIdentifier = .invalid
             if Task.isCancelled || isDeleted {
                 // Stopped (or followed by another send, or conversation deleted) before it started: nothing was written
                 // or sent; the message goes back to the composer, as one that could not be written does.
                 Logger.app.infoFile("[KWWK] a send in \(conversationId) was stopped before it started; nothing was written")
-                if retrying == nil, !isDeleted { restoreComposer(with: object) }
+                if retrying == nil, !isDeleted { restoreComposer(with: object, message: message) }
             } else if session.engine !== self {
                 // No file could be made: the session went on today's path, and so does the send.
                 if latestSendId == sendId {
@@ -2184,7 +2271,7 @@ final class FDConvSession: @unchecked Sendable {
                 return session.doInfere(modelID: modelID, inputObject: object, completion: completion)
             } else if let openError {
                 if latestSendId == sendId { endQueue(session) }
-                return refuseSend(openError, object: object, retrying: retrying, completion: completion)
+                return refuseSend(openError, object: object, message: message, retrying: retrying, completion: completion)
             } else {
                 Logger.app.infoFile("[KWWK] send in \(conversationId) to \(ModelManager.shared.modelName(identifier: modelID))")
                 backgroundTask = UIApplication.shared.beginBackgroundTask { [weak session] in
@@ -2196,7 +2283,7 @@ final class FDConvSession: @unchecked Sendable {
                 ConversationSessionManager.shared.markSessionExecuting(conversationId)
                 session.showActivity()
                 notify()
-                await perform(modelID: modelID, object: object, retrying: retrying)
+                await perform(modelID: modelID, object: object, message: message, retrying: retrying)
             }
             // Only the last of the queue ends the session's task: a send followed by another, or by an action, leaves the
             // state to it, so Stop and "in progress" do not flicker in between (review item 10 of commit 7).
@@ -2209,12 +2296,31 @@ final class FDConvSession: @unchecked Sendable {
         }
     }
 
+    /// A message leaves its draft only once it is in the file. A retry sends nothing from the composer.
+    private func keepUntilWritten(_ object: RichEditorView.Object, retrying: String?) -> UUID? {
+        retrying == nil ? ConversationManager.shared.keepUntilWritten(object, to: conversationId) : nil
+    }
+
+    private func sendAfterSwitch(
+        modelID: ModelManager.ModelIdentifier, object: RichEditorView.Object, message: UUID?, retrying: String?, resending: String?,
+        completion: @escaping () -> Void,
+    ) {
+        let manager = ConversationManager.shared
+        guard manager.conversationExists(conversationId), let engine = ConversationSessionManager.shared.session(for: conversationId).engine else {
+            Logger.app.infoFile("[KWWK] conversation \(conversationId) is not in the data area switched to; the message is not sent")
+            manager.putBackUnwrittenMessage(message)
+            return completion()
+        }
+        engine.resending = resending
+        engine.send(modelID: modelID, object: object, message: message, retrying: retrying, completion: completion)
+    }
+
     /// A send the conversation's file cannot take (it cannot be opened, or is not downloaded yet): refused, the message
     /// back in the composer.
-    private func refuseSend(_ openError: Error, object: RichEditorView.Object, retrying: String?, completion: @escaping () -> Void) {
+    private func refuseSend(_ openError: Error, object: RichEditorView.Object, message: UUID?, retrying: String?, completion: @escaping () -> Void) {
         Logger.app.errorFile("[KWWK] refused a send in \(conversationId), its file cannot be opened")
         Indicator.present(title: "Unable to Send", message: "This conversation's file cannot be opened: \(String(describing: openError))", preset: .error)
-        if retrying == nil { restoreComposer(with: object) }
+        if retrying == nil { restoreComposer(with: object, message: message) }
         completion()
     }
 
@@ -2223,6 +2329,7 @@ final class FDConvSession: @unchecked Sendable {
     /// before any send that comes after it, which waits for the action. With nothing running it runs at once.
     func afterStopping(_ action: @escaping () -> Void) {
         assert(Thread.isMainThread)
+        if treeWhileWaiting != nil { return actionsAfterOpening.append(action) }
         guard let session, let previous = session.currentTask else { return action() }
         previous.cancel()
         let id = UUID()
@@ -2252,9 +2359,10 @@ final class FDConvSession: @unchecked Sendable {
     }
 
     @MainActor
-    private func perform(modelID: ModelManager.ModelIdentifier, object: RichEditorView.Object, retrying: String?) async {
+    private func perform(modelID: ModelManager.ModelIdentifier, object: RichEditorView.Object, message: UUID?, retrying: String?) async {
         guard let session else { return }
         let turn = Turn(modelID: modelID)
+        turn.unwrittenMessage = message
         turn.parentId = store.activeLeafId
         turn.retrying = retrying
         let tree = store.tree
@@ -2320,7 +2428,7 @@ final class FDConvSession: @unchecked Sendable {
             }
         }
         turn.ended = true
-        store.removeReplyDraft()
+        removeReplyDraft()
         if self.turn === turn { self.turn = nil }
         shownUpTo = nil
         if unsaved != nil, let resent = turn.resent {
@@ -2331,9 +2439,9 @@ final class FDConvSession: @unchecked Sendable {
         session.stopThinkingForAll()
         rebuild()
         if !isDeleted, let unsaved {
-            showUnsaved(unsaved, object: object)
+            showUnsaved(unsaved, object: object, message: message)
         } else if !isDeleted, isPackageMissing, turn.written.isEmpty, retrying == nil {
-            restoreComposer(with: object)
+            restoreComposer(with: object, message: message)
         }
         Logger.app.infoFile("[KWWK] send done in \(conversationId)\(turn.cancelled ? " (stopped)" : "")\(turn.failed ? " (failed)" : "")")
         if ran, !turn.cancelled, !turn.failed, !Task.isCancelled, session.shouldAutoRename { await session.updateTitleAndIcon() }
@@ -2386,20 +2494,23 @@ final class FDConvSession: @unchecked Sendable {
 
     /// A message that could not be written, as today shows a send that failed: a red error row (in memory only: the file
     /// cannot take it), and the message back in the composer (`restoreComposer`).
-    private func showUnsaved(_ error: UnsavedMessage, object: RichEditorView.Object) {
+    private func showUnsaved(_ error: UnsavedMessage, object: RichEditorView.Object, message: UUID?) {
         // The whole conversation says why already.
-        guard openError == nil else { return restoreComposer(with: object) }
+        guard openError == nil else { return restoreComposer(with: object, message: message) }
         let row = newRow(.assistant)
         row.update(\.document, to: ReplyErrorDocument.document(for: error.localizedDescription))
         tail.append(row)
         show()
-        restoreComposer(with: object)
+        restoreComposer(with: object, message: message)
     }
 
     /// Puts a message that was not sent back in the composer when it is empty (it was cleared as the message went) or
     /// still holds this message, through the composer's own restore (`RefreshRichEditor`, as Shortcuts fill it). A new
     /// message there stays, also one of attachments alone.
-    private func restoreComposer(with object: RichEditorView.Object) {
+    ///
+    /// One that was not sent because the data area was switched goes in front of a new message.
+    private func restoreComposer(with object: RichEditorView.Object, message: UUID?) {
+        if ConversationManager.shared.metDataAreaSwitch(message) { return ConversationManager.shared.putBackUnwrittenMessage(message) }
         let id = conversationId
         DispatchQueue.main.async { [weak self] in
             // A deleted conversation (its file closed, its row gone) gets nothing back (review item 10 of commit 7).
@@ -2607,6 +2718,7 @@ final class FDConvSession: @unchecked Sendable {
         do { try await store.appendWaitingForFile([record], keepingLastLineOnActiveBranch: false) } catch {
             throw UnsavedMessage(underlying: error)
         }
+        ConversationManager.shared.forgetUnwrittenMessage(turn.unwrittenMessage)
         turn.parentId = record.id
         turn.written.append(record.id)
         tail.append(row)
@@ -2683,7 +2795,7 @@ final class FDConvSession: @unchecked Sendable {
             live.shownParts = 0
             live.shownCount = 0
             live.draftWrittenAt = nil
-            store.removeReplyDraft()
+            removeReplyDraft()
             show()
         case let .toolExecutionStart(id, name, args):
             startTool(id: id, name: name, args: args, turn: turn)
@@ -2821,7 +2933,7 @@ final class FDConvSession: @unchecked Sendable {
         let live = turn.live
         turn.live = nil
         // Written (or dropped) below: the draft has done its work.
-        defer { store.removeReplyDraft() }
+        defer { removeReplyDraft() }
         let earlier = live?.partial
         if let live {
             live.nextShow?.cancel()
@@ -2963,7 +3075,7 @@ final class FDConvSession: @unchecked Sendable {
     /// generated image blocks exactly as received; calls that had not finished are left out). Replaces any record
     /// written when the app went to the background, so there is one.
     private func interrupt(_ live: Live, turn: Turn, final: KWWKAI.AssistantMessage? = nil) {
-        defer { store.removeReplyDraft() }
+        defer { removeReplyDraft() }
         if live.nextShow != nil, let partial = live.partial {
             live.nextShow?.cancel()
             live.nextShow = nil
@@ -3000,6 +3112,24 @@ final class FDConvSession: @unchecked Sendable {
         } catch {
             Logger.app.errorFile("[KWWK] cannot write the interrupted reply: \(error)")
         }
+    }
+
+    private func removeReplyDraft() {
+        if !leavesDraft { store.removeReplyDraft() }
+    }
+
+    /// Before the file is closed for a switch of the data area: what arrived of a reply that did not stop in time, and what
+    /// the file did not take before. Throws when it still does not take something the person would miss.
+    @MainActor
+    func storeBeforeClosing() async throws {
+        // What was added while the file opens is written once it is open.
+        if !afterOpening.isEmpty, !waitsForSwitch { await waitUntilOpen() }
+        if let turn, !turn.ended, let live = turn.live {
+            interrupt(live, turn: turn)
+            turn.live = nil
+            turn.ended = true
+        }
+        try await store.writeUnwritten()
     }
 
     /// The app went to the background mid-reply: what arrived so far, written now as one interrupted record (the app may

@@ -557,11 +557,41 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     }
 
     /// Before `area` is left because sync is switched: the old conversations that were moved into it and deleted there since,
-    /// with no marker that says so. `notDownloaded` are the short ids of the packages only iCloud has.
-    func conversationsDeletedSinceMoved(in area: any DataArea, notDownloaded: Set<String>) -> [String: Int64] {
-        let moved = MigrationStateStore.read(from: MigrationStateStore.fileURL(for: area)).completedConversations(inArea: area.identity)
-        guard let deleted = FDConvStore.idsWithoutPackage(Set(moved.keys), root: area.conversationsURL) else { return [:] }
-        return moved.filter { deleted.contains($0.key) && !notDownloaded.contains(ConversationPackage.shortId($0.key)) }
+    /// with no marker that says so. `notDownloaded` are the short ids of the packages only iCloud has. A package that is not
+    /// downloaded and was renamed may be any of them, unless `index` knows it from before: its download is waited for.
+    func conversationsDeletedSinceMoved(
+        in area: any DataArea, notDownloaded: Set<String>, index: ConversationIndex?, downloadWait: TimeInterval = 5,
+    ) -> [String: Int64] {
+        let moved = movedConversations(in: area)
+        var unknown: [URL] = []
+        let missing = FDConvStore.idsWithoutPackage(Set(moved.keys), root: area.conversationsURL) { package in
+            let path = FDConvStore.relativePath(ofPackage: package, root: area.conversationsURL)
+            if let row = path.flatMap({ (try? index?.entry(packagePath: $0)) ?? nil }), row.problem == nil, !row.isPlaceholderId { return row.id }
+            unknown.append(package)
+            return ""
+        }
+        var deleted = moved.filter { missing?.contains($0.key) == true && !notDownloaded.contains(ConversationPackage.shortId($0.key)) }
+        guard !deleted.isEmpty, !unknown.isEmpty else { return deleted }
+        unknown.forEach { try? area.startDownloading($0) }
+        let deadline = Date().addingTimeInterval(downloadWait)
+        while unknown.contains(where: { FDConvStore.packageStatus(of: $0) == .notDownloaded }), Date() < deadline { Thread.sleep(forTimeInterval: 0.1) }
+        for package in unknown {
+            guard FDConvStore.packageStatus(of: package) == .downloaded, let id = FDConvStore.conversationId(ofPackage: package) else {
+                Logger.app.infoFile("[Migration] it is not known whose renamed package is not downloaded; none of \(deleted.count) conversations counts as deleted")
+                return [:]
+            }
+            deleted[id] = nil
+        }
+        return deleted
+    }
+
+    /// Whether one of those may be missing, before iCloud has listed its packages.
+    func mayHaveDeletedSinceMoved(in area: any DataArea) -> Bool {
+        FDConvStore.idsWithoutPackage(Set(movedConversations(in: area).keys), root: area.conversationsURL) { _ in "" }?.isEmpty == false
+    }
+
+    private func movedConversations(in area: any DataArea) -> [String: Int64] {
+        MigrationStateStore.read(from: MigrationStateStore.fileURL(for: area)).completedConversations(inArea: area.identity)
     }
 
     /// They count as moved into `area`, too, where the migration would make them again.
@@ -2119,22 +2149,45 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
 
     /// Ends the legacy pull for good before `DataMaintenance.eraseAllData()` erases anything: conversations that exist only
     /// in the previous iCloud history are not known here, so they get no deletion marker and a later pull would bring them
-    /// back. Throws when that cannot be saved; nothing is erased then.
-    func endLegacyPullBeforeEraseOnQueue(for area: any DataArea) throws {
-        let stateURL = MigrationStateStore.fileURL(for: area)
+    /// back. Throws when that cannot be saved; nothing is erased then. Returns what takes that back: it is read again from its
+    /// beginning then.
+    func endLegacyPullBeforeEraseOnQueue(for area: any DataArea) throws -> () -> Void {
+        let stateURL = MigrationStateStore.fileURL(for: area), sessionURL = MigrationSessionStore.fileURL(for: area)
+        let previous = MigrationStateStore.read(from: stateURL)
         // First: one that goes on at the next launch would read everything back.
-        state.withLock {
-            $0.session = nil
-            $0.movedBeforeSession = nil
+        let (session, moved) = state.withLock { s in
+            defer {
+                s.session = nil
+                s.movedBeforeSession = nil
+            }
+            return (s.session, s.movedBeforeSession)
         }
-        try MigrationSessionStore.save(nil, to: MigrationSessionStore.fileURL(for: area))
-        let account = LegacyPullStage.account(besideStateFile: stateURL)
-        try MigrationStateStore.update(at: stateURL) { state in
-            state.prepareForAreaIdentity(area.identity)
-            state.completeLegacyPull(account: account, atMs: ConversationTimestamp.milliseconds(of: Date()))
+        let takeBack = { [self] in
+            state.withLock {
+                $0.session = session
+                $0.movedBeforeSession = moved
+            }
+            do {
+                try MigrationSessionStore.save(session?.areaIdentity.isEmpty == true ? nil : session, to: sessionURL)
+                try MigrationStateStore.update(at: stateURL) { $0 = previous }
+            } catch {
+                Logger.syncEngine.errorFile("[MigrationPull] nothing was erased, but the previous iCloud is not read any more: \(error)")
+            }
+        }
+        do {
+            try MigrationSessionStore.save(nil, to: sessionURL)
+            let account = LegacyPullStage.account(besideStateFile: stateURL)
+            try MigrationStateStore.update(at: stateURL) { state in
+                state.prepareForAreaIdentity(area.identity)
+                state.completeLegacyPull(account: account, atMs: ConversationTimestamp.milliseconds(of: Date()))
+            }
+        } catch {
+            takeBack()
+            throw error
         }
         LegacyPullStage.discard(besideStateFile: stateURL)
         Logger.syncEngine.infoFile("[MigrationPull] ended: all data is being erased")
+        return takeBack
     }
 
     /// Marks migration completed and clears all `failedItems` for `area` after `DataMaintenance.eraseAllData()` writes
