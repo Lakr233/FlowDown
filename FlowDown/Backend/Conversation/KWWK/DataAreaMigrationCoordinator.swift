@@ -348,7 +348,10 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     /// `DataMaintenance.eraseAllData()` erased everything: what the old database still holds comes back nowhere, although
     /// only the deletion markers of an iCloud data area say what was deleted. Returns what takes that back.
     func markOldDatabaseErasedOnQueue(for area: any DataArea) throws -> () -> Void {
-        guard AppEnvironment.current.legacyDatabase.hasLegacyDatabase, !isOldDatabaseFinished(for: area) else { return {} }
+        guard AppEnvironment.current.legacyDatabase.hasLegacyDatabase else { return {} }
+        // One that cannot be read counts as finished, and once it can be read what is erased would come back.
+        _ = try oldDatabaseRecord(for: area)
+        guard !isOldDatabaseFinished(for: area) else { return {} }
         let fingerprint = OldDatabaseFingerprint(databaseAt: AppEnvironment.current.legacyDatabase.databaseLocation)
         var found = OldDatabaseRecord()
         try updateOldDatabaseRecord(for: area) { record in

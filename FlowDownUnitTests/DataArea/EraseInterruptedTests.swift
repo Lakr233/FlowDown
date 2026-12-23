@@ -83,6 +83,25 @@ struct EraseInterruptedTests {
         }
     }
 
+    @Test @MainActor
+    func `nothing is erased while it cannot be told what is known about the old database`() async throws {
+        try await SyncedDevice.with("erase-unreadable", oldDatabase: OldAppData.seed) { device in
+            _ = try await Self.packagesWithSyncOff(on: device)
+            let record = try OldDatabaseRecordStore.fileURL(for: #require(FDConvDataArea.activeArea))
+            try #require(FileManager.default.fileExists(atPath: record.path))
+            defer { Self.setReadable(true, record) }
+            Self.setReadable(false, record)
+            await device.startAgain()
+            await #expect(throws: (any Error).self) { try await DataMaintenance.eraseAllData() }
+            await device.settle()
+
+            Self.setReadable(true, record)
+            await device.startAgain()
+            #expect(try device.conversationIds(in: #require(FDConvDataArea.activeArea)) == OldAppData.chatIds)
+            #expect(try OldDatabaseRecordStore.read(from: record)?.isErased == nil)
+        }
+    }
+
     // MARK: Reset
 
     @Test @MainActor
@@ -140,6 +159,10 @@ struct EraseInterruptedTests {
             }
         }
         return { try reached.withLock { $0 }?.get() }
+    }
+
+    private static func setReadable(_ isReadable: Bool, _ file: URL) {
+        try? FileManager.default.setAttributes([.posixPermissions: isReadable ? 0o644 : 0], ofItemAtPath: file.path)
     }
 
     private static func setLocked(_ isLocked: Bool, _ packages: [URL]) {
