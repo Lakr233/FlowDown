@@ -390,6 +390,8 @@ final class FDConvSession: @unchecked Sendable {
     static let downloadLookMaxInterval: TimeInterval = 10
     /// Upper bound between session looks while a failed download is exponentially backed off (well under `openedExpiry`).
     static let backedOffDownloadLookMaxInterval: TimeInterval = 45
+    /// The longest wait between two searches of the whole folder for a package that is not at its places.
+    static let folderSearchMaxInterval: TimeInterval = 300
 
     private struct DownloadWaitContext {
         let creation: Date
@@ -406,6 +408,9 @@ final class FDConvSession: @unchecked Sendable {
     private(set) var downloadFailure: String?
     private var downloadWaitWork: DispatchWorkItem?
     private var downloadWaitContext: DownloadWaitContext?
+    /// Since when the package is not at its places, and when the whole folder is next searched for it (main thread).
+    private var missingSince: Date?
+    private var nextFolderSearch = Date.distantPast
     private var networkRecoveryObserver: NSObjectProtocol?
     private let openedAt = Date()
 
@@ -1021,9 +1026,10 @@ final class FDConvSession: @unchecked Sendable {
     /// conversation in `ChatView` or when network recovers), bypassing backoff and waking `waitForDownload` immediately.
     func retryDownloadOnUserOpen() {
         assert(Thread.isMainThread)
-        guard !isDeleted, session != nil, isWaitingForDownload, let ctx = downloadWaitContext else { return }
+        guard !isDeleted, session != nil, let ctx = downloadWaitContext else { return }
         // Avoid double-triggering during the initial open within the same second.
         guard Date().timeIntervalSince(openedAt) >= 1.0 else { return }
+        guard isWaitingForDownload else { return lookForMissingPackageNow() }
         let id = conversationId
         guard ConversationIndex.packageProblem(ofRowId: id) == nil else { return }
         let isPlaceholder = id.lowercased().hasPrefix(ConversationIndex.placeholderIdPrefix)
@@ -1031,6 +1037,14 @@ final class FDConvSession: @unchecked Sendable {
         let package = knownPath.map { ctx.root.appendingPathComponent($0, isDirectory: true) } ?? store.packageURL
         ConversationDownloadRequester.forPackage(package)?.requestOpenedSoon(package, conversationId: id, force: true)
         waitForDownload(creation: ctx.creation, packageRelativePath: knownPath, root: ctx.root, delay: 0.5, mayCreatePackage: ctx.mayCreatePackage)
+    }
+
+    /// Looks for a package that is gone right away, through the whole folder: the list has it again, or the person opens
+    /// the conversation.
+    func lookForMissingPackageNow() {
+        guard !isDeleted, session != nil, !isWaitingForDownload, let ctx = downloadWaitContext else { return }
+        nextFolderSearch = .distantPast
+        waitForDownload(creation: ctx.creation, packageRelativePath: ctx.packageRelativePath, root: ctx.root, delay: 0.5, mayCreatePackage: ctx.mayCreatePackage)
     }
 
     private func installNetworkRecoveryObserverIfNeeded() {
@@ -1083,11 +1097,20 @@ final class FDConvSession: @unchecked Sendable {
             let expected = knownPath.map { root.appendingPathComponent($0, isDirectory: true) } ?? store.packageURL
             let allowsCreatingPackage = mayCreatePackage && Self.mayCreatePackage(id)
             let wasMissing = isPackageMissing
+            let searchesFolder = Date() >= nextFolderSearch
             DataAreaQueue.conversation(id).enqueue { [weak self, closedState] in
                 guard self != nil, !closedState.withLock({ $0 }) else { return }
-                let package = isPlaceholder ? expected : FDConvStore.locatePackage(
+                var found: URL? = isPlaceholder ? expected : FDConvStore.packageAtItsPlaces(
                     conversationId: id, creation: creation, indexedPath: FDConvStore.relativePath(ofPackage: expected, root: root), root: root,
                 )
+                let isAway = found == nil
+                var isMarkedDeleted = false
+                if isAway, case .deletedAt? = ConversationDeletion.marker(at: ConversationDeletion.markerURL(root: root, conversationId: id)) {
+                    isMarkedDeleted = true
+                } else if isAway, searchesFolder {
+                    found = FDConvStore.existingPackage(conversationId: id, root: root)
+                }
+                let package = found ?? expected
                 let status = FDConvStore.packageStatus(of: package)
                 let requester = ConversationDownloadRequester.forPackage(package)
                 if isPlaceholder {
@@ -1143,7 +1166,9 @@ final class FDConvSession: @unchecked Sendable {
                         look = .notReadable(error)
                     }
                 case .missing:
-                    if allowsCreatingPackage, (try? reader.reader.legacyConversationSnapshot(identifier: id)) != nil {
+                    if isMarkedDeleted {
+                        look = .deleted(FDConvStore.StoreError.conversationDeleted(id.lowercased()))
+                    } else if allowsCreatingPackage, (try? reader.reader.legacyConversationSnapshot(identifier: id)) != nil {
                         look = .reopened(OpeningBox(Self.openOnQueue(
                             conversationId: id, creation: creation, packageRelativePath: knownPath,
                             storage: reader.reader, localModels: models, allowsCreatingPackage: allowsCreatingPackage,
@@ -1166,6 +1191,14 @@ final class FDConvSession: @unchecked Sendable {
                 guard !closedState.withLock({ $0 }) else { return }
                 DispatchQueue.main.async { [weak self] in
                     guard let self, !isDeleted, session != nil else { return }
+                    if !isAway {
+                        (missingSince, nextFolderSearch) = (nil, .distantPast)
+                    } else if searchesFolder {
+                        // Each search waits as long as the package has been away: a folder of thousands is slow to go through.
+                        let since = missingSince ?? Date()
+                        missingSince = since
+                        nextFolderSearch = Date().addingTimeInterval(min(max(Date().timeIntervalSince(since), 1), Self.folderSearchMaxInterval))
+                    }
                     applyDownloadLook(
                         look, creation: creation, packageRelativePath: knownPath, root: root,
                         nextDelay: effectiveNextDelay, mayCreatePackage: mayCreatePackage,
@@ -1210,7 +1243,10 @@ final class FDConvSession: @unchecked Sendable {
             ConversationManager.shared.conversationFileWritten(opened.store.conversationId, packageURL: opened.store.packageURL)
             session.replaceEngine(FDConvSession(session: session, store: opened.store, openError: nil, attachments: opened.attachments))
         case let .deleted(error):
+            let context = downloadWaitContext
             stopWaitingForDownload()
+            // Kept for a conversation that comes back (`lookForMissingPackageNow`).
+            downloadWaitContext = context
             Logger.app.infoFile("[KWWK] conversation \(conversationId) was deleted while it downloaded")
             showWaiting(error)
         case let .notReadable(error):

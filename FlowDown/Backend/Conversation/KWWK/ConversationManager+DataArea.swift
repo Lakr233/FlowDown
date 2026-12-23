@@ -1575,6 +1575,7 @@ extension ConversationManager {
             let session = ConversationSessionManager.shared.cachedSession(for: displayId)
                 ?? ConversationSessionManager.shared.cachedSession(for: entry.id)
             session?.engine?.watcher?.check()
+            session?.engine?.lookForMissingPackageNow()
         }
         scheduleFileProviderTitleSnapshot(forceSignal: true)
         FilesCopyKeeper.shared.changed(conversations: Set(changes.upserted.map(\.packagePath)))

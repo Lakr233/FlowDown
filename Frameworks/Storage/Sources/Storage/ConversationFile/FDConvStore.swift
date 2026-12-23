@@ -1504,6 +1504,14 @@ public final class FDConvStore {
     /// else wherever its id is found (`existingPackage`). A package there that names another conversation is passed over.
     /// When there is none, the path it would have. Reads headers: for callers off the main thread.
     public static func locatePackage(conversationId: String, creation: Date, indexedPath: String?, root: URL) -> URL {
+        packageAtItsPlaces(conversationId: conversationId, creation: creation, indexedPath: indexedPath, root: root)
+            ?? existingPackage(conversationId: conversationId, root: root)
+            ?? indexedPath.flatMap { $0.isEmpty ? nil : root.appendingPathComponent($0, isDirectory: true) }
+            ?? packageURL(conversationId: conversationId.lowercased(), creation: creation, root: root)
+    }
+
+    /// `locatePackage` without the search through the whole folder: nil when neither place has it.
+    public static func packageAtItsPlaces(conversationId: String, creation: Date, indexedPath: String?, root: URL) -> URL? {
         let id = conversationId.lowercased()
         let computed = packageURL(conversationId: id, creation: creation, root: root)
         let indexed = indexedPath.flatMap { $0.isEmpty ? nil : root.appendingPathComponent($0, isDirectory: true) }
@@ -1518,7 +1526,7 @@ public final class FDConvStore {
                 if self.conversationId(ofPackage: package).map({ $0 == id }) ?? true { return package }
             }
         }
-        return existingPackage(conversationId: id, root: root) ?? indexed ?? computed
+        return nil
     }
 
     /// The places of the packages under `root`, by their folders' listings alone.

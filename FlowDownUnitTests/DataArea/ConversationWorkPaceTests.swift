@@ -163,7 +163,6 @@ struct ConversationWorkPaceTests {
         return result
     }
 
-    // Today: searched for after about 1, 2, 4, 8 and then every 10 seconds, until the end of the minute.
     @Test @MainActor
     func `a conversation deleted on another device is not searched for any more`() async throws {
         let searches = try await Self.searches()
@@ -172,7 +171,6 @@ struct ConversationWorkPaceTests {
         #expect(late.isEmpty, "\(searches.marked.count) searches through the whole folder in \(Int(searches.seconds)) s, \(late.count) of them later than 20 s, at \(Self.rounded(searches.marked))")
     }
 
-    // Today: the same times; a wait that keeps doubling would leave one search after 20 s at most.
     @Test @MainActor
     func `a conversation whose file is gone is searched for less and less often`() async throws {
         let searches = try await Self.searches()
@@ -185,6 +183,32 @@ struct ConversationWorkPaceTests {
     func `control: an open conversation whose file is there is never searched for`() async throws {
         let searches = try await Self.searches()
         #expect(searches.kept.isEmpty, "searched for at \(Self.rounded(searches.kept))")
+    }
+
+    @Test @MainActor
+    func `an open conversation deleted on another device opens again when it comes back`() async throws {
+        try await Self.withAppArea("comeback") { area, scanner in
+            let root = area.conversationsURL
+            let id = F.newId()
+            let package = try IncrementalConversationListTests.write(id, title: "Open", ms: F.creationMs, root: root)
+            try await Self.launch(area, scanner, listing: 1)
+            let session = ConversationSessionManager.shared.session(for: id)
+            await session.waitUntilOpen()
+            try await Sessions.settle(id)
+            let engine = try #require(session.engine)
+            let marker = ConversationDeletion.markerURL(root: root, conversationId: id)
+            try await ConvTest.runOffMain { _ = try ConversationDeletion.writeMarker(at: marker, deletedAt: F.creationMs + 5000) }
+            try await Safety.deleteCoordinated(package)
+            scanner.push(Self.disk(area))
+            try await ConvTest.waitUntil(timeout: .seconds(20)) { engine.openError as? FDConvStore.StoreError == .conversationDeleted(id.lowercased()) }
+
+            try await ConvTest.runOffMain { try DataAreaFiles.remove(marker) }
+            _ = try IncrementalConversationListTests.write(id, title: "Open", ms: F.creationMs, root: root)
+            scanner.push(Self.disk(area))
+            try await ConvTest.waitUntil(timeout: .seconds(20)) { session.engine.map { $0 !== engine && $0.openError == nil } ?? false }
+            #expect(!session.messages.isEmpty)
+            Sessions.close(id)
+        }
     }
 
     // MARK: A Download Longer Than 30 Seconds
