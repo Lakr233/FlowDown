@@ -106,7 +106,9 @@ extension ConversationSession {
         }
     }
 
-    private nonisolated func doInfereExecute(modelID: ModelManager.ModelIdentifier, inputObject: RichEditorView.Object, carriedPreviousVersions: [AssistantReplyVersion] = [], resending: Bool) async {
+    /// On the main actor, like everything below that changes rows: the message list and the engine read them there.
+    @MainActor
+    private func doInfereExecute(modelID: ModelManager.ModelIdentifier, inputObject: RichEditorView.Object, carriedPreviousVersions: [AssistantReplyVersion] = [], resending: Bool) async {
         let modelCapabilities = ModelManager.shared.modelCapabilities(identifier: modelID)
         assert(models.chat != nil)
         await MainActor.run { UIApplication.shared.isIdleTimerDisabled = true }
@@ -158,6 +160,7 @@ extension ConversationSession {
         await requestUpdate()
     }
 
+    @MainActor
     private func doInfereExecuteCore(
         _ object: RichEditorView.Object, _ modelCapabilities: Set<ModelCapabilities>,
         _ requestMessages: inout [ChatRequestBody.Message], _ modelID: ModelManager.ModelIdentifier,
@@ -175,7 +178,7 @@ extension ConversationSession {
         userMessage.update(\.document, to: object.text)
         recordPromptTimestamp(sentTimestamp, on: userMessage)
 
-        let attachments = object.attachments.map(Self.withSendableImage)
+        let attachments = await Task.detached(priority: .userInitiated) { object.attachments.map(Self.withSendableImage) }.value
         addAttachments(attachments, to: userMessage)
         await requestUpdate()
         updateAttachments(attachments, for: userMessage)
@@ -250,6 +253,7 @@ extension ConversationSession {
         if appended { await requestUpdate() }
     }
 
+    @MainActor
     private func append(_ value: String, of message: Message, to keyPath: KeyPath<Message, String>) async {
         let current = message[keyPath: keyPath]
         let updated = current + value
@@ -263,6 +267,7 @@ extension ConversationSession {
     /// `requestMessages` is the whole conversation; what is sent is that list with the conversation's context cut applied.
     /// `historyCount` is how many of its non-system messages came from earlier turns. `resending` marks a turn that sends
     /// the last user message again; it only matters for the turn's first request.
+    @MainActor
     func doMainInferenceOnce(_ modelID: ModelManager.ModelIdentifier, _ requestMessages: inout [ChatRequestBody.Message], _ toolSet: ModelToolSet, _ modelWillExecuteTools: Bool, _ isImmediateFollowUpAfterToolCall: Bool, historyCount: Int = 0, resending: Bool = false) async throws -> Bool {
         await requestUpdate()
         showActivity()
@@ -294,7 +299,7 @@ extension ConversationSession {
                 let holder = appendNewMessage(role: .user)
                 holder.update(\.document, to: String(localized: "Received an image"))
                 markAsAttachmentHolder(holder)
-                let stored = ImageAttachmentProcessor.sendablePayload(for: imageContent.data)?.data ?? imageContent.data
+                let stored = await Task.detached(priority: .userInitiated) { ImageAttachmentProcessor.sendablePayload(for: imageContent.data)?.data ?? imageContent.data }.value
                 addAttachments([.init(type: .image, name: name, previewImage: stored, imageRepresentation: stored, textRepresentation: "", storageSuffix: UUID().uuidString)], to: holder)
                 PublicFolder.saveGeneratedImage(stored)
                 await requestUpdate()
@@ -347,6 +352,7 @@ extension ConversationSession {
     }
 
     /// Rows of one response share `group`, so replay rebuilds the same assistant message, results, and image placement.
+    @MainActor
     func performToolCalls(_ requests: [ToolRequest], group: String, toolSet: ModelToolSet, modelID: ModelManager.ModelIdentifier, requestMessages: inout [ChatRequestBody.Message]) async throws {
         showActivity(String(localized: "Utilizing tool call"))
         var deferredAttachments: [ChatRequestBody.Message] = []
@@ -360,6 +366,7 @@ extension ConversationSession {
         await requestUpdate()
     }
 
+    @MainActor
     private func performToolCall(_ request: ToolRequest, group: String, index: Int, toolSet: ModelToolSet, modelID: ModelManager.ModelIdentifier) async throws -> (String, [ChatRequestBody.Message]) {
         guard let call = toolSet.resolve(request) else {
             Logger.chatService.errorFile("unable to find tool for request: \(request.name)")
@@ -463,6 +470,7 @@ extension ConversationSession {
 
     /// `message` is what the row shows, and what later turns replay unless `modelText` differs from it: only then is
     /// `modelText` stored as well, so a successful call keeps its output once.
+    @MainActor
     private func settleToolRow(_ row: Message, state: Int, message: String, modelText: String) {
         guard row.role == .toolHint else { return assertionFailure("unexpected tool row role \(row.role)") }
         var status = row.toolStatus
@@ -472,6 +480,7 @@ extension ConversationSession {
         if modelText != message { recordModelOutput(modelText, on: row) }
     }
 
+    @MainActor
     private func collectAttachments(of output: ModelToolOutput, from tool: any ModelTool, group: String) async -> [RichEditorView.Object.Attachment] {
         let collectorMessage = appendNewMessage(role: .user)
         markAsAttachmentHolder(collectorMessage)

@@ -173,13 +173,15 @@ extension ConversationSession {
     private static let toolCallGroupMetadataKey = "tool_call_group"
     private static let toolCallIndexMetadataKey = "tool_call_index"
 
+    /// `rows` are copies for a caller off the main thread while a reply may be changing the live rows; nil reads those.
     func buildInitialRequestMessages(
         _ requestMessages: inout [ChatRequestBody.Message],
         _ modelCapabilities: Set<ModelCapabilities>,
+        rows: [Message]? = nil,
         contextPlacement: ConversationSystemPromptBuilder.ContextPlacement = .finalUserMessage,
         includeDynamicSystemInfo: Bool = ModelManager.shared.includeDynamicSystemInfo,
     ) async {
-        let stored = messages
+        let stored = rows ?? messages
         let groups = toolCallGroups(in: stored)
         var replayedGroups: Set<String> = []
         for (index, message) in stored.enumerated() {

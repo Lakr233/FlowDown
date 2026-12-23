@@ -268,6 +268,38 @@ struct ShortcutOverhaulTests {
         #expect(round == 2 && fakeTool.executedURLs == ["https://example.com"] && response == "Final web-informed answer")
     }
 
+    /// The reply changes its row on the main thread while the actions read the conversation off it, so they must read
+    /// copies. Thread Sanitizer (`-enableThreadSanitizer YES`) reports an action that reads the live rows; without it,
+    /// this checks that both go on side by side.
+    @Test
+    @MainActor
+    func `shortcuts read a conversation while a reply streams into it`() async throws {
+        typealias Script = FDConvSessionTests.Script
+        struct RequestBuilt: Error {}
+        let script = Script([.stream(Script.text("Hello there.")), .stream(FDConvStreamingTests.longReply(thinking: 200, words: 1500))])
+        try await FDConvSessionTests.run(script: script) { h in
+            try await h.sendAndWait("Hello.")
+            let recorder = STTest.Recorder()
+            let finished = h.send("Write a long story.")
+            // The action ends once its request is built: it adds nothing to the conversation the reply streams into.
+            try await STTest.withDependencies(STTest.dependencies(recorder: recorder) { _, _, _, _ in throw RequestBuilt() }) {
+                while !finished.value {
+                    let transcript = try await ShortcutUtilities.conversationTranscriptAsync(for: h.conversation)
+                    #expect(transcript.contains("Hello there."))
+                    await #expect(throws: (any Error).self) {
+                        _ = try await STTest.make(ContinueConversationIntent()) {
+                            $0.conversation = .init(conversation: h.conversation)
+                            $0.message = "Meanwhile"
+                        }.perform()
+                    }
+                }
+            }
+            #expect(!recorder.streamedMessages.isEmpty)
+            #expect(recorder.streamedMessages.allSatisfy { STTest.userText(in: $0) == "Meanwhile" })
+            #expect(h.session.messages.last { $0.role == .assistant }?.document.contains("word1499") == true)
+        }
+    }
+
     @Test
     @MainActor
     func `classify with list extract structured info and template conversation creation`() async throws {
