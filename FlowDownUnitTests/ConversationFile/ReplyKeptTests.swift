@@ -559,45 +559,121 @@ struct ReplyKeptTests {
         }
     }
 
-    /// Another device went on from the half before the finished reply got into the file: both stay, and what it wrote is
-    /// what the conversation shows, on every device.
-    @Test @MainActor
-    func `a finished reply kept beside the file is not dropped when its half was gone on from`() async throws {
-        try await DataAreaSandbox.withAsync("half-continued") { sandbox in
+    /// What another device wrote from its records on (`here` of them had arrived when the reply was recovered).
+    struct WentOn: Sendable, CustomTestStringConvertible {
+        /// The half was written as the app went to the background, so the other device has it and went on below it.
+        /// Otherwise it has no reply and asked for one.
+        let hasHalf: Bool
+        let here: Int
+        var testDescription: String { "\(hasHalf ? "below the half" : "with a reply of its own"), \(here) records here" }
+        static let all = [true, false].flatMap { hasHalf in [0, 1, 2, 4].map { WentOn(hasHalf: hasHalf, here: $0) } }
+    }
+
+    /// The other device went on after the reply was received and before it is recovered here. Both devices end there, in
+    /// whatever order its records arrive, and the recovered reply can be seen.
+    @Test(arguments: WentOn.all)
+    func `a recovered reply does not hide what another device wrote meanwhile`(_ went: WentOn) async throws {
+        try await DataAreaSandbox.withAsync("recovered-beside") { sandbox in
             let root = try ConvArea.area(sandbox).conversationsURL
-            let id = F.newId()
-            try ConversationIndexTests.writeConversation(id: id, messages: [("u1", "user", "Question")], creationMs: F.creationMs, root: root)
-            func reply(_ text: String, _ stopReason: String) -> PIAssistantMessage {
-                PIAssistantMessage(content: [.text(PITextContent(text: text))], api: "", provider: "", model: "", stopReason: stopReason, timestamp: F.creationMs)
+            let id = F.newId(), start = F.creationMs, received = start + 60000
+            func reply(_ text: String, _ stopReason: String, ms: Int64) -> PIAssistantMessage {
+                PIAssistantMessage(content: [.text(PITextContent(text: text))], api: "", provider: "", model: "", stopReason: stopReason, timestamp: ms)
             }
-            let (before, after, again) = try await DataAreaQueue.conversation(id).perform { () throws -> (before: Data, after: Data, again: ConversationTree) in
+            func answer(_ id: String, parent: String, ms: Int64, text: String? = nil, stopReason: String = "stop") -> ConversationEntry {
+                ConversationEntry(
+                    id: id, parentId: parent, timestamp: ConversationTimestamp.string(milliseconds: ms),
+                    body: .message(.assistant(reply(text ?? id, stopReason, ms: ms))),
+                )
+            }
+            let question = ConvArea.user("u1", parent: nil, ms: start + 1000, text: "Question")
+            let half = answer("half", parent: "u1", ms: start + 30000, text: "Half", stopReason: "aborted")
+            var theirs = [
+                ConvArea.user("u2", parent: went.hasHalf ? "half" : "r1", ms: start + 300_000, text: "Go on"), answer("r2", parent: "u2", ms: start + 360_000),
+                ConvArea.user("u3", parent: "r2", ms: start + 600_000, text: "And on"), answer("r3", parent: "u3", ms: start + 630_000),
+            ]
+            if !went.hasHalf { theirs.insert(answer("r1", parent: "u1", ms: start + 120_000), at: 0) }
+            let shared = went.hasHalf ? [question, half] : [question]
+            let file = try ConversationPackage.jsonlURL(package: F.package(id: id, root: root, creationMs: start))
+            let before = try shared.reduce(Data(contentsOf: file)) { try ConversationFileWriter.appending($1, to: $0) }
+            let elsewhere = try theirs.reduce(before) { try ConversationFileWriter.appending($1, to: $0) }
+            let here = went.here == 4 ? theirs.count : went.here
+            try theirs.prefix(here).reduce(before) { try ConversationFileWriter.appending($1, to: $0) }.write(to: file)
+            let draft = FDConvStore.ReplyDraft(
+                parentId: "u1", id: "whole", interruptedId: went.hasHalf ? "half" : nil, reply: reply("Half and whole", "stop", ms: received),
+                launchId: FDConvStore.orphanedLaunchId,
+            )
+
+            let recovered = try await DataAreaQueue.conversation(id).perform { () throws -> Data in
                 let store = try FDConvStore.open(conversationId: id, creation: ConvArea.creation(), root: root)
-                try store.appendInterruptedReply(reply("Half", "aborted"), parentId: "u1", id: "half")
-                try store.append(.init(id: "u2", parentId: "half", body: ConvArea.user("u2", parent: nil, ms: 0, text: "Go on").body))
-                try store.writeReplyDraft(.init(parentId: "u1", id: "whole", interruptedId: "half", reply: reply("Half and whole", "stop"), launchId: FDConvStore.orphanedLaunchId))
-                let file = ConversationPackage.jsonlURL(package: store.packageURL)
-                let before = try Data(contentsOf: file)
-                try store.recoverReplyDraft()
-                Self.expectBothVersions(store.tree, "recovered")
+                try store.writeReplyDraft(draft)
+                #expect(try store.recoverReplyDraft() != nil && store.readReplyDraft() == nil)
                 store.close()
-                let again = try FDConvStore.open(conversationId: id, creation: ConvArea.creation(), root: root)
-                defer { again.close() }
-                try again.recoverReplyDraft()
-                return try (before, Data(contentsOf: file), again.tree)
+                let recovered = try Data(contentsOf: file)
+                // Opened again, and after the app was stopped before the draft was removed.
+                for isDraftLeft in [false, true] {
+                    let again = try FDConvStore.open(conversationId: id, creation: ConvArea.creation(), root: root)
+                    if isDraftLeft { try again.writeReplyDraft(draft) }
+                    #expect(try again.recoverReplyDraft() == nil && again.readReplyDraft() == nil)
+                    again.close()
+                    #expect(try Data(contentsOf: file) == recovered, "written again, draft left: \(isDraftLeft)")
+                }
+                return recovered
             }
-            Self.expectBothVersions(again, "opened again")
-            Self.expectBothVersions(ConversationTree(contents: .parse(after)), "on another device")
-            // The other device wrote meanwhile, so iCloud has two versions of the file.
-            let later = ConvArea.user("u3", parent: "u2", ms: ConversationTimestamp.milliseconds(of: Date()) + 60000, text: "And on")
-            let merged = try ConversationMerge.merge([after, ConversationFileWriter.appending(later, to: before)])
-            Self.expectBothVersions(ConversationTree(contents: .parse(merged.data)), "merged")
+
+            func expect(_ data: Data, ends leaf: String, _ when: String) {
+                let contents = ConversationFileContents.parse(data)
+                let tree = ConversationTree(contents: contents)
+                #expect(tree.activeLeafId == leaf, "\(when): \(tree.activePath.map(\.id))")
+                let shown = tree.activePath.compactMap { entry -> String? in
+                    guard case let .message(.assistant(message)) = entry.body else { return nil }
+                    return FDConvDisplayRows.texts(message.content)
+                }
+                let versions = FDConvDisplayRows.branchVersions(of: tree).values.flatMap(\.self).compactMap { $0["document"] as? String }
+                let isBeside = !went.hasHalf && leaf != "whole"
+                #expect(shown.contains("Half and whole") == !isBeside && !shown.contains("Half"), "\(when): \(shown)")
+                #expect(versions == (isBeside ? ["Half and whole"] : []), "\(when), versions: \(versions)")
+            }
+            expect(recovered, ends: here == 0 ? (went.hasHalf ? "half" : "whole") : theirs[here - 1].id, "recovered")
+            let merged = try ConversationMerge.merge([recovered, elsewhere]).data
+            #expect(try ConversationMerge.merge([elsewhere, recovered]).data == merged, "the same on both devices")
+            expect(merged, ends: "r3", "synced")
+
+            // The date in the list, and whether a delete made since then holds, go by the latest time.
+            let latest = ConversationFileContents.parse(recovered).lines.compactMap(\.timestampMilliseconds).max()
+            let expected = here == 0 ? (went.hasHalf ? start + 30000 : received) : ConversationTimestamp.milliseconds(of: theirs[here - 1].timestamp)
+            #expect(latest == expected)
         }
     }
 
-    private static func expectBothVersions(_ tree: ConversationTree, _ when: String) {
-        let shown = tree.activePath.map(\.id)
-        #expect(shown.starts(with: ["u1", "half", "u2"]), "\(when), shown: \(shown)")
-        #expect(Set(tree.branches(at: "u1").map(\.entryId)) == ["half", "whole"], "\(when), versions: \(tree.branches(at: "u1"))")
+    /// The other device has the conversation open, and the half was deleted there in the other case.
+    @Test
+    func `another device takes the whole reply over its half, and a deleted half stays deleted`() async throws {
+        try await DataAreaSandbox.withAsync("recovered-elsewhere") { sandbox in
+            let root = try ConvArea.area(sandbox).conversationsURL
+            let id = F.newId()
+            let file = try ConversationPackage.jsonlURL(package: F.package(id: id, root: root))
+            try ConversationFileWriter.appending(ConvArea.user("u1", parent: nil, ms: F.creationMs + 1000, text: "Question"), to: Data(contentsOf: file)).write(to: file)
+            func reply(_ text: String) -> PIAssistantMessage {
+                PIAssistantMessage(content: [.text(PITextContent(text: text))], api: "", provider: "", model: "", stopReason: "aborted", timestamp: F.creationMs + 60000)
+            }
+            try await DataAreaQueue.conversation(id).perform {
+                let store = try FDConvStore.open(conversationId: id, creation: ConvArea.creation(), root: root)
+                try store.appendInterruptedReply(reply("Half"), parentId: "u1", id: "half")
+                let other = try FDConvStore.open(conversationId: id, creation: ConvArea.creation(), root: root)
+                let half = try Data(contentsOf: file)
+                try store.writeReplyDraft(.init(parentId: "u1", id: "whole", interruptedId: "half", reply: reply("Half and whole"), launchId: "a process that is gone"))
+                try store.recoverReplyDraft()
+                let whole = try ConversationFileContents.parse(Data(contentsOf: file))
+                #expect(other.isChanged(by: whole) && other.adopt(whole))
+                #expect(other.tree.displayItems().map { $0.entry.id } == ["u1", "half"])
+                #expect(other.tree.line(id: "half")?.json["message"]?["content"]?.arrayValue?.first?["text"]?.stringValue == "Half and whole")
+                let deleted = ConversationErasure.erase(ids: ["half"], rev: F.creationMs + 90000, in: half)
+                let merged = try ConversationMerge.merge([whole.serialized(), deleted])
+                #expect(ConversationTree(contents: merged.contents).displayItems().map { $0.entry.id } == ["u1"])
+                store.close()
+                other.close()
+            }
+        }
     }
 
     // MARK: The Notice
