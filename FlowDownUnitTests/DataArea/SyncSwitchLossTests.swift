@@ -593,6 +593,53 @@ struct SyncSwitchLossTests {
     }
 
     @Test @MainActor
+    func `the sidebar takes a new chat while what is left is moved into iCloud`() async throws {
+        try await Self.withWaitingChat("sidebar-in-use") { _, chat in
+            let sidebar = ConversationSelectionView()
+            sidebar.updateDataSource()
+            let isMoving = OSAllocatedUnfairLock(initialState: false)
+            let goOn = DispatchSemaphore(value: 0)
+            defer { goOn.signal() }
+            DataAreaFiles.accessProbe = { url in
+                guard url.standardizedFileURL.path == chat.localPackage.standardizedFileURL.path else { return }
+                let isFirst = isMoving.withLock { moving in
+                    defer { moving = true }
+                    return !moving
+                }
+                if isFirst { _ = goOn.wait(timeout: .now() + 30) }
+            }
+            try chat.arrive()
+            let reconciler = try #require(ConversationManager.shared.files.activeReconciler)
+            _ = try await ConvTest.runOffMain { reconciler.reconcileNow() }
+            try await ConvTest.waitUntil(timeout: .seconds(15)) { isMoving.withLock { $0 } }
+
+            let manager = ConversationManager.shared
+            let added = manager.createNewConversation()
+            manager.editConversation(identifier: added.id) { $0.update(\.title, to: "Added meanwhile") }
+            sidebar.updateDataSource()
+            #expect(DataAreaSwitchCoordinator.shared.isTransitioning, "Files requests, the sync switch and erasing wait")
+            #expect(!sidebar.isHoldingRows)
+            #expect(sidebar.dataSource.snapshot().itemIdentifiers.contains(added.id))
+            #expect(sidebar.listedConversations[added.id]?.title == "Added meanwhile")
+
+            // Nothing is there yet, as after a launch with every chat still to be moved.
+            let chats = manager.conversations.value
+            ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = true
+            manager.conversations.send([:])
+            let empty = ConversationSelectionView()
+            empty.updateDataSource()
+            ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = false
+            #expect(manager.conversations.value.isEmpty, "no empty chat is made")
+            #expect(empty.loadingIndicator.isAnimating)
+            manager.conversations.send(chats)
+
+            goOn.signal()
+            try await ConvTest.waitUntil(timeout: .seconds(15)) { !FileManager.default.fileExists(atPath: chat.record.path) }
+            DataAreaFiles.accessProbe = nil
+        }
+    }
+
+    @Test @MainActor
     func `what waited for iCloud is used on this device after the iCloud data was deleted`() async throws {
         try await Self.withWaitingChat("waits-icloud-deleted") { phone, chat in
             try await DataMaintenance.deleteICloudData()

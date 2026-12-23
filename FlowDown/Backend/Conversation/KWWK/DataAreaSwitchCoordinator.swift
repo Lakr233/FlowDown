@@ -14,14 +14,33 @@ enum DataAreaSwitchOutcome: Sendable {
 final class AsyncSerialGate: @unchecked Sendable {
     private struct State {
         var locked = false
-        var waiters: [CheckedContinuation<Void, Never>] = []
+        /// The one that holds the gate leaves the data area in use, with its list, as it is.
+        var keepsArea = false
+        var waiters: [(continuation: CheckedContinuation<Void, Never>, keepsArea: Bool)] = []
         var idleCallbacks: [@Sendable () -> Void] = []
+        var areaCallbacks: [@Sendable () -> Void] = []
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
 
     var isLocked: Bool {
         state.withLock { $0.locked }
+    }
+
+    /// Whether the one that holds the gate may replace the data area in use.
+    var isReplacingArea: Bool {
+        state.withLock { $0.locked && !$0.keepsArea }
+    }
+
+    func whenNotReplacingArea(_ callback: @escaping @Sendable () -> Void) {
+        let runNow = state.withLock { s -> Bool in
+            guard s.locked, !s.keepsArea else { return true }
+            s.areaCallbacks.append(callback)
+            return false
+        }
+        if runNow {
+            callback()
+        }
     }
 
     func whenIdle(_ callback: @escaping @Sendable () -> Void) {
@@ -35,20 +54,21 @@ final class AsyncSerialGate: @unchecked Sendable {
         }
     }
 
-    func withLock<T>(_ operation: () async throws -> T) async rethrows -> T {
-        await acquire()
+    func withLock<T>(keepsArea: Bool = false, _ operation: () async throws -> T) async rethrows -> T {
+        await acquire(keepsArea: keepsArea)
         defer { release() }
         return try await operation()
     }
 
-    private func acquire() async {
+    private func acquire(keepsArea: Bool) async {
         await withCheckedContinuation { continuation in
             let resumeNow = state.withLock { s -> Bool in
                 if !s.locked {
                     s.locked = true
+                    s.keepsArea = keepsArea
                     return true
                 }
-                s.waiters.append(continuation)
+                s.waiters.append((continuation, keepsArea))
                 return false
             }
             if resumeNow {
@@ -59,13 +79,22 @@ final class AsyncSerialGate: @unchecked Sendable {
 
     private func release() {
         let (next, callbacks) = state.withLock { s -> (CheckedContinuation<Void, Never>?, [@Sendable () -> Void]) in
-            if !s.waiters.isEmpty {
-                return (s.waiters.removeFirst(), [])
+            var pending: [@Sendable () -> Void] = []
+            var next: CheckedContinuation<Void, Never>?
+            if s.waiters.isEmpty {
+                s.locked = false
+                pending = s.idleCallbacks
+                s.idleCallbacks.removeAll()
+            } else {
+                let waiter = s.waiters.removeFirst()
+                s.keepsArea = waiter.keepsArea
+                next = waiter.continuation
             }
-            s.locked = false
-            let pending = s.idleCallbacks
-            s.idleCallbacks.removeAll()
-            return (nil, pending)
+            if !s.locked || s.keepsArea {
+                pending += s.areaCallbacks
+                s.areaCallbacks.removeAll()
+            }
+            return (next, pending)
         }
         next?.resume()
         for callback in callbacks {
@@ -107,6 +136,20 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
     /// Invokes `work` on the main actor once all queued serialized data-area transitions finish.
     func whenTransitionFinished(_ work: @escaping @MainActor @Sendable () -> Void) {
         gate.whenIdle {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { work() }
+            }
+        }
+    }
+
+    /// The same for the conversation list, which stays in use while what is left on this device is moved into the open iCloud
+    /// data area: that changes its files like another device does.
+    var isReplacingArea: Bool {
+        gate.isReplacingArea
+    }
+
+    func whenAreaReplaced(_ work: @escaping @MainActor @Sendable () -> Void) {
+        gate.whenNotReplacingArea {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { work() }
             }
@@ -444,7 +487,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
     func continueMoveAfterLaunch() {
         guard let area = FDConvDataArea.activeArea, waitingMoveCount(for: area) > 0 else { return }
         Task.detached(priority: .utility) { [self] in
-            await gate.withLock { await continueMoveLocked() }
+            await gate.withLock(keepsArea: true) { await continueMoveLocked() }
         }
     }
 
@@ -454,7 +497,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
         guard waitingMove.withLock({ $0?.waiting.isEmpty == false }) else { return }
         Task.detached(priority: .utility) { [self] in
             guard hasNewDownloads() else { return }
-            await gate.withLock { await continueMoveLocked(onlyWithDownloads: true) }
+            await gate.withLock(keepsArea: true) { await continueMoveLocked(onlyWithDownloads: true) }
         }
     }
 

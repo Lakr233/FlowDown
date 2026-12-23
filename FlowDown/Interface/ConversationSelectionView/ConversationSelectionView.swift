@@ -254,7 +254,9 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
         // reordered); an empty list shows the loading indicator. Either way it is filled in place once ready,
         // without spuriously auto-creating a placeholder conversation.
         let isListing = ConversationManager.shared.isListingConversationFiles
-        let isTransitioning = DataAreaSwitchCoordinator.shared.isTransitioning
+        // An empty list also waits for what is being moved into it.
+        let isEmpty = ConversationManager.shared.conversations.value.isEmpty
+        let isTransitioning = isEmpty ? DataAreaSwitchCoordinator.shared.isTransitioning : DataAreaSwitchCoordinator.shared.isReplacingArea
         if isListing || isTransitioning {
             switch Self.listRefresh(isBusy: true, displayedCount: dataSource.snapshot().numberOfItems) {
             case .holdRows:
@@ -274,10 +276,15 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
             }
             if isTransitioning, !waitingForTransition {
                 waitingForTransition = true
-                DataAreaSwitchCoordinator.shared.whenTransitionFinished { [weak self] in
+                let refresh: @MainActor @Sendable () -> Void = { [weak self] in
                     guard let self else { return }
                     waitingForTransition = false
                     reconcileSelection(ChatSelection.shared.latestSelection.identifier)
+                }
+                if isEmpty {
+                    DataAreaSwitchCoordinator.shared.whenTransitionFinished(refresh)
+                } else {
+                    DataAreaSwitchCoordinator.shared.whenAreaReplaced(refresh)
                 }
             }
             return
