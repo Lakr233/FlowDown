@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Deleting a conversation in a data area (step 3, mapping 二.12–二.13): its deletion marker, the local list of deletions
 /// in progress, and the rule the launch applies to both.
@@ -213,7 +214,10 @@ public enum ConversationDeletion {
         guard isValidMarkerConversationId(id) else {
             throw DeletionError.invalidConversationId(conversationId)
         }
+        let list = FDConvStore.pendingDeletionsURL(root: root)
         try writeMarker(at: markerURL(root: root, conversationId: id), deletedAt: deletedAt)
+        let listed = FDConvStore.pendingDeletions(in: list).filter { $0.conversationId == id }
+        listedWithMarker.withLock { $0.formUnion(listed) }
         // The package where it is now (renamed or moved, say), never one at its path that names another conversation. A header
         // whose id is no conversation's is damaged: that package is this conversation's own.
         var target = package
@@ -242,7 +246,25 @@ public enum ConversationDeletion {
         }
         // A reply kept because the package had gone (`UnwrittenRecords`) goes with the conversation.
         FDConvStore.removeReplyDrafts(conversationId: id, root: root)
-        try FDConvStore.removePendingDeletion(conversationId: id, in: FDConvStore.pendingDeletionsURL(root: root))
+        try FDConvStore.removePendingDeletion(conversationId: id, in: list)
+        listedWithMarker.withLock { $0.subtract(listed) }
+    }
+
+    /// The deletes on the list whose marker was here since the app started. The launch looks at every one before the
+    /// conversations are listed (`cleanUp`), so one that is not in it has not run yet.
+    private static let listedWithMarker = OSAllocatedUnfairLock(initialState: Set<FDConvStore.PendingDeletion>())
+
+    /// Takes a delete off the list when another device removed its marker, as the conversation went on there, and `contents`,
+    /// its file here, has that too: the next launch would write the marker again. On the conversation's queue.
+    static func removeOvertakenPendingDeletion(conversationId id: String, contents: ConversationFileContents, root: URL) throws {
+        let list = FDConvStore.pendingDeletionsURL(root: root)
+        guard marker(at: markerURL(root: root, conversationId: id)) == nil else { return }
+        for entry in FDConvStore.pendingDeletions(in: list) where entry.conversationId == id {
+            guard let deletedAt = entry.deletedAt, hasRecords(after: deletedAt, in: contents), listedWithMarker.withLock({ $0.contains(entry) }) else { continue }
+            try FDConvStore.removePendingDeletion(entry, in: list)
+            listedWithMarker.withLock { _ = $0.remove(entry) }
+            Logger.database.infoFile("[KWWK] conversation \(id) came back from another device: its delete goes off the list")
+        }
     }
 
     /// Reads the conflict versions of a package, into its file: whether they brought something written after `deletedAt`.
@@ -454,6 +476,7 @@ public enum ConversationDeletion {
                     continue
                 }
             }
+            listedWithMarker.withLock { _ = $0.insert(entry) }
             finishing.append(entry)
         }
 

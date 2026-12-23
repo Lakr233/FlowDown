@@ -179,6 +179,63 @@ struct UnreadConflictVersionTests {
         }
     }
 
+    /// The other device has the newer message in its file and takes the marker away. The message reaches the file here before
+    /// that is noticed, or after. The person then deletes it.
+    @Test(arguments: [true, false])
+    func `a conversation that another device brought back stays at the next launch`(isMessageFirst: Bool) throws {
+        try Self.withConversation(theirsMs: Self.deletedAt + 5, isTheirsBelowOurs: true) { conversation in
+            try FileManager.default.moveItem(at: conversation.theirs, to: conversation.away)
+            #expect(throws: (any Error).self) { try conversation.delete() }
+            let index = try ConversationIndex(fileURL: ConversationIndex.defaultFileURL(for: conversation.area), rootIdentity: conversation.area.identity)
+            defer { index.close() }
+            let reconciler = ConversationIndexReconciler(area: conversation.area, index: index)
+            reconciler.reconcileDisk()
+            #expect(try index.entry(id: conversation.id) == nil && conversation.hasMarker && conversation.isListed, "control: it is hidden")
+
+            try DataAreaFiles.remove(ConversationDeletion.markerURL(root: conversation.root, conversationId: conversation.id))
+            if !isMessageFirst {
+                reconciler.reconcileDisk()
+                #expect(conversation.isListed, "nothing newer than the delete is here yet")
+            }
+            try FileManager.default.moveItem(at: conversation.away, to: conversation.theirs)
+            #expect(try ConversationConflicts.resolve(package: conversation.package))
+            reconciler.reconcileDisk()
+            #expect(try index.entry(id: conversation.id) != nil, "control: it is in the list again")
+            #expect(!conversation.isListed, "still to be deleted")
+
+            let store = try FDConvStore.open(conversationId: conversation.id, creation: ConvArea.creation(), root: conversation.root)
+            try store.erase(deleting: ["theirs"])
+            store.close()
+            #expect(ConversationDeletion.cleanUp(root: conversation.root).removed.isEmpty)
+            #expect(F.exists(conversation.package) && !conversation.hasMarker, "deleted again by the launch")
+        }
+    }
+
+    /// The file has a message dated later, by a device whose clock is ahead. An earlier delete of the conversation may have
+    /// run, and another device brought it back.
+    @Test(arguments: [false, true])
+    func `control, a delete that has not run yet stays on the list`(hadEarlierDelete: Bool) throws {
+        try Self.withConversation(oursMs: Self.deletedAt + 5, theirsMs: hadEarlierDelete ? Self.deletedAt - 5 : nil) { conversation in
+            if hadEarlierDelete {
+                try FileManager.default.moveItem(at: conversation.theirs, to: conversation.away)
+                #expect(throws: (any Error).self) { try conversation.delete() }
+                try DataAreaFiles.remove(ConversationDeletion.markerURL(root: conversation.root, conversationId: conversation.id))
+                try FileManager.default.moveItem(at: conversation.away, to: conversation.theirs)
+            }
+            let path = try #require(FDConvStore.relativePath(ofPackage: conversation.package, root: conversation.root))
+            try FDConvStore.addPendingDeletion(
+                .init(conversationId: conversation.id, package: path, marked: true, deletedAt: Self.deletedAt + 1), in: FDConvStore.pendingDeletionsURL(root: conversation.root),
+            )
+            let index = try ConversationIndex(fileURL: ConversationIndex.defaultFileURL(for: conversation.area), rootIdentity: conversation.area.identity)
+            defer { index.close() }
+            ConversationIndexReconciler(area: conversation.area, index: index).reconcileDisk()
+            #expect(conversation.isListed && !conversation.hasMarker)
+
+            try ConversationDeletion.delete(conversationId: conversation.id, package: conversation.package, root: conversation.root, deletedAt: Self.deletedAt + 1)
+            #expect(!F.exists(conversation.package) && conversation.hasMarker && !conversation.isListed)
+        }
+    }
+
     // MARK: Models, Servers And Templates
 
     private static func load<T: SmallFilePayload>(_ versions: [T], _ body: (_ area: any DataArea, _ file: URL, _ provider: SingleVersions, _ version: (Int) -> URL) throws -> Void) throws {
