@@ -35,7 +35,10 @@ enum FDConvDataArea {
     }
 
     private static func currentICloudEnvironment(syncEnabled: Bool) -> DataAreaEnvironment {
-        DataAreaEnvironment.current(containerIdentifier: CloudKitConfig.containerIdentifier, syncEnabled: syncEnabled)
+        #if DEBUG
+            if let environment = DebugICloudFolder.environment(syncEnabled: syncEnabled) { return environment }
+        #endif
+        return DataAreaEnvironment.current(containerIdentifier: CloudKitConfig.containerIdentifier, syncEnabled: syncEnabled)
     }
 
     private static let state = OSAllocatedUnfairLock(initialState: State())
