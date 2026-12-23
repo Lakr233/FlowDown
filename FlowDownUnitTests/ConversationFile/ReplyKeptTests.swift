@@ -499,6 +499,31 @@ struct ReplyKeptTests {
         }
     }
 
+    // MARK: The Notice
+
+    @Test @MainActor
+    func `Retry on the notice answers the newest message, also when the notice is there again`() async throws {
+        let script = Script([.stream(Script.text("One.")), .stream(Script.text("Two.")), .stream(Script.text("Two again."))])
+        try await S.run(script: script) { h in
+            try await Self.withWriteFaults(h.conversation.id) { faults in
+                @MainActor func notice() -> S.Row? { h.session.messages.last { ReplyErrorDocument.description(in: $0.document) != nil } }
+                // The message itself is written each time, and the reply before it with it: the notice goes and comes again.
+                faults.fail(next: .max)
+                try await h.sendAndWait("First.")
+                try await Self.quiet(h.store)
+                #expect(notice() != nil, "\(h.rows)")
+                try await h.sendAndWait("Second.")
+                try await Self.quiet(h.store)
+                let again = try #require(notice(), "\(h.rows)")
+
+                faults.stop()
+                h.session.retry(byClearAfter: again.objectId)
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { h.session.currentTask == nil && h.rows.last == "assistant Two again." }
+                #expect(h.rows == ["user First.", "assistant One.", "user Second.", "assistant Two again."], "\(h.rows)")
+            }
+        }
+    }
+
     // MARK: Stop While an Attachment Is Being Stored
 
     /// Runs `action` on the main thread while the first file of the next message is being stored.

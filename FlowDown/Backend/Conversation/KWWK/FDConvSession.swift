@@ -238,8 +238,10 @@ final class FDConvSession: @unchecked Sendable {
     /// Rows added since the rows were last built from the file, in order: a send's rows, and the rows other features add.
     private var tail: [Row] = []
     private var tailAttachments: [Row.ID: [Attachment]] = [:]
-    /// Says that something shown is not in the file yet (`FDConvStore.unwrittenError`); in memory only.
-    private lazy var unwrittenNotice = newRow(.assistant, id: "\(conversationId).unwritten")
+    /// Says that something shown is not in the file yet (`FDConvStore.unwrittenError`); in memory only. A new row each time
+    /// it appears: Retry on it answers the last message written before it.
+    private var unwrittenNotice: Row?
+    var unwrittenNoticeId: Row.ID { "\(conversationId).unwritten" }
     /// Rows other features added that are not in the file yet (see `save()`).
     private var pending: [Row.ID: Pending] = [:]
     /// The send in progress: set while `perform` runs. Sends never overlap (`send`); the agent's events go to the turn
@@ -1379,8 +1381,12 @@ final class FDConvSession: @unchecked Sendable {
             // Not during a send: its next record may still get them written.
             if turn == nil, let error = store.unwrittenError {
                 let notice = ReplyErrorDocument.document(for: String(localized: "This reply hasn't been saved yet: \(error.localizedDescription)"))
-                if unwrittenNotice.document != notice { unwrittenNotice.update(\.document, to: notice) }
-                displayed.append(unwrittenNotice)
+                let row = unwrittenNotice ?? newRow(.assistant, id: unwrittenNoticeId)
+                unwrittenNotice = row
+                if row.document != notice { row.update(\.document, to: notice) }
+                displayed.append(row)
+            } else {
+                unwrittenNotice = nil
             }
         }
         session?.showRows(displayed, attachments: baseAttachments.merging(tailAttachments) { _, added in added }, sent: sent)
