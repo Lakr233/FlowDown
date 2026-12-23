@@ -222,6 +222,11 @@ final class FDConvSession: @unchecked Sendable {
     /// The package is being opened on the conversation's queue (step 3, commit 3.5): the activity row shows, rows added
     /// meanwhile are written once it is open (`afterOpening`), and a send starts then (`waitUntilOpen`).
     private(set) var isOpening = false
+    /// Its opening waits for a switch of the data area (`DataAreaSwitchCoordinator.whenChatsGoOn`).
+    private(set) var waitsForSwitch = false
+    /// What its file says meanwhile: shown, never written to. What is done to these rows waits until the file is open.
+    private var treeWhileWaiting: ConversationTree?
+    private var actionsAfterOpening: [() -> Void] = []
     private var afterOpening: [OpeningWork] = []
     private let openWaiters = OSAllocatedUnfairLock(initialState: OpenWaiters())
     /// Atomic closed/cancelled flag read by queued background work (`startOpening`, `waitForDownload`) so a closed or
@@ -366,6 +371,12 @@ final class FDConvSession: @unchecked Sendable {
                 ?? FDConvStore.packageURL(conversationId: id, creation: creation, root: root)
         } ?? FileManager.default.temporaryDirectory.appendingPathComponent("opening-\(id.lowercased()).fdconv", isDirectory: true)
         let engine = FDConvSession(session: session, store: FDConvStore.unavailable(conversationId: id, packageURL: package), openError: nil, opening: true)
+        if DataAreaSwitchCoordinator.shared.isHoldingChats {
+            engine.waitsForSwitch = true
+            DataAreaSwitchCoordinator.shared.whenChatsGoOn { [weak engine] in engine?.openAfterSwitch() }
+            if ConversationIndex.packageProblem(ofRowId: id) == nil { engine.readWhileWaiting(package) }
+            return engine
+        }
         // The opened conversation's package is asked for first (Ato 6193), before the open waits for its queue, which
         // migration writes may hold: a package that is not here is requested at once, off the main thread.
         ConversationDownloadFailures.shared.install()
@@ -374,6 +385,42 @@ final class FDConvSession: @unchecked Sendable {
         }
         engine.startOpening(creation: creation, packageRelativePath: relPath)
         return engine
+    }
+
+    /// The switch is over: opened in the data area that followed, unless that does not have the conversation. It is not made
+    /// there then: it is in the iCloud of the account that was left.
+    private func openAfterSwitch() {
+        waitsForSwitch = false
+        guard !isDeleted else { return }
+        let manager = ConversationManager.shared
+        let creation = manager.conversation(identifier: conversationId)?.creation ?? Date()
+        guard manager.conversationExists(conversationId) else {
+            let unavailable = FDConvStore.unavailable(conversationId: conversationId, packageURL: store.packageURL, root: Self.packageRootWithoutWaiting())
+            return finishOpening(
+                .unavailable(unavailable, FDConvStore.StoreError.missingPackage(conversationId)), creation: creation, packageRelativePath: nil,
+            )
+        }
+        startOpening(creation: creation, packageRelativePath: manager.packageRelativePath(for: conversationId))
+    }
+
+    /// Reads the file where it was before the switch. One that was moved already shows once the switch is over.
+    private func readWhileWaiting(_ package: URL) {
+        let id = conversationId
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard FDConvStore.packageStatus(of: package) == .downloaded,
+                  let data = try? Data(contentsOf: ConversationPackage.jsonlURL(package: package))
+            else { return }
+            let tree = ConversationTree(data: data)
+            let attachments = AttachmentsBox(Self.shownAttachments(of: tree, conversationId: id) { name in
+                try? Data(contentsOf: ConversationPackage.attachmentURL(package: package, fileName: name))
+            })
+            DispatchQueue.main.async { [weak self] in
+                guard let self, isOpening, !isDeleted else { return }
+                treeWhileWaiting = tree
+                attachmentCache.merge(attachments.found) { known, _ in known }
+                rebuild()
+            }
+        }
     }
 
     /// What opening the package on the conversation's queue came to (`open(for:)`).
@@ -588,7 +635,7 @@ final class FDConvSession: @unchecked Sendable {
             )
             Logger.app.infoFile("[KWWK] conversation \(id) opened from \(store.packageURL.lastPathComponent)")
             recoverReplyDraft(in: store)
-            return .opened(store, attachments: shownAttachments(of: store, conversationId: id))
+            return .opened(store, attachments: shownAttachments(of: store.tree, conversationId: id, read: store.attachmentData))
         } catch {
             if let areaError = error as? DataAreaError, case .readOnly = areaError {
                 let unavailable = FDConvStore.unavailable(conversationId: id, packageURL: package, root: root)
@@ -633,16 +680,16 @@ final class FDConvSession: @unchecked Sendable {
         }
     }
 
-    /// The bytes of the attachment files the rows of `store` show, read on its queue (the open).
-    private static func shownAttachments(of store: FDConvStore, conversationId: Conversation.ID) -> [String: Data] {
+    /// The bytes of the attachment files the rows of `tree` show.
+    private static func shownAttachments(of tree: ConversationTree, conversationId: Conversation.ID, read: (String) -> Data?) -> [String: Data] {
         var names: Set<String> = []
-        _ = FDConvDisplayRows.rows(of: store.tree, conversationId: conversationId, attachmentData: { name in
+        _ = FDConvDisplayRows.rows(of: tree, conversationId: conversationId, attachmentData: { name in
             names.insert(name)
             return nil
         })
         var found: [String: Data] = [:]
         for name in names.sorted() {
-            if let data = store.attachmentData(name) { found[name] = data }
+            if let data = read(name) { found[name] = data }
         }
         return found
     }
@@ -654,6 +701,9 @@ final class FDConvSession: @unchecked Sendable {
         isOpening = false
         let work = afterOpening
         afterOpening = []
+        let actions = actionsAfterOpening
+        actionsAfterOpening = []
+        treeWhileWaiting = nil
         let maxDescribeGen = Self.maxQueuedDescribeGeneration(in: work)
         defer { resumeOpenWaiters() }
         guard !isDeleted, let session else {
@@ -719,6 +769,7 @@ final class FDConvSession: @unchecked Sendable {
         }
         if !isWaitingForDownload { session.endActivity() }
         session.refreshContentsFromDatabase()
+        for action in actions { action() }
     }
 
     /// Waits until the package is open (at once when it is), or until the awaiting task is cancelled (step 3, commit
@@ -1183,7 +1234,7 @@ final class FDConvSession: @unchecked Sendable {
                             createIfMissing: false,
                         )
                         Self.recoverReplyDraft(in: store)
-                        look = .opened(OpenedStore(store, attachments: Self.shownAttachments(of: store, conversationId: id)))
+                        look = .opened(OpenedStore(store, attachments: Self.shownAttachments(of: store.tree, conversationId: id, read: store.attachmentData)))
                     } catch let storeError as FDConvStore.StoreError where storeError == .conversationDeleted(id.lowercased()) {
                         look = .deleted(storeError)
                     } catch let areaError as DataAreaError {
@@ -1362,10 +1413,13 @@ final class FDConvSession: @unchecked Sendable {
         if isOpening {
             // Being opened (step 3, commit 3.5): the rows added meanwhile, and nothing in place of the file's rows (Ato
             // 6170: never a reply's "Thinking…" row, which no reply is behind); the list says so when it takes long.
-            baseRows = []
-            baseAttachments = [:]
+            let read = treeWhileWaiting.map { tree in
+                FDConvDisplayRows.rows(of: tree, conversationId: conversationId, emptyMessage: String(localized: "Empty message.")) { attachmentCache[$0] }
+            }
+            baseRows = read?.messages ?? []
+            baseAttachments = read?.attachments ?? [:]
             show()
-            publishLoadState(isOpeningSlowly ? .loadingSlowly : .loading)
+            publishLoadState(read != nil ? .loaded : isOpeningSlowly ? .loadingSlowly : .loading)
             return
         }
         if isWaitingForDownload {
@@ -1797,6 +1851,9 @@ final class FDConvSession: @unchecked Sendable {
     /// composer's settings at the time of the retry (`retry(byClearAfter:)`), so a retry after the tools were switched
     /// writes a system record on its branch.
     func retry(from messageIdentifier: Row.ID, modelID: ModelManager.ModelIdentifier?, object: RichEditorView.Object) {
+        if treeWhileWaiting != nil {
+            return actionsAfterOpening.append { [weak self] in self?.retry(from: messageIdentifier, modelID: modelID, object: object) }
+        }
         clearRedo()
         let shown = session?.nearestUserMessage(beforeOrEqual: messageIdentifier)?.objectId
         guard let modelID, let user = userMessage(atOrBefore: messageIdentifier) ?? shown.flatMap({ store.tree.entry(id: $0) != nil ? $0 : nil }) else {
@@ -1845,6 +1902,8 @@ final class FDConvSession: @unchecked Sendable {
         if isOpening {
             isOpening = false
             afterOpening = []
+            treeWhileWaiting = nil
+            actionsAfterOpening = []
             resumeOpenWaiters()
         }
         store.ownFilePresenter = nil
@@ -2156,6 +2215,13 @@ final class FDConvSession: @unchecked Sendable {
     func send(modelID: ModelManager.ModelIdentifier, object: RichEditorView.Object, retrying: String? = nil, completion: @escaping () -> Void) {
         assert(Thread.isMainThread)
         guard let session else { return }
+        if DataAreaSwitchCoordinator.shared.isHoldingChats, !waitsForSwitch {
+            // This session is closed by the switch: the send goes to the one after it.
+            let resending = resending
+            return DataAreaSwitchCoordinator.shared.whenChatsGoOn { [self] in
+                sendAfterSwitch(modelID: modelID, object: object, retrying: retrying, resending: resending, completion: completion)
+            }
+        }
         if let openError { return refuseSend(openError, object: object, retrying: retrying, completion: completion) }
         session.resendsLastMessageOnNextSend = false
         let previous = session.currentTask
@@ -2212,6 +2278,20 @@ final class FDConvSession: @unchecked Sendable {
         }
     }
 
+    private func sendAfterSwitch(
+        modelID: ModelManager.ModelIdentifier, object: RichEditorView.Object, retrying: String?, resending: String?, completion: @escaping () -> Void,
+    ) {
+        let manager = ConversationManager.shared
+        guard manager.conversationExists(conversationId), let engine = ConversationSessionManager.shared.session(for: conversationId).engine else {
+            Logger.app.infoFile("[KWWK] conversation \(conversationId) is not in the data area switched to; the message is not sent")
+            // A conversation that was deleted meanwhile gets nothing back.
+            if retrying == nil, manager.files.known(conversationId) != .deleted { Self.restoreComposer(of: conversationId, with: object) }
+            return completion()
+        }
+        engine.resending = resending
+        engine.send(modelID: modelID, object: object, retrying: retrying, completion: completion)
+    }
+
     /// A send the conversation's file cannot take (it cannot be opened, or is not downloaded yet): refused, the message
     /// back in the composer.
     private func refuseSend(_ openError: Error, object: RichEditorView.Object, retrying: String?, completion: @escaping () -> Void) {
@@ -2226,6 +2306,7 @@ final class FDConvSession: @unchecked Sendable {
     /// before any send that comes after it, which waits for the action. With nothing running it runs at once.
     func afterStopping(_ action: @escaping () -> Void) {
         assert(Thread.isMainThread)
+        if treeWhileWaiting != nil { return actionsAfterOpening.append(action) }
         guard let session, let previous = session.currentTask else { return action() }
         previous.cancel()
         let id = UUID()
@@ -2410,16 +2491,20 @@ final class FDConvSession: @unchecked Sendable {
             guard let self, !isDeleted, ConversationManager.shared.conversation(identifier: id) != nil || isPackageMissing else {
                 return Logger.app.infoFile("[KWWK] the conversation was deleted; the message not sent is not put back")
             }
-            let current = ConversationManager.shared.getRichEditorObject(identifier: id) ?? .init()
-            let sentAttachments = Set(object.attachments.map(\.id))
-            guard current.text.isEmpty || current.text == object.text,
-                  current.attachments.allSatisfy({ sentAttachments.contains($0.id) })
-            else {
-                return Logger.app.infoFile("[KWWK] the composer holds a new message; the one not sent stays out of it")
-            }
-            ConversationManager.shared.setRichEditorObject(identifier: id, object)
-            NotificationCenter.default.post(name: NSNotification.Name("RefreshRichEditor"), object: id)
+            Self.restoreComposer(of: id, with: object)
         }
+    }
+
+    private static func restoreComposer(of id: Conversation.ID, with object: RichEditorView.Object) {
+        let current = ConversationManager.shared.getRichEditorObject(identifier: id) ?? .init()
+        let sentAttachments = Set(object.attachments.map(\.id))
+        guard current.text.isEmpty || current.text == object.text,
+              current.attachments.allSatisfy({ sentAttachments.contains($0.id) })
+        else {
+            return Logger.app.infoFile("[KWWK] the composer holds a new message; the one not sent stays out of it")
+        }
+        ConversationManager.shared.setRichEditorObject(identifier: id, object)
+        NotificationCenter.default.post(name: NSNotification.Name("RefreshRichEditor"), object: id)
     }
 
     private func checkCancelled() throws {
@@ -3014,7 +3099,7 @@ final class FDConvSession: @unchecked Sendable {
     @MainActor
     func storeBeforeClosing() async throws {
         // What was added while the file opens is written once it is open.
-        if !afterOpening.isEmpty { await waitUntilOpen() }
+        if !afterOpening.isEmpty, !waitsForSwitch { await waitUntilOpen() }
         if let turn, !turn.ended, let live = turn.live {
             interrupt(live, turn: turn)
             turn.live = nil

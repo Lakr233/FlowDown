@@ -1,8 +1,11 @@
+import AppIntents
 @testable import ChatClientKit
+import Combine
 @preconcurrency @testable import FlowDown
 import Foundation
 import KWWKAgent
 import KWWKAI
+import os
 @testable import Storage
 import Testing
 
@@ -164,6 +167,206 @@ struct SwitchedWhileInUseTests {
         }
     }
 
+    // MARK: Opened and Sent During the Switch
+
+    @Test(arguments: [Switch.on, .signIn]) @MainActor
+    func `a message sent while the conversations are moved into iCloud is in its conversation there`(_ change: Switch) async throws {
+        try await Self.withDevice("sent-meanwhile", before: change) { device in
+            let modelID = await Self.makeModel(on: device)
+            let id = await Self.makeChat("Bread", on: device).id
+            let local = try #require(FDConvDataArea.activeArea)
+            try await Self.withoutRequests { runs in
+                let hold = Hold(at: device.placeAfterConversations)
+                defer { hold.end() }
+                let switching = Task { try await change.make(on: device) }
+                try await hold.reached()
+
+                let finished = ConvTest.Flag()
+                Self.send("Sent meanwhile", in: ConversationSessionManager.shared.session(for: id), modelID: modelID, finished: finished)
+                try? await ConvTest.waitUntil(timeout: .seconds(2)) { finished.value }
+                #expect(!finished.value, "it waits for the switch")
+                hold.end()
+                let area = try await switching.value
+                try #require(area.kind == .iCloud)
+                try? await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
+                #expect(finished.value)
+                await device.settle()
+                #expect(Self.messages(of: id, in: area) == ["Question", "Answer", "Sent meanwhile"])
+                #expect(device.conversationIds(in: local) == [])
+                #expect(runs.all.count == 1)
+            }
+        }
+    }
+
+    @Test @MainActor
+    func `a conversation made while signing in is in iCloud with its first message`() async throws {
+        try await Self.withDevice("made-meanwhile", before: .signIn) { device in
+            let modelID = await Self.makeModel(on: device)
+            _ = await Self.makeChat("Bread", on: device)
+            try await Self.withoutRequests { _ in
+                let hold = Hold(at: device.placeAfterConversations)
+                defer { hold.end() }
+                let switching = Task { try await Switch.signIn.make(on: device) }
+                try await hold.reached()
+
+                let made = ConversationManager.shared.createNewConversation {
+                    $0.update(\.title, to: "Made meanwhile")
+                    $0.update(\.shouldAutoRename, to: false)
+                }
+                let finished = ConvTest.Flag()
+                Self.send("Hello", in: ConversationSessionManager.shared.session(for: made.id), modelID: modelID, finished: finished)
+                try? await ConvTest.waitUntil(timeout: .seconds(2)) { finished.value }
+                hold.end()
+                let area = try await switching.value
+                try #require(area.kind == .iCloud)
+                try? await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
+                await device.settle()
+                #expect(Self.messages(of: made.id, in: area) == ["Hello"])
+                #expect(device.titlesInApp == ["Bread", "Made meanwhile"])
+            }
+        }
+    }
+
+    /// The conversation stays in the iCloud of the account it is in, and the message is not lost.
+    @Test @MainActor
+    func `a message for a conversation of the account that was left is back in its composer`() async throws {
+        try await Self.withDevice("other-account", before: .off) { device in
+            let modelID = await Self.makeModel(on: device)
+            let id = await Self.makeChat("Bread", on: device).id
+            let left = try #require(FDConvDataArea.activeArea)
+            try await Self.withoutRequests { runs in
+                let other = device.containerB
+                let hold = Hold { $0.path.contains("/containerB/") }
+                defer { hold.end() }
+                let switching = Task { try await device.changeAccount(container: other, token: DataAreaSandbox.tokenB) }
+                try await hold.reached()
+
+                let finished = ConvTest.Flag()
+                Self.send("Sent meanwhile", in: ConversationSessionManager.shared.session(for: id), modelID: modelID, finished: finished)
+                try? await ConvTest.waitUntil(timeout: .seconds(2)) { finished.value }
+                hold.end()
+                let area = try await switching.value
+                try? await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
+                await device.settle()
+                #expect(finished.value && runs.all.isEmpty)
+                #expect(Self.messages(of: id, in: left) == ["Question", "Answer"])
+                #expect(device.conversationIds(in: area) == [])
+                try? await ConvTest.waitUntil { ConversationManager.shared.getRichEditorObject(identifier: id) != nil }
+                #expect(ConversationManager.shared.getRichEditorObject(identifier: id)?.text == "Sent meanwhile")
+                ConversationManager.shared.setRichEditorObject(identifier: id, nil)
+            }
+        }
+    }
+
+    @Test @MainActor
+    func `a message sent into an open conversation while signing in waits for a reply to stop is answered after the switch`() async throws {
+        try await Self.withUnstoppableReply("open-meanwhile", before: .signIn) { device, busy, _ in
+            let modelID = try #require(ModelManager.shared.cloudModels.value.first?.id)
+            let session = await Self.makeChat("Milk", on: device)
+            let runs = DataAreaNotes<String>()
+            FDConvSession.runAgent = { _ in
+                while DataAreaSwitchCoordinator.shared.isReplacingArea, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(20)) }
+                runs.add(Task.isCancelled ? "cut off" : "answered")
+            }
+            let switching = Task { try await Switch.signIn.make(on: device) }
+            try await ConvTest.waitUntil(timeout: .seconds(15)) { busy.currentTask?.isCancelled == true }
+
+            let finished = ConvTest.Flag()
+            Self.send("Sent meanwhile", in: session, modelID: modelID, finished: finished)
+            let area = try await switching.value
+            try? await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
+            await device.settle()
+            #expect(Self.messages(of: session.id, in: area) == ["Question", "Answer", "Sent meanwhile"])
+            #expect(runs.all == ["answered"])
+        }
+    }
+
+    @Test @MainActor
+    func `a conversation opened while sync is turned off shows its messages, and what is done to them is done after the switch`() async throws {
+        try await Self.withDevice("read-meanwhile", before: .off) { device in
+            let id = await Self.makeChat("Bread", on: device).id
+            let iCloud = try #require(FDConvDataArea.activeArea)
+            let file = try ConversationPackage.jsonlURL(package: #require(FDConvStore.existingPackage(conversationId: id, root: iCloud.conversationsURL)))
+            let written = try Data(contentsOf: file)
+            let hold = Hold { $0.path.contains("/LocalData/Conversations/") }
+            defer { hold.end() }
+            let switching = Task { try await Switch.off.make(on: device) }
+            try await hold.reached()
+
+            let session = ConversationSessionManager.shared.session(for: id)
+            try? await ConvTest.waitUntil { Self.shown(session) == ["Question", "Answer"] }
+            try #require(Self.shown(session) == ["Question", "Answer"])
+            #expect(session.engine?.isOpening == true)
+            let question = try #require(session.messages.first { $0.role == .user }), answer = try #require(session.messages.first { $0.role == .assistant })
+            session.update(messageIdentifier: answer.objectId, content: "Answer, edited")
+            session.delete(messageIdentifier: question.objectId)
+            #expect(DataAreaSwitchCoordinator.shared.isReplacingArea)
+            #expect(try Data(contentsOf: file) == written)
+            hold.end()
+            let area = try await switching.value
+            try #require(area.kind == .local)
+            await session.waitUntilOpen()
+            #expect(Self.shown(session) == ["Answer, edited"])
+            await device.settle()
+            #expect(Self.messages(of: id, in: area) == ["Answer"], "an edit is a line of its own")
+            #expect(Self.messages(of: id, in: iCloud) == ["Question", "Answer"])
+        }
+    }
+
+    @Test(arguments: [Switch.on, .signIn]) @MainActor
+    func `what Shortcuts write while the conversations are moved into iCloud is there`(_ change: Switch) async throws {
+        try await Self.withDevice("shortcuts", before: change) { device in
+            let modelID = await Self.makeModel(on: device)
+            let id = await Self.makeChat("Bread", on: device).id
+            let local = try #require(FDConvDataArea.activeArea)
+            let conversation = try #require(ConversationManager.shared.conversation(identifier: id))
+            // One was asked before the switch and is answered after it.
+            let asked = ConvTest.Flag()
+            let answer = Door()
+            let dependencies = STTest.dependencies(defaultModelID: modelID) { _, _, _, _ in
+                asked.value = true
+                await answer.pass()
+                return makeResponseStream([.text("From the model")])
+            }
+            try await STTest.withDependencies(dependencies) {
+                let hold = Hold(at: device.placeAfterConversations)
+                defer {
+                    hold.end()
+                    answer.open()
+                }
+                let continuing = Task {
+                    try await STTest.make(ContinueConversationIntent()) {
+                        $0.conversation = .init(conversation: conversation)
+                        $0.message = "Follow-up"
+                    }.perform().value
+                }
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { asked.value }
+                let switching = Task { try await change.make(on: device) }
+                try await hold.reached()
+                let isSaved = ConvTest.Flag()
+                let saving = Task { @MainActor in
+                    defer { isSaved.value = true }
+                    return await InferenceIntentHandler.persistQuickReplyConversation(
+                        modelIdentifier: modelID, userMessage: "Quick question", attachments: [], response: "Quick answer", reasoning: "", date: Date(),
+                        titleSource: "Quick question",
+                    ).id
+                }
+                try? await ConvTest.waitUntil(timeout: .seconds(2)) { isSaved.value }
+                hold.end()
+                let area = try await switching.value
+                try #require(area.kind == .iCloud)
+                answer.open()
+                #expect(try await continuing.value == "From the model")
+                let saved = await saving.value
+                await device.settle()
+                #expect(Self.messages(of: id, in: area) == ["Question", "Answer", "Follow-up", "From the model"])
+                #expect(Self.messages(of: saved, in: area) == ["Quick question", "Quick answer"])
+                #expect(device.titlesInApp.count == 2)
+                #expect(device.conversationIds(in: local) == [])
+            }
+        }
+    }
+
     // MARK: Helpers
 
     @MainActor
@@ -219,6 +422,16 @@ struct SwitchedWhileInUseTests {
         session.doInfere(modelID: modelID, inputObject: .init(text: text, options: [.tools: .bool(false)])) { finished.value = true }
     }
 
+    /// Every reply is empty, without a request.
+    @MainActor
+    private static func withoutRequests(_ body: @MainActor (DataAreaNotes<Bool>) async throws -> Void) async throws {
+        let runs = DataAreaNotes<Bool>()
+        let runAgent = FDConvSession.runAgent
+        defer { FDConvSession.runAgent = runAgent }
+        FDConvSession.runAgent = { _ in runs.add(true) }
+        try await body(runs)
+    }
+
     /// The messages on the screen, without the notice that something is not saved.
     @MainActor
     private static func shown(_ session: ConversationSession) -> [String] {
@@ -263,5 +476,40 @@ struct SwitchedWhileInUseTests {
             }
             for continuation in waiting { continuation.resume() }
         }
+    }
+}
+
+/// Holds the switch at the first file access `place` names, until `end()`.
+private final class Hold: @unchecked Sendable {
+    private let isReached = OSAllocatedUnfairLock(initialState: false)
+    private let goOn = DispatchSemaphore(value: 0)
+
+    init(at place: @escaping @Sendable (URL) -> Bool) {
+        DataAreaFiles.accessProbe = { [isReached, goOn] url in
+            guard place(url) else { return }
+            let isFirst = isReached.withLock { reached in
+                defer { reached = true }
+                return !reached
+            }
+            if isFirst { _ = goOn.wait(timeout: .now() + 60) }
+        }
+    }
+
+    @MainActor
+    func reached() async throws {
+        try await ConvTest.waitUntil(timeout: .seconds(30)) { self.isReached.withLock { $0 } }
+    }
+
+    func end() {
+        DataAreaFiles.accessProbe = nil
+        goOn.signal()
+    }
+}
+
+private extension SyncedDevice {
+    /// Of what is moved into iCloud: the conversations had their turn, the models have not.
+    var placeAfterConversations: @Sendable (URL) -> Bool {
+        let record = ICloudMoveStore.fileURL(in: sandbox.directories.local)
+        return { $0.path.contains("/Models/") && FileManager.default.fileExists(atPath: record.path) }
     }
 }

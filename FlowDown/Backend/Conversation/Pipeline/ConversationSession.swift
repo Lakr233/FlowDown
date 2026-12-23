@@ -57,12 +57,13 @@ final class ConversationSessionManager {
 
     /// Cancels and closes every cached session's file engine and drops all cached sessions (used before switching
     /// data areas, erasing all data, deleting iCloud data, or resetting so no old-area file presenter writes after).
-    /// `keepingDrafts`: the conversations stay (`FDConvSession.close`).
+    /// `keepingDrafts`: the conversations stay (`FDConvSession.close`). One opened during a switch has no file yet, and stays.
     @MainActor
     func closeAndInvalidateAllSessions(keepingDrafts: Bool = false) {
-        let cached = Array(sessions.values)
-        sessions.removeAll()
-        cachedConversationFileIDsLock.withLock { $0.removeAll() }
+        let cached = sessions.values.filter { $0.engine?.waitsForSwitch != true }
+        for session in cached { sessions.removeValue(forKey: session.id) }
+        let left = Set(sessions.keys.map { $0.lowercased() })
+        cachedConversationFileIDsLock.withLock { $0.formIntersection(left) }
         pendingRefresh.removeAll()
         for session in cached {
             session.engine?.close(keepingDraft: keepingDrafts)

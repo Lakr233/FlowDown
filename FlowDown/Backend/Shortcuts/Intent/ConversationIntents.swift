@@ -148,14 +148,19 @@ struct ContinueConversationIntent: AppIntent {
             dependencies: dependencies,
         )
 
-        await InferenceIntentHandler.appendShortcutExchange(
-            to: session,
-            userMessage: message.trimmingCharacters(in: .whitespacesAndNewlines),
-            attachments: execution.attachments,
-            response: execution.persistedDocument,
-            reasoning: execution.reasoning,
-            applyFallbackTitle: true,
-        )
+        // The data area may have been switched meanwhile: the conversation goes on in another session then.
+        await ConversationManager.shared.conversationFilesListed()
+        await MainActor.run {
+            let isElsewhere = session.engine?.isDeleted == true && ConversationManager.shared.conversationExists(session.id)
+            InferenceIntentHandler.appendShortcutExchange(
+                to: isElsewhere ? ConversationSessionManager.shared.session(for: session.id) : session,
+                userMessage: message.trimmingCharacters(in: .whitespacesAndNewlines),
+                attachments: execution.attachments,
+                response: execution.persistedDocument,
+                reasoning: execution.reasoning,
+                applyFallbackTitle: true,
+            )
+        }
         await InferenceIntentHandler.flushConversationFile(for: session.id)
         return .result(value: execution.response, dialog: .verbatim(execution.response))
     }
