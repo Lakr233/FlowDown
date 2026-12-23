@@ -691,7 +691,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
         } catch where evenIfNotStored {
             Logger.app.errorFile("[DataAreaSwitch] cannot store what was said last: \(error)")
         }
-        return await closeSessionsAndWatchers()
+        return await closeSessionsAndWatchers(keepingDrafts: true)
     }
 
     /// Each of them, also after one that failed.
@@ -709,11 +709,11 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
         DataAreaMigrationCoordinator.shared.handleActiveAreaChanged(to: area)
     }
 
-    private func closeSessionsAndWatchers() async -> Conversation.ID? {
+    private func closeSessionsAndWatchers(keepingDrafts: Bool = false) async -> Conversation.ID? {
         let previousSelection = await MainActor.run { () -> Conversation.ID? in
             let current = ChatSelection.shared.latestSelection.identifier
             ChatSelection.shared.select(.none)
-            ConversationSessionManager.shared.closeAndInvalidateAllSessions()
+            ConversationSessionManager.shared.closeAndInvalidateAllSessions(keepingDrafts: keepingDrafts)
             return current
         }
         await ConversationManager.shared.files.resetAndStopReconciler(holdingList: true)
@@ -725,7 +725,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
     func activateArea(_ area: any DataArea, preferredSelection: Conversation.ID? = nil) async {
         await MainActor.run {
             // A chat opened during the switch still has its file in the data area that is left: moved away, or written to unseen.
-            ConversationSessionManager.shared.closeAndInvalidateAllSessions()
+            ConversationSessionManager.shared.closeAndInvalidateAllSessions(keepingDrafts: true)
         }
         await ConversationManager.switchDataArea(to: area)
         await SmallFilesCoordinator.shared.activate(area: area)

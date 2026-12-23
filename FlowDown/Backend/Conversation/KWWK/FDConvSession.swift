@@ -264,6 +264,8 @@ final class FDConvSession: @unchecked Sendable {
     private(set) var foreignReloads = 0
     /// The conversation is being deleted (`close()`).
     private(set) var isDeleted = false
+    /// The file was closed, and the conversation goes on in another session, which the draft is then for.
+    private var leavesDraft = false
     /// The user message Redo (Edit) took back to the composer: the next send writes the message beside it.
     private var resending: String?
     /// The rows are shown up to this one only (including it or not), until the send that replaces what follows it ends:
@@ -1834,10 +1836,11 @@ final class FDConvSession: @unchecked Sendable {
     }
 
     /// Closes the conversation's file (the conversation is being deleted): a send still ending writes nothing more, and
-    /// puts nothing back in the composer.
-    func close() {
+    /// puts nothing back in the composer. `keepingDraft`: the data area is switched, and the conversation stays.
+    func close(keepingDraft: Bool = false) {
         closedState.withLock { $0 = true }
         isDeleted = true
+        leavesDraft = keepingDraft
         stopWaitingForDownload()
         if isOpening {
             isOpening = false
@@ -2320,7 +2323,7 @@ final class FDConvSession: @unchecked Sendable {
             }
         }
         turn.ended = true
-        store.removeReplyDraft()
+        removeReplyDraft()
         if self.turn === turn { self.turn = nil }
         shownUpTo = nil
         if unsaved != nil, let resent = turn.resent {
@@ -2683,7 +2686,7 @@ final class FDConvSession: @unchecked Sendable {
             live.shownParts = 0
             live.shownCount = 0
             live.draftWrittenAt = nil
-            store.removeReplyDraft()
+            removeReplyDraft()
             show()
         case let .toolExecutionStart(id, name, args):
             startTool(id: id, name: name, args: args, turn: turn)
@@ -2821,7 +2824,7 @@ final class FDConvSession: @unchecked Sendable {
         let live = turn.live
         turn.live = nil
         // Written (or dropped) below: the draft has done its work.
-        defer { store.removeReplyDraft() }
+        defer { removeReplyDraft() }
         let earlier = live?.partial
         if let live {
             live.nextShow?.cancel()
@@ -2963,7 +2966,7 @@ final class FDConvSession: @unchecked Sendable {
     /// generated image blocks exactly as received; calls that had not finished are left out). Replaces any record
     /// written when the app went to the background, so there is one.
     private func interrupt(_ live: Live, turn: Turn, final: KWWKAI.AssistantMessage? = nil) {
-        defer { store.removeReplyDraft() }
+        defer { removeReplyDraft() }
         if live.nextShow != nil, let partial = live.partial {
             live.nextShow?.cancel()
             live.nextShow = nil
@@ -3002,12 +3005,21 @@ final class FDConvSession: @unchecked Sendable {
         }
     }
 
-    /// Before the file is closed for a switch of the data area: what the file did not take before. Throws when it still does
-    /// not take something the person would miss.
+    private func removeReplyDraft() {
+        if !leavesDraft { store.removeReplyDraft() }
+    }
+
+    /// Before the file is closed for a switch of the data area: what arrived of a reply that did not stop in time, and what
+    /// the file did not take before. Throws when it still does not take something the person would miss.
     @MainActor
     func storeBeforeClosing() async throws {
         // What was added while the file opens is written once it is open.
         if !afterOpening.isEmpty { await waitUntilOpen() }
+        if let turn, !turn.ended, let live = turn.live {
+            interrupt(live, turn: turn)
+            turn.live = nil
+            turn.ended = true
+        }
         try await store.writeUnwritten()
     }
 

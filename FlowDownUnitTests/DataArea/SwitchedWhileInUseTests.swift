@@ -1,11 +1,16 @@
+@testable import ChatClientKit
 @preconcurrency @testable import FlowDown
 import Foundation
+import KWWKAgent
+import KWWKAI
 @testable import Storage
 import Testing
 
 /// The data area is switched while conversations are in use: the iCloud Sync switch, and signing in to iCloud with it on.
 @Suite(.serialized, .globalAppState)
 struct SwitchedWhileInUseTests {
+    typealias Script = FDConvSessionTests.Script
+
     enum Switch: String, CaseIterable, Sendable {
         case on, off, signIn
 
@@ -83,6 +88,82 @@ struct SwitchedWhileInUseTests {
         }
     }
 
+    // MARK: A Reply That Does Not Stop
+
+    @Test(arguments: [Switch.off, .signIn]) @MainActor
+    func `what arrived of a reply that does not stop in time is in the conversation after the switch`(_ change: Switch) async throws {
+        try await Self.withUnstoppableReply("runs-on", before: change) { device, session, reply in
+            let draft = try #require(session.engine).store.replyDraftURL
+            let area = try await change.make(on: device)
+            #expect(!reply.finished.value, "it still runs")
+            let texts = ["Question", "Answer", "Tell me.", "Partial"]
+            let opened = ConversationSessionManager.shared.session(for: session.id)
+            await opened.waitUntilOpen()
+            #expect(opened !== session)
+            #expect(Self.shown(opened) == texts)
+
+            reply.door.open()
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { reply.finished.value }
+            await device.settle()
+            #expect(Self.messages(of: session.id, in: area) == texts)
+            #expect(!DataAreaFixtures.exists(draft))
+        }
+    }
+
+    @Test @MainActor
+    func `control, nothing is kept of a reply that does not stop when its conversation is deleted`() async throws {
+        try await Self.withUnstoppableReply("deleted", before: .off) { device, session, reply in
+            let draft = try #require(session.engine).store.replyDraftURL
+            try await ConvTest.waitUntil(timeout: .seconds(15)) { DataAreaFixtures.exists(draft) }
+            ConversationManager.shared.deleteConversation(identifier: session.id)
+            await device.settle()
+            reply.door.open()
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { reply.finished.value }
+            await device.settle()
+            #expect(!DataAreaFixtures.exists(draft))
+            let area = try #require(FDConvDataArea.activeArea)
+            #expect(device.conversationIds(in: area) == [])
+        }
+    }
+
+    private struct RunningReply {
+        let door = Door()
+        let finished = ConvTest.Flag()
+    }
+
+    /// "Partial" has arrived of a reply that Stop does not reach until `door` is opened.
+    @MainActor
+    private static func withUnstoppableReply(
+        _ label: String, before change: Switch, _ body: @MainActor (SyncedDevice, ConversationSession, RunningReply) async throws -> Void,
+    ) async throws {
+        try await withDevice(label, before: change) { device in
+            let modelID = await makeModel(on: device)
+            let session = await makeChat("Bread", on: device)
+            let reply = RunningReply()
+            let runAgent = FDConvSession.runAgent
+            defer {
+                FDConvSession.runAgent = runAgent
+                reply.door.open()
+            }
+            FDConvSession.runAgent = { agent in
+                // Told after the conversation, which has taken what arrived by then.
+                let unsubscribe = agent.subscribe { event, _ in
+                    guard case let .messageUpdate(message, _) = event else { return }
+                    let hasText = message.content.contains { if case let .text(text) = $0 { !text.text.isEmpty } else { false } }
+                    if hasText { await reply.door.pass() }
+                }
+                defer { unsubscribe() }
+                try await agent.continue()
+            }
+            session.engine?.httpClient = Script([.held(
+                [Script.chunk(["role": "assistant", "content": "Partial"])], then: [Script.chunk([:], finish: "stop"), Script.done],
+            )])
+            send("Tell me.", in: session, modelID: modelID, finished: reply.finished)
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { shown(session).last == "Partial" }
+            try await body(device, session, reply)
+        }
+    }
+
     // MARK: Helpers
 
     @MainActor
@@ -96,6 +177,18 @@ struct SwitchedWhileInUseTests {
             try #require(area.kind == (change == .off ? .iCloud : .local))
             try await body(device)
         }
+    }
+
+    @MainActor
+    private static func makeModel(on device: SyncedDevice) async -> ModelManager.ModelIdentifier {
+        let model = CloudModel(
+            deviceId: Storage.deviceId, model_identifier: "gpt-4.1", endpoint: KWWKParity.endpoint, token: KWWKParity.token, context: .medium_64k,
+            capabilities: [.tool], response_format: .chatCompletions,
+        )
+        ModelManager.shared.insertCloudModel(model)
+        await SmallFilesCoordinator.shared.waitForPendingWrites()
+        await device.settle()
+        return model.id
     }
 
     @MainActor
@@ -121,6 +214,11 @@ struct SwitchedWhileInUseTests {
         }
     }
 
+    @MainActor
+    private static func send(_ text: String, in session: ConversationSession, modelID: ModelManager.ModelIdentifier, finished: ConvTest.Flag) {
+        session.doInfere(modelID: modelID, inputObject: .init(text: text, options: [.tools: .bool(false)])) { finished.value = true }
+    }
+
     /// The messages on the screen, without the notice that something is not saved.
     @MainActor
     private static func shown(_ session: ConversationSession) -> [String] {
@@ -138,6 +236,32 @@ struct SwitchedWhileInUseTests {
             case let .message(.assistant(reply)): FDConvDisplayRows.texts(reply.content)
             default: nil
             }
+        }
+    }
+
+    /// Holds whoever passes until it is opened, also when that is cancelled.
+    private final class Door: @unchecked Sendable {
+        private let lock = NSLock()
+        private var isOpen = false
+        private var waiting: [CheckedContinuation<Void, Never>] = []
+
+        func pass() async {
+            await withCheckedContinuation { continuation in
+                let passes = lock.withLock { () -> Bool in
+                    if !isOpen { waiting.append(continuation) }
+                    return isOpen
+                }
+                if passes { continuation.resume() }
+            }
+        }
+
+        func open() {
+            let waiting = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+                isOpen = true
+                defer { self.waiting = [] }
+                return self.waiting
+            }
+            for continuation in waiting { continuation.resume() }
         }
     }
 }
