@@ -749,6 +749,147 @@ struct MigrationSessionTests {
         }
     }
 
+    /// What is not here yet has something new in the old iCloud history.
+    enum Awaited: CaseIterable, Sendable {
+        case chat
+        /// The marker of a chat that was deleted on another device.
+        case deletion
+        case model
+    }
+
+    @Test(arguments: Awaited.allCases) @MainActor
+    func `Migrate Data that only waits for a download reads nothing again until it is here, and then goes on by itself`(awaited: Awaited) async throws {
+        try await Self.with("waits-\(awaited)") { device, history in
+            let area = try #require(FDConvDataArea.activeArea)
+            let id = OldAppData.chatIds[0]
+            let title = "From the other device"
+            let arrive: () throws -> Void
+            switch awaited {
+            case .chat:
+                let chat = try Evicted(id, device)
+                await Self.notice(chat.package)
+                arrive = chat.arrive
+            case .deletion:
+                let marker = ConversationDeletion.markerURL(root: area.conversationsURL, conversationId: id)
+                let placeholder = try F.placeholder(for: marker)
+                arrive = {
+                    try FileManager.default.removeItem(at: placeholder)
+                    try ConversationDeletion.markerData(deletedAt: ConversationTimestamp.milliseconds(of: Date())).write(to: marker)
+                }
+            case .model:
+                let file = SmallFileKind.model.fileURL(in: area, id: OldAppData.modelId)
+                let bytes = try Data(contentsOf: file)
+                try FileManager.default.removeItem(at: file)
+                let placeholder = try F.placeholder(for: file)
+                arrive = {
+                    try FileManager.default.removeItem(at: placeholder)
+                    try bytes.write(to: file)
+                }
+            }
+            if awaited == .model { try history.addModel(named: title) } else { try history.add(title: title, id: id) }
+
+            Self.coordinator.openSession()
+            try await Self.waitUntilOver(device)
+            #expect(Self.coordinator.currentSession == .init(phase: .stopped, isRequested: true))
+            let page = MigrationProgressViewState.make(from: Self.coordinator.uiSnapshot.value)
+            #expect(page.title == String(localized: "Update Paused"))
+            #expect(page.subtitle == String(localized: "Some conversations are still downloading from iCloud. The update continues automatically once they are here."))
+            try await Self.expectNoDeletion(device)
+            _ = history.takeRequests()
+
+            for _ in 1 ... 2 {
+                Self.coordinator.appDidEnterBackground()
+                let outcome = await Self.coordinator.advanceLegacyHistoryPullInBackground(for: area, timeout: 5)
+                #expect(outcome == .notNeeded)
+                await Self.coordinator.appWillEnterForeground().value
+                await Self.coordinator.resumeSession().value
+                // Something else is new in the list.
+                await Self.notice(FDConvStore.existingPackage(conversationId: OldAppData.chatIds[1], root: area.conversationsURL))
+                await device.settle()
+            }
+            #expect(history.takeRequests().isEmpty)
+            #expect(MigrationProgressViewState.make(from: Self.coordinator.uiSnapshot.value) == page)
+
+            try arrive()
+            switch awaited {
+            case .chat: await Self.notice(FDConvStore.existingPackage(conversationId: id, root: area.conversationsURL))
+            case .deletion: _ = await Task.detached { ConversationManager.shared.files.activeReconciler?.reconcileNow() }.value
+            case .model: SmallFilesCoordinator.shared.handleFileProviderExternalChange()
+            }
+            try await ConvTest.waitUntil(timeout: .seconds(20)) { Self.coordinator.currentSession == .init(phase: .finished, isRequested: true) }
+            await device.settle()
+            switch awaited {
+            case .chat: #expect(device.titlesInApp.contains(title))
+            // Its package goes with iCloud, not with the migration.
+            case .deletion: #expect(!ConversationManager.shared.usableConversations.contains { $0.id == id })
+            case .model: #expect(ModelManager.shared.cloudModels.value.map(\.name).contains(title))
+            }
+            #expect(try Self.canDelete(device))
+        }
+    }
+
+    @Test @MainActor
+    func `of two chats that are not downloaded one is moved when the app comes to the front, not at once`() async throws {
+        try await Self.with("one-of-two") { device, history in
+            let titles = ["First from the other device", "Second from the other device"]
+            let chats = try zip(OldAppData.chatIds, titles).map { id, title in
+                let chat = try Evicted(id, device)
+                try history.add(title: title, id: id)
+                return chat
+            }
+            for chat in chats { await Self.notice(chat.package) }
+            Self.coordinator.openSession()
+            try await Self.waitUntilOver(device)
+            _ = history.takeRequests()
+
+            try chats[0].arrive()
+            await Self.notice(chats[0].package)
+            await device.settle()
+            #expect(history.takeRequests().isEmpty)
+            #expect(!device.titlesInApp.contains(titles[0]))
+
+            await Self.coordinator.appWillEnterForeground().value
+            try await Self.waitUntilOver(device)
+            #expect(device.titlesInApp.contains(titles[0]))
+            #expect(Self.coordinator.currentSession == .init(phase: .stopped, isRequested: true))
+            try await Self.expectNoDeletion(device)
+            _ = history.takeRequests()
+            await Self.coordinator.appWillEnterForeground().value
+            #expect(history.takeRequests().isEmpty)
+
+            try chats[1].arrive()
+            await Self.notice(chats[1].package)
+            try await ConvTest.waitUntil(timeout: .seconds(20)) { Self.coordinator.currentSession?.phase == .finished }
+            await device.settle()
+            #expect(device.titlesInApp.contains(titles[1]))
+            #expect(try Self.canDelete(device))
+        }
+    }
+
+    @Test @MainActor
+    func `what arrives while the app is in the background is moved once the app is back`() async throws {
+        try await Self.with("arrives-in-background") { device, history in
+            let chat = try Evicted(OldAppData.chatIds[0], device)
+            await Self.notice(chat.package)
+            try history.add(title: "From the other device", id: OldAppData.chatIds[0])
+            Self.coordinator.openSession()
+            try await Self.waitUntilOver(device)
+            _ = history.takeRequests()
+
+            Self.coordinator.appDidEnterBackground()
+            try chat.arrive()
+            await Self.notice(chat.package)
+            await device.settle()
+            #expect(history.takeRequests().isEmpty)
+            #expect(Self.coordinator.currentSession == .init(phase: .stopped, isRequested: true))
+
+            await Self.coordinator.appWillEnterForeground().value
+            try await ConvTest.waitUntil(timeout: .seconds(20)) { Self.coordinator.currentSession?.phase == .finished }
+            await device.settle()
+            #expect(device.titlesInApp.contains("From the other device"))
+        }
+    }
+
     @Test @MainActor
     func `what could not be written is not forgotten when the chat is not downloaded at the next launch`() async throws {
         struct Broken: Error {}
@@ -1172,6 +1313,17 @@ struct MigrationSessionTests {
         }
     }
 
+    /// What iCloud tells the app about a package that came or went, or that has something new.
+    @MainActor
+    private static func notice(_ package: URL?) async {
+        guard let package, let reconciler = ConversationManager.shared.files.activeReconciler else {
+            Issue.record("nothing to tell")
+            return
+        }
+        await withCheckedContinuation { continuation in reconciler.reconcilePackage(at: package, completion: { continuation.resume() }) }
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+    }
+
     /// Whether "Delete Old Data" is offered, with settings of its own.
     @MainActor
     private static func canDelete(_: SyncedDevice) throws -> Bool {
@@ -1306,6 +1458,15 @@ struct MigrationSessionTests {
 
         func add(title: String, id: String) throws {
             let batch = try Self.batch(title: title, id: id, seconds: 100)
+            state.withLock { $0.batches.append(batch) }
+        }
+
+        /// The model of `OldAppData`, renamed on another device.
+        func addModel(named name: String) throws {
+            let model = OldAppData.model()
+            model.update(\.name, to: name)
+            model.markModified(OldAppData.date.addingTimeInterval(1100))
+            let batch = try LegacyFetchedBatch(records: [LegacyCloudKitTestRecord.serverRecord(for: model, tableName: CloudModel.tableName).legacyFetched])
             state.withLock { $0.batches.append(batch) }
         }
 

@@ -165,6 +165,25 @@ struct MigrationPageTests {
         #expect(MigrationProgressViewState.make(from: Self.finished(), deletion: .done).actionBar.isPrimaryEnabled)
     }
 
+    @Test
+    func `a migration that only waits for downloads says so, and nothing else does`() {
+        func subtitle(_ change: (inout MigrationFlowSnapshot) -> Void = { _ in }) -> String {
+            let state = MigrationProgressViewState.make(from: Self.finished {
+                $0.isUnfinished = true
+                $0.isWaitingForDownload = true
+                change(&$0)
+            })
+            #expect(state.title == String(localized: "Update Paused"))
+            #expect(state.actionBar.primaryAction == .tryAgain && state.actionBar.secondaryAction == .dismissLater)
+            return state.subtitle
+        }
+        #expect(subtitle() == String(localized: "Some conversations are still downloading from iCloud. The update continues automatically once they are here."))
+        // There is something to do for the person.
+        #expect(subtitle { $0.legacyCloudPullDeferred = true } == String(localized: "Check your internet connection and iCloud settings, then try again."))
+        #expect(subtitle { $0.totalFailedCount = 1 } == String(localized: "The update paused before finishing. You can try again now."))
+        #expect(subtitle { $0.isWaitingForDownload = false } == String(localized: "The update paused before finishing. You can try again now."))
+    }
+
     // MARK: The Page
 
     @MainActor

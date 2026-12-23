@@ -238,6 +238,29 @@ public struct MigrationState: Codable, Equatable, Sendable {
         itemsNotDownloaded?.subtracting(legacyPullBlockedItems ?? []).isEmpty == false
     }
 
+    /// Whether one of `itemsNotDownloaded` waits for no download any more. For callers off the main thread; `packages` are those of
+    /// `area`, listed once for all items.
+    private static func isDownloaded(_ key: String, in area: any DataArea, packages: FDConvStore.PackageListing) -> Bool {
+        let parts = key.split(separator: ":", maxSplits: 1).map(String.init)
+        guard parts.count == 2, let kind = MigrationItemKind(rawValue: parts[0]) else { return true }
+        if let kind = kind.smallFileKind { return area.status(of: kind.fileURL(in: area, id: parts[1])) != .notDownloaded }
+        let marker = ConversationDeletion.markerURL(root: area.conversationsURL, conversationId: parts[1])
+        return ConversationDeletion.marker(at: marker) != .notDownloaded
+            && packages.package(of: parts[1]).map(FDConvStore.packageStatus(of:)) != .notDownloaded
+    }
+
+    /// The ones of `itemsNotDownloaded` that wait for no download any more. For callers off the main thread.
+    public func itemsDownloadedSince(in area: any DataArea) -> Set<String> {
+        let packages = FDConvStore.PackageListing(root: area.conversationsURL)
+        return (itemsNotDownloaded ?? []).filter { Self.isDownloaded($0, in: area, packages: packages) }
+    }
+
+    /// Whether that is all of them; ends at the first one that is missing.
+    public func isEverythingDownloaded(in area: any DataArea) -> Bool {
+        let packages = FDConvStore.PackageListing(root: area.conversationsURL)
+        return (itemsNotDownloaded ?? []).allSatisfy { Self.isDownloaded($0, in: area, packages: packages) }
+    }
+
     /// Whether the item can only be moved once a file is downloaded; nil changes nothing.
     mutating func note(isNotDownloaded: Bool?, for key: MigrationItemKey) {
         guard let isNotDownloaded else { return }

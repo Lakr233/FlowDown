@@ -107,6 +107,7 @@ struct DataControlLegacyDataTests {
             "The old data on this device could not be deleted. Try again later.",
             "The old data in iCloud could not be deleted. Check your internet connection and iCloud settings, then try again.",
             "Old data can be deleted after everything from the earlier version has been moved to this version.",
+            "Some conversations are still downloading from iCloud. The update continues automatically once they are here.",
             "%@ To keep your iCloud data end-to-end encrypted, turn on Advanced Data Protection for iCloud in system Settings. Turning off sync keeps your data on this device and does not delete iCloud data.",
             "Delete",
             "Deleting...",

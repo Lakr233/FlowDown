@@ -107,9 +107,13 @@ struct MigrationProgressViewState: Equatable, Sendable {
         case .completed:
             if isPaused {
                 title = String(localized: "Update Paused")
-                subtitle = snapshot.legacyCloudPullDeferred
-                    ? String(localized: "Check your internet connection and iCloud settings, then try again.")
-                    : String(localized: "The update paused before finishing. You can try again now.")
+                subtitle = if snapshot.legacyCloudPullDeferred {
+                    String(localized: "Check your internet connection and iCloud settings, then try again.")
+                } else if snapshot.isWaitingForDownload, totalFailed == 0 {
+                    String(localized: "Some conversations are still downloading from iCloud. The update continues automatically once they are here.")
+                } else {
+                    String(localized: "The update paused before finishing. You can try again now.")
+                }
             } else if totalFailed == 1 {
                 title = String(localized: "All Set")
                 subtitle = String(localized: "Your original data is untouched. 1 item could not be updated and remains readable.")

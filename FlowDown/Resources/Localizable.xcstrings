@@ -41581,6 +41581,58 @@
         }
       }
     },
+    "Some conversations are still downloading from iCloud. The update continues automatically once they are here." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Some conversations are still downloading from iCloud. The update continues automatically once they are here."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "有些对话还在从 iCloud 下载，下载完会自动继续。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "有些對話還在從 iCloud 下載，下載完會自動繼續。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "一部の会話を iCloud からダウンロードしています。完了すると自動的に続行します。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "일부 대화를 아직 iCloud에서 다운로드하고 있습니다. 완료되면 자동으로 계속됩니다."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Einige Unterhaltungen werden noch aus iCloud geladen. Danach geht es automatisch weiter."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Algunas conversaciones aún se están descargando de iCloud. La actualización continuará automáticamente cuando terminen."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Certaines conversations sont encore en cours de téléchargement depuis iCloud. La mise à jour reprendra ensuite automatiquement."
+          }
+        }
+      }
+    },
     "Some messages have been removed to fit the model context length." : {
       "localizations" : {
         "de" : {

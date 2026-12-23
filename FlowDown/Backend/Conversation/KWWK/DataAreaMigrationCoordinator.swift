@@ -57,6 +57,8 @@ struct MigrationFlowSnapshot: Equatable, Sendable {
     var isReimportMode: Bool
     /// The migration goes on later: something of it is still to come, however this run ended.
     var isUnfinished: Bool
+    /// Only because of files that iCloud has not downloaded yet.
+    var isWaitingForDownload: Bool
     /// Conversations of this device's old data that are in this version now. Nil when that is not known.
     var deviceConversationCount: Int?
     /// Conversations this device did not have, from the previous iCloud history. Nil when that is not known.
@@ -81,6 +83,7 @@ struct MigrationFlowSnapshot: Equatable, Sendable {
         totalFailedCount: Int = 0,
         isReimportMode: Bool = false,
         isUnfinished: Bool = false,
+        isWaitingForDownload: Bool = false,
         deviceConversationCount: Int? = nil,
         addedConversationCount: Int? = nil,
         deletedConversationCount: Int = 0,
@@ -99,6 +102,7 @@ struct MigrationFlowSnapshot: Equatable, Sendable {
         self.totalFailedCount = totalFailedCount
         self.isReimportMode = isReimportMode
         self.isUnfinished = isUnfinished
+        self.isWaitingForDownload = isWaitingForDownload
         self.deviceConversationCount = deviceConversationCount
         self.addedConversationCount = addedConversationCount
         self.deletedConversationCount = deletedConversationCount
@@ -202,6 +206,10 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         /// Of a launch only one run counts towards going on without what iCloud cannot deliver.
         var countsIncompletePull = false
         var firstListingTimeout: TimeInterval = 30
+        /// The last run left only what waits for a download: before that is here, another one would only read everything again.
+        var waitsForDownload = false
+        /// What of it was here when a run was last started for it: that does not start another one.
+        var downloadedBefore: Set<String> = []
         /// Something wanted the session to go on while it ran.
         var resumesAfterRun = false
         /// From a tap or an event until its run is there.
@@ -224,6 +232,8 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
+    /// The changes of the lists, once something waited for a download.
+    @MainActor private var listChanges: AnyCancellable?
 
     /// What is known about the old database, of its own lock: `legacyDB` asks for it from anywhere.
     private struct OldDatabaseKnowledge {
@@ -777,11 +787,12 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     }
 
     /// Goes on with a session that is not finished, after anything that may have ended its run: the app comes to the front,
-    /// or the network is back. While it runs that is noted, for the case that this run stops.
+    /// or the network is back. While it runs that is noted, for the case that this run stops. What only waits for downloads goes
+    /// on when some of them are here.
     @discardableResult
     func resumeSession() -> Task<Void, Never> {
         let starts = state.withLock { s -> Bool in
-            guard s.session?.isFinished == false else { return false }
+            guard s.session?.isFinished == false, !s.waitsForDownload else { return false }
             guard !s.isRunning else {
                 s.resumesAfterRun = true
                 return false
@@ -791,7 +802,58 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             return true
         }
         if starts { startSession(byPerson: false) }
-        return Task { await waitForBackgroundMigration() }
+        return Task {
+            if !starts { await goOnAfterDownloads(once: .someAreHere) }
+            await waitForBackgroundMigration()
+        }
+    }
+
+    private enum Downloads { case someAreHere, allAreHere }
+
+    /// Goes on with what waited for a download, also after the session was finished or ended. Looks at those files only, and
+    /// only while something waits. A run goes through the whole old history: while the app is in use it is worth it once for
+    /// all of them, and when the app comes to the front for whatever is new.
+    private func goOnAfterDownloads(once downloads: Downloads) async {
+        guard let area = currentActiveArea(), !area.access.isReadOnly else { return }
+        let (waiting, generation) = state.withLock { s in
+            (s.isRunning || s.isInBackground ? nil : s.activeMigrationState, s.generation)
+        }
+        guard let waiting, waiting.matchesAreaIdentity(area.identity), waiting.itemsNotDownloaded?.isEmpty == false else { return }
+        let starts = await Task.detached(priority: .utility) { [self] in
+            let downloaded = switch downloads {
+            case .someAreHere: waiting.itemsDownloadedSince(in: area)
+            case .allAreHere: waiting.isEverythingDownloaded(in: area) ? waiting.itemsNotDownloaded ?? [] : []
+            }
+            return state.withLock { s -> Bool in
+                // One that iCloud took off this device again counts anew.
+                if downloads == .someAreHere { s.downloadedBefore.formIntersection(downloaded) }
+                guard s.generation == generation, !s.isRunning, !s.isInBackground, !downloaded.isSubset(of: s.downloadedBefore)
+                else { return false }
+                s.downloadedBefore = downloaded
+                s.isStarting = true
+                return true
+            }
+        }.value
+        if starts { startSession(byPerson: false, afterDownloadsIn: generation) }
+    }
+
+    /// After a run that left something waiting: it may be here by now, or a change of the lists says when it is.
+    @MainActor
+    private func followDownloads() {
+        if listChanges == nil {
+            listChanges = Publishers.Merge4(
+                ConversationManager.shared.conversations.dropFirst().map { _ in () },
+                ModelManager.shared.cloudModels.dropFirst().map { _ in () },
+                MCPService.shared.servers.dropFirst().map { _ in () },
+                ChatTemplateManager.shared.$templates.dropFirst().map { _ in () },
+            )
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in
+                guard let self, state.withLock({ $0.activeMigrationState?.itemsNotDownloaded?.isEmpty == false }) else { return }
+                Task { await self.goOnAfterDownloads(once: .allAreHere) }
+            }
+        }
+        Task { await goOnAfterDownloads(once: .allAreHere) }
     }
 
     /// The finishing button of the page. A session that is not finished goes on.
@@ -831,28 +893,34 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         return resumeSession()
     }
 
-    /// The one place a run of the session starts, whoever asked for it, with `isStarting` set.
-    private func startSession(byPerson: Bool) {
-        let task = Task.detached(priority: .userInitiated) { [self] in await startSessionInTurn(byPerson: byPerson) }
+    /// The one place a run of the session starts, whoever asked for it, with `isStarting` set. For what was downloaded it needs
+    /// no session, and is not started any more once something else took over from that `generation`.
+    private func startSession(byPerson: Bool, afterDownloadsIn generation: Int? = nil) {
+        let task = Task.detached(priority: .userInitiated) { [self] in
+            await startSessionInTurn(byPerson: byPerson, afterDownloadsIn: generation)
+        }
         state.withLock { $0.startTask = task }
     }
 
-    private func startSessionInTurn(byPerson: Bool) async {
+    private func startSessionInTurn(byPerson: Bool, afterDownloadsIn generation: Int?) async {
         do {
             // Only to start: a switch to another data area does not wait for the whole run, it stops it.
             try await DataAreaSwitchCoordinator.shared.runSerializedOperation { [self] in
-                try await startSessionInActiveArea(byPerson: byPerson)
+                try await startSessionInActiveArea(byPerson: byPerson, afterDownloadsIn: generation)
             }
         } catch {
             Logger.app.errorFile("[Migration] the session cannot go on: \(error)")
-            publishStoppedAfterError()
+            // One that is finished stays so on the page.
+            if generation == nil || state.withLock({ $0.session?.isFinished == false }) { publishStoppedAfterError() }
         }
         finish { $0.isStarting = false }
     }
 
-    private func startSessionInActiveArea(byPerson: Bool) async throws {
+    private func startSessionInActiveArea(byPerson: Bool, afterDownloadsIn generation: Int?) async throws {
         // It may have ended, or run again with the data area, while this waited.
-        guard state.withLock({ $0.session != nil && $0.activeRun == nil && $0.launchingGeneration == nil }) else { return }
+        guard state.withLock({ s in
+            (generation.map { $0 == s.generation } ?? (s.session != nil)) && s.activeRun == nil && s.launchingGeneration == nil
+        }) else { return }
         let area = try await resolveActiveAreaForAction()
         if case let .readOnly(version) = area.access {
             throw DataAreaError.readOnly(path: area.rootURL.path, formatVersion: version)
@@ -866,6 +934,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         state.withLock { s in
             s.lastRun += 1
             s.activeRun = s.lastRun
+            s.waitsForDownload = false
             return s.lastRun
         }
     }
@@ -876,28 +945,35 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
 
     /// Ends something that ran, and with it starts what was asked for meanwhile: in between the session would look stopped.
     private func finish(_ change: @Sendable (inout State) -> Void) {
-        let (isNew, goesOn) = state.withLock { s -> (Bool, Bool) in
+        let (isNew, goesOn, waits) = state.withLock { s -> (Bool, Bool, Bool) in
             change(&s)
-            guard !s.isRunning else { return (false, false) }
+            guard !s.isRunning else { return (false, false, false) }
             s.movesOnlyHistory = false
             let isNew = s.wantsSession && s.session == nil
-            let goesOn = s.resumesAfterRun && s.session?.isFinished == false && !s.isInBackground
+            let goesOn = s.resumesAfterRun && s.session?.isFinished == false && !s.waitsForDownload && !s.isInBackground
             if isNew { s.session = MigrationSessionRecord(areaIdentity: "", accountToken: nil, isRequested: true) }
             s.wantsSession = false
             s.resumesAfterRun = false
             s.isStarting = isNew || goesOn
-            return (isNew, goesOn)
+            let waiting = s.activeMigrationState?.itemsNotDownloaded ?? []
+            s.downloadedBefore.formIntersection(waiting)
+            return (isNew, goesOn, !waiting.isEmpty)
         }
         if isNew { prepareForReimport() }
-        if isNew || goesOn { startSession(byPerson: isNew) }
+        if isNew || goesOn {
+            startSession(byPerson: isNew)
+        } else if waits {
+            Task { @MainActor in followDownloads() }
+        }
     }
 
     /// Keeps what came of a run. `isWhole`: it was all that the session is for.
     private func noteRun(_ result: MigrationRunResult, isWhole: Bool) async -> MigrationSessionRecord? {
         let session = state.withLock { s -> MigrationSessionRecord? in
+            // What is new in the old data for a file that is not downloaded is still to be moved.
+            let isWaiting = result.state.itemsNotDownloaded?.isEmpty == false
+            s.waitsForDownload = isWaiting && !result.stoppedEarly && !result.legacyPullDeferred
             guard var session = s.session else { return nil }
-            // What is new in the old history for a file that is not downloaded is still to be moved.
-            let isWaiting = result.conversationsDeferredNotDownloaded + result.smallFilesDeferredNotDownloaded > 0
             let didEverything = !session.isRequested || isWhole && session.lookedForLostConversations == true && !isWaiting
             if didEverything, !result.stoppedEarly, !result.legacyPullDeferred { session.isFinished = true }
             // The app looked, and there was nothing: that is no migration to show.
@@ -1515,6 +1591,14 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             return .notNeeded
         }
         guard !Task.isCancelled else { return .stoppedEarly }
+        if state.withLock({ $0.waitsForDownload && !$0.isRunning }) {
+            let downloaded = diskState.itemsDownloadedSince(in: area)
+            let isNew = state.withLock { s -> Bool in
+                defer { s.downloadedBefore = downloaded }
+                return !downloaded.isSubset(of: s.downloadedBefore)
+            }
+            guard isNew else { return .notNeeded }
+        }
         let changes = oldDatabaseChanges(for: area)
         let movesDevice = isRequested && !hasLooked
             || !diskState.matchesAreaIdentity(area.identity) || !diskState.smallFilesCompleted || !diskState.conversationsCompleted
@@ -1524,6 +1608,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         let (acquired, generation) = state.withLock { s -> (Bool, Int) in
             guard !s.isRunning else { return (false, s.generation) }
             s.isBackgroundLegacyCatchUpRunning = true
+            s.waitsForDownload = false
             // The system keeps the app awake for this.
             s.clock.resume()
             return (true, s.generation)
@@ -1963,6 +2048,8 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             s.activeAreaIdentity = area.identity
             s.activeAreaRootPath = area.rootURL.standardizedFileURL.path
             s.generation += 1
+            s.waitsForDownload = false
+            s.downloadedBefore = []
             return (s.isStarted, s.generation)
         }
         endSession(unlessIn: area)
@@ -2046,7 +2133,10 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     func resetForTesting() async {
         await stopAndWait()
         state.withLock { s in
+            // What is still about to start belongs to the time before.
+            let generation = s.generation
             s = State()
+            s.generation = generation
         }
         oldDatabaseKnowledge.withLock { $0 = OldDatabaseKnowledge() }
         await MainActor.run {
@@ -2286,6 +2376,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             totalFailedCount: totalFailed,
             isReimportMode: s.isReimportMode,
             isUnfinished: s.session?.isFinished == false,
+            isWaitingForDownload: s.waitsForDownload && s.session?.isFinished == false,
             deviceConversationCount: matchesActiveArea ? activeState?.deviceConversationCount : nil,
             addedConversationCount: matchesActiveArea ? activeState?.addedConversationCount : nil,
             deletedConversationCount: matchesActiveArea ? activeState?.deletedConversationCount ?? 0 : 0,
