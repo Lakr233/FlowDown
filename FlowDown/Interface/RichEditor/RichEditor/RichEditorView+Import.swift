@@ -7,7 +7,11 @@ import UIKit
 import UniformTypeIdentifiers
 
 extension RichEditorView {
+    /// The person is about to add something: what a Shortcut asked to send does not go out behind the picker.
+    private func dropPendingSend() { ShortcutPendingSendCoordinator.shared.consumePendingSend(for: storage.id) }
+
     func presentSpeechRecognition() {
+        dropPendingSend()
         let controller = SimpleSpeechController()
         controller.callback = { [weak self] text in
             self?.inputEditor.set(text: (self?.inputEditor.textView.text ?? "") + text)
@@ -18,6 +22,7 @@ extension RichEditorView {
     }
 
     func openCamera() {
+        dropPendingSend()
         guard let parent = parentViewController else { return }
         guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
             delegate?.onRichEditorError(String(localized: "Camera is not available, please grant camera permission"))
@@ -32,6 +37,7 @@ extension RichEditorView {
     }
 
     func openPhotoPicker() {
+        dropPendingSend()
         var config = PHPickerConfiguration()
         config.selectionLimit = 4
         config.filter = .images
@@ -41,6 +47,7 @@ extension RichEditorView {
     }
 
     func openFilePicker() {
+        dropPendingSend()
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.data, .image, .text, .plainText, .pdf, .audio])
         picker.delegate = self
         picker.allowsMultipleSelection = true
@@ -48,6 +55,7 @@ extension RichEditorView {
     }
 
     func requestWebScrubber() {
+        dropPendingSend()
         let alert = AlertInputViewController(
             title: "Capture Web Content",
             message: "Please paste or enter the URL here, the web content will be fetched later.",
@@ -101,15 +109,16 @@ extension RichEditorView {
         }
     }
 
-    func insertTextAttachment(content: String, preferredName: String?) {
+    func insertTextAttachment(content: String, preferredName: String?, into target: TemporaryStorage? = nil) {
         guard !content.isEmpty else { return }
+        let target = target ?? storage
         let fallback = NSLocalizedString("Pasteboard", comment: "") + "-\(UUID().uuidString)"
         let invalid = CharacterSet(charactersIn: "/\\:?%*|\"<>")
         let parts = (preferredName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").components(separatedBy: invalid).filter { !$0.isEmpty }
-        let url = storage.storageDir.appendingPathComponent(parts.isEmpty ? fallback : parts.joined(separator: "-")).appendingPathExtension("txt")
+        let url = target.storageDir.appendingPathComponent(parts.isEmpty ? fallback : parts.joined(separator: "-")).appendingPathExtension("txt")
         do {
             try content.write(to: url, atomically: true, encoding: .utf8)
-            process(file: url)
+            importPlainTextFile(url, into: target)
         } catch {
             delegate?.onRichEditorError(NSLocalizedString("Failed to save text.", comment: ""))
         }
@@ -192,10 +201,19 @@ extension RichEditorView {
         }
     }
 
-    func handleDroppedText(_ text: String) {
-        guard !text.isEmpty, delegate?.onRichEditorIsReadOnly() != true, !toolApproval.isPresenting else { return }
+    /// `target` is the draft the text was dropped in, the open one if there is none.
+    func handleDroppedText(_ text: String, into target: TemporaryStorage? = nil) {
+        guard !text.isEmpty else { return }
+        let target = target ?? storage
+        if isOpen(target) {
+            guard delegate?.onRichEditorIsReadOnly() != true, !toolApproval.isPresenting else { return }
+        }
         if EditorBehavior.pasteLargeTextContentAsFile, text.count > 512 {
-            insertTextAttachment(content: text, preferredName: nil)
+            insertTextAttachment(content: text, preferredName: nil, into: target)
+            return
+        }
+        guard isOpen(target) else {
+            changeDraft(of: target) { $0.text += text }
             return
         }
         let existing = inputEditor.textView.text ?? ""
@@ -204,31 +222,129 @@ extension RichEditorView {
         handleTextChanged(updated)
     }
 
-    private func attachImage(_ make: @escaping @MainActor (TemporaryStorage) async -> Object.Attachment?) {
-        Task { @MainActor [weak self] in
-            await self?.attachImageSerialized(make)
+    /// Compares ids: each opening of a conversation makes a new `storage`.
+    private func isOpen(_ target: TemporaryStorage) -> Bool { target.id == storage.id }
+
+    /// Changes the stored draft of a conversation that is not open. False if the conversation is gone.
+    @discardableResult
+    private func changeDraft(of target: TemporaryStorage, _ change: (inout Object) -> Void) -> Bool {
+        let manager = ConversationManager.shared
+        guard manager.conversation(identifier: target.id) != nil else { return false }
+        var draft = manager.getRichEditorObject(identifier: target.id) ?? Object()
+        change(&draft)
+        manager.setRichEditorObject(identifier: target.id, draft)
+        return true
+    }
+
+    /// Adds to the draft of the conversation an attachment was chosen in, which may not be the open one any more.
+    private func insert(_ attachment: Object.Attachment, into target: TemporaryStorage, replacing photo: LoadingPhoto.ID? = nil) {
+        if isOpen(target) {
+            attachmentsBar.insert(item: attachment, replacingLoading: photo)
+        } else if !changeDraft(of: target, { $0.attachments.append(attachment) }) {
+            try? FileManager.default.removeItem(at: target.absoluteURL(attachment.storageSuffix))
         }
     }
 
-    private func attachImageSerialized(_ make: @escaping @MainActor (TemporaryStorage) async -> Object.Attachment?) async {
-        let targetStorage = storage
-        let attachment = await make(targetStorage)
-        guard let attachment else {
-            delegate?.onRichEditorError(NSLocalizedString("Failed to process image.", comment: ""))
-            return
-        }
-        guard targetStorage === storage else {
-            try? FileManager.default.removeItem(at: targetStorage.absoluteURL(attachment.storageSuffix))
-            return
-        }
-        attachmentsBar.insert(item: attachment)
+    // MARK: Photos on Their Way
+
+    /// Shows at once that a photo is coming, so a message is not sent without it.
+    private func beginLoadingPhoto(into target: TemporaryStorage) -> LoadingPhoto.ID {
+        let photo = LoadingPhoto(target: target)
+        loadingPhotos.append(photo)
+        showLoadingPhotos()
+        return photo.id
     }
+
+    func showLoadingPhotos() {
+        attachmentsBar.show(loading: loadingPhotos.filter { isOpen($0.target) }.map(\.id))
+    }
+
+    func cancelLoadingPhoto(_ id: LoadingPhoto.ID) {
+        guard let index = loadingPhotos.firstIndex(where: { $0.id == id }) else { return }
+        loadingPhotos.remove(at: index).progress?.cancel()
+        showLoadingPhotos()
+        reportIfNothingLoads()
+    }
+
+    private func reportIfNothingLoads() {
+        if attachmentsBar.loadingIDs.isEmpty { onPhotosLoaded?() }
+    }
+
+    /// Those of the open conversation.
+    func cancelLoadingPhotos() {
+        attachmentsBar.loadingIDs.forEach(cancelLoadingPhoto)
+    }
+
+    private func finishLoadingPhoto(_ id: LoadingPhoto.ID, _ make: @MainActor (TemporaryStorage) async -> Object.Attachment?) async {
+        guard let target = loadingPhotos.first(where: { $0.id == id })?.target else { return }
+        let attachment = await make(target)
+        guard let index = loadingPhotos.firstIndex(where: { $0.id == id }) else {
+            // Removed by the person meanwhile.
+            if let attachment { try? FileManager.default.removeItem(at: target.absoluteURL(attachment.storageSuffix)) }
+            return
+        }
+        loadingPhotos.remove(at: index)
+        guard let attachment else {
+            // Not sent without the photo.
+            ShortcutPendingSendCoordinator.shared.consumePendingSend(for: target.id)
+            showLoadingPhotos()
+            delegate?.onRichEditorError(NSLocalizedString("Failed to process image.", comment: ""))
+            reportIfNothingLoads()
+            return
+        }
+        insert(attachment, into: target, replacing: id)
+        reportIfNothingLoads()
+    }
+
+    /// Loads a photo that was picked or dropped. The app may have to wait for its data, if it is still in iCloud say.
+    private func attachPhoto(from provider: NSItemProvider) {
+        let id = beginLoadingPhoto(into: storage)
+        let progress: Progress = if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+            provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { [weak self] data, _ in
+                Task { @MainActor [weak self] in
+                    await self?.photoArrived(id) { storage in
+                        guard let data, !data.isEmpty else { return nil }
+                        return await Object.Attachment.makeImageAttachment(data: data, storage: storage)
+                    }
+                }
+            }
+        } else {
+            provider.loadObject(ofClass: UIImage.self) { [weak self] reading, _ in
+                let image = reading as? UIImage
+                Task { @MainActor [weak self] in
+                    await self?.photoArrived(id) { storage in
+                        guard let image else { return nil }
+                        return await Object.Attachment.makeImageAttachment(image: image, storage: storage)
+                    }
+                }
+            }
+        }
+        if let index = loadingPhotos.firstIndex(where: { $0.id == id }) { loadingPhotos[index].progress = progress }
+    }
+
+    private func photoArrived(_ id: LoadingPhoto.ID, _ make: @escaping @MainActor (TemporaryStorage) async -> Object.Attachment?) async {
+        #if DEBUG
+            // Keeps the loading cell on screen for a screenshot: launch with `FLOWDOWN_DEBUG_PHOTO_DELAY=30` (seconds).
+            if let delay = ProcessInfo.processInfo.environment["FLOWDOWN_DEBUG_PHOTO_DELAY"].flatMap(Double.init) {
+                try? await Task.sleep(for: .seconds(delay))
+            }
+        #endif
+        importQueue.enqueue { [weak self] in await self?.finishLoadingPhoto(id, make) }
+    }
+
+    private func attachImage(_ make: @escaping @MainActor (TemporaryStorage) async -> Object.Attachment?) {
+        let id = beginLoadingPhoto(into: storage)
+        Task { @MainActor [weak self] in await self?.finishLoadingPhoto(id, make) }
+    }
+
+    // MARK: Files
 
     func process(file: URL) {
         let fileType = UTType(filenameExtension: file.pathExtension)
         if fileType?.conforms(to: .audio) == true || fileType?.conforms(to: .pdf) == true || file.pathExtension.lowercased() == "pdf" {
+            let target = storage
             importQueue.enqueue { [weak self] in
-                await self?.processFileSerialized(file, cleanupDir: nil)
+                await self?.processFileSerialized(file, cleanupDir: nil, into: target)
             }
             return
         }
@@ -236,50 +352,64 @@ extension RichEditorView {
             process(imageData: data)
             return
         }
-        importPlainTextFile(file)
+        importPlainTextFile(file, into: storage)
     }
 
-    func processFileSerialized(_ file: URL, cleanupDir: URL?) async {
+    /// Loads files that were picked or dropped, one after another, into the conversation they were chosen in.
+    private func enqueueFile(_ staged: StagedImport, into target: TemporaryStorage, photo: LoadingPhoto.ID? = nil) {
+        importQueue.enqueue { [weak self] in
+            await self?.processFileSerialized(staged.fileURL, cleanupDir: staged.cleanupDir, into: target, photo: photo)
+        }
+    }
+
+    /// `photo` is the cell that stands for the file until it is loaded.
+    func processFileSerialized(_ file: URL, cleanupDir: URL?, into target: TemporaryStorage, photo: LoadingPhoto.ID? = nil) async {
         defer {
+            if let photo, loadingPhotos.contains(where: { $0.id == photo }) {
+                ShortcutPendingSendCoordinator.shared.consumePendingSend(for: target.id)
+                cancelLoadingPhoto(photo)
+            }
             if let cleanupDir {
                 try? FileManager.default.removeItem(at: cleanupDir)
             }
         }
-        guard delegate?.onRichEditorIsReadOnly() != true else { return }
+        guard !isOpen(target) || delegate?.onRichEditorIsReadOnly() != true else { return }
+        if let photo, !loadingPhotos.contains(where: { $0.id == photo }) { return }
         let fileType = UTType(filenameExtension: file.pathExtension)
         if fileType?.conforms(to: .audio) == true {
-            await transcodeAndAttachAudioSerialized(file: file)
+            await transcodeAndAttachAudioSerialized(file: file, into: target)
             return
         }
         if fileType?.conforms(to: .pdf) != true,
            let data = try? Data(contentsOf: file, options: .mappedIfSafe),
            data.isImageData
         {
-            await attachImageSerialized { await Object.Attachment.makeImageAttachment(data: data, storage: $0) }
+            await finishLoadingPhoto(photo ?? beginLoadingPhoto(into: target)) {
+                await Object.Attachment.makeImageAttachment(data: data, storage: $0)
+            }
             return
         }
         if fileType?.conforms(to: .pdf) == true || file.pathExtension.lowercased() == "pdf" {
-            await processPDFSerialized(file: file)
+            await processPDFSerialized(file: file, into: target)
             return
         }
-        importPlainTextFile(file)
+        importPlainTextFile(file, into: target)
     }
 
-    private func importPlainTextFile(_ file: URL) {
-        guard let attachment = Object.Attachment(file: file, storage: storage) else {
+    private func importPlainTextFile(_ file: URL, into target: TemporaryStorage) {
+        guard let attachment = Object.Attachment(file: file, storage: target) else {
             delegate?.onRichEditorError(NSLocalizedString("Unsupported format.", comment: ""))
             return
         }
         guard attachment.textRepresentation.count <= 1_000_000 else {
-            try? FileManager.default.removeItem(at: storage.absoluteURL(attachment.storageSuffix))
+            try? FileManager.default.removeItem(at: target.absoluteURL(attachment.storageSuffix))
             delegate?.onRichEditorError(NSLocalizedString("Text too long.", comment: ""))
             return
         }
-        attachmentsBar.insert(item: attachment)
+        insert(attachment, into: target)
     }
 
-    private func transcodeAndAttachAudioSerialized(file: URL) async {
-        let targetStorage = storage
+    private func transcodeAndAttachAudioSerialized(file: URL, into target: TemporaryStorage) async {
         guard let presenter = parentViewController?.topPresentableController else {
             do {
                 let transcode = try await Task.detached(priority: .userInitiated) {
@@ -287,14 +417,10 @@ extension RichEditorView {
                 }.value
                 let attachment = try await Object.Attachment.makeAudioAttachment(
                     transcoded: transcode,
-                    storage: targetStorage,
+                    storage: target,
                     suggestedName: file.lastPathComponent,
                 )
-                guard targetStorage === storage else {
-                    try? FileManager.default.removeItem(at: targetStorage.absoluteURL(attachment.storageSuffix))
-                    return
-                }
-                attachmentsBar.insert(item: attachment)
+                insert(attachment, into: target)
             } catch {
                 delegate?.onRichEditorError(error.localizedDescription)
             }
@@ -313,7 +439,7 @@ extension RichEditorView {
                         }.value
                         attachment = try await Object.Attachment.makeAudioAttachment(
                             transcoded: transcode,
-                            storage: targetStorage,
+                            storage: target,
                             suggestedName: file.lastPathComponent,
                         )
                     } catch {
@@ -323,11 +449,7 @@ extension RichEditorView {
                         alert.dismiss(animated: true) { dismissCont.resume() }
                     }
                     if let attachment, let self {
-                        if targetStorage === self.storage {
-                            self.attachmentsBar.insert(item: attachment)
-                        } else {
-                            try? FileManager.default.removeItem(at: targetStorage.absoluteURL(attachment.storageSuffix))
-                        }
+                        self.insert(attachment, into: target)
                     } else if let caughtError {
                         if let presenter {
                             await Self.presentAlertAndWait(
@@ -368,8 +490,7 @@ extension RichEditorView {
         }
     }
 
-    private func processPDFSerialized(file: URL) async {
-        let targetStorage = storage
+    private func processPDFSerialized(file: URL, into target: TemporaryStorage) async {
         guard let pdf = PDFDocument(url: file) else {
             delegate?.onRichEditorError(NSLocalizedString("Failed to load PDF file.", comment: ""))
             return
@@ -402,8 +523,6 @@ extension RichEditorView {
             }
         }
 
-        guard targetStorage === storage else { return }
-
         switch choice {
         case .cancel:
             return
@@ -413,13 +532,13 @@ extension RichEditorView {
                 delegate?.onRichEditorError(NSLocalizedString("Text too long.", comment: ""))
                 return
             }
-            attachmentsBar.insert(item: Object.Attachment(type: .text, name: file.lastPathComponent, textRepresentation: text, storageSuffix: file.lastPathComponent))
+            insert(Object.Attachment(type: .text, name: file.lastPathComponent, textRepresentation: text, storageSuffix: file.lastPathComponent), into: target)
         case .convertToImages:
-            await convertPDFToImagesSerialized(pdf, targetStorage: targetStorage)
+            await convertPDFToImagesSerialized(pdf, into: target)
         }
     }
 
-    private func convertPDFToImagesSerialized(_ pdf: PDFDocument, targetStorage: TemporaryStorage) async {
+    private func convertPDFToImagesSerialized(_ pdf: PDFDocument, into target: TemporaryStorage) async {
         let pageCount = pdf.pageCount
         guard let presenter = parentViewController?.topPresentableController else { return }
 
@@ -452,16 +571,16 @@ extension RichEditorView {
             }
         }
 
-        guard targetStorage === storage else { return }
         guard !images.isEmpty else {
             await Self.presentAlertAndWait(on: presenter, title: "Error", message: "Failed to convert PDF pages to images.")
             return
         }
         for image in images {
-            guard targetStorage === storage else { return }
-            await attachImageSerialized { await Object.Attachment.makeImageAttachment(image: image, storage: $0) }
+            await finishLoadingPhoto(beginLoadingPhoto(into: target)) {
+                await Object.Attachment.makeImageAttachment(image: image, storage: $0)
+            }
         }
-        guard targetStorage === storage else { return }
+        guard isOpen(target) else { return }
         await Self.presentAlertAndWait(on: presenter, title: "Success", message: "Successfully imported \(images.count) page(s) from PDF.")
     }
 
@@ -527,16 +646,12 @@ extension RichEditorView {
         return (staged, collected.truncated, collected.files.isEmpty)
     }
 
-    private func enqueueFolderImports(_ result: (staged: [StagedImport], truncated: Bool, empty: Bool)) {
+    private func enqueueFolderImports(_ result: (staged: [StagedImport], truncated: Bool, empty: Bool), into target: TemporaryStorage) {
         if result.empty {
             delegate?.onRichEditorError(String(localized: "No importable files found in folder."))
             return
         }
-        for item in result.staged {
-            importQueue.enqueue { [weak self] in
-                await self?.processFileSerialized(item.fileURL, cleanupDir: item.cleanupDir)
-            }
-        }
+        result.staged.forEach { enqueueFile($0, into: target) }
         if result.truncated {
             importQueue.enqueue { [weak self] in
                 guard let self else { return }
@@ -615,6 +730,8 @@ extension RichEditorView: UIDropInteractionDelegate {
             return
         }
 
+        // The data arrives later, perhaps with another conversation open by then.
+        let target = storage
         for provider in session.items.map(\.itemProvider) {
             if provider.hasItemConformingToTypeIdentifier(UTType.folder.identifier) {
                 provider.loadFileRepresentation(forTypeIdentifier: UTType.folder.identifier) { [weak self] url, _ in
@@ -625,7 +742,7 @@ extension RichEditorView: UIDropInteractionDelegate {
                             result.staged.forEach { try? FileManager.default.removeItem(at: $0.cleanupDir) }
                             return
                         }
-                        enqueueFolderImports(result)
+                        enqueueFolderImports(result, into: target)
                     }
                 }
             } else if !provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
@@ -637,7 +754,7 @@ extension RichEditorView: UIDropInteractionDelegate {
                         guard let text = reading as? String else { return }
                         Task { @MainActor [weak self] in
                             self?.importQueue.enqueue { [weak self] in
-                                self?.handleDroppedText(text)
+                                self?.handleDroppedText(text, into: target)
                             }
                         }
                     }
@@ -646,7 +763,7 @@ extension RichEditorView: UIDropInteractionDelegate {
                         guard let data, let text = String(data: data, encoding: .utf8) else { return }
                         Task { @MainActor [weak self] in
                             self?.importQueue.enqueue { [weak self] in
-                                self?.handleDroppedText(text)
+                                self?.handleDroppedText(text, into: target)
                             }
                         }
                     }
@@ -654,28 +771,14 @@ extension RichEditorView: UIDropInteractionDelegate {
             } else if !provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
                       provider.canLoadObject(ofClass: UIImage.self) || provider.hasItemConformingToTypeIdentifier(UTType.image.identifier)
             {
-                if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
-                    provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { [weak self] data, _ in
-                        guard let data, !data.isEmpty else { return }
-                        Task { @MainActor [weak self] in
-                            self?.importQueue.enqueue { [weak self] in
-                                await self?.attachImageSerialized { await Object.Attachment.makeImageAttachment(data: data, storage: $0) }
-                            }
-                        }
-                    }
-                } else {
-                    _ = provider.loadObject(ofClass: UIImage.self) { [weak self] reading, _ in
-                        guard let image = reading as? UIImage else { return }
-                        Task { @MainActor [weak self] in
-                            self?.importQueue.enqueue { [weak self] in
-                                await self?.attachImageSerialized { await Object.Attachment.makeImageAttachment(image: image, storage: $0) }
-                            }
-                        }
-                    }
-                }
+                attachPhoto(from: provider)
             } else if provider.hasItemConformingToTypeIdentifier(UTType.item.identifier) {
+                let photo = provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) ? beginLoadingPhoto(into: target) : nil
                 provider.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { [weak self] url, _ in
-                    guard let url else { return }
+                    guard let url else {
+                        Task { @MainActor [weak self] in if let photo { await self?.finishLoadingPhoto(photo) { _ in nil } } }
+                        return
+                    }
                     var isDirectory: ObjCBool = false
                     if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue {
                         let result = Self.stageFolderImports(from: url)
@@ -684,19 +787,21 @@ extension RichEditorView: UIDropInteractionDelegate {
                                 result.staged.forEach { try? FileManager.default.removeItem(at: $0.cleanupDir) }
                                 return
                             }
-                            enqueueFolderImports(result)
+                            if let photo { cancelLoadingPhoto(photo) }
+                            enqueueFolderImports(result, into: target)
                         }
                         return
                     }
-                    guard let staged = Self.stageDisposableCopy(of: url) else { return }
+                    guard let staged = Self.stageDisposableCopy(of: url) else {
+                        Task { @MainActor [weak self] in if let photo { await self?.finishLoadingPhoto(photo) { _ in nil } } }
+                        return
+                    }
                     Task { @MainActor [weak self] in
                         guard let self else {
                             try? FileManager.default.removeItem(at: staged.cleanupDir)
                             return
                         }
-                        importQueue.enqueue { [weak self] in
-                            await self?.processFileSerialized(staged.fileURL, cleanupDir: staged.cleanupDir)
-                        }
+                        enqueueFile(staged, into: target, photo: photo)
                     }
                 }
             }
@@ -716,19 +821,7 @@ extension RichEditorView: UIImagePickerControllerDelegate, UINavigationControlle
 extension RichEditorView: PHPickerViewControllerDelegate {
     public func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
         picker.dismiss(animated: true)
-        for provider in results.map(\.itemProvider) {
-            if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
-                provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { [weak self] data, _ in
-                    guard let data else { return }
-                    Task { @MainActor [weak self] in self?.process(imageData: data) }
-                }
-            } else {
-                provider.loadObject(ofClass: UIImage.self) { [weak self] reading, _ in
-                    guard let image = reading as? UIImage else { return }
-                    Task { @MainActor [weak self] in self?.process(image: image) }
-                }
-            }
-        }
+        results.map(\.itemProvider).forEach(attachPhoto)
     }
 }
 
@@ -741,9 +834,8 @@ extension RichEditorView: UIDocumentPickerDelegate {
                 delegate?.onRichEditorError(NSLocalizedString("Unsupported format.", comment: ""))
                 continue
             }
-            importQueue.enqueue { [weak self] in
-                await self?.processFileSerialized(staged.fileURL, cleanupDir: staged.cleanupDir)
-            }
+            let isPhoto = UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true
+            enqueueFile(staged, into: storage, photo: isPhoto ? beginLoadingPhoto(into: storage) : nil)
         }
     }
 }

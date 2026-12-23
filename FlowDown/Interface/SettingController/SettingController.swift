@@ -24,6 +24,10 @@ import UIKit
 
         @objc override func escapePressed() {
             guard presentedViewController == nil else { return }
+            if let editor = content.topViewController as? ChatTemplateEditorController, editor.hasUnsavedChanges {
+                editor.confirmDiscardingChanges { [weak self] in self?.content.popViewController(animated: true) }
+                return
+            }
             if content.viewControllers.count > 1 { content.popViewController(animated: true) } else { dismiss(animated: true) }
         }
 
