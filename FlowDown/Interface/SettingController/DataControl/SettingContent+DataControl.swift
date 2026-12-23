@@ -63,6 +63,22 @@ extension SettingController.SettingContent {
             ).createView())
         }
 
+        func setSync(_ enabled: Bool) {
+            Indicator.progress(title: "Updating iCloud Sync...", controller: self) { [weak self] completion in
+                do {
+                    let outcome = try await DataAreaSwitchCoordinator.shared.setSyncEnabled(enabled)
+                    await completion { [weak self] in
+                        self?.syncToggleRow?.boolValue = SyncSettings.isSyncEnabled
+                        guard let notice = outcome.notice else { return }
+                        self?.presentSettingAlert(title: notice.title, message: notice.message, allowSimpleDispose: true)
+                    }
+                } catch {
+                    await MainActor.run { [weak self] in self?.syncToggleRow?.boolValue = SyncSettings.isSyncEnabled }
+                    throw error
+                }
+            }
+        }
+
         private func setupDataAreaSyncSection() {
             DataAreaSyncStatusMonitor.shared.start()
 
@@ -155,22 +171,6 @@ extension SettingController.SettingContent {
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] snapshot in self?.applyUpdateOtherDevices(snapshot) }
                 .store(in: &cancellables)
-        }
-
-        func setSync(_ enabled: Bool) {
-            Indicator.progress(title: "Updating iCloud Sync...", controller: self) { [weak self] completion in
-                do {
-                    let outcome = try await DataAreaSwitchCoordinator.shared.setSyncEnabled(enabled)
-                    await completion { [weak self] in
-                        self?.syncToggleRow?.boolValue = SyncSettings.isSyncEnabled
-                        guard let notice = outcome.notice else { return }
-                        self?.presentSettingAlert(title: notice.title, message: notice.message, allowSimpleDispose: true)
-                    }
-                } catch {
-                    await MainActor.run { [weak self] in self?.syncToggleRow?.boolValue = SyncSettings.isSyncEnabled }
-                    throw error
-                }
-            }
         }
 
         private func applySyncStatus(_ status: DataAreaSyncStatus, transfer: DataAreaSyncTransfer, migration: MigrationProgress) {
