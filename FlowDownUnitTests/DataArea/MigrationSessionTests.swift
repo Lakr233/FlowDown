@@ -4,6 +4,7 @@ import Foundation
 import os
 @testable import Storage
 import Testing
+import UIKit
 
 /// One migration is one session: whoever opens it sees the same one, it goes on after the app was in the background or closed,
 /// and it ends by hand, with the account, with sync and with an erase.
@@ -291,6 +292,43 @@ struct MigrationSessionTests {
             await device.settle()
             #expect(!F.exists(area.rootURL))
             #expect(history.takeRequests() == ["nil", "t1"])
+        }
+    }
+
+    // MARK: What Is Still To Come
+
+    @Test @MainActor
+    func `tapped in a first upgrade before Continue was shown, it is the Continue`() async throws {
+        try await SyncedDevice.with("session-before-continue", puller: History.first, oldDatabase: OldAppData.seed) { device in
+            let history = try History.reset(chats: Self.chats)
+            Self.coordinator.startAtLaunch(awaitUserConfirmationOnFirstUpgrade: true)
+            try await ConvTest.waitUntil(timeout: .seconds(20)) { Self.coordinator.isAwaitingFirstUpgradeConfirmation }
+
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+            let controller = MainController()
+            controller.hasScheduledLaunchExperience = true
+            controller.hasScheduledWelcome = true
+            controller.launchMigrationPresentationDelay = 0.02
+            controller.launchMigrationRetryInterval = 0.03
+            window.rootViewController = controller
+            window.makeKeyAndVisible()
+            controller.view.layoutIfNeeded()
+            let settings = UIViewController()
+            controller.present(settings, animated: false)
+            try await ConvTest.waitUntil(timeout: .seconds(20)) { settings.viewIfLoaded?.window != nil }
+            let flow = try #require(MigrationFlow.present(from: settings, entry: .reimport))
+            defer {
+                flow.dismiss()
+                controller.chatView.cancellables.removeAll()
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+
+            controller.handleLaunchMigrationDecision(.intro)
+            try await ConvTest.waitUntil(timeout: .seconds(20)) { !Self.coordinator.isAwaitingFirstUpgradeConfirmation }
+            try await Self.waitUntilOver(device)
+            #expect(history.takeRequests() == Self.wholeRead)
+            #expect(Self.coordinator.currentSession?.phase == .finished)
         }
     }
 
