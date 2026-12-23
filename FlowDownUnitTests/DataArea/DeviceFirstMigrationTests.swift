@@ -162,6 +162,45 @@ struct DeviceFirstMigrationTests {
         }
     }
 
+    // MARK: What Came Of It
+
+    @Test @MainActor
+    func `the finished page says what came from where, also after the app was closed`() async throws {
+        try await Self.with("counts", .person) { device, history, begin in
+            ConversationManager.shared.deleteConversation(identifier: Self.here[1])
+            await DataAreaQueue.drainAllQueues()
+            history.answer()
+            begin()
+            await device.settle()
+            for isStartedAgain in [false, true] {
+                if isStartedAgain { await device.startAgain() }
+                let snapshot = Self.coordinator.uiSnapshot.value
+                #expect(snapshot.progress.phase == .completed && !snapshot.isUnfinished)
+                #expect(snapshot.deviceConversationCount == 1 && snapshot.deletedConversationCount == 1)
+                #expect(snapshot.addedConversationCount == Self.elsewhere.count)
+                #expect(Self.page.title == String(localized: "All Moved"))
+                #expect(Self.page.groups.map { $0.items.last?.result } == ["1", String(localized: "3 conversations added")])
+            }
+        }
+    }
+
+    @Test
+    func `the state of an earlier build has no such numbers, and is read all the same`() throws {
+        var state = MigrationState(targetAreaIdentity: "area")
+        state.conversationsCompleted = true
+        (state.deviceConversationCount, state.addedConversationCount, state.deletedConversationCount) = (312, 46, 3)
+        let data = try JSONEncoder().encode(state)
+        #expect(try JSONDecoder().decode(MigrationState.self, from: data) == state)
+
+        var older = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        for key in ["deviceConversationCount", "addedConversationCount", "deletedConversationCount"] {
+            #expect(older.removeValue(forKey: key) != nil)
+        }
+        let read = try JSONDecoder().decode(MigrationState.self, from: JSONSerialization.data(withJSONObject: older))
+        (state.deviceConversationCount, state.addedConversationCount, state.deletedConversationCount) = (nil, nil, nil)
+        #expect(read == state)
+    }
+
     // MARK: Without The Previous iCloud
 
     @Test @MainActor

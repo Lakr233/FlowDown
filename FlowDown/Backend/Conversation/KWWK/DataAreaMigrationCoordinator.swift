@@ -2133,6 +2133,9 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             totalFailedCount: totalFailed,
             isReimportMode: s.isReimportMode,
             isUnfinished: s.session?.isFinished == false,
+            deviceConversationCount: matchesActiveArea ? activeState?.deviceConversationCount : nil,
+            addedConversationCount: matchesActiveArea ? activeState?.addedConversationCount : nil,
+            deletedConversationCount: matchesActiveArea ? activeState?.deletedConversationCount ?? 0 : 0,
             isMovingPulledHistory: s.latestProgress.isMigrating
                 && (s.movesOnlyHistory || s.legacyPullSucceededThisRun && s.hadMovedDeviceAtPull),
             isFirstUpgrade: s.firstUpgradeConfirmed && !s.isReimportMode,

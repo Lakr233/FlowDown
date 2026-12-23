@@ -1164,6 +1164,11 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             ))
         }
 
+        if !leavesConversationsUnread {
+            countConversations(everySummary, onThisDevice: deviceIds, withHistory: cloudPullCompletedThisRun, in: &state)
+        } else if cloudPullCompletedThisRun, state.addedConversationCount == nil {
+            state.addedConversationCount = 0
+        }
         if result.conversationsDeferredNotDownloaded == 0 {
             state.conversationsCompleted = true
             // Items that failed or are still in iCloud need the pulled records again: the pull then stays open and its
@@ -2021,6 +2026,27 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         // Once they are here their contents say whose they are.
         candidates.forEach { try? area.startDownloading($0) }
         return candidates.isEmpty
+    }
+
+    /// What came of the old conversations, for the migration page: those of this device and, once its history was read, what
+    /// the old iCloud adds to them. One that is not downloaded is there, too.
+    private func countConversations(
+        _ summaries: [LegacyConversationSummary],
+        onThisDevice deviceIds: Set<String>,
+        withHistory: Bool,
+        in state: inout MigrationState,
+    ) {
+        let marked = markedAsDeleted(summaries)
+        // One the history says was deleted elsewhere stays when it went on in this version.
+        let kept = Set(summaries.filter { !$0.removed || deviceIds.contains($0.objectId.lowercased()) }.map { $0.objectId.lowercased() })
+            .subtracting(marked)
+        let notDownloaded = shortIdsNotDownloaded() ?? []
+        let missing = (FDConvStore.idsWithoutPackage(kept, root: area.conversationsURL) ?? kept.filter { state.completedConversations[$0] == nil })
+            .filter { !notDownloaded.contains(ConversationPackage.shortId($0)) }
+        let there = kept.subtracting(missing)
+        state.deviceConversationCount = there.intersection(deviceIds).count
+        state.deletedConversationCount = marked.intersection(deviceIds).count
+        if withHistory { state.addedConversationCount = there.subtracting(deviceIds).count }
     }
 
     /// The lowercased ids of those of `summaries` with a deletion marker that is on this device.

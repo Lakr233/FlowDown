@@ -101,6 +101,11 @@ public struct MigrationState: Codable, Equatable, Sendable {
     public var completedConversationsByArea: [String: [String: Int64]]?
     /// `"<kind>:<lowerId>" -> failure record` (auto-retried up to 3 launches; manual retry ignores cap).
     public var failedItems: [String: MigrationFailureRecord]
+    /// For the migration page, as of the last run that went through them, and nil before one did: the conversations of the old
+    /// database that are in this version, those of them that were deleted, and those only the old iCloud history had.
+    public var deviceConversationCount: Int?
+    public var deletedConversationCount: Int?
+    public var addedConversationCount: Int?
 
     public init(
         version: Int = currentVersion,
@@ -262,6 +267,9 @@ public struct MigrationState: Codable, Equatable, Sendable {
         completedSmallFiles = [:]
         completedConversations = completedBefore
         failedItems = [:]
+        deviceConversationCount = nil
+        deletedConversationCount = nil
+        addedConversationCount = nil
     }
 }
 
@@ -330,6 +338,9 @@ public enum MigrationStateStore {
                 if let token = snapshot.legacyPullChangeToken {
                     current.legacyPullChangeToken = token
                 }
+                current.deviceConversationCount = snapshot.deviceConversationCount ?? current.deviceConversationCount
+                current.deletedConversationCount = snapshot.deletedConversationCount ?? current.deletedConversationCount
+                current.addedConversationCount = snapshot.addedConversationCount ?? current.addedConversationCount
                 for (key, ms) in snapshot.completedSmallFiles {
                     current.completedSmallFiles[key] = max(current.completedSmallFiles[key] ?? .min, ms)
                 }
