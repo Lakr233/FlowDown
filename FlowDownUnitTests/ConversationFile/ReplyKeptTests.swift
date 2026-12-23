@@ -1049,7 +1049,8 @@ struct ReplyKeptTests {
 
         func check(_ when: String) {
             #expect(FDConvStore.packages(root: root).isEmpty && !F.exists(package), "\(when): the file is back")
-            #expect(F.exists(marker), "\(when): the deletion marker is gone")
+            // "Erase All Data" on this device's own data writes none: it would delete the conversation in iCloud too.
+            #expect(F.exists(marker) == (deletion != .everything), "\(when): the deletion marker")
             #expect(!F.exists(engine.store.replyDraftURL), "\(when): a draft is left")
             #expect(FDConvStore.pendingDeletions(in: FDConvStore.pendingDeletionsURL(root: root)).isEmpty, "\(when): still to be deleted")
             #expect(script.bodies.isEmpty, "\(when): it was sent")
