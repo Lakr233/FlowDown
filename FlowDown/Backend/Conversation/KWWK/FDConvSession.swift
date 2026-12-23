@@ -334,6 +334,11 @@ final class FDConvSession: @unchecked Sendable {
         var seenImages = 0
         /// When the reply received so far was last kept beside the file (`writeDraft`).
         var draftWrittenAt: Date?
+        /// When what arrived was last shown, how many images and tool calls it had, and the next time it is to be shown
+        /// (`showReceived`). By the time since the start of the device: its clock can be set back.
+        var shownAt: TimeInterval?
+        var shownParts = 0
+        var nextShow: DispatchWorkItem?
         /// How many of `images` have had their copy kept in Generated Images (`publishGeneratedImages`).
         var publishedImages = 0
 
@@ -2580,8 +2585,8 @@ final class FDConvSession: @unchecked Sendable {
         case let .messageUpdate(message, _):
             if turn.live == nil { startReply(message, turn: turn) }
             if let live = turn.live {
-                update(live, with: message)
-                writeDraft(live, turn: turn)
+                live.partial = message
+                showReceived(live, turn: turn)
             }
         case let .messageEnd(message):
             switch message {
@@ -2601,6 +2606,10 @@ final class FDConvSession: @unchecked Sendable {
             live.row.update(\.reasoningContent, to: "")
             live.row.update(\.thinkingDuration, to: 0)
             live.partial = nil
+            live.nextShow?.cancel()
+            live.nextShow = nil
+            live.shownAt = nil
+            live.shownParts = 0
             live.shownCount = 0
             live.draftWrittenAt = nil
             store.removeReplyDraft()
@@ -2639,6 +2648,49 @@ final class FDConvSession: @unchecked Sendable {
         tail.append(row)
         show()
         update(live, with: message)
+    }
+
+    /// The least time between two updates of a reply being received; nil: by its length (`showInterval(for:)`).
+    static var showInterval: TimeInterval?
+
+    /// The longer the reply, the longer the list takes to lay it out again.
+    private static func showInterval(for count: Int) -> TimeInterval {
+        if let showInterval { return showInterval }
+        return count > 5000 ? 0.33 : count > 2000 ? 0.11 : 0.033
+    }
+
+    /// Shows what arrived of a reply and keeps it beside the file: at once when it is the first of it or brings a tool call
+    /// or an image, otherwise at most once per `showInterval`. The last piece shows then without another one after it.
+    private func showReceived(_ live: Live, turn: Turn) {
+        guard let message = live.partial else { return }
+        let parts = message.content.count { block in
+            switch block {
+            case .toolCall, .image: true
+            default: false
+            }
+        }
+        let isFirst = live.shownCount == 0 && Self.hasReceived(message)
+        if let shownAt = live.shownAt, !isFirst, parts == live.shownParts {
+            let wait = shownAt + Self.showInterval(for: live.shownCount) - ProcessInfo.processInfo.systemUptime
+            if wait > 0 {
+                guard live.nextShow == nil else { return }
+                let next = DispatchWorkItem { [weak self, weak live, weak turn] in
+                    guard let self, let live, let turn, !turn.ended, turn.live === live, !store.isClosed else { return }
+                    live.nextShow = nil
+                    live.shownAt = nil
+                    showReceived(live, turn: turn)
+                }
+                live.nextShow = next
+                DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: next)
+                return
+            }
+        }
+        live.nextShow?.cancel()
+        live.nextShow = nil
+        live.shownAt = ProcessInfo.processInfo.systemUptime
+        live.shownParts = parts
+        update(live, with: message)
+        writeDraft(live, turn: turn)
     }
 
     private func update(_ live: Live, with message: KWWKAI.AssistantMessage) {
@@ -2701,6 +2753,8 @@ final class FDConvSession: @unchecked Sendable {
         defer { store.removeReplyDraft() }
         let earlier = live?.partial
         if let live {
+            live.nextShow?.cancel()
+            live.nextShow = nil
             update(live, with: reply)
             session?.stopThinking(for: live.row.objectId)
         }
@@ -2839,6 +2893,11 @@ final class FDConvSession: @unchecked Sendable {
     /// written when the app went to the background, so there is one.
     private func interrupt(_ live: Live, turn: Turn, final: KWWKAI.AssistantMessage? = nil) {
         defer { store.removeReplyDraft() }
+        if live.nextShow != nil, let partial = live.partial {
+            live.nextShow?.cancel()
+            live.nextShow = nil
+            update(live, with: partial)
+        }
         let imageBlocks = live.images.map(\.block)
         let received = final ?? live.partial
         let hasAny = (received.map(Self.hasReceived) ?? false) || !imageBlocks.isEmpty
