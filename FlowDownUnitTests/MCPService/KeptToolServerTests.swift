@@ -342,7 +342,6 @@ struct KeptToolServerTests {
     @Test(arguments: [429, 403])
     func `a tool server stays signed in when its sign-in server refuses for a moment`(status: Int) async throws {
         let result = try await Self.refuseOnce(status: status, error: status == 429 ? "slow_down" : "temporarily_unavailable")
-        // Today: nil, the sign-in is deleted.
         #expect(result.refreshToken == result.seeded, "stored refresh token after \(status): \(result.refreshToken ?? "nil"), before: \(result.seeded)")
         #expect(result.connectsLater, "connects again without a new sign-in: \(result.connectsLater)")
         #expect(result.signInSheets == 0)
