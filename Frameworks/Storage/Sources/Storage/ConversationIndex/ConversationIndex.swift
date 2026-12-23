@@ -348,6 +348,23 @@ public final class ConversationIndex: @unchecked Sendable {
         FROM conversations
         """
 
+    /// The conversations here whose icon picture is not: the package's path and the picture's file name.
+    func missingIconPictures() throws -> [(packagePath: String, fileName: String)] {
+        try lock.withLock {
+            let db = try requireHandleLocked()
+            let sql = "SELECT package_path, icon_value FROM conversations WHERE icon_kind = 'attachment' AND icon_data IS NULL AND is_downloaded = 1"
+            let stmt = try prepareLocked(db, sql)
+            defer { sqlite3_finalize(stmt) }
+            var found: [(packagePath: String, fileName: String)] = []
+            while true {
+                let rc = sqlite3_step(stmt)
+                if rc == SQLITE_DONE { return found }
+                guard rc == SQLITE_ROW else { throw lastErrorLocked(db, code: rc) }
+                if let path = columnText(stmt, 0), let name = columnText(stmt, 1) { found.append((path, name)) }
+            }
+        }
+    }
+
     public func allEntries() throws -> [ConversationIndexEntry] {
         try lock.withLock {
             let db = try requireHandleLocked()

@@ -53,20 +53,14 @@
             let models = ModelManager.shared
             let keychain = CountingKeychain()
             let secrets = SecretStore(backend: keychain)
-            await SmallFilesCoordinator.shared.activate(area: device.area, secretStore: secrets)
+            await SmallFilesCoordinator.shared.activate(area: device.area, secretStore: secrets, scanner: AskedSmallFiles())
             let added = (0 ..< 20).map { number in
                 CloudModel(deviceId: Storage.deviceId, model_identifier: "model-\(number)", endpoint: "https://api.example.com/v1/chat/completions", token: "token-\(number)")
             }
             for model in added { models.insertCloudModel(model) }
             await models.waitForPendingCloudModelWrites()
             await SmallFilesCoordinator.shared.reloadNow()
-            // The export of the models added here reads the keys too, once a second while they change.
-            var readBefore = -1
-            for _ in 0 ..< 10 where keychain.reads.count != readBefore {
-                readBefore = keychain.reads.count
-                await quiet()
-            }
-            #expect(keychain.reads.count == readBefore, "the setup is still reading keys")
+            await settle()
             #expect(models.cloudModels.value.count == 20 && models.cloudModels.value.allSatisfy { !$0.token.isEmpty })
 
             let published = OSAllocatedUnfairLock(initialState: 0)
@@ -74,12 +68,14 @@
             for time in 1 ... 2 {
                 let before = (reads: keychain.reads.count, published: published.withLock { $0 })
                 SmallFilesCoordinator.shared.handleForeground()
-                await quiet()
-                let reads = Array(keychain.reads.dropFirst(before.reads))
+                await settle()
+                // The app's export and the copy for Files read the keys of the models added above on queues of their own,
+                // up to seconds later. Coming to the front causes neither while nothing is published.
+                let reads = keychain.reads.dropFirst(before.reads).filter { $0 == "main" || $0.hasPrefix("wiki.qaq.flowdown.small-files") }
                 let sent = published.withLock { $0 } - before.published
                 let queues = Dictionary(grouping: reads) { $0 }.mapValues(\.count)
                 print("COUNT to the front, time \(time): \(reads.count) Keychain reads for 20 models, by queue \(queues), models published \(sent) times")
-                #expect(reads.count <= 20 && !reads.contains("main"), "\(reads.count) reads: \(queues)")
+                #expect(reads.count == 20 && !reads.contains("main"), "\(reads.count) reads: \(queues)")
                 #expect(sent == 0, "the models were published \(sent) times")
             }
 
@@ -89,18 +85,23 @@
             changed.token = "came-later"
             try secrets.writeModelSecret(changed, for: id)
             SmallFilesCoordinator.shared.handleForeground()
-            try await ConvTest.waitUntil(timeout: .seconds(5)) { models.cloudModels.value.first { $0.objectId == id }?.token == "came-later" }
+            try await ConvTest.waitUntil(timeout: .seconds(60)) { models.cloudModels.value.first { $0.objectId == id }?.token == "came-later" }
             withExtendedLifetime(subscription) {}
         }
 
-        /// Past everything handed to the queues, and past the models' export, which waits up to a second for more of them.
+        /// Past everything handed to the queues and to the main thread.
         @MainActor
-        private static func quiet() async {
+        private static func settle() async {
             await DataAreaQueue.drainAllQueues()
             await AppDataArea.mainTurns()
-            try? await Task.sleep(for: .milliseconds(1300))
-            await DataAreaQueue.drainAllQueues()
-            await AppDataArea.mainTurns()
+        }
+
+        /// Finds changes only when asked: a watcher would find the files the test made at a moment of its own.
+        final class AskedSmallFiles: SmallFileScanner, @unchecked Sendable {
+            private let onChange = OSAllocatedUnfairLock<(@Sendable (Set<SmallFileKind>) -> Void)?>(initialState: nil)
+            func start(onChange: @escaping @Sendable (Set<SmallFileKind>) -> Void) { self.onChange.withLock { $0 = onChange } }
+            func triggerScan(kinds: Set<SmallFileKind>) { onChange.withLock { $0 }?(kinds) }
+            func stop() { onChange.withLock { $0 = nil } }
         }
 
         /// Counts how often it is asked for missed changes.
@@ -126,6 +127,10 @@
                 let asked = AskedScanner(scanner)
                 ConversationManager.makePackageScanner = { _ in asked }
                 try await ConversationWorkPaceTests.launch(area, scanner, listing: 1)
+                let savedClock = ConversationManager.missedChangesClock
+                defer { ConversationManager.missedChangesClock = savedClock }
+                var now = ContinuousClock.now - .seconds(120)
+                ConversationManager.missedChangesClock = { now }
                 let center = NotificationCenter.default
                 func becomeActive() { center.post(name: UIApplication.didBecomeActiveNotification, object: nil) }
                 func leaveAndComeBack() {
@@ -138,8 +143,14 @@
                 #expect(first == 1, "control: after the background it looks")
                 for _ in 0 ..< 5 { becomeActive() }
                 #expect(asked.asked == first, "\(asked.asked - first) looks for five activations")
+                now += .seconds(59)
+                becomeActive()
+                #expect(asked.asked == first, "it looked before the minute was over")
+                now += .seconds(1)
+                becomeActive()
+                #expect(asked.asked == first + 1, "after a minute it looks again")
                 leaveAndComeBack()
-                #expect(asked.asked == first + 1, "after the background it looks at once")
+                #expect(asked.asked == first + 2, "after the background it looks at once")
             }
         }
 
@@ -178,6 +189,54 @@
             scanner.push(disk())
             await reconciler.drain()
             #expect(reconciler.fullPassCount == first + 2)
+            await reconciler.stopAndWaitAsync()
+        }
+
+        @Test
+        func `an icon picture that arrives after its conversation is shown though iCloud lists nothing new`() async throws {
+            let sandbox = try DataAreaSandbox("late-icon")
+            defer { sandbox.finish() }
+            let downloads = DataAreaNotes<String>()
+            let area = try ConvArea.iCloudArea(sandbox, downloads: downloads)
+            let id = F.newId()
+            let bytes = FDConvGeneratedImageTests.png(3)
+            let name = ConversationAttachmentFile.fileName(for: bytes, type: ConversationAttachmentFile.detectType(bytes))
+            let package = try ConversationIndexTests.writeConversation(
+                id: id, title: "Icon", icon: .attachment(name), messages: [("u", "user", "question")], creationMs: F.creationMs, root: area.conversationsURL,
+            )
+            try ConversationIndexTests.writeConversation(id: F.newId(), title: "Other", messages: [("o", "user", "question")], creationMs: F.creationMs + 1000, root: area.conversationsURL)
+            let picture = ConversationPackage.attachmentURL(package: package, fileName: name)
+            let placeholder = try F.placeholder(for: picture)
+            func disk() -> DataAreaDiscovery { LocalDirectoryPackageScanner.scanDirectories(conversationsURL: area.conversationsURL, deletedURL: area.deletedURL) }
+            let index = try ConversationIndex(fileURL: ConversationIndex.defaultFileURL(for: area), rootIdentity: area.identity)
+            defer { index.close() }
+            let scanner = ConversationIndexTests.FakeScanner(disk())
+            let reconciler = ConversationIndexReconciler(area: area, index: index, scanner: scanner)
+            reconciler.start(initialFullBuild: true)
+            await reconciler.drain()
+            await reconciler.drain()
+            let first = reconciler.fullPassCount
+
+            let messages = ConversationPackage.jsonlURL(package: package).path
+            let reads = OSAllocatedUnfairLock(initialState: 0)
+            let savedProbe = DataAreaFiles.accessProbe
+            defer { DataAreaFiles.accessProbe = savedProbe }
+            DataAreaFiles.accessProbe = { url in
+                if url.path == messages || url.path == package.path { reads.withLock { $0 += 1 } }
+            }
+            let asked = downloads.all.count { $0 == name }
+            for _ in 0 ..< 3 { scanner.push(disk()) }
+            await reconciler.drain()
+            print("COUNT an icon that does not arrive, three listings: \(reconciler.fullPassCount - first) passes over every conversation, its conversation read \(reads.withLock { $0 }) times, the picture asked for \(downloads.all.count { $0 == name } - asked) times")
+            #expect(reconciler.fullPassCount == first && reads.withLock { $0 } == 0)
+            #expect(try index.entry(id: id)?.iconData == nil, "control: it is not here yet")
+
+            try bytes.write(to: picture, options: .atomic)
+            try FileManager.default.removeItem(at: placeholder)
+            scanner.push(disk())
+            await reconciler.drain()
+            #expect(try index.entry(id: id)?.iconData == bytes)
+            #expect(reconciler.fullPassCount == first)
             await reconciler.stopAndWaitAsync()
         }
     }

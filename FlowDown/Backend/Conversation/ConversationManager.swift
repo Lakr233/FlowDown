@@ -25,8 +25,10 @@ class ConversationManager: NSObject {
     /// The conversations of a data area as their files describe them (`ConversationFileList`).
     let files = ConversationFileList()
     /// The shortest time between two looks for missed changes of an app that stays in front.
-    private static let missedChangesInterval: TimeInterval = 60
-    private var lastMissedChangesCheck = Date.distantPast
+    private static let missedChangesInterval: Duration = .seconds(60)
+    /// Goes on while the device sleeps, and does not follow a clock that is set back. Tests move it.
+    static var missedChangesClock: () -> ContinuousClock.Instant = { ContinuousClock.now }
+    private var lastMissedChangesCheck: ContinuousClock.Instant?
     private var wasInBackground = false
 
     override private init() {
@@ -45,9 +47,10 @@ class ConversationManager: NSObject {
     /// Nothing tells of files changed while the app was suspended. Every look goes through all conversations, and a window
     /// becomes active far more often than the app was away.
     @objc private func applicationDidBecomeActive() {
-        guard wasInBackground || Date().timeIntervalSince(lastMissedChangesCheck) >= Self.missedChangesInterval else { return }
+        let now = Self.missedChangesClock()
+        if !wasInBackground, let last = lastMissedChangesCheck, last.duration(to: now) < Self.missedChangesInterval { return }
         wasInBackground = false
-        lastMissedChangesCheck = Date()
+        lastMissedChangesCheck = now
         checkForMissedConversationChanges()
     }
 

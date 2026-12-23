@@ -1329,6 +1329,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                 noteICloudState(hasStorageQuotaError: discovery.reportsStorageQuotaStatus ? discovery.hasStorageQuotaError : nil, downloadFailures: discovery.downloadFailures)
                 requestMarkerDownloads(for: discovery.undownloadedDeletedIds)
                 requestDownloadsNewestFirst(from: discovery.packages)
+                takeArrivedIconPictures()
                 return
             }
             _ = performReconcile(discovery: discovery, progressive: progressive, allowCorruptionRetry: true)
@@ -1342,6 +1343,23 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         guard area.kind == .iCloud, state.withLock({ $0.settledListing == discovery && $0.unreadablePackages.isEmpty && $0.scheduledRechecks.isEmpty }) else { return false }
         return PendingConversationEdits.all(in: PendingConversationEdits.fileURL(root: area.conversationsURL)).isEmpty
             && FDConvStore.pendingDeletions(in: FDConvStore.pendingDeletionsURL(root: area.conversationsURL)).isEmpty
+    }
+
+    /// A listing does not tell of an icon picture that arrived after its conversation: only the rows without theirs are
+    /// looked at, and a package is read only once the picture is here.
+    private func takeArrivedIconPictures() {
+        do {
+            for (path, name) in try index.missingIconPictures() {
+                let picture = ConversationPackage.attachmentURL(package: area.conversationsURL.appendingPathComponent(path, isDirectory: true), fileName: name)
+                switch DataAreaItems.status(of: picture) {
+                case .downloaded: _ = try reconcileSinglePackage(path: path, replacing: nil, isWritten: false)
+                case .notDownloaded: try? area.startDownloading(picture)
+                case .missing: break
+                }
+            }
+        } catch {
+            Logger.database.errorFile("[Index] cannot look for icon pictures that arrived: \(error)")
+        }
     }
 
     private func enqueueDelta(_ delta: DataAreaDelta) {
