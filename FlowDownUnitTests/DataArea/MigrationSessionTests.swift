@@ -1197,6 +1197,89 @@ struct MigrationSessionTests {
         }
     }
 
+    enum Interruption: CaseIterable, Sendable {
+        case offline, error
+        /// The run is one of a background task, and offline.
+        case offlineInBackground
+    }
+
+    @Test(arguments: Interruption.allCases, [false, true]) @MainActor
+    func `what arrived goes on after its run was interrupted, when the app comes to the front and when the network is back`(interruption: Interruption, comesToFront: Bool) async throws {
+        struct Broken: Error {}
+        // A background task only reads the old history.
+        let id = interruption == .offlineInBackground ? History.ids(1)[0] : OldAppData.chatIds[0]
+        try await Self.withFirstUpgrade("interrupted-\(interruption)-\(comesToFront)", waitingFor: id) { device, history, chat in
+            let errors = OSAllocatedUnfairLock(initialState: 0)
+            if interruption == .error {
+                Self.coordinator.beforeItemHook = { key, _ in
+                    guard key.id == id else { return }
+                    errors.withLock { $0 += 1 }
+                    throw Broken()
+                }
+            } else {
+                history.setOffline(true)
+            }
+            let attempts = { interruption == .error ? errors.withLock { $0 } : history.pulls }
+            let goOn = { (comesToFront: Bool) in
+                comesToFront ? Self.coordinator.appWillEnterForeground() : Self.coordinator.resumeSession()
+            }
+            let area = try #require(FDConvDataArea.activeArea)
+            let before = attempts()
+            if interruption == .offlineInBackground {
+                Self.coordinator.appDidEnterBackground()
+                try chat.arrive()
+                await Self.notice(chat.package)
+                #expect(await Self.coordinator.advanceLegacyHistoryPullInBackground(for: area, timeout: 5) == .deferred)
+            } else {
+                try chat.arrive()
+                await Self.notice(chat.package)
+                try await ConvTest.waitUntil(timeout: .seconds(20)) { attempts() > before }
+            }
+            try await Self.waitUntilOver(device)
+            #expect(try !Self.canDelete(device))
+
+            // Nothing is different by itself, and each event is one attempt.
+            await Self.notice(FDConvStore.existingPackage(conversationId: OldAppData.chatIds[1], root: area.conversationsURL))
+            await device.settle()
+            #expect(attempts() == before + 1)
+            await goOn(comesToFront || interruption == .offlineInBackground).value
+            try await Self.waitUntilOver(device)
+            #expect(attempts() == before + 2)
+            #expect(Self.coordinator.currentSession == .init(phase: .stopped, isRequested: false))
+
+            history.setOffline(false)
+            Self.coordinator.beforeItemHook = nil
+            let pulls = history.pulls
+            for _ in 1 ... 3 { _ = goOn(comesToFront) }
+            try await ConvTest.waitUntil(timeout: .seconds(20)) { (try? Self.canDelete(device)) == true }
+            try await Self.waitUntilOver(device)
+            #expect(device.titlesInApp.contains("From the other device"))
+            #expect(Self.coordinator.currentSession?.phase == .finished)
+            await goOn(comesToFront).value
+            await device.settle()
+            #expect(history.pulls == pulls + 1)
+            #expect(history.mostAtOnce == 1)
+        }
+    }
+
+    @Test @MainActor
+    func `when the network is back before the run for what arrived gives up, that goes on right after`() async throws {
+        try await Self.withFirstUpgrade("back-too-early", waitingFor: OldAppData.chatIds[0]) { device, history, chat in
+            let before = history.pulls
+            history.hold("account")
+            try chat.arrive()
+            await Self.notice(chat.package)
+            try await history.waitUntilHeld("account")
+            Self.coordinator.resumeSession()
+            history.answer("account", fails: true)
+            try await ConvTest.waitUntil(timeout: .seconds(20)) { (try? Self.canDelete(device)) == true }
+            await device.settle()
+            #expect(device.titlesInApp.contains("From the other device"))
+            #expect(history.pulls == before + 2)
+            #expect(history.mostAtOnce == 1)
+        }
+    }
+
     @Test @MainActor
     func `what could not be written is not forgotten when the chat is not downloaded at the next launch`() async throws {
         struct Broken: Error {}
@@ -1594,6 +1677,23 @@ struct MigrationSessionTests {
         }
     }
 
+    /// The second device of a person at its first launch. `id` is still only in iCloud, and with `hasNews` the old iCloud history
+    /// has something new for it. That upgrade is finished, and its page still open.
+    @MainActor
+    private static func withFirstUpgrade(
+        _ label: String, waitingFor id: String, hasNews: Bool = true, _ body: (SyncedDevice, History, Evicted) async throws -> Void,
+    ) async throws {
+        try await with(label) { device, history in
+            let chat = try Evicted(id, device)
+            if hasNews { try history.add(title: "From the other device", id: id) }
+            let local = device.sandbox.directories.local
+            await device.startAgain { try? FileManager.default.removeItem(at: local) }
+            try await waitUntilOver(device)
+            try #require(coordinator.currentSession == .init(phase: .finished, isRequested: false))
+            try await body(device, history, chat)
+        }
+    }
+
     @MainActor
     private static func old(in area: any DataArea, _ device: SyncedDevice) -> [String] {
         device.conversationIds(in: area).filter { (OldAppData.chatIds + History.ids(9)).contains($0) }
@@ -1738,6 +1838,7 @@ struct MigrationSessionTests {
             var held: Set<String> = []
             var undelivered: Set<String> = []
             var waiting: [String: CheckedContinuation<Bool, Never>] = [:]
+            var pulls = 0
             var running = 0
             var mostAtOnce = 0
             var time = Date(timeIntervalSince1970: 1_766_000_000)
@@ -1786,6 +1887,8 @@ struct MigrationSessionTests {
         }
 
         var clock: LegacyPullClock { state.withLock { $0.clock } ?? .shared }
+        /// How often a run asked for the history, also without getting as far as a request.
+        var pulls: Int { state.withLock { $0.pulls } }
         var mostAtOnce: Int { state.withLock { $0.mostAtOnce } }
         func pass(_ seconds: TimeInterval) { state.withLock { $0.time += seconds } }
         func setAccount(_ account: String) { state.withLock { $0.account = account } }
@@ -1800,7 +1903,7 @@ struct MigrationSessionTests {
             }
         }
 
-        /// The next request for the batch after `token` waits for `answer`.
+        /// The next request for the batch after `token` waits for `answer`; `"account"` is the question who is signed in.
         func hold(_ token: String) { state.withLock { _ = $0.held.insert(token) } }
 
         @MainActor
@@ -1815,10 +1918,20 @@ struct MigrationSessionTests {
         struct Offline: Error {}
 
         func prepare(timeout _: TimeInterval) async throws -> String {
-            try state.withLock { s -> String in
+            if state.withLock({ $0.held.remove("account") != nil }), await !isAnswered("account") { throw Offline() }
+            return try state.withLock { s -> String in
                 if s.isOffline { throw Offline() }
                 return s.account
             }
+        }
+
+        private func isAnswered(_ name: String) async -> Bool {
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    state.withLock { $0.waiting[name] = continuation }
+                    if Task.isCancelled { answer(name, fails: true) }
+                }
+            } onCancel: { answer(name, fails: true) }
         }
 
         func fetchBatch(zone _: String, token: Data?, policy: LegacyPullTimeoutPolicy, startedAt: Date) async -> LegacyZoneFetchOutcome {
@@ -1829,13 +1942,7 @@ struct MigrationSessionTests {
                 return s.held.remove(name) != nil
             }
             if waits {
-                let isAnswered = await withTaskCancellationHandler {
-                    await withCheckedContinuation { continuation in
-                        state.withLock { $0.waiting[name] = continuation }
-                        if Task.isCancelled { answer(name, fails: true) }
-                    }
-                } onCancel: { answer(name, fails: true) }
-                guard isAnswered else { return .failed("The connection was lost.") }
+                guard await isAnswered(name) else { return .failed("The connection was lost.") }
                 if policy.shouldGiveUp(startedAt: startedAt, lastActivity: askedAt, now: clock.now) { return .failed("Timed out waiting for iCloud.") }
             }
             return state.withLock { s -> LegacyZoneFetchOutcome in
@@ -1857,6 +1964,7 @@ struct MigrationSessionTests {
 
         func pull(_ request: LegacyPullRequest) async -> LegacyCloudKitPullResult {
             state.withLock { s in
+                s.pulls += 1
                 s.running += 1
                 s.mostAtOnce = max(s.mostAtOnce, s.running)
             }

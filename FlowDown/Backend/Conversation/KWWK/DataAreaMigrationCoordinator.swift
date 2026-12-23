@@ -804,12 +804,13 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     @discardableResult
     func resumeSession() -> Task<Void, Never> {
         let starts = state.withLock { s -> Bool in
-            guard s.session?.isFinished == false, !s.waitsForDownload else { return false }
+            guard let session = s.session, !s.waitsForDownload else { return false }
             guard !s.isRunning else {
+                // Also of one that is finished: it is not, when this run does not get to its end.
                 s.resumesAfterRun = true
                 return false
             }
-            guard !s.isInBackground else { return false }
+            guard !session.isFinished, !s.isInBackground else { return false }
             s.isStarting = true
             return true
         }
@@ -996,6 +997,13 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         }
         await saveSession()
         return session
+    }
+
+    /// The app's own run ended before it was through, without a `result` by an error: a session that was finished has something
+    /// to go on with again. Nothing else would ask for that before the next launch.
+    private func noteInterruption(in generation: Int, _ result: MigrationRunResult? = nil) {
+        guard result.map({ $0.stoppedEarly || $0.legacyPullDeferred }) ?? true else { return }
+        state.withLock { if $0.generation == generation { $0.session?.isFinished = false } }
     }
 
     /// One more conversation is there. Saved now and then, so that the app may be closed.
@@ -1466,6 +1474,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                     }
                 }
                 guard isCurrentGeneration(generation) else { return result }
+                noteInterruption(in: generation, result)
                 let noted = await noteRun(result, isWhole: isRequested)
                 let updatedCount = if let noted {
                     noted.updatedConversations ?? 0
@@ -1497,6 +1506,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             } catch {
                 Logger.app.errorFile("[Migration] background migration ended with error: \(error)")
                 noteSavedRecords(for: area)
+                noteInterruption(in: generation)
                 await saveSession()
                 let latest = MigrationStateStore.read(from: stateURL)
                 applyStateSnapshot(latest, for: area)
@@ -1668,6 +1678,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                 if let reconciler {
                     await reconciler.drain()
                 }
+                noteInterruption(in: generation, result)
                 let noted = await noteRun(result, isWhole: isRequested)
                 state.withLock { $0.legacyCloudPullDeferred = result.legacyPullDeferred || (!isRequested && result.isHistoryDue) }
                 applyStateSnapshot(result.state, for: area)
@@ -1694,6 +1705,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                 return .completed
             } catch {
                 Logger.app.errorFile("[BackgroundSync] legacy history catch-up failed: \(error)")
+                noteInterruption(in: generation)
                 if isRequested { publishStoppedAfterError() }
                 return .deferred
             }
