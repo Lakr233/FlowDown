@@ -38,6 +38,7 @@
         var isDebug: Bool
         var iCloudFolderName: String // "FlowDown" | "FlowDown-Debug"
         var updatedAtMs: Int64
+        var language: String? // The language FlowDown runs in; absent in older states
 
         init(
             version: Int = 1,
@@ -45,12 +46,14 @@
             isDebug: Bool,
             iCloudFolderName: String,
             updatedAtMs: Int64,
+            language: String? = nil,
         ) {
             self.version = version
             self.kind = kind
             self.isDebug = isDebug
             self.iCloudFolderName = iCloudFolderName
             self.updatedAtMs = updatedAtMs
+            self.language = language
         }
     }
 
@@ -89,34 +92,6 @@
 
         var itemIdentifier: NSFileProviderItemIdentifier {
             NSFileProviderItemIdentifier(rawValue)
-        }
-
-        func localizedBaseName(language: String?) -> String {
-            let lang = (language ?? "").lowercased()
-            if lang.hasPrefix("zh-hant") || lang.hasPrefix("zh-tw") || lang.hasPrefix("zh-hk") || lang.hasPrefix("zh-mo") {
-                switch self {
-                case .conversations: return "對話"
-                case .cloudModels: return "雲端模型"
-                case .localModels: return "本地模型"
-                }
-            }
-            if lang.hasPrefix("zh") {
-                switch self {
-                case .conversations: return "对话"
-                case .cloudModels: return "云端模型"
-                case .localModels: return "本地模型"
-                }
-            }
-            switch self {
-            case .conversations: return "Conversations"
-            case .cloudModels: return "Cloud Models"
-            case .localModels: return "Local Models"
-            }
-        }
-
-        static func disambiguationTag(language: String?) -> String {
-            let lang = (language ?? "").lowercased()
-            return lang.hasPrefix("zh") ? "浮望" : "FlowDown"
         }
     }
 
@@ -171,6 +146,15 @@
                     if !parentRel.isEmpty { return .localModel(parentRel) }
                 }
                 return .virtualRoot(.localModels)
+            }
+        }
+
+        func isInside(_ folder: MappedItemID) -> Bool {
+            var ancestor = parent
+            while true {
+                if ancestor == folder { return true }
+                if ancestor == .local(SharedFilesFolder.rootIdentifier) { return false }
+                ancestor = ancestor.parent
             }
         }
 
@@ -255,7 +239,7 @@
 
         var version: String {
             let dl = isDownloaded.map { $0 ? "1" : "0" } ?? "n"
-            return "\(name)|\(contentVersionText)|\(childCount ?? -1)|\(dl)"
+            return "\(name)|\(contentVersionText)|\(childCount ?? -1)|\(dl)|\(capabilities.rawValue)"
         }
 
         var contentVersion: Data { SharedFilesEntry.digest(contentVersionText) }
@@ -329,6 +313,21 @@
                 map[entry.identifier] = entry.version
             }
             versions = map
+        }
+
+        private init(versions: [String: String]) {
+            self.versions = versions
+        }
+
+        /// This state with what `old` knew inside `folders`, which could not be listed this time: what is in them counts
+        /// as unchanged, not as deleted.
+        func keeping(_ old: MappedFilesSnapshot, inside folders: [MappedItemID]) -> MappedFilesSnapshot {
+            guard !folders.isEmpty else { return self }
+            let kept = old.versions.filter { item in
+                guard let id = MappedItemID.parse(raw: item.key) else { return false }
+                return folders.contains { id.isInside($0) }
+            }
+            return MappedFilesSnapshot(versions: versions.merging(kept) { current, _ in current })
         }
 
         var anchor: Data {
@@ -410,6 +409,8 @@
         case invalidDocument(String)
         case plaintextSecretsRejected
         case serverUnreachable(String)
+        /// Something of FlowDown's cannot be shown now; not the same as not being there.
+        case unavailable(FilesReason)
 
         var description: String {
             switch self {
@@ -418,6 +419,7 @@
             case let .invalidDocument(reason): "Invalid document: \(reason)"
             case .plaintextSecretsRejected: "Cloud model file contains plaintext credentials and cannot be exposed or imported"
             case let .serverUnreachable(reason): "iCloud item is unavailable: \(reason)"
+            case let .unavailable(reason): "Unavailable: \(reason.logText)"
             }
         }
     }
@@ -938,7 +940,11 @@
         var now: @Sendable () -> Date
         var downloadTimeout: TimeInterval
         var downloadPollInterval: TimeInterval
+        /// The language to speak while FlowDown has not published its own.
         var localizationProvider: @Sendable () -> String?
+        /// Where the extension's strings are.
+        var textBundle: Bundle = .main
+        var readModelFile: @Sendable (URL) throws -> Data = { try Data(contentsOf: $0) }
 
         var activeAreaFileURL: URL {
             bridgeStateURL.appendingPathComponent(MappedFileProviderContract.activeAreaFileName, isDirectory: false)
@@ -995,13 +1001,36 @@
     }
 
     struct ResolvedDataArea: Equatable, Sendable {
-        /// Nil when `active-area.json` explicitly requested iCloud and the ubiquity container is unavailable.
-        let rootURL: URL?
+        enum Root: Equatable, Sendable {
+            case folder(URL)
+            case unavailable(FilesReason)
+        }
+
+        let root: Root
         let isUbiquitous: Bool
+
+        var rootURL: URL? {
+            guard case let .folder(url) = root else { return nil }
+            return url
+        }
 
         var conversationsURL: URL? { rootURL?.appendingPathComponent(DataAreaLayout.conversations, isDirectory: true) }
         var modelsURL: URL? { rootURL?.appendingPathComponent(DataAreaLayout.models, isDirectory: true) }
         var deletedURL: URL? { rootURL?.appendingPathComponent(DataAreaLayout.deleted, isDirectory: true) }
+
+        /// A folder of the data area. Throws the reason when the data area cannot be used.
+        func folder(_ name: String) throws -> URL {
+            switch root {
+            case let .folder(url): return url.appendingPathComponent(name, isDirectory: true)
+            case let .unavailable(reason): throw MappedFileProviderError.unavailable(reason)
+            }
+        }
+    }
+
+    /// Everything for the working set, and the folders that could not be listed.
+    struct MappedWorkingSet {
+        var entries: [MappedFileProviderEntry] = []
+        var unlisted: [MappedItemID] = []
     }
 
     // MARK: - Mapped File Provider Store
@@ -1027,6 +1056,7 @@
             var iCloudContainerCheckedAt: Date?
             var mirrorIdBySlotKey: [String: String] = [:]
             var registeredLocalStateRoots: Set<String> = []
+            var loggedReasons: Set<FilesReason> = []
         }
 
         private let cache = OSAllocatedUnfairLock(initialState: CacheState())
@@ -1077,44 +1107,34 @@
             }
 
             let resolved: ResolvedDataArea
-            if let data = try? Data(contentsOf: activeFileURL),
-               let record = try? JSONDecoder().decode(ActiveAreaBridgeRecord.self, from: data)
-            {
+            do {
+                let record = try publishedState()
                 if record.kind.lowercased() == DataAreaKind.iCloud.rawValue {
                     let folderName = Self.sanitizedICloudFolderName(record.iCloudFolderName, isDebug: record.isDebug)
                     if let container = lookupICloudContainer(now: now, forceRefresh: forceRefresh) {
-                        resolved = ResolvedDataArea(
-                            rootURL: container.appendingPathComponent(folderName, isDirectory: true),
-                            isUbiquitous: true,
-                        )
+                        resolved = Self.area(at: container.appendingPathComponent(folderName, isDirectory: true), isUbiquitous: true)
                     } else {
-                        Self.logger.error("[FPMap] active-area.json requested iCloud (\(folderName, privacy: .public)), but ubiquity container \(self.config.iCloudContainerIdentifier, privacy: .public) returned nil; falling back cleanly")
-                        resolved = ResolvedDataArea(rootURL: nil, isUbiquitous: true)
+                        resolved = ResolvedDataArea(root: .unavailable(.iCloudUnavailable), isUbiquitous: true)
                     }
                 } else {
-                    resolved = ResolvedDataArea(rootURL: config.localDataURL, isUbiquitous: false)
+                    resolved = Self.area(at: config.localDataURL, isUbiquitous: false)
                 }
-            } else {
-                // active-area.json absent or unreadable: prefer LocalData if it exists; otherwise check iCloud container gracefully.
-                let fm = FileManager.default
-                if fm.fileExists(atPath: config.localDataURL.path) {
-                    resolved = ResolvedDataArea(rootURL: config.localDataURL, isUbiquitous: false)
-                } else if let container = lookupICloudContainer(now: now, forceRefresh: forceRefresh) {
-                    let defaultFolder = DataAreaLayout.iCloudFolderName(isDebug: DataAreaEnvironment.isDebugBuild)
-                    let candidates = defaultFolder == "FlowDown" ? ["FlowDown"] : [defaultFolder, "FlowDown"]
-                    if let existing = candidates.first(where: { fm.fileExists(atPath: container.appendingPathComponent($0, isDirectory: true).path) }) {
-                        resolved = ResolvedDataArea(
-                            rootURL: container.appendingPathComponent(existing, isDirectory: true),
-                            isUbiquitous: true,
-                        )
-                    } else {
-                        resolved = ResolvedDataArea(rootURL: config.localDataURL, isUbiquitous: false)
-                    }
+            } catch {
+                // active-area.json absent or unreadable: prefer LocalData if it holds anything; otherwise check the iCloud
+                // container.
+                let hasLocalData = (try? FileManager.default.contentsOfDirectory(atPath: config.localDataURL.path))?.isEmpty == false
+                if hasLocalData {
+                    resolved = ResolvedDataArea(root: .folder(config.localDataURL), isUbiquitous: false)
+                } else if let existing = existingICloudArea(now: now, forceRefresh: forceRefresh) {
+                    resolved = ResolvedDataArea(root: .folder(existing), isUbiquitous: true)
+                } else if (error as? CocoaError)?.code == .fileReadNoSuchFile {
+                    resolved = ResolvedDataArea(root: .unavailable(.notOpenedYet), isUbiquitous: false)
                 } else {
-                    resolved = ResolvedDataArea(rootURL: config.localDataURL, isUbiquitous: false)
+                    resolved = ResolvedDataArea(root: .unavailable(.dataUnreadable(FilesErrorCause(error))), isUbiquitous: false)
                 }
             }
 
+            if case let .unavailable(reason) = resolved.root { logOnce(reason) }
             if let conversationsURL = resolved.conversationsURL {
                 registerLocalStateIfNeeded(forConversationsRoot: conversationsURL)
             }
@@ -1125,6 +1145,60 @@
                 state.activeAreaCheckedAt = now
             }
             return resolved
+        }
+
+        /// What FlowDown last published about itself.
+        private func publishedState() throws -> ActiveAreaBridgeRecord {
+            try JSONDecoder().decode(ActiveAreaBridgeRecord.self, from: Data(contentsOf: config.activeAreaFileURL))
+        }
+
+        /// The data area in `folder`. Its root is always there once FlowDown opened it, so a missing one is not an empty one.
+        private static func area(at folder: URL, isUbiquitous: Bool) -> ResolvedDataArea {
+            do {
+                guard try isFolder(folder) else { throw CocoaError(.fileReadNoSuchFile) }
+                return ResolvedDataArea(root: .folder(folder), isUbiquitous: isUbiquitous)
+            } catch {
+                return ResolvedDataArea(root: .unavailable(.dataUnreadable(FilesErrorCause(error))), isUbiquitous: isUbiquitous)
+            }
+        }
+
+        /// Whether a folder is at `url`. Throws when that cannot be told, where `FileManager.fileExists` answers no.
+        private static func isFolder(_ url: URL) throws -> Bool {
+            var info = stat()
+            let result = DataAreaItems.withoutMaterializing { stat(url.path, &info) == 0 ? 0 : errno }
+            switch result {
+            case 0: return info.st_mode & S_IFMT == S_IFDIR
+            case ENOENT: return false
+            default: throw POSIXError(POSIXErrorCode(rawValue: result) ?? .EIO)
+            }
+        }
+
+        /// The items of a folder of the data area: none when the folder is not there. Throws the reason when it is there
+        /// but cannot be listed.
+        private func items(in folder: URL) throws -> [DataAreaItem] {
+            do {
+                guard try Self.isFolder(folder) else { return [] }
+                return try DataAreaItems.contents(of: folder)
+            } catch {
+                let reason = FilesReason.dataUnreadable(FilesErrorCause(error))
+                logOnce(reason)
+                throw MappedFileProviderError.unavailable(reason)
+            }
+        }
+
+        /// Logs a reason the first time it comes up, not on every look.
+        private func logOnce(_ reason: FilesReason) {
+            guard cache.withLock({ $0.loggedReasons.insert(reason).inserted }) else { return }
+            Self.logger.error("[FPMap] \(reason.logText, privacy: .public)")
+        }
+
+        private func existingICloudArea(now: Date, forceRefresh: Bool) -> URL? {
+            guard let container = lookupICloudContainer(now: now, forceRefresh: forceRefresh) else { return nil }
+            let defaultFolder = DataAreaLayout.iCloudFolderName(isDebug: DataAreaEnvironment.isDebugBuild)
+            let candidates = defaultFolder == "FlowDown" ? ["FlowDown"] : [defaultFolder, "FlowDown"]
+            return candidates
+                .map { container.appendingPathComponent($0, isDirectory: true) }
+                .first { FileManager.default.fileExists(atPath: $0.path) }
         }
 
         private func lookupICloudContainer(now: Date, forceRefresh: Bool) -> URL? {
@@ -1179,17 +1253,23 @@
 
         // MARK: Virtual Root Names (Collision-Safe)
 
+        /// The extension's words, in the language FlowDown runs in. Read each time: FlowDown may change its language while
+        /// this process lives.
+        func text() -> FilesText {
+            FilesText(language: (try? publishedState())?.language ?? config.localizationProvider(), bundle: config.textBundle)
+        }
+
         func virtualRootDisplayNames() -> [MappedRootKind: String] {
-            let language = config.localizationProvider()
+            let text = text()
             let existingLocalNames = Set(
                 ((try? sharedFolder.children(of: SharedFilesFolder.rootIdentifier)) ?? [])
                     .map { $0.name.lowercased() },
             )
             var used = existingLocalNames
             var result: [MappedRootKind: String] = [:]
-            let tag = MappedRootKind.disambiguationTag(language: language)
+            let tag = text.productName
             for kind in MappedRootKind.allCases {
-                let base = kind.localizedBaseName(language: language)
+                let base = text.folderName(kind)
                 if used.insert(base.lowercased()).inserted {
                     result[kind] = base
                 } else {
@@ -1213,18 +1293,19 @@
         }
 
         private func virtualRootEntry(for kind: MappedRootKind, area: ResolvedDataArea, names: [MappedRootKind: String]) -> MappedFileProviderEntry {
-            let childCount: Int = switch kind {
+            // Unknown, not 0, while the data area cannot be read.
+            let childCount: Int? = switch kind {
             case .conversations:
-                area.conversationsURL.map { countConversationFolderChildren(at: $0) } ?? 0
+                area.conversationsURL.flatMap { countConversationFolderChildren(at: $0) }
             case .cloudModels:
-                listCloudModelEntries(area: area).count
+                try? listCloudModelEntries(area: area).count
             case .localModels:
                 listLocalModelChildren(relativePath: nil).count
             }
             return MappedFileProviderEntry(
                 identifier: kind.rawValue,
                 parentIdentifier: SharedFilesFolder.rootIdentifier,
-                name: names[kind] ?? kind.localizedBaseName(language: config.localizationProvider()),
+                name: names[kind] ?? text().folderName(kind),
                 isDirectory: true,
                 typeIdentifier: UTType.folder.identifier,
                 size: 0,
@@ -1255,7 +1336,7 @@
                     return MappedFileProviderEntry(
                         identifier: localEntry.identifier,
                         parentIdentifier: localEntry.parentIdentifier,
-                        name: localEntry.name,
+                        name: text().productName,
                         isDirectory: true,
                         typeIdentifier: UTType.folder.identifier,
                         size: 0,
@@ -1275,15 +1356,9 @@
 
             case let .conversationDir(rel):
                 let area = resolveActiveArea()
-                guard let convRoot = area.conversationsURL else {
-                    throw SharedFilesError.noSuchItem(id.rawIdentifier)
-                }
-                let dirURL = convRoot.appendingPathComponent(rel, isDirectory: true)
+                let dirURL = try area.folder(DataAreaLayout.conversations).appendingPathComponent(rel, isDirectory: true)
                 return try DataAreaItems.withoutMaterializing {
-                    var isDir: ObjCBool = false
-                    guard FileManager.default.fileExists(atPath: dirURL.path, isDirectory: &isDir), isDir.boolValue else {
-                        throw SharedFilesError.noSuchItem(id.rawIdentifier)
-                    }
+                    try requireFolder(dirURL, of: id)
                     let values = try? dirURL.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
                     return MappedFileProviderEntry(
                         identifier: id.rawIdentifier,
@@ -1312,7 +1387,7 @@
 
             case .cloudModel:
                 let area = resolveActiveArea()
-                let models = listCloudModelEntries(area: area)
+                let models = try listCloudModelEntries(area: area)
                 guard let found = models.first(where: { $0.identifier == id.rawIdentifier }) else {
                     throw SharedFilesError.noSuchItem(id.rawIdentifier)
                 }
@@ -1347,26 +1422,18 @@
             case let .virtualRoot(kind):
                 switch kind {
                 case .conversations:
-                    guard let convRoot = area.conversationsURL else { return [] }
-                    return listConversationDirectory(at: convRoot, relativeFolder: nil, area: area)
+                    return try listConversationDirectory(at: area.folder(DataAreaLayout.conversations), relativeFolder: nil, area: area)
                 case .cloudModels:
-                    return listCloudModelEntries(area: area)
+                    return try listCloudModelEntries(area: area)
                 case .localModels:
                     return listLocalModelChildren(relativePath: nil)
                 }
 
             case let .conversationDir(rel):
-                guard let convRoot = area.conversationsURL else { return [] }
-                let dirURL = convRoot.appendingPathComponent(rel, isDirectory: true)
+                let dirURL = try area.folder(DataAreaLayout.conversations).appendingPathComponent(rel, isDirectory: true)
                 return try DataAreaItems.withoutMaterializing {
-                    var isDir: ObjCBool = false
-                    guard FileManager.default.fileExists(atPath: dirURL.path, isDirectory: &isDir) else {
-                        throw SharedFilesError.noSuchItem(id.rawIdentifier)
-                    }
-                    guard isDir.boolValue else {
-                        throw SharedFilesError.notADirectory(id.rawIdentifier)
-                    }
-                    return listConversationDirectory(at: dirURL, relativeFolder: rel, area: area)
+                    try requireFolder(dirURL, of: id)
+                    return try listConversationDirectory(at: dirURL, relativeFolder: rel, area: area)
                 }
 
             case .conversationPackage, .cloudModel:
@@ -1385,45 +1452,53 @@
             }
         }
 
-        /// Working-set enumeration (metadata-only, never triggers iCloud downloads).
-        func allEntries() -> [MappedFileProviderEntry] {
+        /// Throws `noSuchItem` when the folder of `id` is not at `url`, or the reason when that cannot be told.
+        private func requireFolder(_ url: URL, of id: MappedItemID) throws {
+            do {
+                guard try Self.isFolder(url) else { throw SharedFilesError.noSuchItem(id.rawIdentifier) }
+            } catch let error as POSIXError {
+                let reason = FilesReason.dataUnreadable(FilesErrorCause(error))
+                logOnce(reason)
+                throw MappedFileProviderError.unavailable(reason)
+            }
+        }
+
+        /// Working-set enumeration (metadata-only, never triggers iCloud downloads). Never throws: what cannot be listed now
+        /// is in `unlisted`.
+        func workingSet() -> MappedWorkingSet {
             let area = resolveActiveArea(forceRefresh: true)
-            var result: [MappedFileProviderEntry] = []
+            var result = MappedWorkingSet()
 
             // 1. Existing shared folder entries
-            result.append(contentsOf: sharedFolder.allEntries().map(MappedFileProviderEntry.init(sharedEntry:)))
+            result.entries.append(contentsOf: sharedFolder.allEntries().map(MappedFileProviderEntry.init(sharedEntry:)))
 
             // 2. Virtual roots + their trees
             let names = virtualRootDisplayNames()
             for kind in MappedRootKind.allCases {
-                result.append(virtualRootEntry(for: kind, area: area, names: names))
+                result.entries.append(virtualRootEntry(for: kind, area: area, names: names))
             }
 
-            // Conversations subtree (breadth-first, metadata-only)
-            if let convRoot = area.conversationsURL {
-                var pendingFolders: [String?] = [nil]
-                while !pendingFolders.isEmpty {
-                    let current = pendingFolders.removeFirst()
-                    let dirURL = current.map { convRoot.appendingPathComponent($0, isDirectory: true) } ?? convRoot
-                    let kids = listConversationDirectory(at: dirURL, relativeFolder: current, area: area)
-                    result.append(contentsOf: kids)
-                    for child in kids where child.isDirectory {
-                        if case let .conversationDir(rel)? = MappedItemID.parse(raw: child.identifier) {
-                            pendingFolders.append(rel)
-                        }
-                    }
+            // Conversations (breadth-first), then Cloud Models, metadata-only
+            var pending: [MappedItemID] = [.virtualRoot(.conversations), .virtualRoot(.cloudModels)]
+            while !pending.isEmpty {
+                let folder = pending.removeFirst()
+                do {
+                    let kids = try children(of: folder, area: area)
+                    result.entries.append(contentsOf: kids)
+                    pending.append(contentsOf: kids.filter(\.isDirectory).compactMap { MappedItemID.parse(raw: $0.identifier) })
+                } catch MappedFileProviderError.unavailable {
+                    result.unlisted.append(folder)
+                } catch {
+                    // Gone since its parent was listed.
                 }
             }
-
-            // Cloud Models
-            result.append(contentsOf: listCloudModelEntries(area: area))
 
             // Local Models subtree
             var pendingLocal: [String?] = [nil]
             while !pendingLocal.isEmpty {
                 let current = pendingLocal.removeFirst()
                 let kids = listLocalModelChildren(relativePath: current)
-                result.append(contentsOf: kids)
+                result.entries.append(contentsOf: kids)
                 for child in kids where child.isDirectory {
                     if case let .localModel(rel)? = MappedItemID.parse(raw: child.identifier) {
                         pendingLocal.append(rel)
@@ -1434,9 +1509,23 @@
             return result
         }
 
-        /// Returns the real underlying directory URL to watch with `DispatchSourceFileSystemObject` when local on disk.
+        /// Whether Files lists the item (a folder) rather than opens it (a file). Known also while the data area cannot be used.
+        func isContainer(_ identifier: NSFileProviderItemIdentifier) throws -> Bool {
+            do { return try entry(for: identifier).isDirectory } catch MappedFileProviderError.unavailable {
+                if case .conversationDir = MappedItemID.parse(identifier) { return true }
+                return false
+            }
+        }
+
+        /// Returns the real underlying directory URL to watch with `DispatchSourceFileSystemObject` when local on disk. While
+        /// the data area cannot be used, that is the folder where FlowDown publishes its state.
         func watchableURL(for identifier: NSFileProviderItemIdentifier) -> URL? {
             guard let id = MappedItemID.parse(identifier) else { return nil }
+            switch id {
+            case .virtualRoot(.conversations), .virtualRoot(.cloudModels), .conversationDir, .conversationPackage, .cloudModel:
+                if case .unavailable = resolveActiveArea().root { return config.bridgeStateURL }
+            default: break
+            }
             switch id {
             case let .local(path):
                 return sharedFolder.url(for: path)
@@ -1976,10 +2065,12 @@
             }
         }
 
-        private func countConversationFolderChildren(at dirURL: URL) -> Int {
+        /// Nil when the folder cannot be listed.
+        private func countConversationFolderChildren(at dirURL: URL) -> Int? {
             DataAreaItems.withoutMaterializing {
+                guard let items = try? items(in: dirURL) else { return nil }
                 var count = 0
-                for item in DataAreaItems.list(in: dirURL) {
+                for item in items {
                     if item.url.pathExtension.lowercased() == ConversationFileFormat.packageExtension {
                         if item.status == .notDownloaded || DataAreaItems.status(of: ConversationPackage.jsonlURL(package: item.url)) != .missing {
                             count += 1
@@ -2003,9 +2094,9 @@
             at dirURL: URL,
             relativeFolder: String?,
             area: ResolvedDataArea,
-        ) -> [MappedFileProviderEntry] {
-            DataAreaItems.withoutMaterializing {
-                let items = DataAreaItems.list(in: dirURL)
+        ) throws -> [MappedFileProviderEntry] {
+            try DataAreaItems.withoutMaterializing {
+                let items = try items(in: dirURL)
                 guard !items.isEmpty else { return [] }
 
                 let titles = readTitleBridge()?.entries ?? [:]
@@ -2233,9 +2324,7 @@
 
         private func materializeConversation(relativePath rel: String, to mirrorURL: URL) throws {
             let area = resolveActiveArea()
-            guard let convRoot = area.conversationsURL else {
-                throw MappedFileProviderError.serverUnreachable("Conversations root is unavailable")
-            }
+            let convRoot = try area.folder(DataAreaLayout.conversations)
             let realPackageURL = convRoot.appendingPathComponent(rel, isDirectory: true)
             try ensureConversationDownloaded(realPackageURL, area: area)
 
@@ -2274,9 +2363,7 @@
 
         private func writeBackConversationChange(relativePath rel: String, mirrorURL: URL) throws {
             let area = resolveActiveArea()
-            guard let convRoot = area.conversationsURL else {
-                throw MappedFileProviderError.serverUnreachable("Conversations root is unavailable")
-            }
+            let convRoot = try area.folder(DataAreaLayout.conversations)
             let realPackageURL = convRoot.appendingPathComponent(rel, isDirectory: true)
             let mirrorJsonlURL = ConversationPackage.jsonlURL(package: mirrorURL)
             guard FileManager.default.fileExists(atPath: mirrorJsonlURL.path) else {
@@ -2355,9 +2442,7 @@
 
         private func renameConversation(relativePath rel: String, toName rawName: String) throws -> MappedFileProviderEntry {
             let area = resolveActiveArea()
-            guard let convRoot = area.conversationsURL else {
-                throw MappedFileProviderError.serverUnreachable("Conversations root is unavailable")
-            }
+            let convRoot = try area.folder(DataAreaLayout.conversations)
             let strippedTitle = Self.stripExtension(rawName, ext: ConversationFileFormat.packageExtension)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !strippedTitle.isEmpty, !strippedTitle.contains("/"), !strippedTitle.contains("\0") else {
@@ -2420,9 +2505,7 @@
 
         private func deleteConversation(relativePath rel: String) throws {
             let area = resolveActiveArea()
-            guard let convRoot = area.conversationsURL else {
-                throw MappedFileProviderError.serverUnreachable("Conversations root is unavailable")
-            }
+            let convRoot = try area.folder(DataAreaLayout.conversations)
             registerLocalStateIfNeeded(forConversationsRoot: convRoot)
             let realPackageURL = convRoot.appendingPathComponent(rel, isDirectory: true)
             let status = DataAreaItems.status(of: realPackageURL)
@@ -2463,9 +2546,7 @@
 
         private func importConversation(from sourceURL: URL) throws -> (entry: MappedFileProviderEntry, changedContainers: [NSFileProviderItemIdentifier]) {
             let area = resolveActiveArea()
-            guard let convRoot = area.conversationsURL else {
-                throw MappedFileProviderError.serverUnreachable("Conversations root is unavailable")
-            }
+            let convRoot = try area.folder(DataAreaLayout.conversations)
             registerLocalStateIfNeeded(forConversationsRoot: convRoot)
 
             // Coordinated read of source package (jsonl + attachments).
@@ -2625,68 +2706,122 @@
 
         // MARK: - Cloud Models Implementation
 
-        private func listCloudModelEntries(area: ResolvedDataArea) -> [MappedFileProviderEntry] {
-            guard let modelsURL = area.modelsURL else { return [] }
-            return DataAreaItems.withoutMaterializing {
+        /// A model file, as far as Files may have it.
+        private enum CloudModelFileContents {
+            /// `data` is what Files gets. `isCleaned`: a key was taken out of it, so it must never be written back.
+            case usable(CloudModelPayloadCodec.Payload, data: Data, isCleaned: Bool)
+            case unusable(FilesReason, CloudModelPayloadCodec.Payload?)
+        }
+
+        /// `.usable` only with bytes that hold no key.
+        private static func contents(ofModelData data: Data) -> CloudModelFileContents {
+            guard let payload = try? CloudModelPayloadCodec.decode(data) else { return .unusable(.modelDamaged, nil) }
+            guard MappedModelSecretGuard.hasPlaintextSecrets(in: data) else {
+                return .usable(payload, data: data, isCleaned: false)
+            }
+            let file: CloudModelFile? = switch payload {
+            case let .plist(file): file
+            case .json: try? JSONDecoder().decode(CloudModelFile.self, from: data)
+            }
+            guard let file,
+                  let cleaned = try? CloudModelSecretSanitizer.sanitize(file, isInAppEdit: true).file.encode(),
+                  !MappedModelSecretGuard.hasPlaintextSecrets(in: cleaned)
+            else { return .unusable(.modelKeepsKey, payload) }
+            return .usable(payload, data: cleaned, isCleaned: true)
+        }
+
+        /// Reads a model file. Throws the reason when nothing of it may be handed out.
+        private func readCloudModel(at url: URL) throws -> (payload: CloudModelPayloadCodec.Payload, data: Data, isCleaned: Bool) {
+            let contents: CloudModelFileContents
+            do {
+                contents = try Self.contents(ofModelData: DataAreaFiles.reading(url, config.readModelFile))
+            } catch {
+                contents = .unusable(.modelUnreadable(FilesErrorCause(error)), nil)
+            }
+            switch contents {
+            case let .usable(payload, data, isCleaned):
+                return (payload, data, isCleaned)
+            case let .unusable(reason, _):
+                logOnce(reason)
+                throw MappedFileProviderError.unavailable(reason)
+            }
+        }
+
+        /// A model file's own contents, for changing it. Throws the reason when it still holds a key too: what Files has is a
+        /// copy without it, and writing that back would lose the key.
+        private func readChangeableCloudModel(at url: URL) throws -> CloudModelPayloadCodec.Payload {
+            let model = try readCloudModel(at: url)
+            guard !model.isCleaned else { throw MappedFileProviderError.unavailable(.modelKeepsKey) }
+            return model.payload
+        }
+
+        /// Every model that is not deleted. One that cannot be handed out is listed too, and opening it tells why.
+        private func listCloudModelEntries(area: ResolvedDataArea) throws -> [MappedFileProviderEntry] {
+            let modelsURL = try area.folder(DataAreaLayout.models)
+            let deletedURL = try area.folder(DataAreaLayout.deleted)
+            return try DataAreaItems.withoutMaterializing {
                 var deletedIds: Set<String> = []
-                if let deletedURL = area.deletedURL {
-                    for item in DataAreaItems.list(in: deletedURL) where !item.isDirectory {
-                        if let parsed = SmallFileKind.parseMarkerName(item.name), parsed.kind == .model {
-                            deletedIds.insert(parsed.id.lowercased())
-                        }
+                for item in (try? items(in: deletedURL)) ?? [] where !item.isDirectory {
+                    if let parsed = SmallFileKind.parseMarkerName(item.name), parsed.kind == .model {
+                        deletedIds.insert(parsed.id.lowercased())
                     }
                 }
 
                 struct ModelCandidate {
                     let fileName: String
-                    let objectId: String
-                    let displayName: String
-                    let size: Int64
-                    let creationDate: Date?
-                    let modificationDate: Date?
-                    let isDownloaded: Bool
+                    var objectId: String
+                    var displayName: String
+                    var size: Int64 = 0
+                    var creationDate: Date?
+                    var modificationDate: Date?
+                    var isDownloaded = true
+                    var capabilities: NSFileProviderItemCapabilities = [.allowsReading, .allowsDeleting]
                 }
                 var candidates: [ModelCandidate] = []
 
-                for item in DataAreaItems.list(in: modelsURL) where !item.isDirectory {
+                for item in try items(in: modelsURL) where !item.isDirectory {
                     guard let objectId = SmallFileKind.model.parseFileName(item.name) else { continue }
                     guard !deletedIds.contains(objectId.lowercased()) else { continue }
 
-                    if item.status == .notDownloaded || item.isPlaceholder {
-                        candidates.append(ModelCandidate(
-                            fileName: item.name,
-                            objectId: objectId,
-                            displayName: objectId,
-                            size: 0,
-                            creationDate: nil,
-                            modificationDate: nil,
-                            isDownloaded: false,
-                        ))
+                    var candidate = ModelCandidate(fileName: item.name, objectId: objectId, displayName: objectId)
+                    defer { candidates.append(candidate) }
+                    var data: Data?
+                    var failure: FilesErrorCause?
+                    if item.status == .downloaded, !item.isPlaceholder {
+                        do { data = try config.readModelFile(item.url) } catch { failure = FilesErrorCause(error) }
+                    }
+                    let values = try? item.url.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey, .fileSizeKey])
+                    guard let data else {
+                        if let failure, !failure.isNotDownloaded {
+                            candidate.size = Int64(values?.fileSize ?? 0)
+                            candidate.creationDate = values?.creationDate
+                            candidate.modificationDate = values?.contentModificationDate
+                            logOnce(.modelUnreadable(failure))
+                        } else {
+                            candidate.isDownloaded = false
+                            candidate.capabilities.formUnion([.allowsWriting, .allowsRenaming])
+                        }
                         continue
                     }
 
-                    guard let data = try? Data(contentsOf: item.url) else { continue }
-                    // CRITICAL SECRET GUARD: never list or expose any .fdmodel containing plaintext secrets.
-                    guard !MappedModelSecretGuard.hasPlaintextSecrets(in: data) else { continue }
-                    guard let payload = try? CloudModelPayloadCodec.decode(data) else { continue }
-
-                    let values = try? item.url.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
-                    let modDate: Date? = switch (payload.modificationDate, values?.contentModificationDate) {
-                    case let (a?, b?): max(a, b)
-                    case let (a?, nil): a
-                    case let (nil, b?): b
-                    case (nil, nil): nil
+                    let payload: CloudModelPayloadCodec.Payload?
+                    switch Self.contents(ofModelData: data) {
+                    case let .usable(usable, contents, isCleaned):
+                        payload = usable
+                        candidate.size = Int64(contents.count)
+                        if !isCleaned { candidate.capabilities.formUnion([.allowsWriting, .allowsRenaming]) }
+                    case let .unusable(reason, known):
+                        payload = known
+                        candidate.size = Int64(data.count)
+                        logOnce(reason)
                     }
 
-                    candidates.append(ModelCandidate(
-                        fileName: item.name,
-                        objectId: payload.objectId.isEmpty ? objectId : payload.objectId,
-                        displayName: payload.displayName,
-                        size: Int64(data.count),
-                        creationDate: payload.creationDate ?? values?.creationDate,
-                        modificationDate: modDate,
-                        isDownloaded: true,
-                    ))
+                    candidate.creationDate = payload?.creationDate ?? values?.creationDate
+                    candidate.modificationDate = [payload?.modificationDate, values?.contentModificationDate].compactMap(\.self).max()
+                    if let payload {
+                        if !payload.objectId.isEmpty { candidate.objectId = payload.objectId }
+                        candidate.displayName = payload.displayName
+                    }
                 }
 
                 let names = MappedFilenameSanitizer.assignDisplayNames(
@@ -2717,25 +2852,24 @@
                         childCount: nil,
                         isDownloaded: isDownloadedFlag,
                         isDownloading: isDownloadingFlag,
-                        capabilities: [.allowsReading, .allowsWriting, .allowsRenaming, .allowsDeleting],
+                        capabilities: model.capabilities,
                     )
                 }
             }
         }
 
+        /// Puts what Files may have of a model file at `mirrorURL`. When that is nothing, no earlier copy stays there and the
+        /// reason is thrown.
         private func materializeCloudModel(fileName: String, to mirrorURL: URL) throws {
             let area = resolveActiveArea()
-            guard let modelsURL = area.modelsURL else {
-                throw MappedFileProviderError.serverUnreachable("Cloud Models root is unavailable")
-            }
+            let modelsURL = try area.folder(DataAreaLayout.models)
             let realURL = modelsURL.appendingPathComponent(fileName, isDirectory: false)
             try ensureSingleFileDownloaded(realURL, area: area)
 
-            let data = try DataAreaFiles.read(realURL)
-            // Re-check secret guard right before handing bytes to Files.
-            guard !MappedModelSecretGuard.hasPlaintextSecrets(in: data) else {
+            let data: Data
+            do { data = try readCloudModel(at: realURL).data } catch {
                 try? FileManager.default.removeItem(at: mirrorURL)
-                throw MappedFileProviderError.plaintextSecretsRejected
+                throw error
             }
             try FileManager.default.createDirectory(at: mirrorURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try data.write(to: mirrorURL, options: .atomic)
@@ -2743,10 +2877,9 @@
 
         private func writeBackCloudModelChange(fileName: String, mirrorURL: URL) throws {
             let area = resolveActiveArea()
-            guard let modelsURL = area.modelsURL,
-                  let expectedObjectId = SmallFileKind.model.parseFileName(fileName)
-            else {
-                throw MappedFileProviderError.serverUnreachable("Cloud Models root is unavailable")
+            let modelsURL = try area.folder(DataAreaLayout.models)
+            guard let expectedObjectId = SmallFileKind.model.parseFileName(fileName) else {
+                throw SharedFilesError.noSuchItem(MappedItemID.cloudModel(fileName).rawIdentifier)
             }
             let editedData = try Data(contentsOf: mirrorURL)
             guard !MappedModelSecretGuard.hasPlaintextSecrets(in: editedData) else {
@@ -2755,13 +2888,7 @@
             let editedPayload = try CloudModelPayloadCodec.decode(editedData)
 
             let realURL = modelsURL.appendingPathComponent(fileName, isDirectory: false)
-            let existingMs: Int64 = if let existingData = try? DataAreaFiles.readIfPresent(realURL),
-                                       let existingPayload = try? CloudModelPayloadCodec.decode(existingData)
-            {
-                existingPayload.effectiveModifiedMs
-            } else {
-                0
-            }
+            let existingMs = DataAreaItems.status(of: realURL) == .missing ? 0 : try readChangeableCloudModel(at: realURL).effectiveModifiedMs
             let nowMs = ConversationTimestamp.milliseconds(of: config.now())
             let updatedPayload = CloudModelPayloadCodec.updating(
                 editedPayload,
@@ -2779,9 +2906,7 @@
 
         private func renameCloudModel(fileName: String, toName rawName: String) throws -> MappedFileProviderEntry {
             let area = resolveActiveArea()
-            guard let modelsURL = area.modelsURL else {
-                throw MappedFileProviderError.serverUnreachable("Cloud Models root is unavailable")
-            }
+            let modelsURL = try area.folder(DataAreaLayout.models)
             let newName = Self.stripExtension(rawName, ext: SmallFileKind.model.fileExtension)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !newName.isEmpty, !newName.contains("/"), !newName.contains("\0") else {
@@ -2791,11 +2916,7 @@
             let realURL = modelsURL.appendingPathComponent(fileName, isDirectory: false)
             try ensureSingleFileDownloaded(realURL, area: area)
 
-            let existingData = try DataAreaFiles.read(realURL)
-            guard !MappedModelSecretGuard.hasPlaintextSecrets(in: existingData) else {
-                throw MappedFileProviderError.plaintextSecretsRejected
-            }
-            let existingPayload = try CloudModelPayloadCodec.decode(existingData)
+            let existingPayload = try readChangeableCloudModel(at: realURL)
             let nowMs = ConversationTimestamp.milliseconds(of: config.now())
             let updatedPayload = CloudModelPayloadCodec.updating(
                 existingPayload,
@@ -2812,11 +2933,10 @@
 
         private func deleteCloudModel(fileName: String) throws {
             let area = resolveActiveArea()
-            guard let modelsURL = area.modelsURL,
-                  let deletedURL = area.deletedURL,
-                  let objectId = SmallFileKind.model.parseFileName(fileName)
-            else {
-                throw MappedFileProviderError.serverUnreachable("Cloud Models root is unavailable")
+            let modelsURL = try area.folder(DataAreaLayout.models)
+            let deletedURL = try area.folder(DataAreaLayout.deleted)
+            guard let objectId = SmallFileKind.model.parseFileName(fileName) else {
+                throw SharedFilesError.noSuchItem(MappedItemID.cloudModel(fileName).rawIdentifier)
             }
             let realURL = modelsURL.appendingPathComponent(fileName, isDirectory: false)
             guard DataAreaItems.status(of: realURL) != .missing else {
@@ -2838,11 +2958,8 @@
 
         private func importCloudModel(from sourceURL: URL) throws -> MappedFileProviderEntry {
             let area = resolveActiveArea()
-            guard let modelsURL = area.modelsURL,
-                  let deletedURL = area.deletedURL
-            else {
-                throw MappedFileProviderError.serverUnreachable("Cloud Models root is unavailable")
-            }
+            let modelsURL = try area.folder(DataAreaLayout.models)
+            let deletedURL = try area.folder(DataAreaLayout.deleted)
 
             let data = try DataAreaFiles.read(sourceURL)
             // CRITICAL SECRET GUARD: reject any imported .fdmodel containing plaintext secrets or corrupt payload.
@@ -2878,6 +2995,15 @@
 
             let fileName = SmallFileKind.model.fileName(for: targetObjectId)
             let targetURL = modelsURL.appendingPathComponent(fileName, isDirectory: false)
+            // Never over a model file that still holds its key, which would be lost: the copies Files has come without it.
+            if let existing = try DataAreaFiles.readIfPresent(targetURL) {
+                switch Self.contents(ofModelData: existing) {
+                case .usable(_, _, isCleaned: true), .unusable(.modelKeepsKey, _):
+                    throw MappedFileProviderError.unavailable(.modelKeepsKey)
+                case .usable, .unusable:
+                    break
+                }
+            }
             try DataAreaFiles.writeSmallFile(finalData, to: targetURL)
 
             return try entry(for: .cloudModel(fileName))

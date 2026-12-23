@@ -188,6 +188,83 @@ struct PublicFolderTests {
         #expect(FileManager.default.fileExists(atPath: source.path))
     }
 
+    // MARK: Renaming to the app's language
+
+    @Test(arguments: [("导出", "Exports"), ("Exports", "匯出"), ("エクスポート", "Exporte")])
+    func `the local folder is renamed to the app's language with everything in it`(old: String, new: String) throws {
+        let local = try Self.seededLocalRoot()
+        defer { try? FileManager.default.removeItem(at: local) }
+        let sub = local.appendingPathComponent(old, isDirectory: true).appendingPathComponent("Sub", isDirectory: true)
+        try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+        try Data("a".utf8).write(to: sub.appendingPathComponent("a.md"))
+        let before = try Self.listing(local)
+
+        let renamed = try #require(try PublicFolder.renameToAppLanguage(.exports, in: local, preferredName: new))
+        #expect(renamed.lastPathComponent == new)
+        let expected = Dictionary(uniqueKeysWithValues: before.map { path, data in
+            (path.hasPrefix("/\(old)") ? "/\(new)" + path.dropFirst(old.count + 1) : path, data)
+        })
+        #expect(try Self.listing(local) == expected)
+        // Already right: nothing more to do.
+        #expect(try PublicFolder.renameToAppLanguage(.exports, in: local, preferredName: new) == nil)
+        #expect(try Self.listing(local) == expected)
+    }
+
+    @Test(arguments: ["two folders of the kind", "a folder with the new name", "a file with the new name", "the new name in other letters", "only the other kind", "a file with an old name"])
+    func `the local folder keeps its name when anything is in the way`(situation: String) throws {
+        let local = try Self.seededLocalRoot()
+        defer { try? FileManager.default.removeItem(at: local) }
+        func makeFolder(_ name: String) throws {
+            let folder = local.appendingPathComponent(name, isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data(name.utf8).write(to: folder.appendingPathComponent("a.md"))
+        }
+        switch situation {
+        case "two folders of the kind":
+            try makeFolder("导出")
+            try makeFolder("Exporte")
+        case "a folder with the new name":
+            try makeFolder("导出")
+            try makeFolder("Exports")
+        case "a file with the new name":
+            try makeFolder("导出")
+            try Data("mine".utf8).write(to: local.appendingPathComponent("Exports"))
+        case "the new name in other letters":
+            try makeFolder("exports")
+        case "only the other kind":
+            try makeFolder("生成的图片")
+        default:
+            try Data("mine".utf8).write(to: local.appendingPathComponent("导出"))
+        }
+        let before = try Self.listing(local)
+        #expect(try PublicFolder.renameToAppLanguage(.exports, in: local, preferredName: "Exports") == nil)
+        #expect(try Self.listing(local) == before)
+    }
+
+    @Test
+    func `only the local folders are renamed at launch and those in iCloud Drive keep their names`() throws {
+        let local = try Self.temporaryFolder()
+        let documents = try Self.temporaryFolder()
+        defer { for url in [local, documents] { try? FileManager.default.removeItem(at: url) } }
+        for root in [local, documents] {
+            for (kind, name) in [(PublicFolder.Kind.exports, "エクスポート"), (.generatedImages, "生成された画像")] {
+                let folder = try PublicFolder.folder(kind, in: root, preferredName: name)
+                try Data(name.utf8).write(to: folder.appendingPathComponent("a.txt"))
+            }
+        }
+        let iCloudBefore = try Self.listing(documents)
+
+        let folders = PublicFolder.prepareFolders(local: local, in: [local, documents])
+        let exports = PublicFolder.Kind.exports.localizedName
+        let images = PublicFolder.Kind.generatedImages.localizedName
+        #expect(folders.map(\.lastPathComponent) == [exports, "エクスポート", images, "生成された画像"])
+        #expect(try Self.listing(local) == [
+            "/\(exports)": Data(), "/\(exports)/a.txt": Data("エクスポート".utf8),
+            "/\(images)": Data(), "/\(images)/a.txt": Data("生成された画像".utf8),
+        ])
+        #expect(try Self.listing(documents) == iCloudBefore)
+    }
+
     // MARK: Local folder and iCloud Drive
 
     /// A local Files folder as a user has it: an old backup folder and a file of their own already there.

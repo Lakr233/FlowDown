@@ -35,6 +35,7 @@ XCODEBUILD := $(XCODEBUILD_WRAPPER) \
 
 LOCALIZATION_FILES := \
 	FlowDown/Resources/Localizable.xcstrings \
+	FlowDownFileProvider/Localizable.xcstrings \
 	FlowDownTranslationProvider/Localizable.xcstrings \
 	FlowDownWidgets/Localizable.xcstrings
 

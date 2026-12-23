@@ -123,6 +123,7 @@ enum FDConvDataArea {
                     )
                 } catch {
                     state.withLock { if $0.opened == nil { $0.failed = true } }
+                    publishFileProviderLanguage()
                     throw error
                 }
                 state.withLock { s in
@@ -255,12 +256,28 @@ enum FDConvDataArea {
                     isDebug: environment.isDebug,
                     iCloudFolderName: DataAreaLayout.iCloudFolderName(isDebug: environment.isDebug),
                     updatedAtMs: ConversationTimestamp.milliseconds(of: Date()),
+                    language: Bundle.main.preferredLocalizations.first,
                 )
                 do {
                     try activeState.write(to: stateURL)
                 } catch {
                     Logger.app.errorFile("[FileProvider] cannot write active-area.json: \(error)")
                 }
+            }
+            SharedFilesDomain.signalChanges()
+        #endif
+    }
+
+    /// When the data area cannot be opened at launch, the state published last time stays, except for the language.
+    private static func publishFileProviderLanguage() {
+        #if !targetEnvironment(macCatalyst)
+            guard let containerURL = fileProviderContainerURLProvider() else { return }
+            let stateURL = FileProviderBridgeContract.activeAreaStateURL(containerURL: containerURL)
+            let language = Bundle.main.preferredLocalizations.first
+            guard var published = FileProviderActiveAreaState.read(from: stateURL), published.language != language else { return }
+            published.language = language
+            do { try published.write(to: stateURL) } catch {
+                Logger.app.errorFile("[FileProvider] cannot write active-area.json: \(error)")
             }
             SharedFilesDomain.signalChanges()
         #endif

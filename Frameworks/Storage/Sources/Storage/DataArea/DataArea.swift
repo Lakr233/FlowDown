@@ -272,10 +272,16 @@ public enum DataAreaItems {
 
     /// The entries of `folder`, each under its own name and with whether it is downloaded. A placeholder is listed as
     /// the item it stands for, not downloaded (once, even with the item beside it). Other hidden entries (`.DS_Store`, a
-    /// file being written) are not items of the data area: left out, never removed. Empty when the folder cannot be read.
+    /// file being written) are not items of the data area: left out, never removed. Empty when the folder cannot be read
+    /// (`contents(of:)` tells).
     public static func list(in folder: URL) -> [DataAreaItem] {
+        (try? contents(of: folder)) ?? []
+    }
+
+    /// `list(in:)`, throwing when the folder is not there or cannot be read.
+    public static func contents(of folder: URL) throws -> [DataAreaItem] {
         let keys: [URLResourceKey] = [.isDirectoryKey, .isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey]
-        guard let urls = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys, options: []) else { return [] }
+        let urls = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys, options: [])
         var items: [String: DataAreaItem] = [:]
         for url in urls {
             let name = url.lastPathComponent

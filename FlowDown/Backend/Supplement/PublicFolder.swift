@@ -13,10 +13,11 @@ import UIKit
 ///
 /// Both copies are written at the same moment under the same name. They are separate files: deleting or editing one
 /// does not touch the other. The folders are named in the language of the app when they are made; later launches
-/// reuse a folder under any language's name (`Kind.knownNames`), so none is made twice. Nothing else in either place
-/// is touched. The app only writes into them, one way, and never reads anything back: deleting or editing what is
-/// there changes nothing in the app. The data area lives beside `Documents`, at `<container>/FlowDown/`
-/// (`DataAreaLayout.iCloudFolderName`), and is never exposed.
+/// reuse a folder under any language's name (`Kind.knownNames`), so none is made twice. When the app's language changed,
+/// the local folders are renamed to it at launch (`renameToAppLanguage`); those in iCloud Drive keep their names, as
+/// several devices share them. Nothing else in either place is touched. The app only writes into them, one way, and
+/// never reads anything back: deleting or editing what is there changes nothing in the app. The data area lives beside
+/// `Documents`, at `<container>/FlowDown/` (`DataAreaLayout.iCloudFolderName`), and is never exposed.
 enum PublicFolder {
     enum Kind: CaseIterable {
         case exports
@@ -106,12 +107,8 @@ enum PublicFolder {
         fileManager: FileManager = .default,
     ) throws -> URL {
         let preferred = preferredName ?? kind.localizedName
-        let known = (knownNames ?? kind.knownNames()).union([preferred])
         let existing = (try? fileManager.contentsOfDirectory(at: documents, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
-        let matching = existing.filter { url in
-            guard (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return false }
-            return known.contains { $0.compare(url.lastPathComponent, options: [.caseInsensitive]) == .orderedSame }
-        }
+        let matching = folders(named: (knownNames ?? kind.knownNames()).union([preferred]), among: existing)
         if let found = matching.first(where: { $0.lastPathComponent == preferred })
             ?? matching.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }).first
         {
@@ -122,6 +119,48 @@ enum PublicFolder {
             try fileManager.createDirectory(at: target, withIntermediateDirectories: true)
         }
         return url
+    }
+
+    private static func folders(named names: Set<String>, among urls: [URL]) -> [URL] {
+        urls.filter { url in
+            guard (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return false }
+            return names.contains { isSameName($0, url.lastPathComponent) }
+        }
+    }
+
+    private static func isSameName(_ lhs: String, _ rhs: String) -> Bool {
+        lhs.compare(rhs, options: [.caseInsensitive]) == .orderedSame
+    }
+
+    /// Renames the folder of `kind` in the local folder to its name in the app's language, with everything in it, when it
+    /// is there under another language's name. Only when it is the only folder of its kind and nothing has the new name;
+    /// otherwise everything stays as it is. Nothing is merged or deleted. Returns the folder's new place when it was
+    /// renamed.
+    @discardableResult
+    static func renameToAppLanguage(
+        _ kind: Kind, in local: URL, preferredName: String? = nil, knownNames: Set<String>? = nil,
+        fileManager: FileManager = .default,
+    ) throws -> URL? {
+        let preferred = preferredName ?? kind.localizedName
+        let existing = try fileManager.contentsOfDirectory(at: local, includingPropertiesForKeys: [.isDirectoryKey])
+        let matching = folders(named: knownNames ?? kind.knownNames(), among: existing)
+        guard matching.count == 1, let source = matching.first,
+              !existing.contains(where: { isSameName($0.lastPathComponent, preferred) })
+        else { return nil }
+        let destination = local.appendingPathComponent(preferred, isDirectory: true)
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        var coordinationError: NSError?
+        var moveError: Error?
+        coordinator.coordinate(writingItemAt: source, options: .forMoving, writingItemAt: destination, options: [], error: &coordinationError) { from, to in
+            do {
+                coordinator.item(at: from, willMoveTo: to)
+                // Fails, and changes nothing, when something got the name in the meantime.
+                try fileManager.moveItem(at: from, to: to)
+                coordinator.item(at: from, didMoveTo: to)
+            } catch { moveError = error }
+        }
+        if let error = coordinationError ?? moveError { throw error }
+        return destination
     }
 
     /// Writes `body` at `url` inside an `NSFileCoordinator` write.
@@ -305,16 +344,25 @@ enum PublicFolder {
         #endif
     }
 
-    /// At launch: both folders made in every place, so the Files app (and iCloud Drive, when on) shows them.
+    /// At launch: both folders made in every place, so the Files app (and iCloud Drive, when on) shows them, and the local
+    /// ones named in the app's language.
     static func prepare() {
         guard savesAnything else { return }
         queue.async {
             let (local, all) = currentRoots()
-            var made: [URL] = []
-            for kind in Kind.allCases {
-                made += folders(kind, in: all)
+            signalFiles(local: local, folders: prepareFolders(local: local, in: all))
+        }
+    }
+
+    /// Both folders in each of `roots`, made when missing; only those in `local` are renamed to the app's language.
+    static func prepareFolders(local: URL?, in roots: [URL]) -> [URL] {
+        Kind.allCases.flatMap { kind in
+            if let local {
+                do { try renameToAppLanguage(kind, in: local) } catch {
+                    Logger.app.errorFile("[PublicFolder] cannot rename a folder to the app's language: \(error)")
+                }
             }
-            signalFiles(local: local, folders: made)
+            return folders(kind, in: roots)
         }
     }
 

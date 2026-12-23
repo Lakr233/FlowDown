@@ -71,6 +71,9 @@ public struct FileProviderActiveAreaState: Codable, Equatable, Sendable {
     public var isDebug: Bool
     public var iCloudFolderName: String
     public var updatedAtMs: Int64
+    /// The language the app runs in (`zh-Hans`, `en`), so the extension speaks it too. Nil in states written by a
+    /// version that did not publish it yet.
+    public var language: String?
 
     public init(
         version: Int = Self.currentVersion,
@@ -78,12 +81,14 @@ public struct FileProviderActiveAreaState: Codable, Equatable, Sendable {
         isDebug: Bool,
         iCloudFolderName: String,
         updatedAtMs: Int64,
+        language: String? = nil,
     ) {
         self.version = version
         self.kind = kind
         self.isDebug = isDebug
         self.iCloudFolderName = iCloudFolderName
         self.updatedAtMs = updatedAtMs
+        self.language = language
     }
 
     public static func read(from url: URL) -> FileProviderActiveAreaState? {
