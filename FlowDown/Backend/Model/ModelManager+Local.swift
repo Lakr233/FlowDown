@@ -225,7 +225,7 @@ extension ModelManager {
 
     func signalSharedFilesForLocalModelChange() {
         #if !targetEnvironment(macCatalyst)
-            SharedFilesDomain.signalChanges()
+            SharedFilesDomain.signalLocalModelChanges()
         #endif
     }
 

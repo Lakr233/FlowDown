@@ -59,10 +59,13 @@ final class FilesCopyKeeper: @unchecked Sendable {
     private var writtenState: FilesCopyState?
     private var catalogGeneration = -1
     private var catalogSavedAt = Date.distantPast
+    private var catalogWrites = 0
     /// When an item may be copied again: a conversation being written to changes many times a second.
     private var nextCopy: [String: Date] = [:]
     /// The looks at a list that was not whole, one after the other.
     private var unfinishedLooks = 0
+    /// The looks at everything that could not write into the copy, one after the other: the disk is full, say.
+    private var failedLooks = 0
     private var loggedErrors: Set<String> = []
 
     init() {}
@@ -114,6 +117,7 @@ final class FilesCopyKeeper: @unchecked Sendable {
             Self.removeCopy(FilesCopy.rootURL(containerURL: containerURL))
             Self.removeOpenedFiles(containerURL)
         }
+        ConversationManager.removeFileProviderTitles(containerURL: containerURL)
     }
 
     /// The data was wiped, or could not be: the copy is made from what there is now.
@@ -193,6 +197,27 @@ final class FilesCopyKeeper: @unchecked Sendable {
         }
         guard let next else { return }
         queue.asyncAfter(deadline: next.due) { [weak self] in self?.look(number: next.number) }
+        #if !targetEnvironment(macCatalyst)
+            if date == nil { FilesSignals.shared.expectChange() }
+        #endif
+    }
+
+    /// Looks now at what is waiting, also at what was copied a moment ago: the app may be suspended soon.
+    func finishNow() async {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                state.withLockUnchecked { s in
+                    let soon = Date().addingTimeInterval(s.itemInterval)
+                    for (path, date) in s.later where !path.isEmpty && date <= soon {
+                        s.later[path] = nil
+                        s.paths.insert(path)
+                    }
+                    for path in s.paths { nextCopy[path] = nil }
+                }
+                look()
+                continuation.resume()
+            }
+        }
     }
 
     // MARK: Looking
@@ -236,13 +261,17 @@ final class FilesCopyKeeper: @unchecked Sendable {
                 }
             }
             finish(&pass, saves: everything)
+            if everything { failedLooks = pass.isCutShort ? failedLooks + 1 : 0 }
             putOff(pass)
         }
     }
 
+    /// Each look at everything costs as much as the one before, so they get further apart while nothing can be written.
+    static func pause(afterFailedLooks count: Int) -> TimeInterval { [60, 300, 1800][min(max(count, 1), 3) - 1] }
+
     /// What the pass could not do is looked at again later, and so is what was put off before.
     private func putOff(_ pass: Pass) {
-        let again = pass.isCutShort ? 60 : pass.again
+        let again = pass.isCutShort ? Self.pause(afterFailedLooks: failedLooks) : pass.again
         let next = state.withLockUnchecked { s -> Date? in
             guard s.generation == pass.target.generation else { return nil }
             s.later.merge(pass.later) { min($0, $1) }
@@ -256,7 +285,10 @@ final class FilesCopyKeeper: @unchecked Sendable {
         let target: Target
         /// The requests not carried out yet, by the item's path and by the model's file name.
         let waiting: (conversations: [String: Bool], models: [String: Bool])
-        var changed = false
+        /// What Files has to list again: these conversations, the models, or everything.
+        var paths: Set<String> = []
+        var modelsChanged = false
+        var everythingChanged = false
         /// Something in the copy itself could not be written, so it does not say all there is.
         var isCutShort = false
         /// After how long to look at everything again.
@@ -313,7 +345,7 @@ final class FilesCopyKeeper: @unchecked Sendable {
             values.isExcludedFromBackup = true
             try root.setResourceValues(values)
         } catch { failed(error, "the folder", &pass) }
-        pass.changed = true
+        pass.everythingChanged = true
     }
 
     private func finish(_ pass: inout Pass, saves: Bool) {
@@ -321,21 +353,29 @@ final class FilesCopyKeeper: @unchecked Sendable {
         // A state that is not saved yet only means that items are copied again at the next launch.
         if saves || Date().timeIntervalSince(catalogSavedAt) > 30 {
             do {
-                try inCopy(pass.target) { try catalog?.write(root: pass.target.root) }
+                try inCopy(pass.target) { try writeCatalog(pass.target) }
                 catalogSavedAt = Date()
             } catch { failed(error, "catalog.json", &pass) }
         }
         if copyState != writtenState {
             do {
                 try inCopy(pass.target) { try copyState?.write(root: pass.target.root) }
+                // What cannot be copied is signaled with its folder.
+                if copyState?.isComplete != writtenState?.isComplete { pass.everythingChanged = true }
+                if copyState?.refusedModels != writtenState?.refusedModels { pass.modelsChanged = true }
                 writtenState = copyState
-                pass.changed = true
             } catch { failed(error, "copy.json", &pass) }
         }
-        guard pass.changed else { return }
         #if !targetEnvironment(macCatalyst)
-            SharedFilesDomain.signalChanges()
+            if pass.everythingChanged { return SharedFilesDomain.signalChanges() }
+            if !pass.paths.isEmpty { SharedFilesDomain.signalChanges(inConversations: pass.paths) }
+            if pass.modelsChanged { SharedFilesDomain.signalCloudModelChanges() }
         #endif
+    }
+
+    private func writeCatalog(_ target: Target) throws {
+        try catalog?.write(root: target.root)
+        catalogWrites += 1
     }
 
     /// Runs `body` unless the copy went away meanwhile.
@@ -376,8 +416,10 @@ final class FilesCopyKeeper: @unchecked Sendable {
         // Newest first: the folders are dates.
         for path in everything ? list.packages.keys.sorted(by: >) : named.filter({ list.packages[$0] != nil }) {
             guard isCurrent(target), !pass.isCutShort else { return }
+            let copied = pass.copied
             autoreleasepool { lookAt(path, isHeld: held.map { $0.contains(path) } ?? true, &pass) }
-            if everything, pass.copied > 0, pass.copied % 200 == 0 { try? inCopy(target) { try catalog?.write(root: target.root) } }
+            // For an app that is stopped in the middle. Only when this one was copied, not for each that follows.
+            if everything, pass.copied != copied, pass.copied % 200 == 0 { try? inCopy(target) { try writeCatalog(target) } }
         }
     }
 
@@ -390,7 +432,8 @@ final class FilesCopyKeeper: @unchecked Sendable {
         guard let id = Self.conversationId(ofPackage: FDConvStore.packageStatus(of: package) == .downloaded ? package : copy),
               ConversationDeletion.isValidMarkerConversationId(id)
         else { return false }
-        return ConversationDeletion.marker(at: ConversationDeletion.markerURL(root: target.area.conversationsURL, conversationId: id)) != nil
+        // Whether there is one is enough. Reading it would hold up iCloud, or download it.
+        return !Self.isMissing(ConversationDeletion.markerURL(root: target.area.conversationsURL, conversationId: id))
     }
 
     /// `FDConvStore.conversationId(ofPackage:)` coordinates its read, which would hold up iCloud.
@@ -450,7 +493,7 @@ final class FilesCopyKeeper: @unchecked Sendable {
             copyState?.unreadableConversations[path] = nil
             nextCopy[path] = Date().addingTimeInterval(state.withLockUnchecked { $0.itemInterval })
             pass.copied += 1
-            pass.changed = true
+            pass.paths.insert(path)
         } catch {
             let status = FDConvStore.packageStatus(of: source)
             if status == .missing { return }
@@ -493,7 +536,7 @@ final class FilesCopyKeeper: @unchecked Sendable {
             guard isIn, !isWaiting else { return }
             catalog?.conversations[path] = .init(stamp: "", state: itemState)
             if itemState != .refused { copyState?.unreadableConversations[path] = nil }
-            pass.changed = true
+            pass.paths.insert(path)
         } catch { failed(error, "a placeholder", &pass) }
     }
 
@@ -516,7 +559,7 @@ final class FilesCopyKeeper: @unchecked Sendable {
         catalog?.conversations[path] = nil
         copyState?.unreadableConversations[path] = nil
         nextCopy[path] = nil
-        pass.changed = true
+        pass.paths.insert(path)
     }
 
     /// The paths of the packages under `root`, placeholders too.
@@ -652,7 +695,7 @@ final class FilesCopyKeeper: @unchecked Sendable {
             guard isIn, !isWaiting else { return }
             catalog?.models[name] = stamp.map { .init(stamp: $0, state: itemState) }
             copyState?.refusedModels[name] = nil
-            pass.changed = true
+            pass.modelsChanged = true
         } catch { failed(error, "a model", &pass) }
     }
 
@@ -700,6 +743,9 @@ final class FilesCopyKeeper: @unchecked Sendable {
     }
 
     func setBeforeSwapForTesting(_ hook: (@Sendable (String) -> Void)?) { state.withLockUnchecked { $0.beforeSwap = hook } }
+
+    var catalogWritesForTesting: Int { queue.sync { catalogWrites } }
+    var nextLookAtEverythingForTesting: Date? { state.withLockUnchecked { $0.everythingAt } }
 
     func closeForTesting() {
         state.withLockUnchecked { s in

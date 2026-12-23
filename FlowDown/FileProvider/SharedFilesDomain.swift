@@ -27,7 +27,7 @@
             }
         }
 
-        private static var backgroundObserver: NSObjectProtocol?
+        private static var appObservers: [NSObjectProtocol] = []
 
         /// Adds the domain, or updates its display name when it already exists, so it is safe on every launch.
         static func register() {
@@ -42,16 +42,19 @@
                 }
                 signalChanges()
             }
-            if backgroundObserver == nil {
-                backgroundObserver = NotificationCenter.default.addObserver(
-                    forName: UIApplication.didEnterBackgroundNotification,
-                    object: nil,
-                    queue: .main,
-                ) { _ in signalChanges() }
+            if appObservers.isEmpty {
+                appObservers = [
+                    NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
+                        FilesSignals.shared.didEnterBackground()
+                    },
+                    NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { _ in
+                        FilesSignals.shared.willEnterForeground()
+                    },
+                ]
             }
         }
 
-        /// The containers signaled whenever mapped FlowDown data changes so Files refreshes immediately
+        /// The containers signaled when all of the mapped FlowDown data may have changed, so Files refreshes immediately
         /// whether browsing the domain root or inside one of the virtual mapped folders.
         static let mappedContainerIdentifiers: [NSFileProviderItemIdentifier] = [
             .rootContainer,
@@ -61,28 +64,43 @@
             NSFileProviderItemIdentifier(FileProviderBridgeContract.localModelsContainerIdentifier),
         ]
 
-        /// Asks Files to look at the folder again, for example after FlowDown wrote files into it.
+        /// Asks Files to look at everything again, now: another data area, an erase, or what the person changed in Files.
         static func signalChanges() {
-            signalMappedChanges()
+            FilesSignals.shared.sendNow(mappedContainerIdentifiers)
         }
 
-        /// Signals `.rootContainer`, `.workingSet`, and the 3 virtual mapped folders (`__fd_conversations__`,
-        /// `__fd_cloud_models__`, `__fd_local_models__`) so Files refreshes immediately regardless of which folder is open.
-        static func signalMappedChanges() {
-            guard let manager = NSFileProviderManager(for: domain) else { return }
-            for identifier in mappedContainerIdentifiers {
-                manager.signalEnumerator(for: identifier) { _ in }
+        /// Asks Files to look again soon at the folders these conversations are in, given as paths of their packages, and
+        /// at the folders around those.
+        static func signalChanges(inConversations paths: some Sequence<String>) {
+            FilesSignals.shared.changed(conversationContainers(of: paths))
+        }
+
+        static func signalCloudModelChanges() {
+            FilesSignals.shared.changed([NSFileProviderItemIdentifier(FileProviderBridgeContract.cloudModelsContainerIdentifier)])
+        }
+
+        static func signalLocalModelChanges() {
+            FilesSignals.shared.changed([NSFileProviderItemIdentifier(FileProviderBridgeContract.localModelsContainerIdentifier)])
+        }
+
+        static func conversationContainers(of paths: some Sequence<String>) -> Set<NSFileProviderItemIdentifier> {
+            var folders: Set<String> = []
+            for path in paths {
+                var folder = (path as NSString).deletingLastPathComponent
+                while !folder.isEmpty, folders.insert(folder).inserted { folder = (folder as NSString).deletingLastPathComponent }
             }
+            return Set(folders.map { NSFileProviderItemIdentifier(FileProviderBridgeContract.conversationFolderPrefix + $0) })
+                .union([NSFileProviderItemIdentifier(FileProviderBridgeContract.conversationsContainerIdentifier)])
         }
 
         /// Asks Files to look again at each of `folders`, given as paths inside the shared folder ("" for the folder
-        /// itself), once each, and at the working set, as the extension does after its own changes.
+        /// itself), once each, and at the working set soon.
         static func signalChanges(inFolders folders: [String]) {
             guard let manager = NSFileProviderManager(for: domain) else { return }
             for identifier in itemIdentifiers(forFolders: folders) {
                 manager.signalEnumerator(for: identifier) { _ in }
             }
-            manager.signalEnumerator(for: .workingSet) { _ in }
+            FilesSignals.shared.changed([])
         }
 
         /// The item identifiers of folders given as paths inside the shared folder, each once, in the order given.

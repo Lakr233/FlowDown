@@ -2223,6 +2223,14 @@ extension ConversationManager {
         FileProviderConversationBridge.shared.resetForTesting()
     }
 
+    static func finishFileProviderTitles() async {
+        await FileProviderConversationBridge.shared.finishNow()
+    }
+
+    static func removeFileProviderTitles(containerURL: URL) {
+        FileProviderConversationBridge.shared.removeSnapshot(containerURL: containerURL)
+    }
+
     /// Waits for any queued off-main `titles.json` write to finish (tests).
     static func drainFileProviderTitleWritesForTesting() async {
         await FileProviderConversationBridge.shared.drainForTesting()
@@ -2332,6 +2340,33 @@ private final class FileProviderConversationBridge: @unchecked Sendable {
         }
     }
 
+    /// The data is wiped: the titles go now, and are written again whatever they are.
+    func removeSnapshot(containerURL: URL) {
+        state.withLockUnchecked { s in
+            s.pendingWork?.cancel()
+            s.pendingWork = nil
+            s.lastWrittenAreaPath = nil
+            s.lastWrittenEntries = nil
+        }
+        // After one that is being written.
+        queue.sync { try? FileManager.default.removeItem(at: FileProviderBridgeContract.conversationTitlesURL(containerURL: containerURL)) }
+    }
+
+    /// Writes what is waiting now.
+    func finishNow() async {
+        let work = state.withLockUnchecked { $0.pendingWork }
+        await withCheckedContinuation { continuation in
+            queue.async {
+                // Done already when it was performed, or cancelled for a later one.
+                if let work, !work.isCancelled {
+                    work.perform()
+                    work.cancel()
+                }
+                continuation.resume()
+            }
+        }
+    }
+
     func scheduleSnapshot(files: ConversationFileList, areaRootPath: String?, forceSignal: Bool) {
         let delay = state.withLockUnchecked { s -> DispatchTimeInterval in
             if forceSignal { s.pendingForceSignal = true }
@@ -2347,6 +2382,9 @@ private final class FileProviderConversationBridge: @unchecked Sendable {
         }
         previous?.cancel()
         queue.asyncAfter(deadline: .now() + delay, execute: work)
+        #if !targetEnvironment(macCatalyst)
+            FilesSignals.shared.expectChange()
+        #endif
     }
 
     private func writeSnapshotOnQueue(files: ConversationFileList, areaRootPath: String?) {
@@ -2365,24 +2403,27 @@ private final class FileProviderConversationBridge: @unchecked Sendable {
         for described in describedEntries {
             guard let relPath = described.packagePath, !relPath.isEmpty else { continue }
             let resolvedTitle: String
+            var isDate = false
             if let explicit = described.info.title, !explicit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 resolvedTitle = explicit
             } else if described.isDownloaded {
                 resolvedTitle = fallbackTitle
             } else {
-                continue
+                // As the app's own list shows it.
+                resolvedTitle = ConversationFileList.placeholderDateTitle(for: described.creation)
+                isDate = true
             }
             entries[relPath] = FileProviderConversationTitleEntry(
                 id: described.id,
                 title: resolvedTitle,
+                isDate: isDate,
                 creationMs: ConversationTimestamp.milliseconds(of: described.creation),
                 modifiedMs: ConversationTimestamp.milliseconds(of: described.lastActivity),
             )
         }
 
-        let changed = state.withLockUnchecked { s -> Bool in
-            s.lastWrittenAreaPath != areaRootPath || s.lastWrittenEntries != entries
-        }
+        let written = state.withLockUnchecked { $0.lastWrittenAreaPath == areaRootPath ? $0.lastWrittenEntries : nil }
+        let changed = written != entries
 
         if changed, let containerURL = provider() {
             let titlesURL = FileProviderBridgeContract.conversationTitlesURL(containerURL: containerURL)
@@ -2404,7 +2445,12 @@ private final class FileProviderConversationBridge: @unchecked Sendable {
 
         if changed || forceSignal {
             #if !targetEnvironment(macCatalyst)
-                SharedFilesDomain.signalChanges()
+                if let written {
+                    let paths = Set(entries.keys).union(written.keys).filter { entries[$0] != written[$0] }
+                    SharedFilesDomain.signalChanges(inConversations: paths)
+                } else {
+                    SharedFilesDomain.signalChanges()
+                }
             #endif
         }
     }

@@ -247,7 +247,7 @@ final class SmallFilesCoordinator: @unchecked Sendable {
                             FilesCopyKeeper.shared.changed(models: true)
                             FilesRequestRunner.shared.wake()
                             DataAreaQueue.smallFiles(.model).enqueue {
-                                SharedFilesDomain.signalChanges()
+                                SharedFilesDomain.signalCloudModelChanges()
                             }
                         }
                 }

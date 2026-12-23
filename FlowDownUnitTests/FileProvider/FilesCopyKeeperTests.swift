@@ -145,6 +145,68 @@
         }
 
         @Test
+        func `the list of what is copied is not written again for each one that is not`() async throws {
+            try await with("copy-catalog") { f in
+                for index in 0 ..< 240 {
+                    // Newest first: 200 that are here, then 40 that are not.
+                    let ms = 1_766_400_000_000 - Int64(index) * 60000, id = DataAreaFixtures.newId()
+                    let url = try DataAreaFixtures.package(id: id, entries: ["a"], root: f.area.conversationsURL, creationMs: ms)
+                    let path = try #require(FDConvStore.relativePath(ofPackage: url, root: f.area.conversationsURL))
+                    f.packages.withLock { $0[path] = id }
+                }
+                for path in f.packages.withLock({ $0.keys.sorted(by: >) }).dropFirst(200) {
+                    let url = f.area.conversationsURL.appendingPathComponent(path)
+                    try FileManager.default.removeItem(at: url)
+                    _ = try DataAreaFixtures.placeholder(for: url)
+                }
+                f.open()
+                await f.makeWhole()
+                // After the 200th and at the end.
+                #expect(f.keeper.catalogWritesForTesting == 2)
+            }
+        }
+
+        @Test
+        func `a deletion marker is looked for without coordination`() async throws {
+            try await with("copy-marker") { f in
+                let item = try f.add()
+                f.open()
+                await f.makeWhole()
+                f.packages.withLock { $0 = [:] }
+                let marker = ConversationDeletion.markerURL(root: f.area.conversationsURL, conversationId: item.id)
+                try FileManager.default.createDirectory(at: marker.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data("{}".utf8).write(to: marker)
+                let accesses = OSAllocatedUnfairLock(initialState: 0), saved = DataAreaFiles.threadProbe
+                DataAreaFiles.threadProbe = { _ in accesses.withLock { $0 += 1 } }
+                defer { DataAreaFiles.threadProbe = saved }
+                await f.makeWhole()
+                #expect(accesses.withLock { $0 } == 0)
+                #expect(!FileManager.default.fileExists(atPath: f.inCopy(item.path).path))
+            }
+        }
+
+        @Test
+        func `everything is looked at less and less often while the copy cannot be written`() async throws {
+            try await with("copy-full") { f in
+                try f.add()
+                f.open()
+                await f.makeWhole()
+                // The models' folder of the copy is in the way of what is to be written.
+                try? FileManager.default.removeItem(at: FilesCopy.modelsURL(root: f.copy))
+                try Data().write(to: FilesCopy.modelsURL(root: f.copy))
+                _ = try f.addModel("m1")
+                for expected in [60.0, 300, 1800, 1800] {
+                    await f.makeWhole()
+                    let next = try #require(f.keeper.nextLookAtEverythingForTesting).timeIntervalSinceNow
+                    #expect(abs(next - expected) < 20)
+                }
+                try FileManager.default.removeItem(at: FilesCopy.modelsURL(root: f.copy))
+                await f.makeWhole()
+                #expect(f.keeper.nextLookAtEverythingForTesting == nil)
+            }
+        }
+
+        @Test
         func `the copy goes while the app runs and comes back`() async throws {
             try await with("copy-gone") { f in
                 let item = try f.add()
