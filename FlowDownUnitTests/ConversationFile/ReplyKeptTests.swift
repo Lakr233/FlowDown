@@ -442,7 +442,6 @@ struct ReplyKeptTests {
         return (inConversation, inComposer, "rows: \(h.rows); records: \(h.records); composer: \(composer)")
     }
 
-    // Today: rows and records are only "User cancelled the operation."; the composer holds nothing.
     @Test @MainActor
     func `a message stopped while its picture is being stored is not lost`() async throws {
         try await S.run(script: Script([])) { h in
@@ -469,7 +468,6 @@ struct ReplyKeptTests {
         }
     }
 
-    // Today: "Look." is in neither place; only the hint, "Second." and its reply are there.
     @Test @MainActor
     func `a message is not lost when another is sent while its picture is being stored`() async throws {
         try await S.run(script: Script([.stream(Script.text("Second reply."))])) { h in
@@ -521,7 +519,6 @@ struct ReplyKeptTests {
         }
     }
 
-    // Today: only "User cancelled the operation." is shown; the edited message is gone, the four old rows are hidden, and no version switcher brings them back.
     @Test @MainActor
     func `an edited message stopped while its picture is being stored is not lost and does not hide the old messages`() async throws {
         try await Self.redo("redo stopped while storing", stops: true)
@@ -530,6 +527,147 @@ struct ReplyKeptTests {
     @Test @MainActor
     func `control: an edited message with a picture is sent beside the old one`() async throws {
         try await Self.redo("control, redo", stops: false)
+    }
+
+    // MARK: Deleted While a Picture Is Stored
+
+    enum Deletion: String, CaseIterable, Sendable { case inTheList, onAnotherDevice, everything }
+
+    /// "Erase All Data" on fake keys and folders, begun while the first file is being stored: that file waits until the
+    /// erase has stopped the send.
+    @MainActor
+    private static func eraseWhileStoring(_ session: ConversationSession, in area: any DataArea) -> (began: ConvTest.Flag, erase: Task<Void, Error>) {
+        let folder = area.rootURL.deletingLastPathComponent().appendingPathComponent("Erased", isDirectory: true)
+        DataMaintenance.secretStore = SecretStore(backend: FakeKeychainBackend())
+        DataMaintenance.appGroupCloudModelsURL = { folder.appendingPathComponent("AppGroup", isDirectory: true) }
+        DataMaintenance.localModelDirProvider = { folder.appendingPathComponent("LocalModels", isDirectory: true) }
+        DataMaintenance.evaluationDeleteHandler = {}
+        let began = ConvTest.Flag()
+        let (storing, storingBegan) = AsyncStream.makeStream(of: Void.self)
+        DataAreaFiles.accessProbe = { url in
+            guard url.pathComponents.contains(ConversationFileFormat.attachmentsDirectoryName) else { return }
+            DataAreaFiles.accessProbe = nil
+            let send = DispatchQueue.main.sync { MainActor.assumeIsolated { session.currentTask } }
+            storingBegan.finish()
+            let deadline = Date(timeIntervalSinceNow: 30)
+            while send?.isCancelled == false, Date() < deadline { Thread.sleep(forTimeInterval: 0.005) }
+            began.value = send?.isCancelled == true
+        }
+        let erase = Task { @MainActor in
+            for await _ in storing {}
+            try await DataMaintenance.eraseAllData()
+        }
+        return (began, erase)
+    }
+
+    @Test(arguments: Deletion.allCases) @MainActor
+    func `a conversation deleted while a picture for it is being stored stays deleted`(_ deletion: Deletion) async throws {
+        let model = CloudModel(
+            deviceId: Storage.deviceId, model_identifier: "gpt-4.1", endpoint: KWWKParity.endpoint, token: KWWKParity.token,
+            context: .medium_64k, capabilities: [.tool, .visual], response_format: .chatCompletions,
+        )
+        let probe = DataAreaFiles.accessProbe
+        let keys = DataMaintenance.secretStore
+        let smallFilesArea = SmallFilesCoordinator.shared.activeArea
+        func putBack() async {
+            DataAreaFiles.accessProbe = probe
+            guard deletion == .everything else { return ModelManager.shared.removeCloudModel(identifier: model.id) }
+            DataMaintenance.resetHooksForTesting()
+            DataMaintenance.secretStore = keys
+            await SmallFilesCoordinator.shared.deactivate()
+            if let smallFilesArea { await SmallFilesCoordinator.shared.activate(area: smallFilesArea) }
+            ModelManager.shared.cloudModels.send(ModelManager.shared.scanCloudModels())
+            MCPService.shared.updateFromDatabase()
+            ChatTemplateManager.shared.reloadFromStorage()
+        }
+        do {
+            try await AppDataArea.withArea("deleted-while-storing") { area in
+                // The erase takes the models and keys of the area that is active there.
+                if deletion == .everything { await SmallFilesCoordinator.shared.activate(area: area) }
+                ModelManager.shared.insertCloudModel(model)
+                try await Self.deleteWhileStoring(deletion, modelID: model.id, in: area)
+            }
+        } catch {
+            await putBack()
+            throw error
+        }
+        await putBack()
+    }
+
+    @MainActor
+    private static func deleteWhileStoring(_ deletion: Deletion, modelID: String, in area: any DataArea) async throws {
+        let manager = ConversationManager.shared
+        let root = area.conversationsURL
+        let conversation = manager.createNewConversation {
+            $0.update(\.title, to: "Deleted")
+            $0.update(\.modelId, to: modelID)
+            $0.update(\.shouldAutoRename, to: false)
+        }
+        let id = conversation.id
+        let session = ConversationSessionManager.shared.session(for: id)
+        await session.waitUntilOpen()
+        try await DataAreaQueue.conversation(id).perform {}
+        let engine = try #require(session.engine)
+        let script = Script([.stream(Script.text("Never sent."))])
+        engine.httpClient = script
+        session.models.chat = modelID
+        let package = engine.store.packageURL
+        let marker = ConversationDeletion.markerURL(root: root, conversationId: id)
+        try #require(F.exists(package) && !F.exists(marker))
+
+        let reached: ConvTest.Flag
+        var erase: Task<Void, Error>?
+        switch deletion {
+        case .inTheList:
+            reached = whileStoring { manager.deleteConversation(identifier: id) }
+        case .onAnotherDevice:
+            // As iCloud brings it: the marker is there and the package is gone.
+            let removed = ConvTest.Flag()
+            DataAreaFiles.accessProbe = { url in
+                guard url.pathComponents.contains(ConversationFileFormat.attachmentsDirectoryName) else { return }
+                DataAreaFiles.accessProbe = nil
+                // Not coordinated: this runs inside the coordinated write of the file.
+                let data = ConversationDeletion.markerData(deletedAt: ConversationTimestamp.milliseconds(of: Date()))
+                let manager = FileManager.default
+                try? manager.createDirectory(at: marker.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? data.write(to: marker)
+                try? manager.removeItem(at: package)
+                removed.value = manager.fileExists(atPath: marker.path) && !manager.fileExists(atPath: package.path)
+            }
+            reached = removed
+        case .everything:
+            let (began, task) = eraseWhileStoring(session, in: area)
+            reached = began
+            erase = task
+        }
+
+        let finished = ConvTest.Flag()
+        session.doInfere(modelID: modelID, inputObject: .init(text: "Look.", attachments: [ConvTest.imageAttachment(), ConvTest.imageAttachment()], options: [.tools: .bool(false)])) {
+            finished.value = true
+        }
+        try await ConvTest.waitUntil(timeout: .seconds(60)) { finished.value }
+        try await erase?.value
+        await DataAreaQueue.drainAllQueues()
+        await AppDataArea.mainTurns()
+        await manager.files.activeReconciler?.waitUntilIdle()
+        #expect(reached.value, "deleted while the first file was being stored")
+
+        func check(_ when: String) {
+            #expect(FDConvStore.packages(root: root).isEmpty && !F.exists(package), "\(when): the file is back")
+            #expect(F.exists(marker), "\(when): the deletion marker is gone")
+            #expect(!F.exists(engine.store.replyDraftURL), "\(when): a draft is left")
+            #expect(FDConvStore.pendingDeletions(in: FDConvStore.pendingDeletionsURL(root: root)).isEmpty, "\(when): still to be deleted")
+            #expect(script.bodies.isEmpty, "\(when): it was sent")
+        }
+        check("after the send ended")
+        if deletion != .onAnotherDevice {
+            #expect(manager.conversations.value[id] == nil, "it is in the list")
+            #expect(manager.getRichEditorObject(identifier: id)?.hasEmptyContent ?? true, "its message is in the composer")
+        }
+        try await AppDataArea.relaunch(closing: [id])
+        check("after the next launch")
+        #expect(manager.conversations.value[id] == nil, "it is in the list after the next launch")
+        manager.setRichEditorObject(identifier: id, nil)
     }
 
     // MARK: The Longest Reply

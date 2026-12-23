@@ -2013,7 +2013,6 @@ final class FDConvSession: @unchecked Sendable {
     /// them, so one that cannot be stored stops the send before its record is written, as before.
     private func storedAttachmentBlockWaitingForFile(_ attachment: RichEditorView.Object.Attachment) async throws -> PIContentBlock {
         for file in Self.files(of: attachment) {
-            try checkCancelled()
             _ = try await store.storeAttachmentWaitingForFile(file.data, type: file.type)
             cache(file.data, type: file.type)
         }
@@ -2504,7 +2503,8 @@ final class FDConvSession: @unchecked Sendable {
     /// the context goes in the user message), its text, and the timestamp in `fd.promptTimestamp` as today's row keeps it.
     /// Throws `UnsavedMessage`, before the record is written, when a file cannot be stored, and when the record cannot be
     /// written: the send then stops (`showUnsaved`). The files and the record are written on the conversation's queue
-    /// while the send awaits them (step 3, commit 3.5): the main thread is free meanwhile.
+    /// while the send awaits them (step 3, commit 3.5): the main thread is free meanwhile. A stop meanwhile takes effect
+    /// after the record is written: the composer is empty by now, so the message would be nowhere.
     @MainActor
     private func writeUserMessage(
         _ text: String, attachments: [RichEditorView.Object.Attachment], timestamp: String, placement: ConversationSystemPromptBuilder.ContextPlacement,
@@ -2513,15 +2513,9 @@ final class FDConvSession: @unchecked Sendable {
         var blocks: [PIContentBlock] = []
         do {
             for attachment in attachments {
-                try checkCancelled()
                 blocks.append(try await storedAttachmentBlockWaitingForFile(attachment))
             }
-        } catch is InferenceUserCancellationError {
-            throw InferenceUserCancellationError()
-        } catch is CancellationError {
-            throw InferenceUserCancellationError()
         } catch { throw UnsavedMessage(underlying: error) }
-        try checkCancelled()
         if placement == .finalUserMessage, let stamp = timestamp.nilIfEmpty.flatMap({ dependencies.messageTimestampProvider?($0).nilIfEmpty }) {
             let context = ConversationSystemPromptBuilder.contextSection([stamp])
             blocks.append(.text(PITextContent(text: context, fd: BlockFD(kind: KWWKProjectionBridge.contextBlockKind))))
@@ -2532,7 +2526,6 @@ final class FDConvSession: @unchecked Sendable {
         session?.recordPromptTimestamp(timestamp, on: row)
         let message = PIUserMessage(content: .blocks(blocks), timestamp: Self.now(), fd: MessageFD(promptTimestamp: timestamp.nilIfEmpty))
         let record = FDConvStore.Record(id: row.objectId, parentId: turn.parentId, body: .message(.user(message)))
-        try checkCancelled()
         do { try await store.appendWaitingForFile([record], keepingLastLineOnActiveBranch: false) } catch {
             throw UnsavedMessage(underlying: error)
         }
