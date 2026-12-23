@@ -167,6 +167,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         var wantsSession = false
         /// Of a launch only one run counts towards going on without what iCloud cannot deliver.
         var countsIncompletePull = false
+        var firstListingTimeout: TimeInterval = 30
         /// Something wanted the session to go on while it ran.
         var resumesAfterRun = false
         /// From a tap or an event until its run is there.
@@ -669,6 +670,12 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         }
     }
 
+    /// How long a migration that brings back what is gone waits for iCloud's first listing.
+    var firstListingTimeout: TimeInterval {
+        get { state.withLock { $0.firstListingTimeout } }
+        set { state.withLock { $0.firstListingTimeout = newValue } }
+    }
+
     /// "Migrate Data": opens the session there is, as it is. Only without one a new one starts. One the app stopped halfway is
     /// the person's from now on: "Try Again" then brings back what is gone, too.
     @MainActor
@@ -849,6 +856,14 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     private func noteLookedForLostConversations() async {
         state.withLock { $0.session?.lookedForLostConversations = true }
         await saveSession()
+    }
+
+    /// Until iCloud has listed its packages, nobody knows which are gone.
+    private func waitForFirstListing(by reconciler: ConversationIndexReconciler?) async {
+        guard let reconciler, !reconciler.hasListed else { return }
+        await reconciler.waitForListing(timeout: firstListingTimeout)
+        // What it changed is on its way to the main thread.
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
     }
 
     private func noteSavedRecords(for area: any DataArea) {
@@ -1199,9 +1214,13 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             // after `waitForLaunchReady()` returns.
             await waitIfPausedBeforePhase2ForTesting(generation: generation)
             guard isCurrentGeneration(generation), !Task.isCancelled else { return nil }
+            let reconciler = ConversationManager.shared.files.activeReconciler
+            if bringsBack {
+                await waitForFirstListing(by: reconciler)
+                guard isCurrentGeneration(generation), !Task.isCancelled else { return nil }
+            }
             let localModels = await MainActor.run { FDConvSession.localModelNames() }
             let secretStore = ModelManager.shared.secretStore
-            let reconciler = ConversationManager.shared.files.activeReconciler
             var runConfig = state.withLock { $0.configurationProvider() }
             if phase1AlreadyRanThisLaunch {
                 runConfig.skipSmallFilesWhenNoPullChanges = true
@@ -1346,9 +1365,10 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             guard isCurrentGeneration(generation), !Task.isCancelled else { return .stoppedEarly }
 
             let localModels = await MainActor.run { FDConvSession.localModelNames() }
+            let reconciler = ConversationManager.shared.files.activeReconciler
+            if isRequested, !hasLooked { await waitForFirstListing(by: reconciler) }
             guard isCurrentGeneration(generation), !Task.isCancelled else { return .stoppedEarly }
             let secretStore = ModelManager.shared.secretStore
-            let reconciler = ConversationManager.shared.files.activeReconciler
             var runConfig = state.withLock { $0.configurationProvider() }
             runConfig.legacyPullTimeout = max(1, min(runConfig.legacyPullTimeout, timeout))
             runConfig.skipSmallFilesWhenNoPullChanges = true
@@ -1942,8 +1962,8 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             itemFailureHook: itemFailure,
             shortIdsNotDownloaded: {
                 let files = ConversationManager.shared.files
-                // While the index is made again nobody knows what only iCloud has.
-                guard let index = files.activeIndex, !index.needsFullRebuild else { return nil }
+                // While the index is made again, and before iCloud has listed its packages, nobody knows what only iCloud has.
+                guard let index = files.activeIndex, !index.needsFullRebuild, files.activeReconciler?.hasListed == true else { return nil }
                 return files.shortIdsNotDownloaded
             },
         )

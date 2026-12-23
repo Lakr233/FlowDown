@@ -1149,7 +1149,8 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             state.conversationsCompleted = true
             // Items that failed or are still in iCloud need the pulled records again: the pull then stays open and its
             // saved batches stay on disk, however often the item failed.
-            if cloudPullCompletedThisRun, result.smallFilesDeferredNotDownloaded == 0 {
+            // They stay, too, while nobody knows which conversations are gone: some are nowhere else.
+            if cloudPullCompletedThisRun, result.smallFilesDeferredNotDownloaded == 0, onlyInICloud != nil {
                 let blocked = source.failedKeysTouchedByPull(in: state)
                 if blocked.isEmpty {
                     if let token = pulledDelta.nextChangeToken {
@@ -1167,7 +1168,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             }
         }
         if cloudPullCompletedThisRun, !legacyPullMerged,
-           result.conversationsDeferredNotDownloaded > 0 || result.smallFilesDeferredNotDownloaded > 0
+           result.conversationsDeferredNotDownloaded > 0 || result.smallFilesDeferredNotDownloaded > 0 || onlyInICloud == nil
         {
             // Packages still in iCloud arrive by themselves: the next launch merges again.
             state.legacyPullBlockedItems = nil

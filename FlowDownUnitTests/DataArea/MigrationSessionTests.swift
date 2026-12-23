@@ -761,6 +761,50 @@ struct MigrationSessionTests {
         }
     }
 
+    @Test(arguments: [true, false]) @MainActor
+    func `before iCloud has listed its packages nothing counts as gone, and the request waits for that`(listsInTime: Bool) async throws {
+        let originalScanner = ConversationManager.makePackageScanner
+        defer { ConversationManager.makePackageScanner = originalScanner }
+        try await Self.with("late-listing-\(listsInTime)") { device, history in
+            let area = try #require(FDConvDataArea.activeArea)
+            let packages = try [OldAppData.chatIds[0], History.ids(1)[0]].map {
+                try #require(FDConvStore.existingPackage(conversationId: $0, root: area.conversationsURL))
+            }
+            let iCloud = Listing()
+            await device.startAgain {
+                ConversationManager.makePackageScanner = { $0.kind == .iCloud ? iCloud : DataAreaPackageScanners.make(for: $0) }
+                packages.forEach { try? FileManager.default.removeItem(at: $0) }
+            }
+            // iCloud has the first one, and knows nothing of the second.
+            let listing = DataAreaDiscovery(packages: [DataAreaPackageSnapshot(
+                relativePath: packages[0].pathComponents.suffix(3).joined(separator: "/"), packageURL: packages[0],
+                isDownloaded: false, jsonlSize: -1, jsonlMtimeMs: -1,
+            )])
+            let all = OldAppData.chatIds + History.ids(Self.chats)
+            if !listsInTime { Self.coordinator.firstListingTimeout = 0.2 }
+
+            Self.coordinator.openSession()
+            if listsInTime {
+                // Long enough for one that does not wait.
+                try? await ConvTest.waitUntil(timeout: .seconds(3)) { Self.coordinator.currentSession?.phase != .running }
+            } else {
+                try await Self.waitUntilOver(device)
+                #expect(Self.old(in: area, device) == all.filter { ![OldAppData.chatIds[0], History.ids(1)[0]].contains($0) }.sorted())
+                #expect(Self.coordinator.currentSession == .init(phase: .stopped, isRequested: true))
+                #expect(MigrationProgressViewState.make(from: Self.coordinator.uiSnapshot.value).actionBar.primaryAction == .tryAgain)
+            }
+            iCloud.arrive(listing)
+            if !listsInTime {
+                await device.settle()
+                Self.coordinator.resumeSession()
+            }
+            try await Self.waitUntilOver(device)
+            #expect(Self.old(in: area, device) == all.filter { $0 != OldAppData.chatIds[0] }.sorted())
+            #expect(Self.coordinator.currentSession == .init(phase: .finished, isRequested: true))
+            #expect(history.takeRequests() == Self.wholeRead + (listsInTime ? [] : ["t3"]), "what was read is kept until then")
+        }
+    }
+
     // MARK: Helpers
 
     /// What iCloud lists, when the test says so.
