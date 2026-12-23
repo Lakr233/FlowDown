@@ -18,7 +18,6 @@ struct SyncSwitchLossTests {
     @Test @MainActor
     func `erasing this device with sync off, then turning sync on, brings the iCloud data back`() async throws {
         let result = try await Self.syncOffThenOn("erase", erases: true)
-        // Today: iCloud holds nothing any more, only 5 deletion markers, and the app is empty.
         #expect(result.iCloudAfter == result.iCloudBefore, "in iCloud after turning sync on: \(result.iCloudAfter)")
         #expect(result.newMarkers == [], "deletion markers that reached iCloud: \(result.newMarkers)")
         #expect(result.inApp == result.iCloudBefore, "in the app after turning sync on: \(result.inApp)")
@@ -37,7 +36,6 @@ struct SyncSwitchLossTests {
         let result = try await Self.syncOffThenOn("erase-single", deletesFirstChat: true, erases: true)
         let expected = result.iCloudBefore.filter { $0 != "chat: Kyoto trip" }
         #expect(!result.iCloudAfter.contains("chat: Kyoto trip"), "the one deleted by hand is deleted in iCloud too")
-        // Today: the other chat, the model, the server and the template are gone from iCloud as well.
         #expect(result.iCloudAfter == expected, "in iCloud after turning sync on: \(result.iCloudAfter)")
     }
 

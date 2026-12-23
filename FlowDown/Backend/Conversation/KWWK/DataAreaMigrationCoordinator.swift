@@ -114,7 +114,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         var configurationProvider: @Sendable () -> DataAreaMigrationOrchestrator.Configuration = {
             DataAreaMigrationOrchestrator.Configuration()
         }
-        var legacyDatabaseExistsProvider: @Sendable () -> Bool = { legacyDB.hasLegacyDatabase }
+        var legacyDatabaseExistsProvider: @Sendable () -> Bool = { AppEnvironment.current.legacyDatabase.hasLegacyDatabase }
         var beforeItemHook: (@Sendable (MigrationItemKey, Int) throws -> Void)?
         var itemFailureHook: (@Sendable (MigrationItemKey) throws -> Void)?
         var phase1DidCompleteObserver: (@Sendable (MigrationState) -> Void)?
@@ -135,7 +135,61 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
 
     private let state = OSAllocatedUnfairLock(initialState: State())
 
+    /// What is known about the old database, of its own lock: `legacyDB` asks for it from anywhere.
+    private struct OldDatabaseKnowledge {
+        /// Where `record` was read from; nil until then.
+        var url: URL?
+        var record: OldDatabaseRecord?
+    }
+
+    private let oldDatabaseKnowledge = OSAllocatedUnfairLock(initialState: OldDatabaseKnowledge())
+    private static let noOldDatabase = LegacySQLiteReader(databaseDir: URL(fileURLWithPath: "/dev/null/Objects.db", isDirectory: true))
+
     private init() {}
+
+    // MARK: The Old Database
+
+    /// `database` for whoever wants to read it while `area` is in use: an empty one when nothing of it belongs there. The
+    /// one place that decides this, for the lists, both parts of the migration and a conversation opened before it was moved.
+    func oldDatabase(_ database: any LegacyDatabaseReading, for area: (any DataArea)?) -> any LegacyDatabaseReading {
+        guard database.hasLegacyDatabase, isOldDatabaseFinished(for: area) else { return database }
+        return Self.noOldDatabase
+    }
+
+    /// Whether the old database counts as moved while `area` is in use, whatever `migration.json` says.
+    func isOldDatabaseFinished(for area: (any DataArea)?) -> Bool {
+        do {
+            return try oldDatabaseRecord(for: area)?.isErased == true
+        } catch {
+            // It may say that nothing may be moved.
+            Logger.app.errorFile("[Migration] what is known about the old database cannot be read, it is left alone: \(error)")
+            return true
+        }
+    }
+
+    /// The record for `area`, as it was read last; without an area, the one read last. On the main thread nothing is read:
+    /// opening a data area did that.
+    private func oldDatabaseRecord(for area: (any DataArea)?) throws -> OldDatabaseRecord? {
+        let url = area.map { OldDatabaseRecordStore.fileURL(for: $0) }
+        let known = oldDatabaseKnowledge.withLock { $0 }
+        guard let url, url != known.url, !Thread.isMainThread else { return url == nil || url == known.url ? known.record : nil }
+        let record = try OldDatabaseRecordStore.read(from: url)
+        oldDatabaseKnowledge.withLock { $0 = OldDatabaseKnowledge(url: url, record: record) }
+        return record
+    }
+
+    private func updateOldDatabaseRecord(for area: any DataArea, _ mutate: (inout OldDatabaseRecord) -> Void) throws {
+        let url = OldDatabaseRecordStore.fileURL(for: area)
+        let record = try OldDatabaseRecordStore.update(at: url, mutate)
+        oldDatabaseKnowledge.withLock { $0 = OldDatabaseKnowledge(url: url, record: record) }
+    }
+
+    /// `DataMaintenance.eraseAllData()` erased everything: what the old database still holds comes back nowhere, although
+    /// only the deletion markers of an iCloud data area say what was deleted.
+    func markOldDatabaseErasedOnQueue(for area: any DataArea) throws {
+        guard AppEnvironment.current.legacyDatabase.hasLegacyDatabase, !isOldDatabaseFinished(for: area) else { return }
+        try updateOldDatabaseRecord(for: area) { $0.isErased = true }
+    }
 
     // MARK: Injectable Hooks (Tests)
 
@@ -459,7 +513,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         let stateURL = MigrationStateStore.fileURL(for: area)
         let initialState = MigrationStateStore.read(from: stateURL)
         let config = state.withLock { $0.configurationProvider() }
-        let hasLegacyDatabase = state.withLock { $0.legacyDatabaseExistsProvider() }
+        let hasLegacyDatabase = state.withLock { $0.legacyDatabaseExistsProvider() } && !isOldDatabaseFinished(for: area)
         let decision = Self.evaluateLaunchDecision(
             hasLegacyDatabase: hasLegacyDatabase,
             isAreaReadOnly: area.access.isReadOnly,
@@ -830,6 +884,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         legacyReader: any LegacyDatabaseReading,
         localModels: [String: String],
     ) throws -> SingleConversationMigrationOutcome {
+        let legacyReader = oldDatabase(legacyReader, for: area)
         let stateURL = MigrationStateStore.fileURL(for: area)
         let reconciler = ConversationManager.shared.files.activeReconciler
         let failureHook = state.withLock { $0.itemFailureHook }
@@ -1131,7 +1186,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             fallback.legacyPullCompletedOnce = true
             applyStateSnapshot(fallback, for: area)
         }
-        legacyDB.close()
+        AppEnvironment.current.legacyDatabase.close()
         publishProgress(MigrationProgress(phase: .completed, completed: 0, total: 0, failedCount: 0))
     }
 
@@ -1141,6 +1196,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         state.withLock { s in
             s = State()
         }
+        oldDatabaseKnowledge.withLock { $0 = OldDatabaseKnowledge() }
         await MainActor.run {
             progress.send(MigrationProgress())
             failedItems.send([])
@@ -1219,7 +1275,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             onProgress = nil
         }
         return DataAreaMigrationOrchestrator(
-            legacyReader: legacyDB,
+            legacyReader: oldDatabase(AppEnvironment.current.legacyDatabase, for: area),
             area: area,
             migrationStateURL: migrationStateURL,
             secretStore: secretStore,
@@ -1244,7 +1300,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
               migrationState.conversationsCompleted,
               migrationState.failedItems.isEmpty
         else { return }
-        legacyDB.close()
+        AppEnvironment.current.legacyDatabase.close()
     }
 
     private func applyStateSnapshot(_ migrationState: MigrationState, for area: any DataArea) {

@@ -180,6 +180,7 @@ enum DataMaintenance {
                             knownMCPIds: legacyMCPServerIds,
                             knownTemplateIds: legacyTemplateIds,
                         )
+                        try DataAreaMigrationCoordinator.shared.markOldDatabaseErasedOnQueue(for: area)
                         DataAreaMigrationCoordinator.shared.markMigrationCompletedAfterEraseOnQueue(for: area)
                     }
                 }
@@ -351,7 +352,7 @@ enum DataMaintenance {
                 removeContents(of: appGroupModelsURL)
             }
             if let targets {
-                legacyDB.close()
+                AppEnvironment.current.legacyDatabase.close()
                 resetSettings(defaults: targets.defaults, domain: targets.domain)
                 removeAppFiles(
                     documents: targets.documents,
@@ -361,8 +362,8 @@ enum DataMaintenance {
                 )
                 targets.legacyDatabaseReset()
             } else {
-                let legacyDatabaseDir = legacyDB.databaseDir
-                legacyDB.close()
+                let legacyDatabaseDir = AppEnvironment.current.legacyDatabase.databaseDir
+                AppEnvironment.current.legacyDatabase.close()
                 resetSettings(defaults: .standard, domain: Bundle.main.bundleIdentifier!)
                 removeAppFiles(keeping: [legacyDatabaseDir])
                 try? FileManager.default.removeItem(at: legacyDatabaseDir)
@@ -418,6 +419,10 @@ enum DataMaintenance {
     ) throws {
         let nowMs = ConversationTimestamp.milliseconds(of: Date())
 
+        // A marker written here deletes the item in iCloud as soon as sync is on, on every device. With sync off, only what is
+        // on this device is erased. The markers of what was deleted by itself stay in either case.
+        let writesMarkers = area.kind == .iCloud
+
         // 1. Conversations: collect real IDs from downloaded packages, in-memory list, and read-only DB overlay,
         //    write deletion markers, and remove downloaded packages (never removing `.icloud` placeholders).
         var conversationIds = Set<String>()
@@ -435,7 +440,7 @@ enum DataMaintenance {
                 conversationIds.insert(headerId)
             }
         }
-        for id in conversationIds.sorted() {
+        for id in conversationIds.sorted() where writesMarkers {
             let markerURL = ConversationDeletion.markerURL(root: area.conversationsURL, conversationId: id)
             try ConversationDeletion.writeMarker(at: markerURL, deletedAt: nowMs)
         }
@@ -508,7 +513,7 @@ enum DataMaintenance {
                 if idsByLower[lower] == nil { idsByLower[lower] = parsed }
             }
         }
-        for lower in idsByLower.keys.sorted() {
+        for lower in idsByLower.keys.sorted() where area.kind == .iCloud {
             if let id = idsByLower[lower] {
                 try DataAreaFiles.writeSmallFile(Data(), to: kind.markerURL(in: area, id: id))
             }

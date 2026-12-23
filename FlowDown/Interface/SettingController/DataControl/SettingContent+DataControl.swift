@@ -289,7 +289,7 @@ extension SettingController.SettingContent {
         private(set) var legacyDeletionFailed = false
         /// Injected by tests (and the DEBUG preview) to delete old data without touching real files or CloudKit.
         var legacyCleanupDependencies: LegacyDataCleanup.Dependencies?
-        var hasLegacyDatabaseProvider: () -> Bool = { legacyDB.hasLegacyDatabase }
+        var hasLegacyDatabaseProvider: () -> Bool = { AppEnvironment.current.legacyDatabase.hasLegacyDatabase }
         /// Persisted migration state used to decide whether the upgrade fully finished; injected by tests.
         var persistedMigrationProvider: @Sendable () -> LegacyDataCleanup.PersistedMigration = { .live }
 

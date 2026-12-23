@@ -69,4 +69,8 @@ nonisolated extension AppEnvironment.Container {
     }
 }
 
-nonisolated var legacyDB: any LegacyDatabaseReading { AppEnvironment.current.legacyDatabase }
+/// The 5.x database for everything that reads it: empty once nothing of it belongs into the data area in use
+/// (`DataAreaMigrationCoordinator.oldDatabase`). The database as it is on disk is `AppEnvironment.current.legacyDatabase`.
+nonisolated var legacyDB: any LegacyDatabaseReading {
+    DataAreaMigrationCoordinator.shared.oldDatabase(AppEnvironment.current.legacyDatabase, for: FDConvDataArea.activeArea)
+}

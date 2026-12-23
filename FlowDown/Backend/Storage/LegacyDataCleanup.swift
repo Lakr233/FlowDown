@@ -34,7 +34,7 @@ enum LegacyDataCleanup {
             Dependencies(
                 documentsDirectory: { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0] },
                 fileManager: .default,
-                closeLegacyReader: { legacyDB.close() },
+                closeLegacyReader: { AppEnvironment.current.legacyDatabase.close() },
                 deleteCloudZone: {
                     try await LegacyCloudKitZoneDeleter.deleteZone(containerIdentifier: CloudKitConfig.containerIdentifier)
                 },
