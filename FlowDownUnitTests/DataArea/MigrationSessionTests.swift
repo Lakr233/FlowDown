@@ -967,6 +967,41 @@ struct MigrationSessionTests {
         }
     }
 
+    @Test(arguments: [false, true]) @MainActor
+    func `Retry brings back what failed, and nothing that was deleted in Files since`(isInHistory: Bool) async throws {
+        struct Broken: Error {}
+        try await Self.with("deleted-before-retry-\(isInHistory)") { device, _ in
+            let area = try #require(FDConvDataArea.activeArea)
+            func delete(_ id: String) throws {
+                try FileManager.default.removeItem(at: #require(FDConvStore.existingPackage(conversationId: id, root: area.conversationsURL)))
+            }
+            let failed = isInHistory ? History.ids(2)[1] : OldAppData.chatIds[1]
+            let deleted = [OldAppData.chatIds[0], History.ids(1)[0]]
+            let left = (OldAppData.chatIds + History.ids(Self.chats)).filter { !deleted.contains($0) }.sorted()
+            try delete(failed)
+            Self.coordinator.itemFailureHook = { if $0.id == failed { throw Broken() } }
+            Self.coordinator.openSession()
+            try await Self.waitUntilOver(device)
+            try #require(Self.coordinator.currentSession == .init(phase: .finished, isRequested: true))
+            try #require(Self.coordinator.failedItems.value.map(\.id) == [failed])
+
+            for id in deleted { try delete(id) }
+            Self.coordinator.itemFailureHook = nil
+            _ = try await Self.coordinator.retryFailedItems()
+            await device.settle()
+            #expect(Self.coordinator.failedItems.value.isEmpty)
+            #expect(Self.old(in: area, device) == left, "after Retry")
+
+            let mayDelete = try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
+                try await Self.coordinator.moveOldDataBeforeDeletion()
+            }
+            await device.settle()
+            #expect(mayDelete)
+            #expect(Self.old(in: area, device) == left, "before the old data is deleted")
+            #expect(area.deletionMarkers().isEmpty)
+        }
+    }
+
     @Test(arguments: [true, false]) @MainActor
     func `before iCloud has listed its packages nothing counts as gone, and the request waits for that`(listsInTime: Bool) async throws {
         let originalScanner = ConversationManager.makePackageScanner

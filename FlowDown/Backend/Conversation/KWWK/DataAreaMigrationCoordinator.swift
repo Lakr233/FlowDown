@@ -1840,7 +1840,9 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             var config = state.withLock { $0.configurationProvider() }
             config.includeExhaustedRetries = true
             // What "Migrate Data" could not bring back is among what failed.
-            config.restoresLostConversations = state.withLock { $0.session?.isRequested == true }
+            let session = state.withLock { $0.session }
+            config.restoresLostConversations = session?.isRequested == true
+            config.restoresOnlyFailed = session?.lookedForLostConversations == true
             // The pulled part of a failed item is in the saved batches of the pull, not in `Objects.db`.
             let retryState = MigrationStateStore.read(from: stateURL)
             config.skipLegacyCloudPull = !retryState.pendingLegacyCloudPull && retryState.legacyPullBlockedItems?.isEmpty != false

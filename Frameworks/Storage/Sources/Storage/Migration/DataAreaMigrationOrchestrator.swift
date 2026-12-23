@@ -656,6 +656,8 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         /// Makes conversations again that were moved before and whose packages are gone since, without a deletion marker. Only
         /// for a migration the person asked for: they may have deleted them in Files.
         public var restoresLostConversations: Bool
+        /// Of those only what failed: the others were looked for already, and what is gone now was deleted since.
+        public var restoresOnlyFailed: Bool
         /// Ends the run when the pull is deferred: an earlier one did everything else.
         public var endsWhenPullIsDeferred: Bool
         /// Goes only through the conversations the pull adds or changes: an earlier run went through all of this device. Has
@@ -679,6 +681,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             skipLegacyCloudPull: Bool = false,
             skipSmallFilesWhenNoPullChanges: Bool = false,
             restoresLostConversations: Bool = false,
+            restoresOnlyFailed: Bool = false,
             endsWhenPullIsDeferred: Bool = false,
             onlyPulledConversations: Bool = false,
             failuresBefore: Set<String> = [],
@@ -694,11 +697,17 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             self.skipLegacyCloudPull = skipLegacyCloudPull
             self.skipSmallFilesWhenNoPullChanges = skipSmallFilesWhenNoPullChanges
             self.restoresLostConversations = restoresLostConversations
+            self.restoresOnlyFailed = restoresOnlyFailed
             self.endsWhenPullIsDeferred = endsWhenPullIsDeferred
             self.onlyPulledConversations = onlyPulledConversations
             self.failuresBefore = failuresBefore
             self.repairsDamagedConversations = repairsDamagedConversations
             self.countsIncompletePullAttempt = countsIncompletePullAttempt
+        }
+
+        fileprivate func restores(_ lowerId: String, state: MigrationState) -> Bool {
+            restoresLostConversations
+                && (!restoresOnlyFailed || state.failedItems[MigrationState.failureKey(kind: .conversation, id: lowerId)] != nil)
         }
     }
 
@@ -1093,7 +1102,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             let lower = summary.objectId.lowercased()
             return state.completedConversations[lower] != nil && !uncounted.contains(lower)
                 && (!source.isConversationTouchedByPull(summary.objectId) || written.contains(lower))
-                && !(configuration.restoresLostConversations && isGone(lower, packages: packages, onlyInICloud: onlyInICloud))
+                && !(configuration.restores(lower, state: state) && isGone(lower, packages: packages, onlyInICloud: onlyInICloud))
         }.count
 
         if totalConversations > 0 {
@@ -1192,7 +1201,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             state.addedConversationCount = 0
         }
         // Before `migration.json` says that everything is merged: closed in between, the next run finds both or goes on.
-        if configuration.restoresLostConversations, onlyInICloud != nil {
+        if configuration.restoresLostConversations, !configuration.restoresOnlyFailed, onlyInICloud != nil {
             if !cloudPullCompletedThisRun {
                 state = try forgetGone(besides: summaries, packages: packages, onlyInICloud: onlyInICloud, state: state, writer: writer)
             }
@@ -1917,7 +1926,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             }
         }
         if !touchedByPull, wasMovedWhole, damagedPackage == nil {
-            guard configuration.restoresLostConversations, !snapshot.conversation.removed,
+            guard configuration.restores(lower, state: state), !snapshot.conversation.removed,
                   isGone(lower, packages: packages, onlyInICloud: onlyInICloud)
             else {
                 // It only could not be read in between. What failed with changes from the old iCloud history still needs those,
@@ -1970,7 +1979,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         // One found by its id is updated where it is, too: another device converted it and the user renamed it.
         let wasMigratedBefore = state.completedConversations[lower] != nil
         let hasLostPackage = Self.hasLostPackage(lowerId: lower, maxModifiedMs: maxModifiedMs, state: state, area: area)
-        let restoresLostPackage = hasLostPackage && configuration.restoresLostConversations
+        let restoresLostPackage = hasLostPackage && configuration.restores(lower, state: state)
             && isGone(lower, packages: packages, onlyInICloud: onlyInICloud)
 
         do {
