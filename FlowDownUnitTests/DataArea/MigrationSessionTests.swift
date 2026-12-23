@@ -709,6 +709,30 @@ struct MigrationSessionTests {
         }
     }
 
+    @Test @MainActor
+    func `while a chat with something new from the old history is not downloaded it is not over, and goes on once the chat is here`() async throws {
+        try await Self.with("waits-for-download") { device, history in
+            let chat = try Evicted(OldAppData.chatIds[0], device)
+            try history.add(title: "From the other device", id: OldAppData.chatIds[0])
+            Self.coordinator.openSession()
+            try await Self.waitUntilOver(device)
+            #expect(Self.coordinator.currentSession == .init(phase: .stopped, isRequested: true))
+            let page = MigrationProgressViewState.make(from: Self.coordinator.uiSnapshot.value)
+            #expect(page.title == String(localized: "Update Paused") && page.actionBar.primaryAction == .tryAgain)
+
+            await device.startAgain()
+            try await Self.waitUntilOver(device)
+            #expect(Self.coordinator.currentSession == .init(phase: .stopped, isRequested: true))
+            #expect(!F.exists(chat.package), "nothing was written in its place")
+
+            try chat.arrive()
+            await device.startAgain()
+            try await Self.waitUntilOver(device)
+            #expect(Self.coordinator.currentSession == .init(phase: .finished, isRequested: true))
+            #expect(device.titlesInApp.contains("From the other device"))
+        }
+    }
+
     // MARK: Conversations Deleted Outside The App
 
     @Test @MainActor
@@ -1022,6 +1046,27 @@ struct MigrationSessionTests {
     @MainActor
     private static func old(in area: any DataArea, _ device: SyncedDevice) -> [String] {
         device.conversationIds(in: area).filter { (OldAppData.chatIds + History.ids(9)).contains($0) }
+    }
+
+    /// A chat that is only in iCloud until it arrives.
+    @MainActor
+    private struct Evicted {
+        let package: URL
+        private let placeholder: URL
+        private let away: URL
+
+        init(_ id: String, _ device: SyncedDevice) throws {
+            let area = try #require(FDConvDataArea.activeArea)
+            package = try #require(FDConvStore.existingPackage(conversationId: id, root: area.conversationsURL))
+            away = device.sandbox.folder.appendingPathComponent("away.fdconv", isDirectory: true)
+            try FileManager.default.moveItem(at: package, to: away)
+            placeholder = try F.placeholder(for: package)
+        }
+
+        func arrive() throws {
+            try FileManager.default.removeItem(at: placeholder)
+            try FileManager.default.moveItem(at: away, to: package)
+        }
     }
 
     /// As a chat does that is opened before it was moved.

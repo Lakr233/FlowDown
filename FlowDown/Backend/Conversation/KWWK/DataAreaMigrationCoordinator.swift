@@ -890,7 +890,9 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     private func noteRun(_ result: MigrationRunResult, isWhole: Bool) async -> MigrationSessionRecord? {
         let session = state.withLock { s -> MigrationSessionRecord? in
             guard var session = s.session else { return nil }
-            let didEverything = !session.isRequested || isWhole && session.lookedForLostConversations == true
+            // What is new in the old history for a file that is not downloaded is still to be moved.
+            let isWaiting = result.conversationsDeferredNotDownloaded + result.smallFilesDeferredNotDownloaded > 0
+            let didEverything = !session.isRequested || isWhole && session.lookedForLostConversations == true && !isWaiting
             if didEverything, !result.stoppedEarly, !result.legacyPullDeferred { session.isFinished = true }
             // The app looked, and there was nothing: that is no migration to show.
             let isEmpty = !session.isRequested && session.isFinished && (session.updatedConversations ?? 0) == 0
