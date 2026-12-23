@@ -312,7 +312,7 @@ struct ConversationWorkPaceTests {
             DataAreaFiles.accessProbe = { [notes] url in
                 guard url.path.contains(name), url.lastPathComponent == ConversationFileFormat.jsonlFileName else { return }
                 let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
-                notes.add((HeatTests.queueLabel(), size))
+                notes.add((ConversationWorkPaceTests.queueLabel(), size))
             }
         }
 
