@@ -7,6 +7,16 @@ import Storage
 struct DataAreaReimportOutcome: Equatable, Sendable {
     let deferred: Bool
     let result: MigrationRunResult
+
+    /// Read to the end, the old iCloud history included, and nothing failed, was unreadable or waits for a download.
+    var isEverythingMoved: Bool {
+        !deferred && !result.stoppedEarly && result.legacyPullCompleted
+            && result.smallFilesFailed + result.smallFilesDeferredNotDownloaded == 0
+            && result.conversationsFailed + result.conversationsDeferredNotDownloaded == 0
+            && result.state.failedItems.isEmpty
+            && result.state.legacyPullBlockedItems?.isEmpty != false
+            && (result.state.legacyPullSkippedRecords ?? 0) == 0
+    }
 }
 
 /// Outcome of advancing an unfinished read-only legacy CloudKit catch-up pull during a background processing task.
@@ -251,7 +261,21 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     /// only the deletion markers of an iCloud data area say what was deleted.
     func markOldDatabaseErasedOnQueue(for area: any DataArea) throws {
         guard AppEnvironment.current.legacyDatabase.hasLegacyDatabase, !isOldDatabaseFinished(for: area) else { return }
-        try updateOldDatabaseRecord(for: area) { $0.isErased = true }
+        let fingerprint = OldDatabaseFingerprint(databaseAt: AppEnvironment.current.legacyDatabase.databaseLocation)
+        try updateOldDatabaseRecord(for: area) { record in
+            record.isErased = true
+            record.erasedArea = area.identity
+            record.moved = fingerprint
+        }
+    }
+
+    /// Whether 5.x may have written to the old database since its models, servers and templates, and since its conversations
+    /// were last moved into `area`. The completed flags of `migration.json` do not say.
+    private func oldDatabaseChanges(for area: any DataArea) -> (smallFiles: Bool, conversations: Bool) {
+        let database = oldDatabase(AppEnvironment.current.legacyDatabase, for: area)
+        guard let fingerprint = OldDatabaseFingerprint(databaseAt: database.databaseLocation) else { return (false, false) }
+        let record = (try? OldDatabaseRecordStore.read(from: OldDatabaseRecordStore.fileURL(for: area))) ?? nil
+        return (record?.readSmallFiles != fingerprint, record?.readConversations != fingerprint)
     }
 
     /// Starts the new `migration.json` after a reset that deleted the iCloud data with what that reset left for it.
@@ -623,7 +647,8 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             && (!initialState.matchesAreaIdentity(area.identity)
                 || !initialState.smallFilesCompleted
                 || initialState.hasRetriableSmallFileFailures(maxAutoRetryAttempts: config.maxAutoRetryAttempts)
-                || hasSecretFailures)
+                || hasSecretFailures
+                || oldDatabaseChanges(for: area).smallFiles)
         if needsPhase1 {
             let phase1Orchestrator = makeOrchestrator(
                 area: area,
@@ -710,7 +735,9 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             areaIdentity: area.identity,
             syncEnabled: SyncSettings.isSyncEnabled,
         )
+        let changes = oldDatabaseChanges(for: area)
         let needsWork = !diskState.matchesAreaIdentity(area.identity)
+            || changes.smallFiles || changes.conversations
             || !diskState.smallFilesCompleted
             || !diskState.conversationsCompleted
             || hasRetriableConversations
@@ -995,76 +1022,111 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     /// Serialized through `DataAreaSwitchCoordinator` so it never races with sync switches, account changes, or erase
     /// (Ato 5824 M2).
     func reimportFromPreviousICloud() async throws -> DataAreaReimportOutcome {
-        try await DataAreaSwitchCoordinator.shared.runSerializedOperation { [self] in
-            await stopAndWait()
+        try await DataAreaSwitchCoordinator.shared.runSerializedOperation { [self] in try await reimportSerialized() }
+    }
 
-            let area = try await resolveActiveAreaForAction()
-            if case let .readOnly(version) = area.access {
-                throw DataAreaError.readOnly(path: area.rootURL.path, formatVersion: version)
+    /// For "Delete Old Data", inside `runSerializedOperation`: does what "Migrate Data" does once more, because 5.x may have
+    /// been used since, here or on another device. False when something may be left that exists only in the old data.
+    func moveOldDataBeforeDeletion() async throws -> Bool {
+        let database = AppEnvironment.current.legacyDatabase
+        // Not `hasLegacyDatabase`: the folder is gone when only the old iCloud data could not be deleted the last time.
+        let hasDatabase = FileManager.default.fileExists(atPath: database.databaseLocation.path)
+        guard hasDatabase || SyncSettings.isCloudSyncSupported else { return true }
+        let area = try await resolveActiveAreaForAction()
+        let recordURL = OldDatabaseRecordStore.fileURL(for: area)
+        let record = try OldDatabaseRecordStore.read(from: recordURL)
+        // After "Erase All Data" the old iCloud history would bring back what was erased.
+        if record?.isErased != true || record?.erasedArea != area.identity {
+            let stateURL = MigrationStateStore.fileURL(for: area)
+            let wasPending = MigrationStateStore.read(from: stateURL).pendingLegacyCloudPull
+            // It may still be open as it was before 5.x wrote to it.
+            database.close()
+            let outcome = try await reimportSerialized()
+            if outcome.deferred, !wasPending {
+                // Offline: nothing is due that was not before, and the next attempt reads the history again.
+                let restored = try MigrationStateStore.update(at: stateURL) { $0.pendingLegacyCloudPull = false }
+                state.withLock { $0.legacyCloudPullDeferred = false }
+                applyStateSnapshot(restored, for: area)
             }
-
-            let gen = state.withLock { s -> Int in
-                s.isStarted = true
-                s.generation += 1
-                s.isReimportMode = true
-                s.showsLegacyCloudStep = true
-                s.legacyCloudPullDeferred = false
-                s.legacyPullSucceededThisRun = false
-                s.updatedConversationCount = 0
-                return s.generation
-            }
-
-            let localModels = await MainActor.run { FDConvSession.localModelNames() }
-            let secretStore = ModelManager.shared.secretStore
-            let reconciler = ConversationManager.shared.files.activeReconciler
-            var config = state.withLock { $0.configurationProvider() }
-            config.forceLegacyCloudPull = true
-            config.includeExhaustedRetries = true
-            config.skipLegacyCloudPull = false
-
-            let orchestrator = makeOrchestrator(
-                area: area,
-                secretStore: secretStore,
-                localModels: localModels,
-                reconciler: reconciler,
-                publishProgress: true,
-            )
-            let result: MigrationRunResult
-            do {
-                result = try await orchestrator.run(configuration: config)
-            } catch {
-                publishStoppedAfterError()
-                throw error
-            }
-            if isCurrentGeneration(gen) {
-                state.withLock { s in
-                    s.legacyCloudPullDeferred = result.legacyPullDeferred
-                    s.updatedConversationCount = result.conversationsMigrated
-                }
-                applyStateSnapshot(result.state, for: area)
-            }
-            await SmallFilesCoordinator.shared.reloadNow()
-            if let reconciler {
-                await reconciler.drain()
-                await withCheckedContinuation { continuation in
-                    DispatchQueue.main.async { continuation.resume() }
-                }
-            }
-            await MainActor.run {
-                ConversationManager.shared.scanAll()
-                DataAreaSyncStatusMonitor.shared.refreshCountsOnly()
-            }
-            if !result.stoppedEarly {
-                closeLegacyReaderIfMigrationComplete(result.state, for: area)
-                publishProgress(MigrationProgress(
-                    phase: .completed,
-                    completed: result.conversationsMigrated,
-                    total: result.conversationsMigrated,
-                    failedCount: result.state.failedItems.count,
-                ))
-            }
-            return DataAreaReimportOutcome(deferred: result.legacyPullDeferred, result: result)
+            guard outcome.isEverythingMoved,
+                  LocalSecretFailures.all(in: LocalSecretFailures.fileURL(for: area)).isEmpty
+            else { return false }
         }
+        guard hasDatabase else { return true }
+        // Of another iCloud account's database nothing was moved just now: it must be as it was when that one had everything.
+        guard let fingerprint = OldDatabaseFingerprint(databaseAt: database.databaseLocation) else { return false }
+        return try OldDatabaseRecordStore.read(from: recordURL)?.moved == fingerprint
+    }
+
+    private func reimportSerialized() async throws -> DataAreaReimportOutcome {
+        await stopAndWait()
+
+        let area = try await resolveActiveAreaForAction()
+        if case let .readOnly(version) = area.access {
+            throw DataAreaError.readOnly(path: area.rootURL.path, formatVersion: version)
+        }
+
+        let gen = state.withLock { s -> Int in
+            s.isStarted = true
+            s.generation += 1
+            s.isReimportMode = true
+            s.showsLegacyCloudStep = true
+            s.legacyCloudPullDeferred = false
+            s.legacyPullSucceededThisRun = false
+            s.updatedConversationCount = 0
+            return s.generation
+        }
+
+        let localModels = await MainActor.run { FDConvSession.localModelNames() }
+        let secretStore = ModelManager.shared.secretStore
+        let reconciler = ConversationManager.shared.files.activeReconciler
+        var config = state.withLock { $0.configurationProvider() }
+        config.forceLegacyCloudPull = true
+        config.includeExhaustedRetries = true
+        config.skipLegacyCloudPull = false
+
+        let orchestrator = makeOrchestrator(
+            area: area,
+            secretStore: secretStore,
+            localModels: localModels,
+            reconciler: reconciler,
+            publishProgress: true,
+        )
+        let result: MigrationRunResult
+        do {
+            result = try await orchestrator.run(configuration: config)
+        } catch {
+            publishStoppedAfterError()
+            throw error
+        }
+        if isCurrentGeneration(gen) {
+            state.withLock { s in
+                s.legacyCloudPullDeferred = result.legacyPullDeferred
+                s.updatedConversationCount = result.conversationsMigrated
+            }
+            applyStateSnapshot(result.state, for: area)
+        }
+        await SmallFilesCoordinator.shared.reloadNow()
+        if let reconciler {
+            await reconciler.drain()
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+        }
+        await MainActor.run {
+            ConversationManager.shared.scanAll()
+            DataAreaSyncStatusMonitor.shared.refreshCountsOnly()
+        }
+        if !result.stoppedEarly {
+            closeLegacyReaderIfMigrationComplete(result.state, for: area)
+            publishProgress(MigrationProgress(
+                phase: .completed,
+                completed: result.conversationsMigrated,
+                total: result.conversationsMigrated,
+                failedCount: result.state.failedItems.count,
+            ))
+        }
+        return DataAreaReimportOutcome(deferred: result.legacyPullDeferred, result: result)
     }
 
     /// Manually retries all failed items (ignoring the 3-attempt automatic cap; `includeExhaustedRetries: true`).

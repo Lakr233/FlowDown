@@ -15,9 +15,17 @@ public struct OldDatabaseRecord: Codable, Equatable, Sendable {
     public var ownerToken: Data?
     /// Everything was erased on this device: nothing of the database is moved or shown any more.
     public var isErased: Bool?
+    /// The data area in use then. Its old iCloud history was erased with it, and is not read again to be on the safe side.
+    public var erasedArea: String?
     /// Left by a reset that deleted the iCloud data, too: the `MigrationState.legacyPullCompletions` the new `migration.json`
     /// starts with, so that the old iCloud history is not read into the emptied iCloud again. Nil once it is there.
     public var pulledHistories: [String: Int64]?
+    /// The database as it was when its models, servers and templates, and when its conversations were last gone through to
+    /// the end. Nil or another one than now: something may have been written in 5.x since, and they are gone through again.
+    public var readSmallFiles: OldDatabaseFingerprint?
+    public var readConversations: OldDatabaseFingerprint?
+    /// The database as it was when everything in it was moved, or erased, with nothing left over: only that one may be deleted.
+    public var moved: OldDatabaseFingerprint?
 
     public init(
         version: Int = currentVersion,
@@ -50,13 +58,46 @@ public struct OldDatabaseRecord: Codable, Equatable, Sendable {
     }
 }
 
+/// Size and date of the 5.x database and of its `-wal` file, which tell whether something was written since.
+public struct OldDatabaseFingerprint: Codable, Equatable, Sendable {
+    public var size: Int64
+    public var modifiedMs: Int64
+    public var walSize: Int64
+    public var walModifiedMs: Int64
+
+    /// Nil without a database, and when it cannot be looked at now.
+    public init?(databaseAt url: URL) {
+        guard let database = try? Self.sizeAndDate(of: url), database.size > 0,
+              let wal = try? Self.sizeAndDate(of: URL(fileURLWithPath: url.path + "-wal"))
+        else { return nil }
+        (size, modifiedMs) = database
+        // An empty one says nothing, and is made by opening the database.
+        (walSize, walModifiedMs) = wal.size > 0 ? wal : (0, 0)
+    }
+
+    /// Zero for a file that is not there.
+    private static func sizeAndDate(of url: URL) throws -> (size: Int64, modifiedMs: Int64) {
+        guard FileManager.default.fileExists(atPath: url.path) else { return (0, 0) }
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        guard let size = attributes[.size] as? NSNumber, let date = attributes[.modificationDate] as? Date else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        return (size.int64Value, Int64((date.timeIntervalSince1970 * 1000).rounded()))
+    }
+}
+
 public enum OldDatabaseRecordStore {
     public static let fileName = "old-database.json"
     private static let lock = NSLock()
 
     /// Beside `migration.json`, outside every data area.
     public static func fileURL(for area: any DataArea) -> URL {
-        MigrationStateStore.fileURL(for: area).deletingLastPathComponent().appendingPathComponent(fileName, isDirectory: false)
+        fileURL(besideStateFile: MigrationStateStore.fileURL(for: area))
+    }
+
+    /// Beside `migrationStateURL`.
+    static func fileURL(besideStateFile migrationStateURL: URL) -> URL {
+        migrationStateURL.deletingLastPathComponent().appendingPathComponent(fileName, isDirectory: false)
     }
 
     /// Nil without a file, and for one that cannot be decoded, which is moved aside. Throws when it is there and cannot be

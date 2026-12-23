@@ -735,6 +735,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         }
 
         state.prepareForAreaIdentity(startedAreaIdentity)
+        let fingerprint = OldDatabaseFingerprint(databaseAt: legacyReader.databaseLocation)
 
         // Step 1: Optional read-only CloudKit pull (never writes to Objects.db, never uploads, never mutates SyncEngine state).
         let stageFolder = LegacyPullStage.folder(besideStateFile: migrationStateURL)
@@ -824,7 +825,9 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
 
         // Step 2 (Phase 1): Small files FIRST (`Models/`, `MCP/`, `Templates/` + `SecretStore` + `LocalSecretFailures`).
         var itemIndex = 0
+        let readBefore = fingerprint == nil ? nil : oldDatabaseRecord()
         let shouldRunSmallFiles = !(configuration.skipSmallFilesWhenNoPullChanges && !result.legacyPullHadSmallFileChanges && state.smallFilesCompleted)
+            || readBefore?.readSmallFiles != fingerprint
         if shouldRunSmallFiles {
             let cloudModels = try source.mergedCloudModels()
             let mcpServers = try source.mergedMCPServers()
@@ -961,6 +964,9 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 state.smallFilesCompleted = true
             }
             state = try writer.flushNow(state: state)
+            if result.smallFilesDeferredNotDownloaded == 0 {
+                noteOldDatabase(fingerprint) { $0.readSmallFiles = fingerprint }
+            }
             await onPhase1Completed?(state)
         }
 
@@ -1082,6 +1088,14 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             LegacyPullStage.discard(stageFolder)
         }
         result.state = state
+        if result.conversationsDeferredNotDownloaded == 0 {
+            let isMoved = state.failedItems.isEmpty && result.conversationsFailed == 0 && result.smallFilesFailed == 0
+                && LocalSecretFailures.all(in: LocalSecretFailures.fileURL(for: area)).isEmpty
+            noteOldDatabase(fingerprint) { record in
+                record.readConversations = fingerprint
+                record.moved = isMoved && record.readSmallFiles == fingerprint ? fingerprint : nil
+            }
+        }
         onProgress?(MigrationProgress(
             phase: .completed,
             completed: totalConversations,
@@ -1089,6 +1103,22 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             failedCount: state.failedItems.count,
         ))
         return result
+    }
+
+    /// What earlier runs saw of the old database; nil when nothing is known, and everything is gone through again.
+    private func oldDatabaseRecord() -> OldDatabaseRecord? {
+        (try? OldDatabaseRecordStore.read(from: OldDatabaseRecordStore.fileURL(besideStateFile: migrationStateURL))) ?? nil
+    }
+
+    /// Saves what this run saw of the database that had `fingerprint` when the run began, unless it was written to since.
+    private func noteOldDatabase(_ fingerprint: OldDatabaseFingerprint?, _ mutate: (inout OldDatabaseRecord) -> Void) {
+        guard let fingerprint, OldDatabaseFingerprint(databaseAt: legacyReader.databaseLocation) == fingerprint else { return }
+        do {
+            try OldDatabaseRecordStore.update(at: OldDatabaseRecordStore.fileURL(besideStateFile: migrationStateURL), mutate)
+        } catch {
+            // The next launch goes through it again.
+            Logger.database.errorFile("[Migration] cannot record that the old database was read: \(error)")
+        }
     }
 
     // MARK: On-Demand Single-Conversation Migration (Mid-Migration Open / Send / Edit)

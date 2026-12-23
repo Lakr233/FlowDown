@@ -476,6 +476,11 @@ extension SettingController.SettingContent {
                     guard skipCheck || LegacyDataCleanup.isMigrationFullyCompleted(snapshot, persisted: persisted) else {
                         throw LegacyDataCleanupError.migrationNotFinished
                     }
+                    // Deletes the only copy of what 5.x wrote since, unless that is moved first.
+                    if !skipCheck, await (try? DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion()) != true {
+                        Logger.app.errorFile("[LegacyDataCleanup] not everything was moved, the old data stays")
+                        throw LegacyDataCleanupError.localDeleteFailed
+                    }
                     try await LegacyDataCleanup.deleteLegacyData(using: dependencies)
                 }
                 legacyDeletionFailed = false
