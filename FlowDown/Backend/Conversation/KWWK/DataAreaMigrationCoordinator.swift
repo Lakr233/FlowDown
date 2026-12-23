@@ -685,7 +685,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     /// A session goes on as what it is, and one that runs is left as it is.
     func prepareForRetry(isReimport: Bool) {
         let (isRunning, session, isPutOff, isDeviceMoved) = state.withLock { s in
-            (s.isRunning, s.session, s.legacyCloudPullDeferred, s.activeMigrationState.map {
+            (s.isRunning, s.session, s.legacyCloudPullDeferred || s.activeMigrationState?.hasUnreadLegacyHistory == true, s.activeMigrationState.map {
                 $0.smallFilesCompleted && $0.conversationsCompleted && $0.failedItems.isEmpty
             } ?? false)
         }
@@ -1214,7 +1214,6 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             && (SyncSettings.isSyncEnabled || initialState.pendingLegacyCloudPull)
         state.withLock { s in
             s.showsLegacyCloudStep = showsLegacyCloud
-            s.legacyCloudPullDeferred = initialState.hasUnreadLegacyHistory
             s.isReimportMode = s.session?.isRequested == true
             s.updatedConversationCount = initialState.matchesAreaIdentity(area.identity) ? initialState.completedConversations.count : 0
         }
@@ -1429,6 +1428,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             runConfig.onlyPulledConversations = !movesDevice
             runConfig.countsIncompletePullAttempt = countsIncompletePull
             state.withLock { s in
+                s.legacyCloudPullDeferred = false
                 s.legacyPullSucceededThisRun = false
                 s.showsLegacyCloudStep = isRequested || !runConfig.skipLegacyCloudPull
                     && (SyncSettings.isSyncEnabled || diskState.pendingLegacyCloudPull || hasBlockedPullItems)
@@ -1924,6 +1924,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                 s.isStarted = true
                 s.generation += 1
                 s.isReimportMode = s.session?.isRequested == true
+                s.legacyCloudPullDeferred = false
                 s.legacyPullSucceededThisRun = false
                 return s.generation
             }
@@ -2359,7 +2360,9 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         let convFailed = failures.filter { $0.kind == .conversation }.count
         let totalFailed = max(failures.count, s.latestProgress.failedCount)
         let isPullPending = activeState?.pendingLegacyCloudPull == true && !s.legacyPullSucceededThisRun
-        let deferred = s.legacyCloudPullDeferred || isPullPending && activeState?.hasUnreadLegacyHistory == true
+        // While something runs it waits for its turn, until iCloud was asked and could not be reached.
+        let deferred = s.legacyCloudPullDeferred
+            || isPullPending && !s.latestProgress.isMigrating && activeState?.hasUnreadLegacyHistory == true
         let pullCompleted = s.legacyPullSucceededThisRun
             || ((activeState?.legacyPullCompletedOnce ?? false) && !deferred && !isPullPending && !goesOn)
         return MigrationFlowSnapshot(

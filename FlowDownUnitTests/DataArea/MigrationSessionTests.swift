@@ -413,6 +413,46 @@ struct MigrationSessionTests {
         }
     }
 
+    enum Again: CaseIterable, Sendable {
+        case tryAgain, migrateData, nextLaunch, networkIsBack
+    }
+
+    /// This device is gone through before iCloud is asked.
+    @Test(arguments: Again.allCases) @MainActor
+    func `after it was offline the previous iCloud is waiting, not skipped, until it is asked again`(again: Again) async throws {
+        struct Broken: Error {}
+        try await SyncedDevice.with("session-again-\(again)", puller: History.first, oldDatabase: OldAppData.seed) { device in
+            let history = try History.reset(chats: Self.chats)
+            history.setOffline(true)
+            Self.coordinator.itemFailureHook = { if $0.id == OldAppData.chatIds[0] { throw Broken() } }
+            _ = try await device.launch()
+            try await Self.waitUntilOver(device)
+            if again == .migrateData { Self.coordinator.openSession() }
+            await device.settle()
+            let paused = MigrationProgressViewState.make(from: Self.coordinator.uiSnapshot.value)
+            try #require(paused.title == String(localized: "Update Paused") && paused.historyStatus == .skippedOffline)
+
+            history.setOffline(false)
+            Self.coordinator.itemFailureHook = nil
+            let seen = Self.pages()
+            switch again {
+            case .tryAgain, .migrateData:
+                Self.coordinator.prepareForRetry(isReimport: again == .migrateData)
+                await Self.coordinator.retryFromFlow(isReimport: again == .migrateData)
+            case .nextLaunch: await device.startAgain()
+            case .networkIsBack: await Self.coordinator.resumeSession().value
+            }
+            try await Self.waitUntilOver(device)
+
+            let moving = seen.all.filter { $0.title == String(localized: "Moving Your Data") }
+            let asked = try #require(moving.firstIndex { if case .running = $0.historyStatus { true } else { false } })
+            #expect(moving[..<asked].contains { if case .running = $0.steps[1].status { true } else { false } }, "this device was not gone through")
+            #expect(moving[..<asked].allSatisfy { [.pending, nil].contains($0.historyStatus) })
+            #expect(!moving.contains { $0.historyStatus == .skippedOffline })
+            #expect(MigrationProgressViewState.make(from: Self.coordinator.uiSnapshot.value).title == String(localized: "All Moved"))
+        }
+    }
+
     @Test @MainActor
     func `Migrate Data takes over what the app could not finish, and Try Again brings back what is gone`() async throws {
         try await SyncedDevice.with("session-taken-over", puller: History.first, oldDatabase: OldAppData.seed) { device in
