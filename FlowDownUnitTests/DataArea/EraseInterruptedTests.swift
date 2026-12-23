@@ -102,7 +102,49 @@ struct EraseInterruptedTests {
         }
     }
 
+    @Test @MainActor
+    func `what was written and not sent stays in its composer until everything is erased`() async throws {
+        try await SyncedDevice.with("erase-draft", oldDatabase: OldAppData.seed) { device in
+            let packages = try await Self.packagesWithSyncOff(on: device)
+            let id = OldAppData.chatIds[0]
+            ConversationManager.shared.setRichEditorObject(identifier: id, .init(text: "Not sent yet"))
+            defer { ConversationManager.shared.setRichEditorObject(identifier: id, nil) }
+            defer { Self.setLocked(false, packages) }
+            Self.setLocked(true, packages)
+            await #expect(throws: (any Error).self) { try await DataMaintenance.eraseAllData() }
+            Self.setLocked(false, packages)
+            #expect(ConversationManager.shared.getRichEditorObject(identifier: id)?.text == "Not sent yet")
+
+            try await DataMaintenance.eraseAllData()
+            #expect(ConversationManager.shared.getRichEditorObject(identifier: id) == nil)
+        }
+    }
+
     // MARK: Erase All Data With Sync On
+
+    @Test @MainActor
+    func `when nothing could be erased the previous iCloud goes on being read`() async throws {
+        let history = LateHistory()
+        try await SyncedDevice.with("erase-refused-history", puller: history, oldDatabase: OldAppData.seed) { device in
+            let area = try await device.launch()
+            try #require(area.kind == .iCloud && device.conversationIds(in: area) == OldAppData.chatIds)
+            let state = MigrationStateStore.fileURL(for: area)
+            try #require(history.isAskedFor && !MigrationStateStore.read(from: state).legacyPullCompletedOnce)
+
+            let markers = ConversationDeletion.markerURL(root: area.conversationsURL, conversationId: LateHistory.id).deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: markers, withIntermediateDirectories: true)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: markers.path) }
+            try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: markers.path)
+            history.comeOnline()
+            await #expect(throws: (any Error).self) { try await DataMaintenance.eraseAllData() }
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: markers.path)
+            await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
+            await device.settle()
+            #expect(area.deletionMarkers().isEmpty, "nothing was erased")
+            #expect(device.conversationIds(in: area) == (OldAppData.chatIds + [LateHistory.id]).sorted())
+            #expect(device.titlesInApp.contains(LateHistory.title))
+        }
+    }
 
     @Test @MainActor
     func `erasing again after an erase that was closed halfway marks what is only in the old database as deleted, too`() async throws {
@@ -163,6 +205,31 @@ struct EraseInterruptedTests {
     }
 
     // MARK: Helpers
+
+    /// The previous iCloud cannot be reached at first. It has a conversation no device with 6.0 has.
+    private final class LateHistory: LegacyCloudKitPulling, @unchecked Sendable {
+        static let id = "99990000-9999-4999-8999-999999999999"
+        static let title = "Only In The Previous iCloud"
+        private let state = OSAllocatedUnfairLock(initialState: (isAskedFor: false, isOnline: false))
+
+        var isAskedFor: Bool { state.withLock { $0.isAskedFor } }
+        func comeOnline() { state.withLock { $0.isOnline = true } }
+
+        func pull(sinceChangeToken _: Data?, force _: Bool, timeout _: TimeInterval) async -> LegacyCloudKitPullResult {
+            let isOnline = state.withLock { state in
+                state.isAskedFor = true
+                return state.isOnline
+            }
+            guard isOnline else { return .deferred("offline") }
+            let date = Date().addingTimeInterval(-600)
+            var delta = LegacyPullDelta()
+            delta.conversations = [LegacyConversationRow(objectId: Self.id, title: Self.title, creation: date, shouldAutoRename: false, modified: date)]
+            delta.messages = [LegacyPulledMessage(conversationId: Self.id, row: LegacyMessageRow(
+                objectId: UUID().uuidString, creation: date, modified: date, role: Message.Role.user.rawValue, document: "Hello",
+            ))]
+            return .completed(delta)
+        }
+    }
 
     /// The first launch after the update, with sync off: both old conversations are on this device.
     @MainActor

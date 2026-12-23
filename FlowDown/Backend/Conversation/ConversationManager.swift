@@ -251,8 +251,8 @@ class ConversationManager: NSObject {
     }
 
     @MainActor
-    func didEraseAllData(erasedConversations: [Conversation.ID]) {
-        clearRichEditorObject()
+    func didEraseAllData(erasedConversations: [Conversation.ID], keepsUnsent: Bool = false) {
+        if !keepsUnsent { clearRichEditorObject() }
         ConversationManager.shouldShowGuideMessage = true
         scanAll()
         for identifier in erasedConversations {

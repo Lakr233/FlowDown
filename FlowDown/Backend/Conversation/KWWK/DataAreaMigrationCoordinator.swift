@@ -1919,22 +1919,45 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
 
     /// Ends the legacy pull for good before `DataMaintenance.eraseAllData()` erases anything: conversations that exist only
     /// in the previous iCloud history are not known here, so they get no deletion marker and a later pull would bring them
-    /// back. Throws when that cannot be saved; nothing is erased then.
-    func endLegacyPullBeforeEraseOnQueue(for area: any DataArea) throws {
-        let stateURL = MigrationStateStore.fileURL(for: area)
+    /// back. Throws when that cannot be saved; nothing is erased then. Returns what takes that back: it is read again from its
+    /// beginning then.
+    func endLegacyPullBeforeEraseOnQueue(for area: any DataArea) throws -> () -> Void {
+        let stateURL = MigrationStateStore.fileURL(for: area), sessionURL = MigrationSessionStore.fileURL(for: area)
+        let previous = MigrationStateStore.read(from: stateURL)
         // First: one that goes on at the next launch would read everything back.
-        state.withLock {
-            $0.session = nil
-            $0.movedBeforeSession = nil
+        let (session, moved) = state.withLock { s in
+            defer {
+                s.session = nil
+                s.movedBeforeSession = nil
+            }
+            return (s.session, s.movedBeforeSession)
         }
-        try MigrationSessionStore.save(nil, to: MigrationSessionStore.fileURL(for: area))
-        let account = LegacyPullStage.account(besideStateFile: stateURL)
-        try MigrationStateStore.update(at: stateURL) { state in
-            state.prepareForAreaIdentity(area.identity)
-            state.completeLegacyPull(account: account, atMs: ConversationTimestamp.milliseconds(of: Date()))
+        let takeBack = { [self] in
+            state.withLock {
+                $0.session = session
+                $0.movedBeforeSession = moved
+            }
+            do {
+                try MigrationSessionStore.save(session?.areaIdentity.isEmpty == true ? nil : session, to: sessionURL)
+                try MigrationStateStore.update(at: stateURL) { $0 = previous }
+            } catch {
+                Logger.syncEngine.errorFile("[MigrationPull] nothing was erased, but the previous iCloud is not read any more: \(error)")
+            }
+        }
+        do {
+            try MigrationSessionStore.save(nil, to: sessionURL)
+            let account = LegacyPullStage.account(besideStateFile: stateURL)
+            try MigrationStateStore.update(at: stateURL) { state in
+                state.prepareForAreaIdentity(area.identity)
+                state.completeLegacyPull(account: account, atMs: ConversationTimestamp.milliseconds(of: Date()))
+            }
+        } catch {
+            takeBack()
+            throw error
         }
         LegacyPullStage.discard(besideStateFile: stateURL)
         Logger.syncEngine.infoFile("[MigrationPull] ended: all data is being erased")
+        return takeBack
     }
 
     /// Marks migration completed and clears all `failedItems` for `area` after `DataMaintenance.eraseAllData()` writes
