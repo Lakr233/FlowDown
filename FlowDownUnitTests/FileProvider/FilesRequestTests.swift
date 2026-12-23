@@ -90,6 +90,9 @@
             }
 
             func quit() async {
+                // A round that is still running ends under the hook it began with, and none begins after it.
+                FilesCopyKeeper.shared.closeForTesting()
+                await FilesRequestRunner.shared.run()
                 FilesRequestRunner.shared.setStepHookForTesting(nil)
                 ConversationSessionManager.shared.closeAndInvalidateAllSessions()
                 await ConversationManager.shared.files.resetAndStopReconciler()
@@ -249,6 +252,8 @@
                 ConversationManager.shared.applyFallbackTitle("First message", to: renamed.id)
                 #expect(ConversationManager.shared.conversations.value[renamed.id]?.title == "From Files")
                 #expect(ModelManager.shared.cloudModels.value.map(\.name).sorted() == ["Model From Files", "Model m2"])
+                // Files gets its names from a list the app writes a moment later.
+                await ConversationManager.finishFileProviderTitles()
                 let after = d.files()
                 #expect(throws: (any Error).self) { try after.entry(for: deleted.fileId) }
                 #expect(try after.entry(for: renamed.fileId).name == "From Files.fdconv")
@@ -729,7 +734,7 @@
                 #expect(try Self.title(d.contents(away)) == "New")
                 #expect(Set(d.requests.all().map(\.path)) == [gone.path, deleted.path])
 
-                try aWeekLater(d)
+                try await aWeekLater(d)
                 await d.settle()
                 #expect(d.requests.all().isEmpty)
                 #expect(throws: (any Error).self) { try d.files().entry(for: gone.fileId) }
@@ -738,12 +743,14 @@
 
         /// What waits for its item has done so for longer than it is kept.
         @MainActor
-        private func aWeekLater(_ d: Device) throws {
+        private func aWeekLater(_ d: Device) async throws {
             for var old in d.requests.all() {
                 old.createdMs -= 8 * 86_400_000
                 try d.requests.update(old)
-                FilesRequestRunner.shared.setTriedForTesting(old.id)
             }
+            // A round that began before has read the young requests, and would put them off again.
+            await FilesRequestRunner.shared.run()
+            for old in d.requests.all() { FilesRequestRunner.shared.setTriedForTesting(old.id) }
         }
 
         @Test @MainActor
@@ -774,7 +781,7 @@
                 #expect(d.requests.all().map(\.path) == [gone.path])
                 #expect(!DataAreaFixtures.exists(coming.url) && d.deletedAt(coming) != nil)
 
-                try aWeekLater(d)
+                try await aWeekLater(d)
                 await d.settle()
                 #expect(d.requests.all().isEmpty)
                 #expect(d.deletedAt(gone) == nil)
@@ -805,7 +812,7 @@
                 #expect(!DataAreaFixtures.exists(quiet) && SmallFileStore.hasDeletionMarker(id: "m2", kind: .model, in: d.area))
                 #expect(try d.files().children(of: MappedRootKind.cloudModels.itemIdentifier).map(\.name) == ["Changed later.fdmodel"])
 
-                try aWeekLater(d)
+                try await aWeekLater(d)
                 await d.settle()
                 #expect(d.requests.all().isEmpty)
                 #expect(!SmallFileStore.hasDeletionMarker(id: "m3", kind: .model, in: d.area))
@@ -1067,6 +1074,7 @@
                 try await d.launch()
                 #expect(try Self.title(d.contents(item)) == "New")
                 #expect(try !String(decoding: Data(contentsOf: ConversationPackage.jsonlURL(package: item.url)), as: UTF8.self).contains(listed.title))
+                await ConversationManager.finishFileProviderTitles()
                 #expect(try d.files().entry(for: item.fileId).name == "New.fdconv")
             }
         }
@@ -1098,21 +1106,19 @@
                 try await d.launch()
                 await d.quit()
                 _ = try d.files().deleteItem(withIdentifier: item.fileId)
+                let isWriting = OSAllocatedUnfairLock(initialState: false)
+                // Opening the data wakes the delete at once. It is held until the app's write is on the queue.
+                FilesRequestRunner.shared.setStepHookForTesting { step, _ in
+                    while step == .begun, !isWriting.withLock({ $0 }) { Thread.sleep(forTimeInterval: 0.01) }
+                }
                 try await d.openData()
                 let (jsonl, ms) = (ConversationPackage.jsonlURL(package: item.url), Self.nowMs + 60000)
                 let entry = Self.message("later", after: "a", ms: ms)
-                let isWriting = DispatchSemaphore(value: 0)
                 // The app writes on the conversation's queue, and the delete is behind it.
                 DataAreaQueue.conversation(item.id).enqueue {
-                    isWriting.signal()
+                    isWriting.withLock { $0 = true }
                     Thread.sleep(forTimeInterval: 1)
                     try? ConversationFileWriter.appending(entry, to: Data(contentsOf: jsonl)).write(to: jsonl)
-                }
-                await withCheckedContinuation { continuation in
-                    DispatchQueue.global().async {
-                        isWriting.wait()
-                        continuation.resume()
-                    }
                 }
                 await d.settle()
                 #expect(d.requests.all().isEmpty)
