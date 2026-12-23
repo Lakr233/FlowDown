@@ -7,19 +7,22 @@ import UIKit
 import UniformTypeIdentifiers
 
 extension RichEditorView {
+    /// The person is about to add something: what a Shortcut asked to send does not go out behind the picker.
+    private func dropPendingSend() { ShortcutPendingSendCoordinator.shared.consumePendingSend(for: storage.id) }
+
     func presentSpeechRecognition() {
+        dropPendingSend()
         let controller = SimpleSpeechController()
         controller.callback = { [weak self] text in
-            guard let self else { return }
-            ShortcutPendingSendCoordinator.shared.consumePendingSend(for: storage.id)
-            inputEditor.set(text: (inputEditor.textView.text ?? "") + text)
-            inputEditor.textView.becomeFirstResponder()
+            self?.inputEditor.set(text: (self?.inputEditor.textView.text ?? "") + text)
+            self?.inputEditor.textView.becomeFirstResponder()
         }
         controller.onErrorCallback = { [weak self] in self?.delegate?.onRichEditorError($0.localizedDescription) }
         parentViewController?.present(controller, animated: true)
     }
 
     func openCamera() {
+        dropPendingSend()
         guard let parent = parentViewController else { return }
         guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
             delegate?.onRichEditorError(String(localized: "Camera is not available, please grant camera permission"))
@@ -34,6 +37,7 @@ extension RichEditorView {
     }
 
     func openPhotoPicker() {
+        dropPendingSend()
         var config = PHPickerConfiguration()
         config.selectionLimit = 4
         config.filter = .images
@@ -43,6 +47,7 @@ extension RichEditorView {
     }
 
     func openFilePicker() {
+        dropPendingSend()
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.data, .image, .text, .plainText, .pdf, .audio])
         picker.delegate = self
         picker.allowsMultipleSelection = true
@@ -50,6 +55,7 @@ extension RichEditorView {
     }
 
     func requestWebScrubber() {
+        dropPendingSend()
         let alert = AlertInputViewController(
             title: "Capture Web Content",
             message: "Please paste or enter the URL here, the web content will be fetched later.",

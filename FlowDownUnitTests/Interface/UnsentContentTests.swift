@@ -445,44 +445,82 @@ struct UnsentContentTests {
         }
     }
 
-    enum Leaving: String { case list, menu }
+    enum Leaving: String { case list, menu, menuToDraft }
 
-    /// The person opens B while a Shortcut's send waits in A: from the list, or with a menu command, which switches the chat view itself.
-    @Test(arguments: [Leaving.list, .menu]) @MainActor
+    /// The person opens B while a Shortcut's send waits in A: from the list, or with a menu command, which switches the
+    /// chat view itself. What is in A's composer stays with A, and B shows its own draft, if it has one.
+    @Test(arguments: [Leaving.list, .menu, .menuToDraft]) @MainActor
     func `a send that waits is not done after the person left the conversation`(_ leaving: Leaving) async throws {
         try await Self.onMainScreen("send") { main, a, b, open in
             let pending = ShortcutPendingSendCoordinator.shared
             pending.reset()
             defer { pending.reset() }
             let editor = main.chatView.editor
+            let manager = ConversationManager.shared
+            let png = try #require(ModelManager.testImage.pngData())
+            @MainActor func composer() -> [String] { [editor.inputEditor.textView.text ?? "", "\(editor.attachmentsBar.attachments.count)"] }
+            @MainActor func draft(_ id: String) -> [String] {
+                let draft = manager.getRichEditorObject(identifier: id)
+                return [draft?.text ?? "", "\(draft?.attachments.count ?? 0)"]
+            }
             // The test app's own screen follows the selection and would send for A, so the selection stays at B.
             try await open(b)
             main.load(a)
             await AppDataArea.mainTurns()
             editor.inputEditor.set(text: "Look at this")
             editor.publishNewEditorStatus()
-            let photo = LateItem()
-            try await Self.drop([photo], in: editor)
+            let photos = [LateItem(), LateItem()]
+            try await Self.drop(photos, in: editor)
+            photos[0].arrive(png)
+            try await ConvTest.waitUntil(timeout: .seconds(10)) { editor.attachmentsBar.attachments.count == 1 }
             pending.markPendingSend(for: a)
             // As the Shortcut itself opens it.
             main.load(a)
             main.chatView.focusEditor()
             await AppDataArea.mainTurns()
-            #expect(pending.pendingConversationID == a && editor.inputEditor.textView.text == "Look at this")
+            #expect(pending.pendingConversationID == a && composer() == ["Look at this", "1"])
 
-            switch leaving {
-            case .list: main.load(b)
-            case .menu: main.chatView.use(conversation: b)
+            var ownDraft: RichEditorView.Object?
+            if leaving == .menuToDraft {
+                ownDraft = RichEditorView.Object()
+                ownDraft?.text = "For B"
             }
+            manager.setRichEditorObject(identifier: b, ownDraft)
+            let inB = [ownDraft?.text ?? "", "0"]
+            if leaving != .list {
+                main.chatView.use(conversation: b)
+                main.chatView.focusEditor()
+                #expect(composer() == inB && draft(b) == inB, "just after the menu command: \(composer()), stored \(draft(b))")
+            }
+            main.load(b)
             #expect(pending.pendingConversationID == nil, "still waits in A")
+            #expect(composer() == inB && draft(b) == inB && draft(a) == ["Look at this", "1"], "\(composer()), stored \(draft(b)), of A \(draft(a))")
 
-            let png = try #require(ModelManager.testImage.pngData())
-            photo.arrive(png)
-            try await ConvTest.waitUntil(timeout: .seconds(10)) { ConversationManager.shared.getRichEditorObject(identifier: a)?.attachments.count == 1 }
+            photos[1].arrive(png)
+            try await ConvTest.waitUntil(timeout: .seconds(10)) { draft(a) == ["Look at this", "2"] }
             await editor.importQueue.waitUntilIdle()
+            #expect(composer() == inB && draft(b) == inB)
             main.load(a)
             await AppDataArea.mainTurns()
-            #expect(editor.inputEditor.textView.text == "Look at this" && editor.attachmentsBar.attachments.count == 1)
+            #expect(composer() == ["Look at this", "2"] && draft(b) == inB)
+        }
+    }
+
+    /// Nothing is presented: the composer is not on screen.
+    @Test @MainActor
+    func `a send that waits is not done behind a picker or voice input`() {
+        let pending = ShortcutPendingSendCoordinator.shared
+        defer { pending.reset() }
+        let editor = RichEditorView()
+        let ways: [(String, @MainActor () -> Void)] = [
+            ("voice", editor.presentSpeechRecognition), ("camera", editor.openCamera), ("photos", editor.openPhotoPicker),
+            ("files", editor.openFilePicker), ("web", editor.requestWebScrubber),
+        ]
+        for (name, open) in ways {
+            pending.reset()
+            pending.markPendingSend(for: editor.storage.id)
+            open()
+            #expect(pending.pendingConversationID == nil, "\(name)")
         }
     }
 

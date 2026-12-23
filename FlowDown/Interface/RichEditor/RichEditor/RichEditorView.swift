@@ -231,6 +231,8 @@ class RichEditorView: EditorSectionView {
     func use(identifier: String) {
         storage = TemporaryStorage(id: identifier)
         objectTransactionInProgress = true
+        // The menus switch without `prepareForReuse()`: what is still here belongs to the conversation that was left.
+        resetValues()
         updateModelinfoFile(postUpdate: false)
         objectTransactionInProgress = false
         restoreEditorStatusIfPossible()
