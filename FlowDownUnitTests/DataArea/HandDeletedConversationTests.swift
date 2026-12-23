@@ -187,6 +187,24 @@ struct HandDeletedConversationTests {
         }
     }
 
+    @Test @MainActor
+    func `with sync turned off before iCloud has listed, what was deleted is left out once the listing is there`() async throws {
+        let originalScanner = ConversationManager.makePackageScanner
+        defer { ConversationManager.makePackageScanner = originalScanner }
+        try await SyncedDevice.with("gone-switch-early", oldDatabase: OldAppData.seed) { device in
+            let area = try await Self.launch(device)
+            let iCloud = LateListing()
+            _ = await Self.start(device) {
+                ConversationManager.makePackageScanner = { $0.kind == .iCloud ? iCloud : DataAreaPackageScanners.make(for: $0) }
+                try FileManager.default.removeItem(at: Self.package(Self.newest, in: area))
+            }
+            try #require(iCloud.isStarted && ConversationManager.shared.files.activeReconciler?.hasListed == false)
+            DispatchQueue.global().asyncAfter(deadline: .now() + 1) { iCloud.arrive(DataAreaDiscovery()) }
+            let local = try await device.setSync(false)
+            Self.expectNothingBack(device, in: local, left: [Self.older])
+        }
+    }
+
     /// What this device can tell of a renamed package that is not downloaded when sync is turned off.
     enum Renamed: CaseIterable, Sendable {
         case knownFromBefore

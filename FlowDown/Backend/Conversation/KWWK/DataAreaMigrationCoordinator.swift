@@ -500,7 +500,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     func conversationsDeletedSinceMoved(
         in area: any DataArea, notDownloaded: Set<String>, index: ConversationIndex?, downloadWait: TimeInterval = 5,
     ) -> [String: Int64] {
-        let moved = MigrationStateStore.read(from: MigrationStateStore.fileURL(for: area)).completedConversations(inArea: area.identity)
+        let moved = movedConversations(in: area)
         var unknown: [URL] = []
         let missing = FDConvStore.idsWithoutPackage(Set(moved.keys), root: area.conversationsURL) { package in
             let path = FDConvStore.relativePath(ofPackage: package, root: area.conversationsURL)
@@ -521,6 +521,15 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             deleted[id] = nil
         }
         return deleted
+    }
+
+    /// Whether one of those may be missing, before iCloud has listed its packages.
+    func mayHaveDeletedSinceMoved(in area: any DataArea) -> Bool {
+        FDConvStore.idsWithoutPackage(Set(movedConversations(in: area).keys), root: area.conversationsURL) { _ in "" }?.isEmpty == false
+    }
+
+    private func movedConversations(in area: any DataArea) -> [String: Int64] {
+        MigrationStateStore.read(from: MigrationStateStore.fileURL(for: area)).completedConversations(inArea: area.identity)
     }
 
     /// They count as moved into `area`, too, where the migration would make them again.

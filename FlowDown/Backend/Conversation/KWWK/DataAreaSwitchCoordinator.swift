@@ -451,6 +451,12 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
         // when sync is on again.
         await FilesRequestRunner.shared.run(whileSwitching: true, waitingAtMost: 10)
         let files = ConversationManager.shared.files
+        // What was deleted in Files right after the start is only known to be gone once iCloud has listed its packages.
+        if let reconciler = files.activeReconciler, !reconciler.hasListed,
+           await (try? DataAreaQueue.shared.perform({ DataAreaMigrationCoordinator.shared.mayHaveDeletedSinceMoved(in: iCloudArea) })) == true
+        {
+            await reconciler.waitForListing(timeout: 10)
+        }
         let hasListed = files.activeReconciler?.hasListed == true
         // What that listing changed is on its way to the main thread.
         await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
