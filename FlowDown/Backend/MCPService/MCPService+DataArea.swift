@@ -90,6 +90,19 @@ final class MCPDataAreaBox: @unchecked Sendable {
         }
     }
 
+    /// Whether adopting `result` would change nothing.
+    func holds(_ result: SmallFileLoadResult<MCPServerFile>, areaRootPath: String) -> Bool {
+        let files = Dictionary(
+            result.items.filter { !result.deletedIds.contains($0.objectId.lowercased()) }.map { ($0.objectId.lowercased(), $0) },
+            uniquingKeysWith: { $1 },
+        )
+        return state.withLock { s in
+            guard s.areaRootPath == areaRootPath, s.hasCompletedInitialLoad, s.pendingWriteGeneration.isEmpty, s.localDeletedIds.isEmpty else { return false }
+            return s.files == files && s.remoteDeletedIds == result.deletedIds && s.unreadableFiles == result.unreadableFiles
+                && s.downloadingFiles == result.downloadingFiles
+        }
+    }
+
     func adoptLoad(_ result: SmallFileLoadResult<MCPServerFile>, areaRootPath: String) {
         state.withLock { s in
             if s.areaRootPath != areaRootPath {
@@ -291,6 +304,18 @@ extension MCPService {
         purgeOrphanedEnabledStates()
         secretStateChangedPublisher.send(())
         LaunchLoadCoordinator.shared.finish(.tools)
+    }
+
+    /// Whether the servers published are what `result` and the Keychain say now: each header is read once, off the main
+    /// thread.
+    func shows(_ result: SmallFileLoadResult<MCPServerFile>, for area: any DataArea) -> Bool {
+        guard mcpDataArea.holds(result, areaRootPath: area.rootURL.standardizedFileURL.path) else { return false }
+        let store = secretStore
+        let shown = Dictionary(servers.value.map { ($0.objectId.lowercased(), $0) }, uniquingKeysWith: { $1 })
+        return result.items.allSatisfy { item in
+            let key = item.objectId.lowercased()
+            return result.deletedIds.contains(key) || shown[key]?.header == store.readMCPHeader(for: item.objectId) ?? ""
+        }
     }
 
     /// Re-reads Keychain live on app foreground so newly synced headers clear missing-secret notices immediately.

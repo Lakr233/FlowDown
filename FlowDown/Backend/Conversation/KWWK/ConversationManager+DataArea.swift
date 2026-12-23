@@ -245,6 +245,9 @@ final class ConversationFileList: @unchecked Sendable {
     private var generation = 0
     private var reconciler: ConversationIndexReconciler?
     private var index: ConversationIndex?
+    /// The launch started `reconciler`: what it changes is published.
+    private var isReconcilerStarted = false
+    private var startWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
 
     private func isDeletedLocked(_ key: String) -> Bool {
         remoteDeletedIds.contains(key) || localPendingDeletes[key] != nil
@@ -739,6 +742,19 @@ final class ConversationFileList: @unchecked Sendable {
         }
     }
 
+    /// The conversation a temporary id stood for, once its package has arrived; nil while it has not, and for other ids.
+    func arrivedConversationId(for id: String) -> String? {
+        let key = id.lowercased()
+        guard let path = ConversationIndex.packagePath(fromPlaceholderId: key) else { return nil }
+        return lock.withLock {
+            guard inUse, entries[key] == nil else { return nil }
+            return entries.first { entry in
+                entry.value.problem == nil && !entry.key.hasPrefix(ConversationIndex.placeholderIdPrefix)
+                    && entry.value.packagePath?.lowercased() == path && !isDeletedLocked(entry.key)
+            }?.value.id
+        }
+    }
+
     /// Last-message preview from the index for `id`. `found == false` means the conversation is not in the index (caller
     /// falls back to pre-6.0 database rows).
     func lastMessagePreview(for id: String) -> (found: Bool, preview: String?) {
@@ -856,6 +872,41 @@ final class ConversationFileList: @unchecked Sendable {
     /// Whether `generation` is still the current launch generation.
     func isCurrentGeneration(_ token: Int) -> Bool { lock.withLock { generation == token } }
 
+    /// The reconciler attached was started: whoever waits for it goes on.
+    func reconcilerStarted(_ started: ConversationIndexReconciler) {
+        let waiters: [CheckedContinuation<Void, Never>] = lock.withLock {
+            guard reconciler === started else { return [] }
+            isReconcilerStarted = true
+            defer { startWaiters.removeAll() }
+            return Array(startWaiters.values)
+        }
+        for waiter in waiters { waiter.resume() }
+    }
+
+    private func stopWaitingForStart(_ id: UUID) {
+        lock.withLock { startWaiters.removeValue(forKey: id) }?.resume()
+    }
+
+    /// The reconciler of `area` once the launch has started it; nil when there is none after `timeout`, or the task is
+    /// cancelled.
+    func startedReconciler(for area: any DataArea, within timeout: TimeInterval) async -> ConversationIndexReconciler? {
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let waits: Bool = lock.withLock {
+                    guard reconciler == nil || !isReconcilerStarted || reconciler?.area !== area, !Task.isCancelled else { return false }
+                    startWaiters[id] = continuation
+                    return true
+                }
+                guard waits else { return continuation.resume() }
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) { self.stopWaitingForStart(id) }
+            }
+        } onCancel: {
+            stopWaitingForStart(id)
+        }
+        return lock.withLock { isReconcilerStarted && reconciler?.area === area ? reconciler : nil }
+    }
+
     /// Attaches the data area's reconciler and index if `token` is still current. Returns false when superseded.
     @discardableResult
     func attach(reconciler newReconciler: ConversationIndexReconciler, index newIndex: ConversationIndex, generation token: Int) -> Bool {
@@ -864,6 +915,7 @@ final class ConversationFileList: @unchecked Sendable {
             let oldR = reconciler
             let oldI = index
             reconciler = newReconciler
+            isReconcilerStarted = false
             index = newIndex
             // Made while there was no reconciler (the data area was being opened).
             for key in optimisticCreatedIds {
@@ -1458,6 +1510,7 @@ extension ConversationManager {
                     unreadablePackages: reconciler.unreadablePackagePaths,
                     generation: token,
                 ) { shared.scanAll() }
+                shared.moveDraftsOfArrivedConversations()
                 shared.scheduleFileProviderTitleSnapshot(forceSignal: true)
                 Self.filesListed()
                 Logger.app.infoFile("[Index] warm launch listed \(cached.count) conversations from index without reading packages")
@@ -1468,6 +1521,7 @@ extension ConversationManager {
                     onChange: onChange,
                     onReload: onReload,
                 )
+                shared.files.reconcilerStarted(reconciler)
                 finish.invokeOnce()
             }
         } else {
@@ -1488,6 +1542,7 @@ extension ConversationManager {
                             unreadablePackages: unreadable,
                             generation: token,
                         ) { shared.scanAll() }
+                        shared.moveDraftsOfArrivedConversations()
                         shared.scheduleFileProviderTitleSnapshot(forceSignal: true)
                         Self.filesListed()
                         Logger.app.infoFile("[Index] cold launch listed \(entries.count) conversations (newest month first)")
@@ -1509,6 +1564,7 @@ extension ConversationManager {
                     }
                 },
             )
+            shared.files.reconcilerStarted(reconciler)
         }
     }
 
@@ -1529,6 +1585,7 @@ extension ConversationManager {
             unreadablePackages: unreadablePackages,
             generation: token,
         ) else { return }
+        moveDraftsOfArrivedConversations()
         scanAll()
         scheduleFileProviderTitleSnapshot(forceSignal: true)
         Self.filesListed()
@@ -1554,6 +1611,7 @@ extension ConversationManager {
         // The selection moves to the real id before the list without the placeholder is published, so the open
         // conversation is never one the list does not have.
         let replaced = changes.replacedPlaceholders.filter { $0.key != $0.value }
+        moveDraftsOfArrivedConversations(replaced)
         var replacedSelectedIds: [String] = []
         for (oldId, newId) in replaced where ChatSelection.shared.latestSelection.identifier?.lowercased() == oldId.lowercased() {
             if let currentSelected = ChatSelection.shared.latestSelection.identifier {
@@ -1574,11 +1632,32 @@ extension ConversationManager {
             let displayId = entry.problem == nil ? entry.originalId : entry.id
             let session = ConversationSessionManager.shared.cachedSession(for: displayId)
                 ?? ConversationSessionManager.shared.cachedSession(for: entry.id)
-            session?.engine?.watcher?.check()
+            session?.engine?.rowDidChange(isOwnWrite: changes.isOwnWrite)
+            session?.engine?.lookForMissingPackageNow()
         }
         scheduleFileProviderTitleSnapshot(forceSignal: true)
         FilesCopyKeeper.shared.changed(conversations: Set(changes.upserted.map(\.packagePath)))
         FilesRequestRunner.shared.wake()
+    }
+
+    /// What was typed under the temporary id of a conversation that has arrived since goes to the conversation, unless
+    /// something else is typed there already: a key typed just as it arrived is only in the later of the two, which has all
+    /// of the earlier one. `replaced` names those whose package arrived at another place, `opening` the
+    /// conversation whose draft the composer is about to take. The one on screen is left out: its composer would not show the
+    /// draft, and writes over it at the next key.
+    func moveDraftsOfArrivedConversations(_ replaced: [String: String] = [:], opening: Conversation.ID? = nil) {
+        for (oldId, draft) in temporaryEditorObjects where oldId.lowercased().hasPrefix(ConversationIndex.placeholderIdPrefix) {
+            let arrived = replaced.first { $0.key.lowercased() == oldId.lowercased() }.map { files.entry(for: $0.value)?.id ?? $0.value }
+            guard let newId = arrived ?? files.arrivedConversationId(for: oldId), ConversationIndex.packageProblem(ofRowId: newId) == nil,
+                  newId == opening || newId.lowercased() != ChatSelection.shared.latestSelection.identifier?.lowercased()
+            else { continue }
+            if !draft.text.isEmpty || !draft.attachments.isEmpty {
+                if let own = getRichEditorObject(identifier: newId),
+                   !draft.text.hasPrefix(own.text) || !own.attachments.allSatisfy(draft.attachments.contains) { continue }
+                setRichEditorObject(identifier: newId, draft)
+            }
+            setRichEditorObject(identifier: oldId, nil)
+        }
     }
 
     /// Publishes the list with only the rows of `keys` looked at again.
@@ -2006,7 +2085,7 @@ extension ConversationManager {
         }
         let fileList = files
         let path = FDConvStore.relativePath(ofPackage: packageURL, root: reconciler.area.conversationsURL)
-        reconciler.reconcilePackage(at: packageURL) {
+        reconciler.refreshAfterOwnWrite(at: packageURL) {
             if let gen { fileList.clearLocalInfoPending(identifier, ifAtMost: gen) }
             if let path { FilesCopyKeeper.shared.changed(conversations: [path]) }
         }

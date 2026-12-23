@@ -15,6 +15,8 @@ public struct DataAreaPackageSnapshot: Equatable, Hashable, Sendable {
     public let jsonlMtimeMs: Int64
     /// Creation timestamp in milliseconds parsed from the relative path (UTC), if available.
     public let pathCreatedMs: Int64?
+    /// iCloud says it keeps another device's version of the package beside it, not merged yet.
+    public var hasUnresolvedConflicts: Bool
 
     public init(
         relativePath: String,
@@ -23,7 +25,9 @@ public struct DataAreaPackageSnapshot: Equatable, Hashable, Sendable {
         jsonlSize: Int64,
         jsonlMtimeMs: Int64,
         pathCreatedMs: Int64? = nil,
+        hasUnresolvedConflicts: Bool = false,
     ) {
+        self.hasUnresolvedConflicts = hasUnresolvedConflicts
         self.relativePath = relativePath
         self.packageURL = packageURL
         self.isDownloaded = isDownloaded
@@ -438,6 +442,8 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
         public let isAwaitingUpload: Bool
         /// `NSMetadataUbiquitousItemDownloadingErrorKey`: why iCloud could not download the item.
         public let downloadingError: String?
+        /// `NSMetadataUbiquitousItemHasUnresolvedConflictsKey`.
+        public let hasUnresolvedConflicts: Bool
 
         public init(
             url: URL,
@@ -448,7 +454,9 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
             isQuotaError: Bool = false,
             isUploaded: Bool? = nil,
             downloadingError: Error? = nil,
+            hasUnresolvedConflicts: Bool = false,
         ) {
+            self.hasUnresolvedConflicts = hasUnresolvedConflicts
             self.url = url
             self.downloadingStatus = downloadingStatus
             self.fileSize = fileSize
@@ -658,6 +666,7 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
             uploadingError: item.value(forAttribute: NSMetadataUbiquitousItemUploadingErrorKey) as? Error,
             isUploaded: (item.value(forAttribute: NSMetadataUbiquitousItemIsUploadedKey) as? NSNumber)?.boolValue,
             downloadingError: item.value(forAttribute: NSMetadataUbiquitousItemDownloadingErrorKey) as? Error,
+            hasUnresolvedConflicts: (item.value(forAttribute: NSMetadataUbiquitousItemHasUnresolvedConflictsKey) as? NSNumber)?.boolValue ?? false,
         )
     }
 
@@ -697,6 +706,7 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
         var byPath: [String: DataAreaPackageSnapshot] = [:]
         var hasStorageQuotaError = false
         var downloadFailures: [String: String] = [:]
+        var conflicted: Set<String> = []
 
         for item in items {
             let resolvedPath = item.url.standardizedFileURL.resolvingSymlinksInPath().path
@@ -728,6 +738,7 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
             guard let (packageRelPath, packageURL, isJsonlItem) = normalizePackage(relativePath: rel, conversationsURL: conversationsURL) else {
                 continue
             }
+            if item.hasUnresolvedConflicts { conflicted.insert(packageRelPath) }
             if let error = item.downloadingError, isJsonlItem || downloadFailures[packageRelPath] == nil {
                 downloadFailures[packageRelPath] = error
             }
@@ -776,6 +787,7 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
                 }
             }
         }
+        for path in conflicted { byPath[path]?.hasUnresolvedConflicts = true }
         let sorted = byPath.values.sorted(by: LocalDirectoryPackageScanner.isNewerPackage)
         return DataAreaDiscovery(
             packages: sorted,

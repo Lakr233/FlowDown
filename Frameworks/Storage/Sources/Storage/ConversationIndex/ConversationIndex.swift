@@ -257,7 +257,13 @@ public final class ConversationIndex: @unchecked Sendable {
     }
 
     public func markRebuildCompleted() {
-        lock.withLock { _needsFullRebuild = false }
+        lock.withLock {
+            _needsFullRebuild = false
+            guard let db = handle else { return }
+            do { try execLocked(db, "DELETE FROM index_meta WHERE key = 'building'") } catch {
+                Logger.database.errorFile("[Index] cannot note that the index is whole, it is built again at the next launch: \(error)")
+            }
+        }
     }
 
     /// Deletes `index.sqlite` (and its `-wal` / `-shm` sidecars) without touching any other file, then recreates an
@@ -341,6 +347,23 @@ public final class ConversationIndex: @unchecked Sendable {
                chat_message_count, visible_chat_message_count, latest_chat_ms, latest_visible_chat_ms
         FROM conversations
         """
+
+    /// The conversations here whose icon picture is not: the package's path and the picture's file name.
+    func missingIconPictures() throws -> [(packagePath: String, fileName: String)] {
+        try lock.withLock {
+            let db = try requireHandleLocked()
+            let sql = "SELECT package_path, icon_value FROM conversations WHERE icon_kind = 'attachment' AND icon_data IS NULL AND is_downloaded = 1"
+            let stmt = try prepareLocked(db, sql)
+            defer { sqlite3_finalize(stmt) }
+            var found: [(packagePath: String, fileName: String)] = []
+            while true {
+                let rc = sqlite3_step(stmt)
+                if rc == SQLITE_DONE { return found }
+                guard rc == SQLITE_ROW else { throw lastErrorLocked(db, code: rc) }
+                if let path = columnText(stmt, 0), let name = columnText(stmt, 1) { found.append((path, name)) }
+            }
+        }
+    }
 
     public func allEntries() throws -> [ConversationIndexEntry] {
         try lock.withLock {
@@ -777,7 +800,7 @@ public final class ConversationIndex: @unchecked Sendable {
                 _needsFullRebuild = true
                 return
             }
-            _needsFullRebuild = false
+            _needsFullRebuild = try scalarIntLocked(handle!, "SELECT count(*) FROM index_meta WHERE key = 'building'") > 0
         } catch {
             Logger.database.errorFile("[Index] index at \(fileURL.lastPathComponent) cannot be opened (\(error)); deleting and rebuilding")
             closeLocked()
@@ -860,6 +883,8 @@ public final class ConversationIndex: @unchecked Sendable {
             bindText(metaStmt, 1, "root_id")
             bindText(metaStmt, 2, rootIdentity)
             try stepDoneLocked(db, metaStmt)
+            // Until `markRebuildCompleted`: an index whose first build was cut short is not taken for the whole list.
+            try execLocked(db, "INSERT INTO index_meta (key, value) VALUES ('building', '1')")
             try execLocked(db, "PRAGMA user_version = \(schemaVersion)")
         }
         var values = URLResourceValues()

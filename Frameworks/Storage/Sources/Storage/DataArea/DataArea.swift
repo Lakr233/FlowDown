@@ -118,6 +118,16 @@ public protocol DataAreaVersionProvider: AnyObject, Sendable {
     /// Marks every conflict version of the file resolved and removes them (left, they use the user's iCloud space).
     /// Called inside a coordinated write of the file (`DataAreaFiles`).
     func removeConflictVersions(of url: URL) throws
+    /// The same for `merged` alone: a version that came since, or could not be read, stays.
+    func removeConflictVersions(_ merged: [DataAreaConflictVersion], of url: URL) throws
+}
+
+public extension DataAreaVersionProvider {
+    /// For a provider that only removes all of them: nothing goes while one of them is not merged.
+    func removeConflictVersions(_ merged: [DataAreaConflictVersion], of url: URL) throws {
+        guard !merged.isEmpty, Set(conflictVersions(of: url)).isSubset(of: merged) else { return }
+        try removeConflictVersions(of: url)
+    }
 }
 
 /// `NSFileVersion`: the conflict versions iCloud keeps.
@@ -138,6 +148,14 @@ public final class FileVersionProvider: DataAreaVersionProvider {
             version.isResolved = true
         }
         try NSFileVersion.removeOtherVersionsOfItem(at: url)
+    }
+
+    public func removeConflictVersions(_ merged: [DataAreaConflictVersion], of url: URL) throws {
+        for version in NSFileVersion.unresolvedConflictVersionsOfItem(at: url) ?? [] {
+            guard merged.contains(where: { $0.id == version.url.path && $0.modificationDate == version.modificationDate }) else { continue }
+            version.isResolved = true
+            try version.remove()
+        }
     }
 }
 

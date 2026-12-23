@@ -28,7 +28,6 @@ struct UnfinishedListingTests {
         ConversationIndexEntry(id: id, packagePath: ConversationPackage.relativePath(conversationId: id, creationMilliseconds: F.creationMs), createdMs: F.creationMs, title: "Here", isDownloaded: true)
     }
 
-    // Today: false; the half-made index counts as whole.
     @Test(arguments: [false, true])
     func `an index whose first build was interrupted is built again`(isFinished: Bool) throws {
         try DataAreaSandbox.with("index-interrupted") { sandbox in
@@ -47,7 +46,6 @@ struct UnfinishedListingTests {
         }
     }
 
-    // Today: false; the index emptied by the first opening counts as whole at the second.
     @Test
     func `an outdated index that was emptied and not built again is built at the next opening`() throws {
         try DataAreaSandbox.with("index-outdated") { sandbox in
@@ -221,13 +219,11 @@ struct UnfinishedListingTests {
             }
         }
 
-        // Today: it does not say it is loading, the list is given as whole without "Here", and an empty conversation is made on disk.
         @Test @MainActor
         func `after a first listing that was interrupted the app says it is loading and makes no empty conversation`() async throws {
             try await Self.openBeforeICloudListed(after: .interruptedBuild)
         }
 
-        // Today: the same, after a background refresh emptied the outdated index.
         @Test @MainActor
         func `after an update and a background refresh the app says it is loading and makes no empty conversation`() async throws {
             try await Self.openBeforeICloudListed(after: .emptiedInBackground)
@@ -298,7 +294,6 @@ struct UnfinishedListingTests {
             }
         }
 
-        // Today: the list is only ["Here"]; the new conversation is in the index and appears after the next start.
         @Test @MainActor
         func `a conversation a background refresh found while the app was being opened is in the list`() async throws {
             try await Self.openDuringRefresh("opened during a refresh", refreshes: true)
@@ -313,7 +308,8 @@ struct UnfinishedListingTests {
     // MARK: An Older Offline Rename
 
     /// Renamed here offline at 10:00 and made a favourite, renamed on another device at `otherAt`; then its package arrives.
-    static func applyOfflineRename(_ name: String, otherAt offset: Int64) throws -> ConversationInfo {
+    /// With `favouriteAfter` the favourite is a change of its own, that much later than the rename.
+    static func applyOfflineRename(_ name: String, otherAt offset: Int64, favouriteAfter: Int64? = nil) throws -> ConversationInfo {
         var info = ConversationInfo()
         try DataAreaSandbox.with("rename") { sandbox in
             let area = try ConvArea.iCloudArea(sandbox, downloads: DataAreaNotes<String>())
@@ -329,10 +325,15 @@ struct UnfinishedListingTests {
 
             let path = try #require(FDConvStore.relativePath(ofPackage: package, root: root))
             let file = PendingConversationEdits.fileURL(root: root)
-            try PendingConversationEdits.record(
-                PendingConversationEdit(conversationId: id, packagePath: path, creationMs: F.creationMs, info: ConversationInfo(title: "Name from here", isFavorite: true), updatedAtMs: here),
-                in: file,
-            )
+            func record(_ info: ConversationInfo, at ms: Int64) throws {
+                try PendingConversationEdits.record(PendingConversationEdit(conversationId: id, packagePath: path, creationMs: F.creationMs, info: info, updatedAtMs: ms), in: file)
+            }
+            if let favouriteAfter {
+                try record(ConversationInfo(title: "Name from here"), at: here)
+                try record(ConversationInfo(isFavorite: true), at: here + favouriteAfter)
+            } else {
+                try record(ConversationInfo(title: "Name from here", isFavorite: true), at: here)
+            }
             try PendingConversationEdits.flushIfDownloaded(conversationId: id, packagePath: path, root: root)
             info = ConversationInfo(contents: try ConvArea.contents(package))
             let waiting = PendingConversationEdits.all(in: file).count
@@ -343,11 +344,26 @@ struct UnfinishedListingTests {
         return info
     }
 
-    // Today: "Name from here", the older of the two.
     @Test
     func `a newer name from another device stays when an older offline rename is applied`() throws {
         let info = try Self.applyOfflineRename("offline rename, an hour older", otherAt: 3_600_000)
         #expect(info.title == "Name from the other device", "the title is \"\(info.title ?? "nil")\"")
+    }
+
+    @Test
+    func `a newer name from another device stays when only the favourite was changed here after it`() throws {
+        let info = try Self.applyOfflineRename("offline rename, then a favourite", otherAt: 3_600_000, favouriteAfter: 7_200_000)
+        #expect(info.title == "Name from the other device", "the title is \"\(info.title ?? "nil")\"")
+    }
+
+    @Test
+    func `offline changes written by an app that knows one time for all of them are read, and the other way round`() throws {
+        let known = #"[{"creationMs":1,"title":"A","updatedAtMs":5}]"#
+        let edit = try #require(try JSONDecoder().decode([PendingConversationEdit].self, from: Data(known.utf8)).first)
+        #expect(edit.title == "A" && edit.earlierMs == nil)
+        let later = PendingConversationEdit(conversationId: nil, packagePath: nil, creationMs: 1, info: ConversationInfo(isFavorite: true), updatedAtMs: 9)
+        let object = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(edit.merging(later))) as? [String: Any])
+        #expect(object["updatedAtMs"] as? Int == 9 && object["title"] as? String == "A" && (object["earlierMs"] as? [String: Int]) == ["title": 5])
     }
 
     @Test

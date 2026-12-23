@@ -339,6 +339,8 @@ final class FilesRequestRunner: @unchecked Sendable {
             else { return (.superseded("the conversation has no id to delete it by"), nil) }
             // The look and the delete are one step on the conversation's queue, where the app writes too.
             return try DataAreaQueue.conversation(id).run("carry out a delete from Files") {
+                // What another device wrote may still be only in a conflict version.
+                try ConversationConflicts.resolve(package: package)
                 let contents = try ConversationFileContents.parse(DataAreaFiles.read(ConversationPackage.jsonlURL(package: package)))
                 let edit = PendingConversationEdits.matching(
                     conversationId: id, packagePath: FDConvStore.relativePath(ofPackage: package, root: root),

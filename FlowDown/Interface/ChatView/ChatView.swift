@@ -288,6 +288,7 @@ class ChatView: UIView {
             #endif
         }
         for (key, listView) in messageListViews where key != conversation { listView.isHidden = true }
+        ConversationManager.shared.moveDraftsOfArrivedConversations(opening: conversation)
         editor.use(identifier: conversation)
         title.use(identifier: conversation)
         // Deferred so republishing the conversation list does not re-enter mid-switch.
