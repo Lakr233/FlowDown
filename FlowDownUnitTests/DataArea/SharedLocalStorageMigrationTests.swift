@@ -517,6 +517,45 @@ struct SharedLocalStorageMigrationTests {
         #expect(closed, "every stopped watcher must close its descriptor")
     }
 
+    @Test
+    func `a folder added while a local model watcher starts is noticed`() async throws {
+        let root = try makeTempDir("local-model-watcher-start")
+        defer { try? fm.removeItem(at: root) }
+        let openBefore = LocalModelDirectoryWatcher.openDescriptorCount
+        let rounds = Set(0 ..< 200)
+        let noticed = OSAllocatedUnfairLock<Set<Int>>(initialState: [])
+        var watchers: [LocalModelDirectoryWatcher] = []
+
+        for round in rounds.sorted() {
+            let directory = root.appendingPathComponent("\(round)", isDirectory: true)
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            let added = directory.appendingPathComponent("Added", isDirectory: true)
+            let watcher = LocalModelDirectoryWatcher(
+                directory: directory,
+                debounceInterval: .milliseconds(10),
+                darwinNotificationName: "wiki.qaq.flowdown.test.watcher-start",
+                onChange: {
+                    if FileManager.default.fileExists(atPath: added.path) { noticed.withLock { _ = $0.insert(round) } }
+                },
+            )
+            watchers.append(watcher)
+            watcher.start()
+            // Different delays, all short, so the folders are added before the watcher listens or just as it starts to.
+            for _ in 0 ..< round % 8 { sched_yield() }
+            try fm.createDirectory(at: added, withIntermediateDirectories: false)
+        }
+
+        _ = await ModelTest.eventually(deadline: .seconds(5)) { noticed.withLock { $0 } == rounds }
+        let missed = rounds.subtracting(noticed.withLock { $0 }).sorted()
+        #expect(missed.isEmpty, "added folders not noticed: \(missed)")
+
+        watchers.forEach { $0.stop() }
+        let closed = await ModelTest.eventually(deadline: .seconds(5)) {
+            LocalModelDirectoryWatcher.openDescriptorCount == openBefore
+        }
+        #expect(closed, "every stopped watcher must close its descriptor")
+    }
+
     // MARK: 6. Active Area & Title Snapshot Cross-Process Bridge
 
     @Test @MainActor
