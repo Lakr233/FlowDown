@@ -750,6 +750,34 @@ struct MigrationSessionTests {
     }
 
     @Test @MainActor
+    func `what could not be written is not forgotten when the chat is not downloaded at the next launch`() async throws {
+        struct Broken: Error {}
+        try await Self.with("failed-then-gone") { device, history in
+            let id = OldAppData.chatIds[0]
+            try history.add(title: "From the other device", id: id)
+            Self.coordinator.itemFailureHook = { if $0.id == id { throw Broken() } }
+            Self.coordinator.openSession()
+            try await Self.waitUntilOver(device)
+            try #require(Self.coordinator.failedItems.value.map(\.id) == [id])
+            try #require(Self.coordinator.currentSession == .init(phase: .finished, isRequested: true))
+            Self.coordinator.endSession()
+
+            let chat = try Evicted(id, device)
+            for _ in 1 ... 2 {
+                await device.startAgain()
+                #expect(Self.coordinator.failedItems.value.map(\.id) == [id])
+                #expect(try !Self.canDelete(device))
+            }
+
+            try chat.arrive()
+            await device.startAgain()
+            #expect(device.titlesInApp.contains("From the other device"))
+            #expect(Self.coordinator.failedItems.value.isEmpty)
+            #expect(try Self.canDelete(device))
+        }
+    }
+
+    @Test @MainActor
     func `while a chat with something new from the old history is not downloaded it is not over, and goes on once the chat is here`() async throws {
         try await Self.with("waits-for-download") { device, history in
             let chat = try Evicted(OldAppData.chatIds[0], device)

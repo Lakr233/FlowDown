@@ -85,7 +85,7 @@ public struct MigrationState: Codable, Equatable, Sendable {
     /// Completed pulls in milliseconds, by `"account:<CloudKit user>"` and by `"area:<iCloud data area identity>"`: this file
     /// serves every data area of the device, and each iCloud account has its own history.
     public var legacyPullCompletions: [String: Int64]?
-    /// Failure keys of pulled items that could not be merged. While all of them are out of automatic retries, the pull
+    /// Failure keys of pulled items that could not be merged, or not yet, without a file to be downloaded. While all of them are out of automatic retries, the pull
     /// waits for the person, with its saved batches kept (`isLegacyPullWaitingForPerson`).
     public var legacyPullBlockedItems: Set<String>?
     /// Non-retired records iCloud could not deliver or that could not be decoded in the last completed legacy pull.

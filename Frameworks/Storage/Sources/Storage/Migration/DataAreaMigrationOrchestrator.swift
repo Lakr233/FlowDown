@@ -351,16 +351,13 @@ public final class LegacyMigrationSource: @unchecked Sendable {
         touchedConversationLowerIds.contains(id.lowercased())
     }
 
-    /// Failure keys in `state` of items the pulled delta adds, changes, or deletes.
-    func failedKeysTouchedByPull(in state: MigrationState) -> Set<String> {
-        Set(state.failedItems.filter { _, failure in
-            switch failure.kind {
-            case .conversation: isConversationTouchedByPull(failure.id)
-            case .model: isCloudModelTouchedByPull(failure.id)
-            case .mcp: isMCPServerTouchedByPull(failure.id)
-            case .template: isChatTemplateTouchedByPull(failure.id)
-            }
-        }.keys)
+    /// Failure keys in `state` of items the pulled delta adds, changes, or deletes, and that failed or are not downloaded.
+    func keysTouchedByPull(leftIn state: MigrationState) -> Set<String> {
+        let touched: [(MigrationItemKind, Set<String>)] = [
+            (.conversation, touchedConversationLowerIds), (.model, touchedModelLowerIds), (.mcp, touchedMCPLowerIds), (.template, touchedTemplateLowerIds),
+        ]
+        let keys = Set(touched.flatMap { kind, ids in ids.map { MigrationState.failureKey(kind: kind, id: $0) } })
+        return keys.filter { state.failedItems[$0] != nil || state.itemsNotDownloaded?.contains($0) == true }
     }
 
     /// Number of conversations the pulled delta adds, changes, or deletes.
@@ -1229,8 +1226,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             // saved batches stay on disk, however often the item failed.
             // They stay, too, while nobody knows which conversations are gone: some are nowhere else.
             if cloudPullCompletedThisRun, result.smallFilesDeferredNotDownloaded == 0, onlyInICloud != nil {
-                let blocked = source.failedKeysTouchedByPull(in: state)
-                if blocked.isEmpty {
+                if source.keysTouchedByPull(leftIn: state).isEmpty {
                     if let token = pulledDelta.nextChangeToken {
                         state.legacyPullChangeToken = token
                     }
@@ -1240,16 +1236,14 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                         skippedRecords: pulledDelta.skippedRecordCount,
                     )
                     legacyPullMerged = true
-                } else {
-                    state.legacyPullBlockedItems = blocked
                 }
             }
         }
-        if cloudPullCompletedThisRun, !legacyPullMerged,
-           result.conversationsDeferredNotDownloaded > 0 || result.smallFilesDeferredNotDownloaded > 0 || onlyInICloud == nil
-        {
-            // Packages still in iCloud arrive by themselves: the next launch merges again.
-            state.legacyPullBlockedItems = nil
+        if cloudPullCompletedThisRun, !legacyPullMerged {
+            // Packages still in iCloud arrive by themselves, and have no attempts to use up: the next launch merges again. What
+            // failed stays noted besides them, or its older version would count as all there is.
+            let blocked = source.keysTouchedByPull(leftIn: state)
+            state.legacyPullBlockedItems = blocked.isEmpty ? nil : blocked
         }
         state = try writer.flushNow(state: state)
         if legacyPullMerged {
