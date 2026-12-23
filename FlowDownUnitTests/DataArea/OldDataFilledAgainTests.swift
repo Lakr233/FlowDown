@@ -188,6 +188,70 @@ struct OldDataFilledAgainTests {
         }
     }
 
+    // MARK: Not Readable For A Moment
+
+    @Test(arguments: [true, false]) @MainActor
+    func `a good file that only cannot be read just now is not replaced by what is in the old data`(isBackInTime: Bool) async throws {
+        try await Self.withDevice("fill-moment-\(isBackInTime)") { device, area in
+            let package = try Self.package(Self.chats[0], in: area)
+            let file = ConversationPackage.jsonlURL(package: package)
+            let moved = try Data(contentsOf: file)
+            let last = ConversationFileContents.parse(moved).lines.last?.id
+            let whole = try ConversationFileWriter.appending(F.entry("written-here", parent: last), to: moved)
+            try whole.write(to: file)
+            await device.settle()
+            try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
+            try #require(FDConvStore.isDamaged(package), "it looks like a damaged one")
+            let presenter = ReadableAtTheWrite(of: package, isOn: isBackInTime)
+            NSFileCoordinator.addFilePresenter(presenter)
+            defer {
+                NSFileCoordinator.removeFilePresenter(presenter)
+                ReadableAtTheWrite.makeReadable(package)
+            }
+
+            let settings = try SettingsPage(device)
+            if isBackInTime {
+                try await settings.deleteOldData()
+            } else {
+                await #expect(throws: LegacyDataCleanupError.localDeleteFailed) { try await settings.deleteOldData() }
+                #expect(settings.isOldDataUntouched)
+                ReadableAtTheWrite.makeReadable(package)
+            }
+            await device.settle()
+            #expect(presenter.wasAsked.withLock { $0 }, "it came as far as the write")
+            #expect(try String(contentsOf: file, encoding: .utf8).contains("written-here"))
+            #expect(try Self.keptFiles(in: package).isEmpty)
+
+            if !isBackInTime { try await settings.deleteOldData() }
+            await device.settle()
+            #expect(settings.isOldDataDeleted)
+            #expect(try String(contentsOf: file, encoding: .utf8).contains("written-here"))
+        }
+    }
+
+    /// Hears of a write to the package before it happens; the file in it can be read again from then on.
+    private final class ReadableAtTheWrite: NSObject, NSFilePresenter, @unchecked Sendable {
+        let presentedItemURL: URL?
+        let presentedItemOperationQueue = OperationQueue()
+        let wasAsked = OSAllocatedUnfairLock(initialState: false)
+        private let isOn: Bool
+
+        init(of package: URL, isOn: Bool) {
+            presentedItemURL = package
+            self.isOn = isOn
+        }
+
+        func relinquishPresentedItem(toWriter writer: @escaping @Sendable ((@Sendable () -> Void)?) -> Void) {
+            wasAsked.withLock { $0 = true }
+            if isOn, let presentedItemURL { Self.makeReadable(presentedItemURL) }
+            writer(nil)
+        }
+
+        static func makeReadable(_ package: URL) {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: ConversationPackage.jsonlURL(package: package).path)
+        }
+    }
+
     // MARK: Old Record That Cannot Be Read
 
     enum DeletedOn: CaseIterable, Sendable {
