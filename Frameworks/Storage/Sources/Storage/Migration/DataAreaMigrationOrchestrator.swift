@@ -1101,6 +1101,19 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             }
             itemIndex += 1
 
+            let lower = summary.objectId.lowercased()
+            if deleted.contains(lower) {
+                // Nothing of it is moved: it is done, also when its old record cannot be read.
+                let failKey = MigrationState.failureKey(kind: .conversation, id: lower)
+                if state.completedConversations[lower] == nil || state.failedItems[failKey] != nil {
+                    let modifiedMs = ConversationTimestamp.milliseconds(of: summary.modified)
+                    state.completedConversations[lower] = max(state.completedConversations[lower] ?? .min, modifiedMs)
+                    state.failedItems.removeValue(forKey: failKey)
+                    try writer.markItemChanged(touchedFailureKey: failKey, state: state)
+                }
+                continue
+            }
+
             let outcome = try await migrateConversation(
                 summary: summary,
                 source: source,
@@ -1111,15 +1124,11 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 startedAreaIdentity: startedAreaIdentity,
                 packages: packages,
                 onlyInICloud: onlyInICloud,
-                wasWrittenFromPull: written.contains(summary.objectId.lowercased()),
-                repairsDamage: configuration.repairsDamagedConversations && !deleted.contains(summary.objectId.lowercased()),
+                wasWrittenFromPull: written.contains(lower),
             )
-            let isDeleted = deleted.contains(summary.objectId.lowercased())
             switch outcome {
-            case .migrated where isDeleted, .skipped where isDeleted, .deferredNotDownloaded where isDeleted:
-                continue
             case .migrated:
-                written.insert(summary.objectId.lowercased())
+                written.insert(lower)
                 result.conversationsMigrated += 1
             case .skipped:
                 result.conversationsSkipped += 1
@@ -1820,7 +1829,6 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         packages: FDConvStore.PackageListing,
         onlyInICloud: Set<String>?,
         wasWrittenFromPull: Bool,
-        repairsDamage: Bool,
     ) async throws -> ItemOutcome {
         let lower = summary.objectId.lowercased()
         let failKey = MigrationState.failureKey(kind: .conversation, id: summary.objectId)
@@ -1855,7 +1863,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         let maxModifiedMs = LegacyMigrationSource.maxModifiedMs(of: snapshot)
         let wasMovedWhole = state.completedConversations[lower].map { $0 >= maxModifiedMs } ?? false
         var damagedPackage: URL?
-        if repairsDamage, !snapshot.conversation.removed {
+        if configuration.repairsDamagedConversations, !snapshot.conversation.removed {
             switch damage(to: lower, packages: packages) {
             case .none: break
             case let .package(url): damagedPackage = url
