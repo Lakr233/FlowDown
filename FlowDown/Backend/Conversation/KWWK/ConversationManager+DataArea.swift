@@ -303,6 +303,20 @@ final class ConversationFileList: @unchecked Sendable {
         }
     }
 
+    /// The short ids (`ConversationPackage.shortId`) of the packages only iCloud has: there may be nothing of them on the disk.
+    /// Until one was downloaded, only its name says whose it is.
+    var shortIdsNotDownloaded: Set<String> {
+        lock.withLock {
+            guard inUse else { return [] }
+            return Set(entries.values.filter { !$0.isDownloaded }.map { described in
+                guard ConversationIndex.packagePath(fromPlaceholderId: described.id) != nil, let path = described.packagePath else {
+                    return ConversationPackage.shortId(described.id)
+                }
+                return String((path as NSString).deletingPathExtension.suffix(8))
+            })
+        }
+    }
+
     /// The rows with what the index/files say over them (title, icon, favourite, auto-rename), the row-less indexed
     /// conversations added, and those with a deletion marker left out, newest first. Passes rows through unchanged when
     /// no data area is in use.

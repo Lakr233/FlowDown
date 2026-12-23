@@ -158,6 +158,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         var session: MigrationSessionRecord?
         /// Where `session` is kept; nil until a data area is known.
         var sessionURL: URL?
+        var sessionSavedAt = Date.distantPast
         /// "Migrate Data" was tapped while something ran without a session.
         var wantsSession = false
         /// Something wanted the session to go on while it ran.
@@ -764,17 +765,29 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     private func noteRun(_ result: MigrationRunResult, isWhole: Bool) async -> MigrationSessionRecord? {
         let session = state.withLock { s -> MigrationSessionRecord? in
             guard var session = s.session else { return nil }
-            let updated = session.updatedConversations ?? 0
-            session.updatedConversations = max(updated, result.conversationsWrittenBefore) + result.conversationsMigrated
             if isWhole || !session.isRequested, !result.stoppedEarly, !result.legacyPullDeferred { session.isFinished = true }
             // The app looked, and there was nothing: that is no migration to show.
-            let isEmpty = !session.isRequested && session.isFinished && session.updatedConversations == 0
+            let isEmpty = !session.isRequested && session.isFinished && (session.updatedConversations ?? 0) == 0
                 && result.smallFilesMigrated == 0 && result.state.failedItems.isEmpty
             s.session = isEmpty ? nil : session
             return s.session
         }
         await saveSession()
         return session
+    }
+
+    /// One more conversation is there. Saved now and then, so that the app may be closed.
+    private func noteWrittenConversation() {
+        let savesNow = state.withLock { s -> Bool in
+            guard var session = s.session else { return false }
+            session.updatedConversations = (session.updatedConversations ?? 0) + 1
+            s.session = session
+            guard Date().timeIntervalSince(s.sessionSavedAt) >= 2 else { return false }
+            s.sessionSavedAt = Date()
+            return true
+        }
+        guard savesNow else { return }
+        DataAreaQueue.shared.enqueue { [weak self] in try? self?.saveSessionOnQueue() }
     }
 
     private func noteSavedRecords(for area: any DataArea) {
@@ -945,11 +958,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             s.showsLegacyCloudStep = showsLegacyCloud
             s.legacyCloudPullDeferred = initialState.pendingLegacyCloudPull
             s.isReimportMode = s.session?.isRequested == true
-            s.updatedConversationCount = if let session = s.session, session.isRequested {
-                session.updatedConversations ?? 0
-            } else {
-                initialState.matchesAreaIdentity(area.identity) ? initialState.completedConversations.count : 0
-            }
+            s.updatedConversationCount = initialState.matchesAreaIdentity(area.identity) ? initialState.completedConversations.count : 0
         }
         applyStateSnapshot(initialState, for: area)
         publishLaunchDecision(decision)
@@ -1094,7 +1103,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                 Logger.syncEngine.infoFile(diskState.legacyPullSkippedLogLine)
             }
             closeLegacyReaderIfMigrationComplete(diskState, for: area)
-            let doneCount = if let session, session.isRequested {
+            let doneCount = if let session {
                 session.updatedConversations ?? 0
             } else {
                 diskState.matchesAreaIdentity(area.identity) ? diskState.completedConversations.count : 0
@@ -1165,7 +1174,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                 }
                 guard isCurrentGeneration(generation) else { return result }
                 let noted = await noteRun(result, isWhole: isRequested)
-                let updatedCount = if let noted, noted.isRequested {
+                let updatedCount = if let noted {
                     noted.updatedConversations ?? 0
                 } else {
                     max(result.conversationsMigrated, result.state.completedConversations.count)
@@ -1195,6 +1204,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             } catch {
                 Logger.app.errorFile("[Migration] background migration ended with error: \(error)")
                 noteSavedRecords(for: area)
+                await saveSession()
                 let latest = MigrationStateStore.read(from: stateURL)
                 applyStateSnapshot(latest, for: area)
                 let reached = state.withLock { $0.latestProgress }
@@ -1291,7 +1301,6 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                     await reconciler.drain()
                 }
                 let noted = await noteRun(result, isWhole: isRequested)
-                if let noted, noted.isRequested { state.withLock { $0.updatedConversationCount = noted.updatedConversations ?? 0 } }
                 state.withLock { $0.legacyCloudPullDeferred = result.legacyPullDeferred || (!isRequested && result.state.pendingLegacyCloudPull) }
                 applyStateSnapshot(result.state, for: area)
                 if result.legacyPullHadSmallFileChanges || result.smallFilesMigrated > 0 {
@@ -1317,6 +1326,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                 return .completed
             } catch {
                 Logger.app.errorFile("[BackgroundSync] legacy history catch-up failed: \(error)")
+                if isRequested { publishStoppedAfterError() }
                 return .deferred
             }
         }
@@ -1586,7 +1596,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                 let noted = await noteRun(result, isWhole: false)
                 state.withLock { s in
                     s.legacyCloudPullDeferred = result.legacyPullDeferred || result.state.pendingLegacyCloudPull
-                    s.updatedConversationCount = if let noted, noted.isRequested {
+                    s.updatedConversationCount = if let noted {
                         noted.updatedConversations ?? 0
                     } else {
                         max(result.conversationsMigrated, result.state.completedConversations.count)
@@ -1818,8 +1828,11 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         // brought in by the legacy CloudKit pull after it was already migrated) leaves the list right away; the index
         // reconciler only updates its persisted index. Recorded as deleted, not only removed: an index update of the item
         // before may still be on its way to the main thread with the conversation in it.
-        let onConversationMigrated: @Sendable (String, URL?) -> Void = { id, packageURL in
-            guard packageURL == nil else { return }
+        let onConversationMigrated: @Sendable (String, URL?) -> Void = { [weak self] id, packageURL in
+            guard packageURL == nil else {
+                if !isQuiet { self?.noteWrittenConversation() }
+                return
+            }
             ConversationManager.shared.files.deleted(id)
         }
         let onLegacyPullEnded: @Sendable (LegacyPullEndOutcome) -> Void = { [weak self] outcome in
@@ -1851,6 +1864,12 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             onLegacyPullEnded: onLegacyPullEnded,
             beforeItem: beforeItem,
             itemFailureHook: itemFailure,
+            shortIdsNotDownloaded: {
+                let files = ConversationManager.shared.files
+                // While the index is made again nobody knows what only iCloud has.
+                guard let index = files.activeIndex, !index.needsFullRebuild else { return nil }
+                return files.shortIdsNotDownloaded
+            },
         )
     }
 
@@ -1968,7 +1987,8 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             showsLegacyCloudStep: s.showsLegacyCloudStep || s.isReimportMode || deferred,
             legacyCloudPullDeferred: deferred,
             legacyCloudPullCompleted: pullCompleted,
-            updatedConversationCount: s.updatedConversationCount,
+            // Not how many are done: that counts deleted ones, too, and those of earlier migrations.
+            updatedConversationCount: s.session.map { $0.updatedConversations ?? 0 } ?? s.updatedConversationCount,
             smallFileFailedCount: smallFailed,
             conversationFailedCount: convFailed,
             totalFailedCount: totalFailed,

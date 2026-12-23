@@ -72,6 +72,19 @@ struct MigrationSessionTests {
             try await Self.waitUntilOver(device)
             #expect(history.takeRequests() == Self.wholeRead)
             #expect(Self.coordinator.currentSession == .init(phase: .finished, isRequested: false))
+            #expect(Self.coordinator.uiSnapshot.value.updatedConversationCount == Self.chats + OldAppData.chatIds.count)
+        }
+    }
+
+    @Test @MainActor
+    func `opened during a launch that has nothing to do it starts right after`() async throws {
+        try await Self.with("open-quiet-launch") { device, history in
+            Self.coordinator.startAtLaunch()
+            Self.coordinator.openSession()
+            try await ConvTest.waitUntil(timeout: .seconds(20)) { Self.coordinator.currentSession?.phase == .finished }
+            await device.settle()
+            #expect(history.takeRequests() == Self.wholeRead)
+            #expect(Self.coordinator.currentSession == .init(phase: .finished, isRequested: true))
         }
     }
 
@@ -239,6 +252,28 @@ struct MigrationSessionTests {
             #expect(history.takeRequests().isEmpty)
             let area = try #require(FDConvDataArea.activeArea)
             if ending == .erase { #expect(Self.old(in: area, device).isEmpty) }
+        }
+    }
+
+    @Test @MainActor
+    func `with sync off it ends with the account, too, and the other one's history is not read`() async throws {
+        try await Self.with("ends-local") { device, history in
+            _ = try await device.setSync(false)
+            // The app moved what is old into the data on this device.
+            Self.coordinator.endSession()
+            _ = history.takeRequests()
+            history.hold("t1")
+            Self.coordinator.openSession()
+            try await history.waitUntilHeld("t1")
+            #expect(history.takeRequests() == ["nil", "t1"])
+
+            history.setAccount("user-b")
+            _ = try await device.changeAccount(container: device.containerB, token: DataAreaSandbox.tokenB)
+            try #require(FDConvDataArea.activeArea?.kind == .local)
+            #expect(Self.coordinator.currentSession == nil)
+            await device.startAgain()
+            #expect(Self.coordinator.currentSession?.isRequested != true)
+            #expect(history.takeRequests().isEmpty)
         }
     }
 
@@ -482,6 +517,7 @@ struct MigrationSessionTests {
             await device.startAgain()
             try await Self.waitUntilOver(device)
             #expect(Self.old(in: area, device) == (OldAppData.chatIds + History.ids(Self.chats)).sorted())
+            #expect(Self.coordinator.uiSnapshot.value.updatedConversationCount == Self.chats + OldAppData.chatIds.count)
         }
     }
 
@@ -502,6 +538,7 @@ struct MigrationSessionTests {
             let written = seen.all.filter { $0.phase == .conversations }
             #expect(!written.isEmpty && written.allSatisfy { $0.total == left.count && $0.completed <= left.count }, "shown: \(written)")
             #expect(written.last?.completed == left.count)
+            #expect(Self.coordinator.uiSnapshot.value.updatedConversationCount == Self.chats - 1, "without the deleted one")
         }
     }
 
@@ -526,7 +563,49 @@ struct MigrationSessionTests {
         }
     }
 
+    @Test @MainActor
+    func `one that only iCloud has, with nothing of it on the disk, is not written again`() async throws {
+        let originalScanner = ConversationManager.makePackageScanner
+        defer { ConversationManager.makePackageScanner = originalScanner }
+        try await Self.with("only-in-icloud") { device, _ in
+            let area = try #require(FDConvDataArea.activeArea)
+            let packages = try [OldAppData.chatIds[0], History.ids(1)[0]].map {
+                try #require(FDConvStore.existingPackage(conversationId: $0, root: area.conversationsURL))
+            }
+            let iCloud = Listing()
+            await device.startAgain {
+                ConversationManager.makePackageScanner = { $0.kind == .iCloud ? iCloud : DataAreaPackageScanners.make(for: $0) }
+                packages.forEach { try? FileManager.default.removeItem(at: $0) }
+            }
+            // iCloud has the first one, and knows nothing of the second.
+            iCloud.arrive(DataAreaDiscovery(packages: [DataAreaPackageSnapshot(
+                relativePath: packages[0].pathComponents.suffix(3).joined(separator: "/"), packageURL: packages[0],
+                isDownloaded: false, jsonlSize: -1, jsonlMtimeMs: -1,
+            )]))
+            await device.settle()
+
+            Self.coordinator.openSession()
+            try await Self.waitUntilOver(device)
+            #expect(Self.old(in: area, device) == (OldAppData.chatIds + History.ids(Self.chats)).filter { $0 != OldAppData.chatIds[0] }.sorted())
+            #expect(area.deletionMarkers().isEmpty)
+        }
+    }
+
     // MARK: Helpers
+
+    /// What iCloud lists, when the test says so.
+    private final class Listing: DataAreaPackageScanner {
+        private let onUpdate = OSAllocatedUnfairLock<(@Sendable (DataAreaDiscovery) -> Void)?>(initialState: nil)
+
+        func scan() -> DataAreaDiscovery { DataAreaDiscovery() }
+        func start(onUpdate update: @escaping @Sendable (DataAreaDiscovery) -> Void, onDelta _: @escaping @Sendable (DataAreaDelta) -> Void) {
+            onUpdate.withLock { $0 = update }
+        }
+
+        func triggerScan() {}
+        func stop() { onUpdate.withLock { $0 = nil } }
+        func arrive(_ discovery: DataAreaDiscovery) { onUpdate.withLock { $0 }?(discovery) }
+    }
 
     /// A device that moved everything at its first launch, with `chats` chats in the old iCloud history besides those of
     /// `OldAppData`, and nothing open.

@@ -50,7 +50,6 @@ struct LegacyWrittenConversations {
         ids = stageFolder.map(LegacyPullStage.writtenConversations(at:)) ?? []
     }
 
-    var count: Int { ids.count }
     func contains(_ id: String) -> Bool { ids.contains(id) }
 
     mutating func insert(_ id: String) {
@@ -95,8 +94,6 @@ public struct MigrationRunResult: Equatable, Sendable {
     public var smallFilesFailed = 0
     public var smallFilesDeferredNotDownloaded = 0
     public var conversationsMigrated = 0
-    /// Those an interrupted run had written from the same saved batches of the pull.
-    public var conversationsWrittenBefore = 0
     public var conversationsSkipped = 0
     public var conversationsFailed = 0
     public var conversationsDeferredNotDownloaded = 0
@@ -700,6 +697,8 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
     public let beforeItem: (@Sendable (MigrationItemKey, Int) throws -> Void)?
     /// Optional injectable item-level error hook (simulates a corrupt/unreadable single item that increments `failedItems` without aborting the loop).
     public let itemFailureHook: (@Sendable (MigrationItemKey) throws -> Void)?
+    /// The short ids of the packages that only iCloud has, with nothing of them on the disk; nil when that is not known.
+    private let shortIdsNotDownloaded: @Sendable () -> Set<String>?
 
     public init(
         legacyReader: any LegacyDatabaseReading,
@@ -716,7 +715,9 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         onLegacyPullEnded: (@Sendable (LegacyPullEndOutcome) -> Void)? = nil,
         beforeItem: (@Sendable (MigrationItemKey, Int) throws -> Void)? = nil,
         itemFailureHook: (@Sendable (MigrationItemKey) throws -> Void)? = nil,
+        shortIdsNotDownloaded: @escaping @Sendable () -> Set<String>? = { [] },
     ) {
+        self.shortIdsNotDownloaded = shortIdsNotDownloaded
         self.legacyReader = legacyReader
         self.area = area
         self.migrationStateURL = migrationStateURL ?? MigrationStateStore.fileURL(for: area)
@@ -1041,17 +1042,17 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         let packages = FDConvStore.PackageListing(root: area.conversationsURL)
         // Those with a deletion marker are gone through like the others, but nothing of them is moved: they do not count.
         let deleted = markedAsDeleted(summaries)
+        let onlyInICloud = configuration.restoresLostConversations ? shortIdsNotDownloaded() : []
         let totalConversations = summaries.count - deleted.count
         var processedConversations = 0
         var written = LegacyWrittenConversations(stageFolder: cloudPullCompletedThisRun ? stageFolder : nil)
         defer { written.save() }
-        result.conversationsWrittenBefore = written.count
         // An interrupted run goes on where it was.
         let alreadyWritten = summaries.filter { summary in
             let lower = summary.objectId.lowercased()
             return state.completedConversations[lower] != nil && !deleted.contains(lower)
                 && (!source.isConversationTouchedByPull(summary.objectId) || written.contains(lower))
-                && (!configuration.restoresLostConversations || packages.package(of: lower) != nil)
+                && !(configuration.restoresLostConversations && isGone(lower, packages: packages, onlyInICloud: onlyInICloud))
         }.count
 
         if totalConversations > 0 {
@@ -1095,6 +1096,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 configuration: configuration,
                 startedAreaIdentity: startedAreaIdentity,
                 packages: packages,
+                onlyInICloud: onlyInICloud,
                 wasWrittenFromPull: written.contains(summary.objectId.lowercased()),
             )
             let isDeleted = deleted.contains(summary.objectId.lowercased())
@@ -1776,6 +1778,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         configuration: Configuration,
         startedAreaIdentity: String,
         packages: FDConvStore.PackageListing,
+        onlyInICloud: Set<String>?,
         wasWrittenFromPull: Bool,
     ) async throws -> ItemOutcome {
         let lower = summary.objectId.lowercased()
@@ -1810,8 +1813,9 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         let touchedByPull = source.isConversationTouchedByPull(summary.objectId) && !wasWrittenFromPull
         let maxModifiedMs = LegacyMigrationSource.maxModifiedMs(of: snapshot)
         if !touchedByPull, let doneMs = state.completedConversations[lower], doneMs >= maxModifiedMs {
-            let mayBeLost = configuration.restoresLostConversations && !snapshot.conversation.removed && packages.package(of: lower) == nil
-            if !mayBeLost { return .skipped }
+            guard configuration.restoresLostConversations, !snapshot.conversation.removed,
+                  isGone(lower, packages: packages, onlyInICloud: onlyInICloud)
+            else { return .skipped }
         }
 
         let area = self.area
@@ -1851,6 +1855,8 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         // One found by its id is updated where it is, too: another device converted it and the user renamed it.
         let wasMigratedBefore = state.completedConversations[lower] != nil
         let hasLostPackage = Self.hasLostPackage(lowerId: lower, maxModifiedMs: maxModifiedMs, state: state, area: area)
+        let restoresLostPackage = hasLostPackage && configuration.restoresLostConversations
+            && isGone(lower, packages: packages, onlyInICloud: onlyInICloud)
 
         do {
             let queueOutcome: ItemOutcome = try await DataAreaQueue.conversation(lower).perform {
@@ -1906,13 +1912,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 if status == .missing, hasLostPackage {
                     // Converted before from these same rows, and its package is gone since: it is only made again when the
                     // person asked for it.
-                    guard configuration.restoresLostConversations else { return .skipped }
-                    let unknown = packages.notDownloadedCandidates(for: lower)
-                    guard unknown.isEmpty else {
-                        // One of these may be it. Their contents say so.
-                        unknown.forEach { try? area.startDownloading($0) }
-                        return .deferredNotDownloaded
-                    }
+                    guard restoresLostPackage else { return .skipped }
                 }
                 if status == .notDownloaded {
                     try? area.startDownloading(packageURL)
@@ -1950,6 +1950,16 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             )
             return .failed
         }
+    }
+
+    /// Whether a conversation that was moved before has no package any more, as far as this device can tell: not when only
+    /// iCloud has it (`onlyInICloud`, nil when that is not known), nor when one that is not downloaded may be it.
+    private func isGone(_ lowerId: String, packages: FDConvStore.PackageListing, onlyInICloud: Set<String>?) -> Bool {
+        guard let onlyInICloud, !onlyInICloud.contains(ConversationPackage.shortId(lowerId)), packages.package(of: lowerId) == nil else { return false }
+        let candidates = packages.notDownloadedCandidates(for: lowerId)
+        // Once they are here their contents say whose they are.
+        candidates.forEach { try? area.startDownloading($0) }
+        return candidates.isEmpty
     }
 
     /// The lowercased ids of those of `summaries` with a deletion marker that is on this device.
