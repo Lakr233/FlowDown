@@ -467,6 +467,34 @@
             }
         }
 
+        @Test @MainActor
+        func `a delete that failed for too long ends and later changes go on`() async throws {
+            try await Self.withTwoFiles("duplicate-failing") { d, original, extra in
+                _ = try d.files().deleteItem(withIdentifier: extra.fileId)
+                _ = try d.files().renameItem(withIdentifier: original.fileId, toName: "Later.fdconv")
+                // The merge puts a new file into this folder. A rename only adds to the one that is there.
+                try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: original.url.path)
+                defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: original.url.path) }
+                try await d.launch()
+                #expect(d.requests.all().map(\.path) == [extra.path, original.path])
+                await d.quit()
+
+                var old = try #require(d.requests.all().first)
+                old.createdMs -= 8 * 86_400_000
+                try d.requests.update(old)
+                try await d.launch()
+                #expect(d.requests.all().map(\.path) == [extra.path, original.path])
+                await d.quit()
+
+                FilesRequestRunner.shared.setTriedForTesting(old.id)
+                try await d.launch()
+                #expect(d.requests.all().isEmpty)
+                #expect(F.exists(extra.url) && d.deletedAt(original) == nil)
+                #expect(try ConversationInfo(contents: d.contents(original)).title == "Later")
+                #expect(try Self.names(in: d.files(), besides: original).contains(extra.fileId.rawValue))
+            }
+        }
+
         /// Given in FlowDown while the file was not downloaded and its conversation not known. `isGone`: another device
         /// removed the file before the delete is carried out.
         @Test(arguments: [false, true]) @MainActor
@@ -481,10 +509,15 @@
                 await d.quit()
                 _ = try d.files().deleteItem(withIdentifier: extra.fileId)
                 if isGone { try FileManager.default.removeItem(at: extra.url) }
+                // After the first look at the disk, the list only knows what it is told.
+                let savedScanner = ConversationManager.makePackageScanner
+                defer { ConversationManager.makePackageScanner = savedScanner }
+                ConversationManager.makePackageScanner = { NotingScanner($0, looks: DataAreaNotes<String>()) }
                 try await d.launch()
                 #expect(!F.exists(extra.url) && d.requests.all().isEmpty && d.deletedAt(original) == nil)
                 #expect(try ConversationInfo(contents: d.contents(original)).title == "Given Here")
                 #expect(PendingConversationEdits.all(in: file).isEmpty)
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { ConversationManager.shared.conversations.value[original.id]?.title == "Given Here" }
             }
         }
 

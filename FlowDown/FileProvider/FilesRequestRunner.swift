@@ -40,7 +40,7 @@ final class FilesRequestRunner: @unchecked Sendable {
     private struct State {
         var isWoken = false
         var retries: [String: Retry] = [:]
-        /// Since when a delete of one file of several waits for a download.
+        /// Since when a delete of one file of several waits for a download or fails.
         var waitingSince: [String: Date] = [:]
         var logged: Set<String> = []
         /// Of the run that is under way.
@@ -168,7 +168,11 @@ final class FilesRequestRunner: @unchecked Sendable {
                 }
                 do {
                     try step(.begun, request)
-                    var result = try await carryOut(request, in: target, permit)
+                    var result: Result
+                    do { result = try await carryOut(request, in: target, permit) } catch where !(error is CancellationError) && !permit.isTakenBack && hasWaitedTooLong(request) {
+                        // As when it waits for a download: Files shows the file again, and later changes go on.
+                        result = .superseded("it failed for too long: \(error)")
+                    }
                     // One that is in the archive is finished also then: a switch copies the archive after the last write.
                     switch result {
                     case .done, .merged: break
@@ -241,11 +245,11 @@ final class FilesRequestRunner: @unchecked Sendable {
         }
     }
 
-    /// How long a change to an item that is not there is kept, and a delete of one file of several that waits for a download.
+    /// How long a change to an item that is not there is kept, and a delete of one file of several that cannot be made.
     private static let missingLifetime: TimeInterval = 7 * 86400
 
-    /// Only for a delete of one file of several. FlowDown may not have run since it was made, so the download gets some
-    /// time from now too.
+    /// Only for a delete of one file of several that waits for a download or fails. FlowDown may not have run since it was
+    /// made, so it gets some time from now too.
     private func hasWaitedTooLong(_ request: FilesRequest) -> Bool {
         guard request.isForOneFile else { return false }
         let now = Date()
@@ -365,7 +369,11 @@ final class FilesRequestRunner: @unchecked Sendable {
             switch try FilesRequestArchive.place(of: request, in: area) {
             case let .notDownloaded(url): return (.waiting(url), nil)
             case .missing where request.isForOneFile:
-                if let id = FilesRequestArchive.conversationId(of: request) { try Self.passOnName(of: request, id, root: root) }
+                if let id = FilesRequestArchive.conversationId(of: request), try Self.passOnName(of: request, id, root: root),
+                   let other = FDConvStore.existingPackage(conversationId: id, root: root), let path = FDConvStore.relativePath(ofPackage: other, root: root)
+                {
+                    return (.merged(into: path, conversationId: id), nil)
+                }
                 return (.done(path: nil, conversationId: nil), nil)
             case .missing(deletedAt: _?): return (.done(path: nil, conversationId: nil), nil)
             // Nothing says it is deleted: after signing in again, say, conversations come one by one.
@@ -441,10 +449,13 @@ final class FilesRequestRunner: @unchecked Sendable {
     }
 
     /// A name given in FlowDown while the file was not downloaded, and kept for its path only, goes to the file that stays.
-    /// After the merge: only that file knows all the names given. When it fails, the name stays where it is kept.
-    private static func passOnName(of request: FilesRequest, _ id: String, root: URL) throws {
-        do { try PendingConversationEdits.flushIfDownloaded(conversationId: id, packagePath: request.path, root: root) } catch where !(error is CancellationError) {
+    /// After the merge: only that file knows all the names given. When it fails, the name stays where it is kept. Returns
+    /// whether there was one.
+    @discardableResult
+    private static func passOnName(of request: FilesRequest, _ id: String, root: URL) throws -> Bool {
+        do { return try PendingConversationEdits.flushIfDownloaded(conversationId: id, packagePath: request.path, root: root) } catch where !(error is CancellationError) {
             Logger.app.errorFile("[FilesRequests] a name given to a deleted file cannot be passed on: \(error)")
+            return false
         }
     }
 
