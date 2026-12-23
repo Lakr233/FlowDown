@@ -271,6 +271,8 @@ class ChatView: UIView {
             completion?()
             return
         }
+        // The menus switch without `prepareForReuse()`.
+        if let left = conversationIdentifier { ShortcutPendingSendCoordinator.shared.consumePendingSend(for: left) }
         conversationIdentifier = conversation
         let openedSession = sessionManager.session(for: conversation)
         if let listView = currentMessageListView {

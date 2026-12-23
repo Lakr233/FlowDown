@@ -10,8 +10,10 @@ extension RichEditorView {
     func presentSpeechRecognition() {
         let controller = SimpleSpeechController()
         controller.callback = { [weak self] text in
-            self?.inputEditor.set(text: (self?.inputEditor.textView.text ?? "") + text)
-            self?.inputEditor.textView.becomeFirstResponder()
+            guard let self else { return }
+            ShortcutPendingSendCoordinator.shared.consumePendingSend(for: storage.id)
+            inputEditor.set(text: (inputEditor.textView.text ?? "") + text)
+            inputEditor.textView.becomeFirstResponder()
         }
         controller.onErrorCallback = { [weak self] in self?.delegate?.onRichEditorError($0.localizedDescription) }
         parentViewController?.present(controller, animated: true)
@@ -277,6 +279,8 @@ extension RichEditorView {
         }
         loadingPhotos.remove(at: index)
         guard let attachment else {
+            // Not sent without the photo.
+            ShortcutPendingSendCoordinator.shared.consumePendingSend(for: target.id)
             showLoadingPhotos()
             delegate?.onRichEditorError(NSLocalizedString("Failed to process image.", comment: ""))
             reportIfNothingLoads()
@@ -355,7 +359,10 @@ extension RichEditorView {
     /// `photo` is the cell that stands for the file until it is loaded.
     func processFileSerialized(_ file: URL, cleanupDir: URL?, into target: TemporaryStorage, photo: LoadingPhoto.ID? = nil) async {
         defer {
-            if let photo { cancelLoadingPhoto(photo) }
+            if let photo, loadingPhotos.contains(where: { $0.id == photo }) {
+                ShortcutPendingSendCoordinator.shared.consumePendingSend(for: target.id)
+                cancelLoadingPhoto(photo)
+            }
             if let cleanupDir {
                 try? FileManager.default.removeItem(at: cleanupDir)
             }

@@ -89,10 +89,13 @@ class AttachmentsBar: EditorSectionView {
         doWithAnimation { self.heightPublisher.send(self.attachments.isEmpty && self.loadingIDs.isEmpty ? 0 : self.itemSize.height + self.inset.top + self.inset.bottom) }
     }
 
+    /// The person's tap on the X of a cell.
     func delete(itemIdentifier: Item.ID?) {
         guard let itemIdentifier else { return }
+        let editor = ancestor(of: RichEditorView.self)
+        if let editor { ShortcutPendingSendCoordinator.shared.consumePendingSend(for: editor.storage.id) }
         if loadingIDs.contains(itemIdentifier) {
-            ancestor(of: RichEditorView.self)?.cancelLoadingPhoto(itemIdentifier)
+            editor?.cancelLoadingPhoto(itemIdentifier)
             return
         }
         attachments.removeValue(forKey: itemIdentifier)

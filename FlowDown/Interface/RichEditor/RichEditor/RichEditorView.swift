@@ -274,6 +274,8 @@ class RichEditorView: EditorSectionView {
             object.text = String(localized: "Attached \(object.attachments.count) Documents")
         }
         guard !object.hasEmptyContent else { return }
+        // What a Shortcut asked to send goes out with this.
+        ShortcutPendingSendCoordinator.shared.consumePendingSend(for: storage.id)
         endEditing(true)
         isUserInteractionEnabled = false
         delegate?.onRichEditorSubmit(object: object) { success in

@@ -338,8 +338,6 @@ struct UnsentContentTests {
 
     // MARK: A Send Asked for by a Shortcut
 
-    enum PhotoEnd: String { case arrives, fails, isRemoved }
-
     /// A chat with a text and two loading photos in its composer.
     @MainActor
     private static func withLoadingPhotosInChat(_ body: @MainActor (S.Harness, ChatView, [LateItem]) async throws -> Void) async throws {
@@ -370,8 +368,8 @@ struct UnsentContentTests {
         }
     }
 
-    @Test(arguments: [PhotoEnd.arrives, .fails, .isRemoved]) @MainActor
-    func `a send asked for by a Shortcut waits for the last photo that is loading`(_ end: PhotoEnd) async throws {
+    @Test @MainActor
+    func `a send asked for by a Shortcut waits for the last photo that is loading`() async throws {
         try await Self.withLoadingPhotosInChat { h, chatView, photos in
             let editor = chatView.editor
             let png = try #require(ModelManager.testImage.pngData())
@@ -381,43 +379,110 @@ struct UnsentContentTests {
             await editor.importQueue.waitUntilIdle()
             #expect(h.rows.isEmpty && ShortcutPendingSendCoordinator.shared.pendingConversationID == h.conversation.id, "\(h.rows)")
 
-            switch end {
-            case .arrives: photos[1].arrive(png)
-            case .fails: photos[1].fail()
-            case .isRemoved: editor.attachmentsBar.delete(itemIdentifier: editor.attachmentsBar.loadingIDs.first)
-            }
+            photos[1].arrive(png)
             try? await ConvTest.waitUntil(timeout: .seconds(10)) { h.rows.count == 2 }
             let sent = h.records.first ?? "nothing"
-            #expect(sent.hasPrefix("user Look at this") && sent.hasSuffix(end == .arrives ? "+2 image" : "+1 image"), "\(sent)")
+            #expect(sent.hasPrefix("user Look at this") && sent.hasSuffix("+2 image"), "\(sent)")
             #expect(ShortcutPendingSendCoordinator.shared.pendingConversationID == nil)
         }
     }
 
-    @Test @MainActor
-    func `a send that waits for photos is only done in its own conversation`() async throws {
-        try await Self.withLoadingPhotosInChat { h, chatView, photos in
-            let other = FlowDownTestContext.makeConversation(title: "Other")
-            defer {
-                ConversationManager.shared.setRichEditorObject(identifier: other.id, nil)
-                ConversationManager.shared.deleteConversation(identifier: other.id)
-            }
-            let editor = chatView.editor
-            let png = try #require(ModelManager.testImage.pngData())
-            @MainActor func draft(_ id: String) -> Int { ConversationManager.shared.getRichEditorObject(identifier: id)?.attachments.count ?? 0 }
-            ShortcutPendingSendCoordinator.shared.markPendingSend(for: h.conversation.id)
-            chatView.prepareForReuse()
-            chatView.use(conversation: other.id)
-            editor.inputEditor.set(text: "Not yet")
-            editor.publishNewEditorStatus()
-            for photo in photos { photo.arrive(png) }
-            try await ConvTest.waitUntil(timeout: .seconds(10)) { draft(h.conversation.id) == 2 }
-            await editor.importQueue.waitUntilIdle()
-            #expect(h.rows.isEmpty && editor.inputEditor.textView.text == "Not yet", "\(h.rows)")
+    enum Meanwhile: String { case firstPhotoFails, lastPhotoFails, lastPhotoIsRemoved, textIsEdited }
 
-            chatView.prepareForReuse()
-            chatView.use(conversation: h.conversation.id)
+    /// A Shortcut's send waits for two photos. Then something else happens than that both arrive.
+    @Test(arguments: [Meanwhile.firstPhotoFails, .lastPhotoFails, .lastPhotoIsRemoved, .textIsEdited]) @MainActor
+    func `a send that waits is not done when a photo fails or the person changes the message`(_ meanwhile: Meanwhile) async throws {
+        try await Self.withLoadingPhotosInChat { h, chatView, photos in
+            let editor = chatView.editor, bar = editor.attachmentsBar, input = editor.inputEditor
+            let png = try #require(ModelManager.testImage.pngData())
+            ShortcutPendingSendCoordinator.shared.markPendingSend(for: h.conversation.id)
+            if meanwhile == .firstPhotoFails { photos[0].fail() } else { photos[0].arrive(png) }
+            try await ConvTest.waitUntil(timeout: .seconds(10)) { bar.loadingIDs.count == 1 }
+            switch meanwhile {
+            case .firstPhotoFails: photos[1].arrive(png)
+            case .lastPhotoFails: photos[1].fail()
+            case .lastPhotoIsRemoved: bar.delete(itemIdentifier: bar.loadingIDs.first)
+            case .textIsEdited:
+                input.textView.text = "Look at this and"
+                input.textViewDidChange(input.textView)
+                photos[1].arrive(png)
+            }
+            try await ConvTest.waitUntil(timeout: .seconds(10)) { bar.loadingIDs.isEmpty }
+            await editor.importQueue.waitUntilIdle()
+            await AppDataArea.mainTurns()
+            #expect(h.rows.isEmpty && ShortcutPendingSendCoordinator.shared.pendingConversationID == nil, "\(h.records)")
+            #expect(input.textView.text == (meanwhile == .textIsEdited ? "Look at this and" : "Look at this"))
+            #expect(bar.attachments.count == (meanwhile == .textIsEdited ? 2 : 1) && input.sendButton.isEnabled)
+        }
+    }
+
+    /// A send by hand takes a waiting one with it, so nothing is sent twice. Return does nothing while a photo loads.
+    @Test @MainActor
+    func `a message sent by hand leaves no send waiting`() async throws {
+        try await Self.withLoadingPhotosInChat { h, chatView, photos in
+            let editor = chatView.editor, pending = ShortcutPendingSendCoordinator.shared
+            let png = try #require(ModelManager.testImage.pngData())
+            pending.markPendingSend(for: h.conversation.id)
+            editor.submitValues()
+            #expect(h.rows.isEmpty && pending.pendingConversationID == h.conversation.id)
+
+            // The rest of a dropped folder is still to come after the photos.
+            let (photosMayArrive, letPhotosArrive) = AsyncStream.makeStream(of: Void.self)
+            let (restMayArrive, letRestArrive) = AsyncStream.makeStream(of: Void.self)
+            editor.importQueue.enqueue { for await _ in photosMayArrive {} }
+            for photo in photos { photo.arrive(png) }
+            try? await ConvTest.waitUntil(timeout: .seconds(10)) { editor.importQueue.pendingCount == 2 }
+            editor.importQueue.enqueue { for await _ in restMayArrive {} }
+            letPhotosArrive.finish()
+            try? await ConvTest.waitUntil(timeout: .seconds(10)) { editor.attachmentsBar.attachments.count == 2 }
+            #expect(h.rows.isEmpty && pending.pendingConversationID == h.conversation.id)
+            editor.submitValues()
+            #expect(pending.pendingConversationID == nil)
+            letRestArrive.finish()
+            await editor.importQueue.waitUntilIdle()
             try? await ConvTest.waitUntil(timeout: .seconds(10)) { h.rows.count == 2 }
-            #expect(h.records.first?.hasSuffix("+2 image") == true, "\(h.records)")
+            #expect(h.records.filter { $0.hasPrefix("user") }.count == 1 && h.records.first?.hasSuffix("+2 image") == true, "\(h.records)")
+        }
+    }
+
+    enum Leaving: String { case list, menu }
+
+    /// The person opens B while a Shortcut's send waits in A: from the list, or with a menu command, which switches the chat view itself.
+    @Test(arguments: [Leaving.list, .menu]) @MainActor
+    func `a send that waits is not done after the person left the conversation`(_ leaving: Leaving) async throws {
+        try await Self.onMainScreen("send") { main, a, b, open in
+            let pending = ShortcutPendingSendCoordinator.shared
+            pending.reset()
+            defer { pending.reset() }
+            let editor = main.chatView.editor
+            // The test app's own screen follows the selection and would send for A, so the selection stays at B.
+            try await open(b)
+            main.load(a)
+            await AppDataArea.mainTurns()
+            editor.inputEditor.set(text: "Look at this")
+            editor.publishNewEditorStatus()
+            let photo = LateItem()
+            try await Self.drop([photo], in: editor)
+            pending.markPendingSend(for: a)
+            // As the Shortcut itself opens it.
+            main.load(a)
+            main.chatView.focusEditor()
+            await AppDataArea.mainTurns()
+            #expect(pending.pendingConversationID == a && editor.inputEditor.textView.text == "Look at this")
+
+            switch leaving {
+            case .list: main.load(b)
+            case .menu: main.chatView.use(conversation: b)
+            }
+            #expect(pending.pendingConversationID == nil, "still waits in A")
+
+            let png = try #require(ModelManager.testImage.pngData())
+            photo.arrive(png)
+            try await ConvTest.waitUntil(timeout: .seconds(10)) { ConversationManager.shared.getRichEditorObject(identifier: a)?.attachments.count == 1 }
+            await editor.importQueue.waitUntilIdle()
+            main.load(a)
+            await AppDataArea.mainTurns()
+            #expect(editor.inputEditor.textView.text == "Look at this" && editor.attachmentsBar.attachments.count == 1)
         }
     }
 

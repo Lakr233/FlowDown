@@ -329,6 +329,10 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
 
     func load(_ conv: Conversation.ID?) {
         Logger.ui.debugFile("load called with conversation: \(conv ?? "-1")")
+        // Not sent on a later visit. The one a Shortcut opens to send in is kept, also when it is open already.
+        if let left = chatView.conversationIdentifier, left != conv {
+            ShortcutPendingSendCoordinator.shared.consumePendingSend(for: left)
+        }
         chatView.prepareForReuse()
         guard let identifier = conv else { return }
         chatView.use(conversation: identifier)
