@@ -652,6 +652,9 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         public var restoresLostConversations: Bool
         /// Ends the run when the pull is deferred: an earlier one did everything else.
         public var endsWhenPullIsDeferred: Bool
+        /// Fills conversations again that were moved before and whose packages are here but cannot be read. For the run before
+        /// the old data is deleted. One that is gone stays gone.
+        public var repairsDamagedConversations: Bool
 
         public init(
             legacyPullTimeout: TimeInterval = 60,
@@ -664,6 +667,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             skipSmallFilesWhenNoPullChanges: Bool = false,
             restoresLostConversations: Bool = false,
             endsWhenPullIsDeferred: Bool = false,
+            repairsDamagedConversations: Bool = false,
         ) {
             self.legacyPullTimeout = legacyPullTimeout
             self.flushItemThreshold = flushItemThreshold
@@ -675,6 +679,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             self.skipSmallFilesWhenNoPullChanges = skipSmallFilesWhenNoPullChanges
             self.restoresLostConversations = restoresLostConversations
             self.endsWhenPullIsDeferred = endsWhenPullIsDeferred
+            self.repairsDamagedConversations = repairsDamagedConversations
         }
     }
 
@@ -1098,6 +1103,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 packages: packages,
                 onlyInICloud: onlyInICloud,
                 wasWrittenFromPull: written.contains(summary.objectId.lowercased()),
+                repairsDamage: configuration.repairsDamagedConversations && !deleted.contains(summary.objectId.lowercased()),
             )
             let isDeleted = deleted.contains(summary.objectId.lowercased())
             switch outcome {
@@ -1802,6 +1808,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         packages: FDConvStore.PackageListing,
         onlyInICloud: Set<String>?,
         wasWrittenFromPull: Bool,
+        repairsDamage: Bool,
     ) async throws -> ItemOutcome {
         let lower = summary.objectId.lowercased()
         let failKey = MigrationState.failureKey(kind: .conversation, id: summary.objectId)
@@ -1834,7 +1841,19 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
 
         let touchedByPull = source.isConversationTouchedByPull(summary.objectId) && !wasWrittenFromPull
         let maxModifiedMs = LegacyMigrationSource.maxModifiedMs(of: snapshot)
-        if !touchedByPull, let doneMs = state.completedConversations[lower], doneMs >= maxModifiedMs {
+        let wasMovedWhole = state.completedConversations[lower].map { $0 >= maxModifiedMs } ?? false
+        var damagedPackage: URL?
+        if repairsDamage, !snapshot.conversation.removed {
+            switch damage(to: lower, packages: packages) {
+            case .none: break
+            case let .package(url): damagedPackage = url
+            case .unknownPackage:
+                guard wasMovedWhole else { break }
+                Logger.database.errorFile("[Migration] a package that cannot be read may be the one of conversation \(lower)")
+                return .failed
+            }
+        }
+        if !touchedByPull, wasMovedWhole, damagedPackage == nil {
             guard configuration.restoresLostConversations, !snapshot.conversation.removed,
                   isGone(lower, packages: packages, onlyInICloud: onlyInICloud)
             else {
@@ -1891,7 +1910,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             && isGone(lower, packages: packages, onlyInICloud: onlyInICloud)
 
         do {
-            let queueOutcome: ItemOutcome = try await DataAreaQueue.conversation(lower).perform {
+            let queueOutcome: ItemOutcome = try await DataAreaQueue.conversation(lower).perform { [damagedPackage] in
                 if currentIdentity() != startedAreaIdentity { return .stopped(.rootChanged) }
                 if area.access.isReadOnly { return .stopped(.readOnly) }
 
@@ -1932,16 +1951,16 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     return .migrated
                 }
 
-                var packageURL = area.conversationsURL.appendingPathComponent(converted.relativePath, isDirectory: true)
+                var packageURL = damagedPackage ?? area.conversationsURL.appendingPathComponent(converted.relativePath, isDirectory: true)
                 var status = FDConvStore.packageStatus(of: packageURL)
-                if status == .missing,
+                if status == .missing, damagedPackage == nil,
                    let existing = wasMigratedBefore
                    ? Self.existingPackageURL(conversationLowerId: lower, root: area.conversationsURL) : packages.package(of: lower)
                 {
                     packageURL = existing
                     status = FDConvStore.packageStatus(of: existing)
                 }
-                if status == .missing, hasLostPackage {
+                if status == .missing, hasLostPackage, damagedPackage == nil {
                     // Converted before from these same rows, and its package is gone since: it is only made again when the
                     // person asked for it.
                     guard restoresLostPackage else { return .skipped }
@@ -1950,7 +1969,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     try? area.startDownloading(packageURL)
                     return .deferredNotDownloaded
                 }
-                let existedBefore = (status == .downloaded)
+                let existedBefore = (status == .downloaded) || damagedPackage != nil
                 try Self.writeAndVerifyConversation(
                     converted: converted,
                     packageURL: packageURL,
@@ -1972,6 +1991,11 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 return queueOutcome
             }
         } catch {
+            if damagedPackage != nil, wasMovedWhole {
+                // Nothing of it is still to be moved, so there is nothing for "Try Again" to do.
+                Logger.database.errorFile("[Migration] cannot fill damaged conversation \(lower) again: \(error)")
+                return .failed
+            }
             recordFailure(
                 kind: .conversation,
                 id: summary.objectId,
@@ -1982,6 +2006,32 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             )
             return .failed
         }
+    }
+
+    private enum Damage {
+        case none
+        case package(URL)
+        /// There is a package that cannot be read, and it may be this conversation's.
+        case unknownPackage
+    }
+
+    /// Whether the package of a conversation is here and cannot be read. Not when it is gone, or only not downloaded.
+    private func damage(to lowerId: String, packages: FDConvStore.PackageListing) -> Damage {
+        guard !packages.hasReadablePackage(of: lowerId), packages.package(of: lowerId) == nil else { return .none }
+        if let package = packages.damagedPackage(of: lowerId) { return .package(package) }
+        let renamed = packages.damagedRenamed()
+        guard !renamed.isEmpty, shortIdsNotDownloaded()?.contains(ConversationPackage.shortId(lowerId)) != true else { return .none }
+        // A name the user gave does not say whose package it is, but the index may know it from before.
+        var isUnknown = false
+        for package in renamed {
+            let path = FDConvStore.relativePath(ofPackage: package, root: area.conversationsURL)
+            guard let row = path.flatMap({ (try? reconciler?.index.entry(packagePath: $0)) ?? nil }), row.problem == nil, !row.isPlaceholderId else {
+                isUnknown = true
+                continue
+            }
+            if row.id == lowerId { return .package(package) }
+        }
+        return isUnknown ? .unknownPackage : .none
     }
 
     /// Whether a conversation that was moved before has no package any more, as far as this device can tell: not when only
@@ -2279,6 +2329,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             _ = try? ConversationConflicts.resolve(package: packageURL, versions: area.versions)
         }
         try DataAreaFiles.writing(packageURL) { actual in
+            if existedBefore { try ConversationPackage.keepDamagedFiles(of: actual, attachments: converted.attachments) }
             try ConversationPackage.write(jsonl: converted.jsonl, attachments: converted.attachments, to: actual)
         }
         do {

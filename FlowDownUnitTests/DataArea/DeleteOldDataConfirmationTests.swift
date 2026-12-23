@@ -2,6 +2,7 @@ import CloudKit
 import Combine
 @preconcurrency @testable import FlowDown
 import Foundation
+import OrderedCollections
 import os
 @testable import Storage
 import Testing
@@ -142,7 +143,7 @@ struct DeleteOldDataConfirmationTests {
             #expect(zoneDeletions.withLock { $0 } == 1)
             #expect(!FileManager.default.fileExists(atPath: folder.appendingPathComponent("Objects.db").path))
             #expect(device.conversationIds(in: area) == [Self.chats[0]])
-            #expect(device.titlesInApp == [OldAppData.chatTitles[0]])
+            #expect(ConversationManager.shared.conversations.value.keys.map { $0.lowercased() } == [Self.chats[0]])
             #expect(area.deletionMarkers().isEmpty)
         }
     }

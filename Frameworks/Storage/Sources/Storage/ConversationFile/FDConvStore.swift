@@ -1561,6 +1561,26 @@ public final class FDConvStore {
             }
         }
 
+        /// Whether the conversation has a package under a name the app gave it that begins as it should. Read without
+        /// coordination, which would be most of the time for thousands of them: one that seems damaged is looked at again.
+        func hasReadablePackage(of conversationId: String) -> Bool {
+            let lower = conversationId.lowercased()
+            return lock.withLock {
+                (listing().byShortId[ConversationPackage.shortId(lower)] ?? []).contains { package in
+                    guard packageStatus(of: package) == .downloaded else { return false }
+                    return (try? headerId(ofFile: ConversationPackage.jsonlURL(package: package))) == lower
+                }
+            }
+        }
+
+        /// A package that is this conversation's by its name and cannot be read (`isDamaged`).
+        func damagedPackage(of conversationId: String) -> URL? {
+            lock.withLock { listing().byShortId[ConversationPackage.shortId(conversationId.lowercased())]?.first(where: isDamaged) }
+        }
+
+        /// Packages with a name the user gave that cannot be read (`isDamaged`): nothing in them says whose they are.
+        func damagedRenamed() -> [URL] { lock.withLock { listing().renamed.filter(isDamaged) } }
+
         /// Packages that are not downloaded and may be this conversation's: only their contents say whose they are.
         func notDownloadedCandidates(for conversationId: String) -> [URL] {
             lock.withLock {
@@ -1592,6 +1612,12 @@ public final class FDConvStore {
             renamedIds = ids
             return ids
         }
+    }
+
+    /// Whether a package is downloaded and does not say whose it is: it has no jsonl, or one that does not begin with a header.
+    static func isDamaged(_ package: URL) -> Bool {
+        guard DataAreaItems.status(of: package) == .downloaded, packageStatus(of: package) != .notDownloaded else { return false }
+        return conversationId(ofPackage: package) == nil
     }
 
     /// Where the package of a conversation is: where the index says (`indexedPath`), else where its creation time puts it,
@@ -1647,17 +1673,18 @@ public final class FDConvStore {
     /// The conversation id a package's header names (lowercased), read from its first line (coordinated); nil when there
     /// is none.
     public static func conversationId(ofPackage package: URL) -> String? {
-        let firstLine: Data? = try? DataAreaFiles.reading(ConversationPackage.jsonlURL(package: package)) { url in
-            let handle = try FileHandle(forReadingFrom: url)
-            defer { try? handle.close() }
-            var head = Data()
-            while head.count < 1 << 20, let chunk = try handle.read(upToCount: 4096), !chunk.isEmpty {
-                head.append(chunk)
-                if chunk.contains(UInt8(ascii: "\n")) { break }
-            }
-            return head.split(separator: UInt8(ascii: "\n"), maxSplits: 1, omittingEmptySubsequences: false).first.map { Data($0) } ?? Data()
+        try? DataAreaFiles.reading(ConversationPackage.jsonlURL(package: package), headerId(ofFile:))
+    }
+
+    private static func headerId(ofFile url: URL) throws -> String? {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var head = Data()
+        while head.count < 1 << 20, let chunk = try handle.read(upToCount: 4096), !chunk.isEmpty {
+            head.append(chunk)
+            if chunk.contains(UInt8(ascii: "\n")) { break }
         }
-        guard let firstLine else { return nil }
+        let firstLine = head.split(separator: UInt8(ascii: "\n"), maxSplits: 1, omittingEmptySubsequences: false).first.map { Data($0) } ?? Data()
         return ConversationFileContents.parse(firstLine + Data("\n".utf8)).header?.id?.lowercased()
     }
 
