@@ -50,7 +50,7 @@ struct HandDeletedConversationTests {
             let start = await Self.start(device) { try Self.evict(Self.package(Self.newest, in: area)) }
             #expect(start.selected == Self.newest)
             #expect(start.listed == Set(OldAppData.chatIds))
-            #expect(device.titlesInApp == OldAppData.chatTitles)
+            #expect(Self.idsInApp == OldAppData.chatIds)
         }
     }
 
@@ -64,7 +64,7 @@ struct HandDeletedConversationTests {
             }
             #expect(start.selected == Self.newest)
             #expect(start.listed == Set(OldAppData.chatIds))
-            #expect(device.titlesInApp == OldAppData.chatTitles)
+            #expect(Self.idsInApp == OldAppData.chatIds)
         }
     }
 
@@ -193,7 +193,7 @@ struct HandDeletedConversationTests {
             _ = await Self.start(device) { try Self.evict(Self.package(Self.newest, in: area)) }
             let local = try await device.setSync(false)
             #expect(device.conversationIds(in: local) == OldAppData.chatIds)
-            #expect(device.titlesInApp == OldAppData.chatTitles)
+            #expect(Self.idsInApp == OldAppData.chatIds)
         }
     }
 
@@ -301,10 +301,12 @@ struct HandDeletedConversationTests {
     }
 
     @MainActor
+    private static var idsInApp: [String] { ConversationManager.shared.conversations.value.keys.map { $0.lowercased() }.sorted() }
+
+    @MainActor
     private static func expectNothingBack(_ device: SyncedDevice, in area: any DataArea, left: [String], sourceLocation: SourceLocation = #_sourceLocation) {
         #expect(device.conversationIds(in: area).filter(OldAppData.chatIds.contains) == left, sourceLocation: sourceLocation)
-        let inApp = ConversationManager.shared.conversations.value.keys.map { $0.lowercased() }.filter(OldAppData.chatIds.contains).sorted()
-        #expect(inApp == left, sourceLocation: sourceLocation)
+        #expect(idsInApp.filter(OldAppData.chatIds.contains) == left, sourceLocation: sourceLocation)
         #expect(area.deletionMarkers().isEmpty, "no marker for what the person deleted", sourceLocation: sourceLocation)
     }
 
