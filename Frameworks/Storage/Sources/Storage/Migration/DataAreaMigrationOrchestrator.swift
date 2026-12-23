@@ -650,6 +650,9 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         /// Skip re-running Phase 1 small files when Phase 1 already ran in the same launch and the CloudKit pull
         /// brought no small-file changes (prevents burning 2 automatic retry attempts in a single launch; Ato 5824 M1).
         public var skipSmallFilesWhenNoPullChanges: Bool
+        /// Makes conversations again that were moved before and whose packages are gone since, without a deletion marker. Only
+        /// for a migration the person asked for: they may have deleted them in Files.
+        public var restoresLostConversations: Bool
         /// Ends the run when the pull is deferred: an earlier one did everything else.
         public var endsWhenPullIsDeferred: Bool
 
@@ -662,6 +665,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             forceLegacyCloudPull: Bool = false,
             skipLegacyCloudPull: Bool = false,
             skipSmallFilesWhenNoPullChanges: Bool = false,
+            restoresLostConversations: Bool = false,
             endsWhenPullIsDeferred: Bool = false,
         ) {
             self.legacyPullTimeout = legacyPullTimeout
@@ -672,6 +676,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             self.forceLegacyCloudPull = forceLegacyCloudPull
             self.skipLegacyCloudPull = skipLegacyCloudPull
             self.skipSmallFilesWhenNoPullChanges = skipSmallFilesWhenNoPullChanges
+            self.restoresLostConversations = restoresLostConversations
             self.endsWhenPullIsDeferred = endsWhenPullIsDeferred
         }
     }
@@ -1034,7 +1039,9 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         let modelLookup: LegacyConversationConverter.ModelLookup = try leavesConversationsUnread ? { _ in nil } : source.modelLookup()
         // Listed once for the run: the packages it writes itself are at their computed paths.
         let packages = FDConvStore.PackageListing(root: area.conversationsURL)
-        let totalConversations = summaries.count
+        // Those with a deletion marker are gone through like the others, but nothing of them is moved: they do not count.
+        let deleted = markedAsDeleted(summaries)
+        let totalConversations = summaries.count - deleted.count
         var processedConversations = 0
         var written = LegacyWrittenConversations(stageFolder: cloudPullCompletedThisRun ? stageFolder : nil)
         defer { written.save() }
@@ -1042,8 +1049,9 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         // An interrupted run goes on where it was.
         let alreadyWritten = summaries.filter { summary in
             let lower = summary.objectId.lowercased()
-            return state.completedConversations[lower] != nil
+            return state.completedConversations[lower] != nil && !deleted.contains(lower)
                 && (!source.isConversationTouchedByPull(summary.objectId) || written.contains(lower))
+                && (!configuration.restoresLostConversations || packages.package(of: lower) != nil)
         }.count
 
         if totalConversations > 0 {
@@ -1089,7 +1097,10 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 packages: packages,
                 wasWrittenFromPull: written.contains(summary.objectId.lowercased()),
             )
+            let isDeleted = deleted.contains(summary.objectId.lowercased())
             switch outcome {
+            case .migrated where isDeleted, .skipped where isDeleted, .deferredNotDownloaded where isDeleted:
+                continue
             case .migrated:
                 written.insert(summary.objectId.lowercased())
                 result.conversationsMigrated += 1
@@ -1799,7 +1810,8 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         let touchedByPull = source.isConversationTouchedByPull(summary.objectId) && !wasWrittenFromPull
         let maxModifiedMs = LegacyMigrationSource.maxModifiedMs(of: snapshot)
         if !touchedByPull, let doneMs = state.completedConversations[lower], doneMs >= maxModifiedMs {
-            return .skipped
+            let mayBeLost = configuration.restoresLostConversations && !snapshot.conversation.removed && packages.package(of: lower) == nil
+            if !mayBeLost { return .skipped }
         }
 
         let area = self.area
@@ -1892,8 +1904,15 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     status = FDConvStore.packageStatus(of: existing)
                 }
                 if status == .missing, hasLostPackage {
-                    // Converted before from these same rows, and its package is gone since: it is not made again.
-                    return .skipped
+                    // Converted before from these same rows, and its package is gone since: it is only made again when the
+                    // person asked for it.
+                    guard configuration.restoresLostConversations else { return .skipped }
+                    let unknown = packages.notDownloadedCandidates(for: lower)
+                    guard unknown.isEmpty else {
+                        // One of these may be it. Their contents say so.
+                        unknown.forEach { try? area.startDownloading($0) }
+                        return .deferredNotDownloaded
+                    }
                 }
                 if status == .notDownloaded {
                     try? area.startDownloading(packageURL)
@@ -1931,6 +1950,16 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             )
             return .failed
         }
+    }
+
+    /// The lowercased ids of those of `summaries` with a deletion marker that is on this device.
+    private func markedAsDeleted(_ summaries: [LegacyConversationSummary]) -> Set<String> {
+        guard !summaries.isEmpty else { return [] }
+        let markers = Dictionary(area.deletionMarkers().map { ($0.name.lowercased(), $0.url) }) { first, _ in first }
+        return Set(summaries.map { $0.objectId.lowercased() }.filter { id in
+            guard let url = markers[id], case .deletedAt = ConversationDeletion.marker(at: url) else { return false }
+            return true
+        })
     }
 
     // MARK: Write & Post-Write Verification Helpers
