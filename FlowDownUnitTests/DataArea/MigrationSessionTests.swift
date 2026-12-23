@@ -277,6 +277,23 @@ struct MigrationSessionTests {
         }
     }
 
+    @Test @MainActor
+    func `Reset and Delete iCloud Data ends it, and nothing makes the deleted folder again`() async throws {
+        try await Self.with("ends-deleted") { device, history in
+            let area = try #require(FDConvDataArea.activeArea)
+            history.hold("t1")
+            Self.coordinator.openSession()
+            try await history.waitUntilHeld("t1")
+            // The app came to the front in between: what stops now would go on at once.
+            Self.coordinator.resumeSession()
+            try await DataMaintenance.deleteICloudData(willReset: true)
+            #expect(Self.coordinator.currentSession == nil)
+            await device.settle()
+            #expect(!F.exists(area.rootURL))
+            #expect(history.takeRequests() == ["nil", "t1"])
+        }
+    }
+
     // MARK: In The Background
 
     @Test @MainActor
