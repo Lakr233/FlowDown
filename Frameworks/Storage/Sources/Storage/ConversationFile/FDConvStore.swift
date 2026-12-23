@@ -1131,14 +1131,18 @@ public final class FDConvStore {
             return message == draft.reply
         }
         if !isWritten, tree.entry(id: draft.id) == nil, Self.hasReceived(draft.reply) {
-            if let interrupted = interrupted(draft.interruptedId) ?? interrupted(draft.previousInterruptedId) {
-                written = try completeInterruptedReply(interrupted, with: draft.reply)
+            let half = interrupted(draft.interruptedId) ?? interrupted(draft.previousInterruptedId)
+            if let half, let completed = try completeInterruptedReply(half, with: draft.reply) {
+                written = completed
             } else if draft.parentId == nil || live(draft.parentId) != nil {
                 var reply = draft.reply
                 reply.stopReason = Self.interruptedStopReason
                 var record = Record(id: draft.id, parentId: draft.parentId, body: .message(.assistant(reply)))
                 record.milliseconds = received(under: draft.parentId)
                 written = try append(record, keepingLastLineOnActiveBranch: false)
+            } else if half != nil, let parentId = draft.parentId {
+                // The file was replaced just now: the draft stays for the next open.
+                throw StoreError.unknownEntry(parentId)
             }
         }
         if let holders = draft.holders, !holders.isEmpty {
@@ -1172,8 +1176,9 @@ public final class FDConvStore {
 
     /// The whole reply into the record of its half, which keeps its id, place and time and gets a newer `fd.rev`: every
     /// device takes it over the half (`ConversationMerge`), and what another device wrote below the half stays below the
-    /// reply. An erase of the half wins over it.
-    private func completeInterruptedReply(_ interrupted: ConversationEntry, with reply: PIAssistantMessage) throws -> ConversationEntry {
+    /// reply. An erase of the half wins over it. Nil, with nothing written and the tree as the file is now, when the half
+    /// is not in the file any more: iCloud may have replaced the file since it was read.
+    private func completeInterruptedReply(_ interrupted: ConversationEntry, with reply: PIAssistantMessage) throws -> ConversationEntry? {
         var entry = interrupted
         let rev = max(ConversationTimestamp.milliseconds(of: now()), (interrupted.fd?.rev).map { $0 + 1 } ?? .min)
         entry.fd = EntryFD(rev: rev, pts: interrupted.fd?.pts)
@@ -1182,20 +1187,21 @@ public final class FDConvStore {
         let location = location
         let unwritten = unwritten
         let presenter = ownFilePresenter
-        let completed: ConversationFileContents = try queue.run("complete a reply in the file of conversation \(conversationId)") {
+        let (current, isCompleted): (ConversationFileContents, Bool) = try queue.run("complete a reply in the file of conversation \(conversationId)") {
             try location.withPackage { package in
                 let jsonl = ConversationPackage.jsonlURL(package: package)
                 try unwritten.write(to: jsonl, filePresenter: presenter)
                 return try DataAreaFiles.writing(jsonl, options: .forReplacing, filePresenter: presenter) { actual in
                     var contents = try ConversationFileContents.parse(Data(contentsOf: actual))
+                    guard contents.lines.contains(where: { $0.id == line.id && !$0.isErased }) else { return (contents, false) }
                     contents.lines = contents.lines.map { $0.id == line.id && !$0.isErased ? line : $0 }
                     try DataAreaFiles.replaceItem(at: actual, with: contents.serialized())
-                    return contents
+                    return (contents, true)
                 }
             }
         }
-        load(completed)
-        return entry
+        load(current)
+        return isCompleted ? entry : nil
     }
 
     // MARK: Attachments

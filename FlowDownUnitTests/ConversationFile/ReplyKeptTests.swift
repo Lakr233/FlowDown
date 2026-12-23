@@ -676,6 +676,67 @@ struct ReplyKeptTests {
         }
     }
 
+    /// iCloud replaces the file after it was read and before the reply is written into its half: with a version without
+    /// the half, with the half erased, or without the question too. The draft goes only once its reply is in the file.
+    @Test(arguments: ["no half", "erased half", "no question"])
+    func `a reply whose half left the file meanwhile is not lost`(replacement: String) async throws {
+        try await DataAreaSandbox.withAsync("recovered-replaced") { sandbox in
+            let root = try ConvArea.area(sandbox).conversationsURL
+            let id = F.newId()
+            let file = try ConversationPackage.jsonlURL(package: F.package(id: id, root: root))
+            let empty = try Data(contentsOf: file)
+            let question = try ConversationFileWriter.appending(ConvArea.user("u1", parent: nil, ms: F.creationMs + 1000, text: "Question"), to: empty)
+            try question.write(to: file)
+            func reply(_ text: String) -> PIAssistantMessage {
+                PIAssistantMessage(content: [.text(PITextContent(text: text))], api: "", provider: "", model: "", stopReason: "aborted", timestamp: F.creationMs + 60000)
+            }
+            try await DataAreaQueue.conversation(id).perform {
+                let store = try FDConvStore.open(conversationId: id, creation: ConvArea.creation(), root: root)
+                try store.appendInterruptedReply(reply("Half"), parentId: "u1", id: "half")
+                let half = try Data(contentsOf: file)
+                let replaced = switch replacement {
+                case "no half": question
+                case "erased half": ConversationErasure.erase(ids: ["half"], rev: F.creationMs + 90000, in: half)
+                default: empty
+                }
+                try store.writeReplyDraft(.init(parentId: "u1", id: "whole", interruptedId: "half", reply: reply("Half and whole"), launchId: "a process that is gone"))
+
+                let probe = DataAreaFiles.accessProbe
+                defer { DataAreaFiles.accessProbe = probe }
+                let isReplaced = OSAllocatedUnfairLock(initialState: false)
+                DataAreaFiles.accessProbe = { url in
+                    guard url.lastPathComponent == file.lastPathComponent else { return }
+                    DataAreaFiles.accessProbe = nil
+                    isReplaced.withLock { $0 = (try? replaced.write(to: file)) != nil }
+                }
+                if replacement == "no question" {
+                    #expect(throws: FDConvStore.StoreError.unknownEntry("u1")) { try store.recoverReplyDraft() }
+                    #expect(isReplaced.withLock { $0 })
+                    #expect(store.readReplyDraft()?.id == "whole")
+                    #expect(try Data(contentsOf: file) == replaced)
+                    store.close()
+                    return
+                }
+                #expect(try store.recoverReplyDraft()?.id == "whole")
+                #expect(isReplaced.withLock { $0 })
+                #expect(store.readReplyDraft() == nil)
+                #expect(store.tree.displayItems().map { $0.entry.id } == ["u1", "whole"])
+                store.close()
+
+                let written = try Data(contentsOf: file)
+                #expect(ConversationFileContents.parse(written).lines.last?.json["message"]?["content"]?.arrayValue?.first?["text"]?.stringValue == "Half and whole")
+                let again = try FDConvStore.open(conversationId: id, creation: ConvArea.creation(), root: root)
+                #expect(try again.recoverReplyDraft() == nil)
+                #expect(again.tree.displayItems().map { $0.entry.id } == ["u1", "whole"])
+                again.close()
+                #expect(try Data(contentsOf: file) == written)
+                // The version with the half comes back as a conflict version.
+                let merged = try ConversationMerge.merge([written, half])
+                #expect(merged.contents.lines.contains { $0.id == "whole" && !$0.isErased })
+            }
+        }
+    }
+
     // MARK: The Notice
 
     @Test @MainActor
