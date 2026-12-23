@@ -135,19 +135,22 @@ enum LegacyDataCleanup {
         return missing + "\n\n" + message
     }
 
-    /// How many conversations the old database on this device has, and the data area does not: deleted in the app or in Files.
-    /// One that is not downloaded is there.
+    /// How many conversations the old database on this device has that the data area does not, and that "Migrate Data" could
+    /// still bring back: not those deleted in the app, nor any of a database that was erased or is another account's. One that
+    /// is not downloaded is there.
     static func conversationsNotInThisVersion() async -> Int {
         await Task.detached(priority: .userInitiated) {
             let database = AppEnvironment.current.legacyDatabase
-            guard database.hasLegacyDatabase, let area = FDConvDataArea.activeArea else { return 0 }
+            guard database.hasLegacyDatabase, let area = FDConvDataArea.activeArea,
+                  !DataAreaMigrationCoordinator.shared.isOldDatabaseFinished(for: area)
+            else { return 0 }
             defer { database.close() }
             do {
                 let ids = try Set(database.conversationActiveIdentifiers().map { $0.lowercased() })
                 let files = ConversationManager.shared.files
                 let missing = FDConvStore.idsWithoutPackage(ids, root: area.conversationsURL) ?? ids.filter { files.known($0) != .described }
                 let notDownloaded = files.shortIdsNotDownloaded
-                return missing.count { !notDownloaded.contains(ConversationPackage.shortId($0)) }
+                return missing.count { files.known($0) != .deleted && !notDownloaded.contains(ConversationPackage.shortId($0)) }
             } catch {
                 Logger.app.errorFile("[LegacyDataCleanup] cannot count the old conversations: \(error)")
                 return 0

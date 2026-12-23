@@ -97,6 +97,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         var createdHere: [String: String] = [:]
         /// Whether a listing was already completed with what is on disk (the first one after the start is).
         var didListDisk = false
+        var hasListed = false
         var onInitialBatch: (@Sendable ([ConversationIndexEntry], Set<String>) -> Void)?
         var onChange: (@Sendable (ConversationIndexChangeSet) -> Void)?
         var onReload: (@Sendable ([ConversationIndexEntry], Set<String>) -> Void)?
@@ -154,6 +155,10 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
     /// The deletion markers the list was told about (reconciler queue only). Not what the index has: a delete here is
     /// recorded there before its marker is written.
     private nonisolated(unsafe) var publishedDeletedIds: Set<String> = []
+
+    /// Whether a whole listing of the scanner's is in the index, and what it changed was given to `onChange`. Until then a
+    /// package that is not on the disk may be one iCloud has not told of yet.
+    public var hasListed: Bool { state.withLock { $0.hasListed } }
 
     /// Relative package paths under `Conversations/` whose `conversation.jsonl` could not be parsed.
     public var unreadablePackagePaths: [String] {
@@ -1745,6 +1750,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             // Request downloads of undownloaded deletion markers and all not-downloaded packages newest-to-oldest.
             requestMarkerDownloads(for: discovery.undownloadedDeletedIds)
             requestDownloadsNewestFirst(from: discovery.packages)
+            if isScannerListing { state.withLock { $0.hasListed = true } }
             return pass.stats
         } catch let error as ConversationIndex.IndexError where error.isCorruption && allowCorruptionRetry {
             return rebuildAfterCorruption(error, discovery: listed, isScannerListing: isScannerListing, dropsAbsent: dropsAbsent)

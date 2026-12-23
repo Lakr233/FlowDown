@@ -394,11 +394,16 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
         // What was changed in Files belongs into the data that is copied now. What still waits for a download is kept for
         // when sync is on again.
         await FilesRequestRunner.shared.run(whileSwitching: true, waitingAtMost: 10)
-        let notDownloaded = ConversationManager.shared.files.shortIdsNotDownloaded
+        let files = ConversationManager.shared.files
+        let hasListed = files.activeReconciler?.hasListed == true
+        // What that listing changed is on its way to the main thread.
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        let notDownloaded = files.shortIdsNotDownloaded
         let previousSelection = await stopActiveSessionsAndWatchers()
 
         do {
-            let deleted = try await DataAreaQueue.shared.perform {
+            // Before iCloud has listed its packages, nothing that is not here counts as deleted.
+            let deleted = !hasListed ? [:] : try await DataAreaQueue.shared.perform {
                 DataAreaMigrationCoordinator.shared.conversationsDeletedSinceMoved(in: iCloudArea, notDownloaded: notDownloaded)
             }
             let report = try await DataAreaQueue.shared.perform {

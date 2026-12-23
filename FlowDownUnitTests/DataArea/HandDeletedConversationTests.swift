@@ -2,6 +2,7 @@ import Combine
 @preconcurrency @testable import FlowDown
 import Foundation
 import OrderedCollections
+import os
 @testable import Storage
 import Testing
 
@@ -148,6 +149,43 @@ struct HandDeletedConversationTests {
         }
     }
 
+    /// What iCloud has said of the newest conversation when sync is turned off; there is nothing of it on this device.
+    enum Listing: CaseIterable, Sendable {
+        case outstanding
+        case hasIt
+        case doesNotHaveIt
+    }
+
+    @Test(arguments: Listing.allCases) @MainActor
+    func `with sync turned off only what iCloud listed without is left out`(listing: Listing) async throws {
+        let originalScanner = ConversationManager.makePackageScanner
+        defer { ConversationManager.makePackageScanner = originalScanner }
+        try await SyncedDevice.with("gone-switch-listing", oldDatabase: OldAppData.seed) { device in
+            let area = try await Self.launch(device)
+            let package = try Self.package(Self.newest, in: area)
+            let path = package.pathComponents.suffix(3).joined(separator: "/")
+            let iCloud = LateListing()
+            _ = await Self.start(device) {
+                ConversationManager.makePackageScanner = { $0.kind == .iCloud ? iCloud : DataAreaPackageScanners.make(for: $0) }
+                try FileManager.default.removeItem(at: package)
+            }
+            try #require(iCloud.isStarted)
+            switch listing {
+            case .outstanding:
+                break
+            case .hasIt:
+                iCloud.arrive(DataAreaDiscovery(packages: [
+                    DataAreaPackageSnapshot(relativePath: path, packageURL: package, isDownloaded: false, jsonlSize: -1, jsonlMtimeMs: -1),
+                ]))
+            case .doesNotHaveIt:
+                iCloud.arrive(DataAreaDiscovery())
+                await device.settle()
+            }
+            let local = try await device.setSync(false)
+            Self.expectNothingBack(device, in: local, left: listing == .doesNotHaveIt ? [Self.older] : OldAppData.chatIds)
+        }
+    }
+
     @Test @MainActor
     func `control, with sync turned off a conversation that was not downloaded is on this device`() async throws {
         try await SyncedDevice.with("gone-switch-evicted", oldDatabase: OldAppData.seed) { device in
@@ -208,6 +246,21 @@ struct HandDeletedConversationTests {
     }
 
     // MARK: Helpers
+
+    /// iCloud's listing, which comes when the test says so.
+    private final class LateListing: DataAreaPackageScanner {
+        private let onUpdate = OSAllocatedUnfairLock<(@Sendable (DataAreaDiscovery) -> Void)?>(initialState: nil)
+
+        var isStarted: Bool { onUpdate.withLock { $0 != nil } }
+        func scan() -> DataAreaDiscovery { DataAreaDiscovery() }
+        func start(onUpdate update: @escaping @Sendable (DataAreaDiscovery) -> Void, onDelta _: @escaping @Sendable (DataAreaDelta) -> Void) {
+            onUpdate.withLock { $0 = update }
+        }
+
+        func triggerScan() {}
+        func stop() { onUpdate.withLock { $0 = nil } }
+        func arrive(_ discovery: DataAreaDiscovery) { onUpdate.withLock { $0 }?(discovery) }
+    }
 
     private struct Start {
         var selected: Conversation.ID?
