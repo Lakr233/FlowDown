@@ -8,6 +8,9 @@ import Foundation
 /// conversation, so a reply still being received, or stopped, does not replace a finished one there. What the model says
 /// as it calls a tool is no finished reply: the answer comes after it.
 ///
+/// A draft that was there when the conversation was opened may be all there is of its reply too: it is moved aside before
+/// the file is used for another one, which needs no room on a full disk, and the next open writes it as well.
+///
 /// Changed on the conversation's queue only, read on any thread.
 final class UnwrittenRecords: @unchecked Sendable {
     private let lock = NSLock()
@@ -24,6 +27,10 @@ final class UnwrittenRecords: @unchecked Sendable {
     private var keptReply: String?
     /// The draft was to be removed while records were missing in the file.
     private var owesDraftRemoval = false
+    /// The draft on disk is `draftReply`'s from before the conversation was opened.
+    private var isDraftEarlier = false
+    /// The drafts from before that are not at `draftURL`, by the reply they hold.
+    private var earlierDrafts: [String: URL] = [:]
 
     init(conversationId: String, draftURL: URL) {
         self.conversationId = conversationId
@@ -65,11 +72,26 @@ final class UnwrittenRecords: @unchecked Sendable {
         }
     }
 
+    /// A reply that the draft at `url` held as the conversation was opened, and the file refused again.
+    func addRecovered(_ line: ConversationLine, from url: URL, error: Error) {
+        lock.withLock {
+            pending.append(line)
+            lastError = error
+            guard let id = line.id else { return }
+            if url == draftURL {
+                (draftReply, keptReply, owesDraftRemoval, isDraftEarlier) = (id, id, true, true)
+            } else {
+                earlierDrafts[id] = url
+            }
+        }
+    }
+
     /// Puts them at the end of the jsonl; stops at the first the file refuses, those before it are done.
     func write(to jsonl: URL, filePresenter: (any NSFilePresenter)?) throws {
         while let line = lock.withLock({ pending.first }) {
             try DataAreaFiles.append(line, to: jsonl, filePresenter: filePresenter)
             lock.withLock { _ = pending.removeFirst() }
+            removeEarlierDrafts(of: line.id.map { [$0] } ?? [])
         }
         guard lock.withLock({ owesDraftRemoval }) else { return }
         try? removeDraft()
@@ -87,6 +109,7 @@ final class UnwrittenRecords: @unchecked Sendable {
             }
             return true
         }
+        if erased, !keepingDraft { removeEarlierDrafts(of: ids) }
         guard erased, !keepingDraft, lock.withLock({ draftReply.map(ids.contains) ?? false }) else { return erased }
         try? removeDraft()
         keepReply()
@@ -171,8 +194,15 @@ final class UnwrittenRecords: @unchecked Sendable {
         if !waits { try removeDraft() }
     }
 
+    /// The draft at `url` is done with, its reply is in the file.
+    func removeRecoveredDraft(at url: URL) throws {
+        guard url != draftURL else { return try removeDraft(evenIfUnknown: true) }
+        try FileManager.default.removeItem(at: url)
+    }
+
     private func write(_ draft: FDConvStore.ReplyDraft) throws {
         try FileManager.default.createDirectory(at: draftURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try setEarlierDraftAside()
         try LocalStateFiles.encoded(draft).write(to: draftURL, options: .atomic)
         lock.withLock {
             draftReply = draft.id
@@ -182,12 +212,34 @@ final class UnwrittenRecords: @unchecked Sendable {
         }
     }
 
-    private func removeDraft() throws {
+    /// Leaves a draft nothing is known of here: it is from before the conversation was opened, and was not recovered.
+    private func removeDraft(evenIfUnknown: Bool = false) throws {
+        let isKnown = lock.withLock { draftReply != nil }
+        forgetDraft()
+        guard isKnown || evenIfUnknown, FileManager.default.fileExists(atPath: draftURL.path) else { return }
+        try FileManager.default.removeItem(at: draftURL)
+    }
+
+    private func forgetDraft() {
         lock.withLock {
             (draftReply, draftInterrupted, draftPreviousInterrupted, keptReply) = (nil, nil, nil, nil)
-            owesDraftRemoval = false
+            (owesDraftRemoval, isDraftEarlier) = (false, false)
         }
-        guard FileManager.default.fileExists(atPath: draftURL.path) else { return }
-        try FileManager.default.removeItem(at: draftURL)
+    }
+
+    /// Moves a draft from before the conversation was opened out of the way of the one written next.
+    private func setEarlierDraftAside() throws {
+        let (known, isEarlier) = lock.withLock { (draftReply, isDraftEarlier) }
+        guard known == nil || isEarlier, FileManager.default.fileExists(atPath: draftURL.path) else { return }
+        let reply = known ?? (try? JSONDecoder().decode(FDConvStore.ReplyDraft.self, from: Data(contentsOf: draftURL)))?.id
+        let url = FDConvStore.earlierReplyDraftURL(besides: draftURL)
+        try FileManager.default.moveItem(at: draftURL, to: url)
+        forgetDraft()
+        if let reply { lock.withLock { earlierDrafts[reply] = url } }
+    }
+
+    private func removeEarlierDrafts(of replies: Set<String>) {
+        let urls = lock.withLock { replies.compactMap { earlierDrafts.removeValue(forKey: $0) } }
+        for url in urls { try? FileManager.default.removeItem(at: url) }
     }
 }

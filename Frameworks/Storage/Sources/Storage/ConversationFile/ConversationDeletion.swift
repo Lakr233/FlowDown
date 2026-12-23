@@ -233,9 +233,7 @@ public enum ConversationDeletion {
             try DataAreaFiles.remove(target)
         }
         // A reply kept because the package had gone (`UnwrittenRecords`) goes with the conversation.
-        try? FileManager.default.removeItem(at: FDConvStore.localStateFolder(forRoot: root)
-            .appendingPathComponent(FDConvStore.replyDraftsFolderName, isDirectory: true)
-            .appendingPathComponent("\(id).json", isDirectory: false))
+        FDConvStore.removeReplyDrafts(conversationId: id, root: root)
         try FDConvStore.removePendingDeletion(conversationId: id, in: FDConvStore.pendingDeletionsURL(root: root))
     }
 
