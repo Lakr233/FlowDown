@@ -3046,6 +3046,8 @@ final class FDConvSession: @unchecked Sendable {
             tailAttachments[row.objectId] = displayAttachments(outcome.attachments, rowId: row.objectId, creation: row.creation)
         }
         turn.followsToolResults = true
+        // The model may give a later call the same id: that one gets a row, and a record, of its own.
+        turn.toolRows[result.toolCallId] = nil
         show()
     }
 

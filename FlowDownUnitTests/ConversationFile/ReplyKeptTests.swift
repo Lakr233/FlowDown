@@ -77,7 +77,6 @@ struct ReplyKeptTests {
         }
     }
 
-    // Today: only "user Look up both." is left; the tool rows and the answer are gone.
     @Test @MainActor
     func `the answer stays after two rounds of tools whose calls share an id`() async throws {
         try await Self.lookUpBoth("two rounds, one id", rounds: [[Call("call_0", "lookup", Self.tea)], [Call("call_0", "lookup", Self.milk)]], greets: false)
@@ -88,7 +87,6 @@ struct ReplyKeptTests {
         try await Self.lookUpBoth("control, two rounds", rounds: [[Call("call_0", "lookup", Self.tea)], [Call("call_1", "lookup", Self.milk)]], greets: false)
     }
 
-    // Today: only "assistant Both found." is left; the question and everything before it are gone.
     @Test @MainActor
     func `the conversation stays after one reply that calls two tools with the same id`() async throws {
         try await Self.lookUpBoth("one reply, one id twice", rounds: [[Call("call_0", "lookup", Self.tea), Call("call_0", "lookup", Self.milk)]], greets: true)
