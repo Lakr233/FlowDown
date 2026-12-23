@@ -559,9 +559,14 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     /// Before `area` is left because sync is switched: the old conversations that were moved into it and deleted there since,
     /// with no marker that says so. `notDownloaded` are the short ids of the packages only iCloud has. A package that is not
     /// downloaded and was renamed may be any of them, unless `index` knows it from before: its download is waited for.
+    /// None while "Migrate Data" is to bring back what is gone and has not looked for it yet.
     func conversationsDeletedSinceMoved(
         in area: any DataArea, notDownloaded: Set<String>, index: ConversationIndex?, downloadWait: TimeInterval = 5,
     ) -> [String: Int64] {
+        let isToBringBack = state.withLock {
+            $0.session.map { $0.isRequested && !$0.isFinished && $0.lookedForLostConversations != true } ?? false
+        }
+        guard !isToBringBack else { return [:] }
         let moved = movedConversations(in: area)
         var unknown: [URL] = []
         let missing = FDConvStore.idsWithoutPackage(Set(moved.keys), root: area.conversationsURL) { package in
