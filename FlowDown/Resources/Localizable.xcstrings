@@ -77097,6 +77097,110 @@
           }
         }
       }
+    },
+    "Reading previous iCloud history, 1 item so far." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reading previous iCloud history, 1 item so far."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在读取旧版 iCloud 历史记录，已读取 1 条。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在讀取舊版 iCloud 歷史記錄，已讀取 1 筆。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "以前のiCloud履歴を読み込み中、これまでに 1 件。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이전 iCloud 기록을 읽는 중, 지금까지 1개."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Früherer iCloud-Verlauf wird gelesen, bisher 1 Eintrag."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Leyendo el historial anterior de iCloud, 1 elemento hasta ahora."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lecture de l'historique iCloud précédent, 1 élément jusqu'ici."
+          }
+        }
+      }
+    },
+    "Reading previous iCloud history, %lld items so far." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reading previous iCloud history, %lld items so far."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在读取旧版 iCloud 历史记录，已读取 %lld 条。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在讀取舊版 iCloud 歷史記錄，已讀取 %lld 筆。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "以前のiCloud履歴を読み込み中、これまでに %lld 件。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이전 iCloud 기록을 읽는 중, 지금까지 %lld개."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Früherer iCloud-Verlauf wird gelesen, bisher %lld Einträge."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Leyendo el historial anterior de iCloud, %lld elementos hasta ahora."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lecture de l'historique iCloud précédent, %lld éléments jusqu'ici."
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

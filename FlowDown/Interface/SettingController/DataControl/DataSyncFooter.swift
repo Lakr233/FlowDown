@@ -11,6 +11,11 @@ enum DataSyncFooterModel {
         status: DataAreaSyncStatus,
         transfer: DataAreaSyncTransfer,
     ) -> String {
+        if migration.phase == .pullingLegacyCloud, migration.completed > 0 {
+            return migration.completed == 1
+                ? String(localized: "Reading previous iCloud history, 1 item so far.")
+                : String(localized: "Reading previous iCloud history, \(migration.completed) items so far.")
+        }
         let input = SidebarSyncStatusInput(
             migration: migration,
             uploadingConversations: transfer.uploadingConversations,
@@ -38,7 +43,7 @@ enum DataSyncFooterModel {
 
 #if DEBUG
     /// Debug-only fixed states for simulator screenshots of Settings > Data and its Maintenance page.
-    /// `FLOWDOWN_DATA_SYNC_PREVIEW=<synced|uploading|storage-full|off>` fixes the footer status;
+    /// `FLOWDOWN_DATA_SYNC_PREVIEW=<synced|uploading|reading|storage-full|off>` fixes the footer status;
     /// `FLOWDOWN_LEGACY_DATA_PREVIEW=<ready|incomplete|failed|deleted>` fixes the old-data rows in Maintenance. With `ready`,
     /// confirming the deletion runs against fakes that fail in iCloud, so nothing real is deleted.
     enum DataControlPreview {
@@ -49,6 +54,7 @@ enum DataSyncFooterModel {
             switch ProcessInfo.processInfo.environment[syncKey] {
             case "synced": (MigrationProgress(), .synced, .idle)
             case "uploading": (MigrationProgress(), .synced, DataAreaSyncTransfer(uploadingConversations: 3, downloadingConversations: 0))
+            case "reading": (MigrationProgress(phase: .pullingLegacyCloud, completed: 3335), .synced, .idle)
             case "storage-full": (MigrationProgress(), .storageFull, .idle)
             case "off": (MigrationProgress(), .syncOff, .idle)
             default: nil

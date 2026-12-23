@@ -142,6 +142,8 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         /// being (or have been) migrated by the same run.
         var legacyPullSucceededThisRun = false
         var updatedConversationCount = 0
+        /// Records of the previous iCloud history read so far, until all of it was read.
+        var legacyRecordsRead = 0
         var isReimportMode = false
         /// That the old iCloud history was read already is noted, but could not be taken over.
         var holdsLegacyPull = false
@@ -1521,15 +1523,19 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     }
 
     private func publishProgress(_ update: MigrationProgress) {
-        let snapshot = state.withLock { s -> MigrationFlowSnapshot in
-            s.latestProgress = update
+        let (update, snapshot) = state.withLock { s -> (MigrationProgress, MigrationFlowSnapshot) in
+            var update = update
             if update.phase == .pullingLegacyCloud {
                 s.showsLegacyCloudStep = true
+                // While a pull that goes on asks iCloud who is signed in, the number is not known yet: it stays as it was.
+                if update.completed > 0 { s.legacyRecordsRead = update.completed }
+                update.completed = s.legacyRecordsRead
             }
+            s.latestProgress = update
             if update.phase == .conversations, update.completed > s.updatedConversationCount {
                 s.updatedConversationCount = update.completed
             }
-            return buildFlowSnapshotLocked(s)
+            return (update, buildFlowSnapshotLocked(s))
         }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -1548,6 +1554,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         let snapshot = state.withLock { s -> MigrationFlowSnapshot in
             switch outcome {
             case .completed:
+                s.legacyRecordsRead = 0
                 s.legacyPullSucceededThisRun = true
                 s.legacyCloudPullDeferred = false
             case .deferred:

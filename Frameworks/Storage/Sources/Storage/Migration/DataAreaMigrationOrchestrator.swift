@@ -16,6 +16,7 @@ public struct MigrationProgress: Equatable, Sendable {
     }
 
     public var phase: Phase
+    /// While `pullingLegacyCloud`, the records read so far: how many there are is not known, and `total` stays 0.
     public var completed: Int
     public var total: Int
     public var failedCount: Int
@@ -758,8 +759,13 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     configuration.skipSmallFilesWhenNoPullChanges && state.smallFilesCompleted ? .conversations : .smallFiles
                 let failedCount = state.failedItems.count
                 let onProgress = self.onProgress
+                let recordsRead = OSAllocatedUnfairLock(initialState: 0)
                 let onFetching: @Sendable (Bool) -> Void = { fetching in
-                    onProgress?(MigrationProgress(phase: fetching ? .pullingLegacyCloud : nextPhase, failedCount: failedCount))
+                    onProgress?(MigrationProgress(
+                        phase: fetching ? .pullingLegacyCloud : nextPhase,
+                        completed: fetching ? recordsRead.withLock { $0 } : 0,
+                        failedCount: failedCount,
+                    ))
                 }
                 // Recorded before reading so that a pull killed half-way is due on the next launch.
                 if !state.legacyPullCompletedOnce {
@@ -773,6 +779,10 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     stageFolder: stageFolder,
                     completedAccounts: retriesBlockedItems ? [] : state.completedLegacyPullAccounts,
                     onFetching: onFetching,
+                    onRecordsRead: { count in
+                        recordsRead.withLock { $0 = count }
+                        onFetching(true)
+                    },
                 ))
                 // Also when nothing was read: a rerun shows the pull as running from the moment it is tapped.
                 onFetching(false)
