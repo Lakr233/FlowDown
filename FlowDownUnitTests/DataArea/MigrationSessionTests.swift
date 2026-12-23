@@ -580,6 +580,34 @@ struct MigrationSessionTests {
         }
     }
 
+    @Test @MainActor
+    func `after everything was erased the data page says nothing of the old history, also at the next launch`() async throws {
+        try await SyncedDevice.with("session-erased-offline", puller: History.first, oldDatabase: OldAppData.seed) { device in
+            let history = try History.reset(chats: Self.chats)
+            history.setOffline(true)
+            _ = try await device.launch()
+            try await Self.waitUntilOver(device)
+            let page = await DataPage()
+            try #require(await page.text(with: .synced).hasPrefix(DataPage.unread))
+
+            try await DataMaintenance.eraseAllData()
+            await device.settle()
+            try #require(AppEnvironment.current.legacyDatabase.hasLegacyDatabase)
+            #expect(await page.text(with: .synced).hasPrefix(DataPage.synced))
+            history.setOffline(false)
+            await Self.coordinator.resumeSession().value
+            #expect(await page.text(with: .synced).hasPrefix(DataPage.synced))
+            for isOffline in [true, false] {
+                history.setOffline(isOffline)
+                await device.startAgain()
+                #expect(await DataPage().text(with: .synced).hasPrefix(DataPage.synced))
+            }
+            #expect(history.takeRequests().isEmpty)
+            let area = try #require(FDConvDataArea.activeArea)
+            #expect(Self.old(in: area, device).isEmpty)
+        }
+    }
+
     @Test
     func `what the data page says of the old history names the rows it means, in every language`() throws {
         let expected: [(language: String, text: String)] = [

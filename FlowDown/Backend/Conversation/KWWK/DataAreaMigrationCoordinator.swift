@@ -2121,7 +2121,11 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     /// Marks migration completed and clears all `failedItems` for `area` after `DataMaintenance.eraseAllData()` writes
     /// deletion markers for every legacy DB item, closing temporary read-only overlays immediately (Ato 5824 M4).
     func markMigrationCompletedAfterEraseOnQueue(for area: any DataArea) {
-        state.withLock { $0.session = nil }
+        state.withLock { s in
+            s.session = nil
+            // Nobody is to read the old iCloud history any more.
+            s.legacyCloudPullDeferred = false
+        }
         let stateURL = MigrationStateStore.fileURL(for: area)
         if let updated = try? MigrationStateStore.update(at: stateURL, { state in
             state.prepareForAreaIdentity(area.identity)
