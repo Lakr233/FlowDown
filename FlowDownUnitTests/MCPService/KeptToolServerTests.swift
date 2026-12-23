@@ -374,6 +374,7 @@ struct KeptToolServerTests {
         let result = try await Self.refuseOnce(status: status, error: status == 429 ? "slow_down" : "temporarily_unavailable")
         #expect(result.refreshToken == result.seeded, "stored refresh token after \(status): \(result.refreshToken ?? "nil"), before: \(result.seeded)")
         #expect(result.connectsLater, "connects again without a new sign-in: \(result.connectsLater)")
+        #expect(!result.looksSignedIn && result.looksSignedInLater, "offers Sign In only until the sign-in was renewed")
         #expect(result.signInSheets == 0)
     }
 
@@ -395,12 +396,15 @@ struct KeptToolServerTests {
     private struct AfterRefusal {
         var seeded: String
         var refreshToken: String?
+        var refreshTokenLater: String?
+        var looksSignedIn: Bool
+        var looksSignedInLater: Bool
         var connectsLater: Bool
         var signInSheets: Int
     }
 
     /// The access token has expired; the token server answers `status` to the refresh, then works again.
-    private static func refuseOnce(status: Int, error: String) async throws -> AfterRefusal {
+    private static func refuseOnce(status: Int, error: String, signsInAgain: Bool = false) async throws -> AfterRefusal {
         let backend = MCPOAuthTestServer()
         let store = MCPOAuthMemoryStore()
         let presenter = MCPOAuthStubPresenter(server: backend)
@@ -432,14 +436,29 @@ struct KeptToolServerTests {
         await #expect(throws: (any Error).self) { try await connect() }
         try #require(RefusingTokenServer.refusals(host: backend.authHost) > 0)
         let kept = store.tokens(for: server.id)?.refreshToken
+        let looksSignedIn = manager.isSignedIn(server)
 
         RefusingTokenServer.refuse(host: backend.authHost, with: nil)
+        if signsInAgain { try await manager.signIn(server: server) }
         var connectsLater = false
         do {
             try await connect()
             connectsLater = true
         } catch {}
-        return AfterRefusal(seeded: seeded, refreshToken: kept, connectsLater: connectsLater, signInSheets: presenter.presentCount)
+        return AfterRefusal(
+            seeded: seeded, refreshToken: kept, refreshTokenLater: store.tokens(for: server.id)?.refreshToken,
+            looksSignedIn: looksSignedIn, looksSignedInLater: manager.isSignedIn(server),
+            connectsLater: connectsLater, signInSheets: presenter.presentCount,
+        )
+    }
+
+    @Test
+    func `a server that refused to renew the sign-in offers Sign In, and signing in works`() async throws {
+        let refused = try await Self.refuseOnce(status: 400, error: "unauthorized_client", signsInAgain: true)
+        #expect(refused.refreshToken == refused.seeded, "the old sign-in is still stored")
+        #expect(!refused.looksSignedIn, "shown as signed in after the refusal")
+        #expect(refused.signInSheets == 1 && refused.looksSignedInLater && refused.connectsLater)
+        #expect(refused.refreshTokenLater != refused.seeded)
     }
 
     /// Answers `/token` of a host with an error for as long as it is told to; everything else is `MCPOAuthStubProtocol`'s.
