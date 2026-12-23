@@ -684,7 +684,7 @@ final class ConversationFileList: @unchecked Sendable {
     /// Every package the list has in `area`, also one that is damaged or a duplicate, by path, for the copy Files reads
     /// (`FilesCopyKeeper`). Nil while there is no list of that data area.
     func packages(of area: any DataArea) -> FilesCopyKeeper.List? {
-        let (found, reconciler, index) = lock.withLock { () -> ([String: String]?, ConversationIndexReconciler?, ConversationIndex?) in
+        let (found, currentReconciler, currentIndex) = lock.withLock { () -> ([String: String]?, ConversationIndexReconciler?, ConversationIndex?) in
             guard inUse, !holdsList else { return (nil, nil, nil) }
             var found: [String: String] = [:]
             for described in entries.values {
@@ -693,8 +693,8 @@ final class ConversationFileList: @unchecked Sendable {
             }
             return (found, reconciler, index)
         }
-        guard let found, let reconciler, reconciler.area === area, let index else { return nil }
-        return FilesCopyKeeper.List(packages: found, isWhole: !index.needsFullRebuild)
+        guard let found, let currentReconciler, currentReconciler.area === area, let currentIndex else { return nil }
+        return FilesCopyKeeper.List(packages: found, isWhole: !currentIndex.needsFullRebuild)
     }
 
     /// Lowercased IDs of active conversations that are downloaded and have been indexed in `index.sqlite`.
