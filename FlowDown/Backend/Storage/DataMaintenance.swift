@@ -131,6 +131,7 @@ enum DataMaintenance {
     static func eraseAllData() async throws {
         try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
             await DataAreaMigrationCoordinator.shared.stopAndWait()
+            await FilesRequestRunner.shared.wipe()
             let erased = await ConversationManager.shared.endAllRepliesBeforeErase()
             let legacyConversationIds = legacyDB.conversationList().map(\.id)
             let legacyCloudModelIds = legacyDB.cloudModelList().map(\.objectId)
@@ -252,6 +253,7 @@ enum DataMaintenance {
                 throw DataMaintenanceError.iCloudUnavailable
             }
 
+            await FilesRequestRunner.shared.wipe()
             let previousSelection: Conversation.ID? = if wasUsingICloud {
                 await DataAreaSwitchCoordinator.shared.stopActiveSessionsAndWatchers()
             } else {
@@ -324,6 +326,7 @@ enum DataMaintenance {
     static func reset() async {
         await DataAreaSwitchCoordinator.shared.runSerializedOperation {
             await DataAreaSwitchCoordinator.shared.stopActiveSessionsAndWatchers()
+            await FilesRequestRunner.shared.wipe()
             BackgroundSyncCoordinator.shared.cancelAllPendingTasks(reason: "app reset")
             FDConvDataArea.clearActiveArea()
             // Clear ONLY local fallback secrets: NEVER delete synchronizable iCloud Keychain on a local-only reset

@@ -336,6 +336,9 @@ final class LiveBackgroundSyncPerformer: BackgroundSyncPerforming, @unchecked Se
 
         var output = BackgroundSyncPassResult()
 
+        // Changes made in Files while the app was not running, before the index is brought up to date.
+        await FilesRequestRunner.shared.run(waitingAtMost: 5)
+
         // 1. Bounded incremental conversation index update + one-shot download requests (never a full rebuild).
         let indexOutcome = await runBoundedIndexPass(
             for: area,

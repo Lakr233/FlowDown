@@ -303,6 +303,9 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
             return .alreadyActive(area: currentArea)
         }
 
+        // What was changed in Files belongs into the data that is copied now. What still waits for a download is kept for
+        // when sync is on again.
+        await FilesRequestRunner.shared.run(whileSwitching: true, waitingAtMost: 10)
         let previousSelection = await stopActiveSessionsAndWatchers()
 
         do {

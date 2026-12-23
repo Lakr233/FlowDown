@@ -1,0 +1,604 @@
+import CryptoKit
+import Darwin
+import Foundation
+import os
+import Storage
+
+/// Keeps `FilesCopy`, the copy of the iCloud data area that the Files extension reads, up to date.
+///
+/// Sync comes first: this runs on a queue of its own at a low priority, reads the archive without file coordination and
+/// without downloading anything, waits on none of the app's own queues, and only logs what goes wrong. The copy is the
+/// only thing it writes. On Mac Catalyst there is no such extension and `open` is never called, so all of it does nothing.
+final class FilesCopyKeeper: @unchecked Sendable {
+    static let shared = FilesCopyKeeper()
+
+    /// The data area the copy is of.
+    struct Target: Sendable {
+        let area: any DataArea
+        let areaId: String
+        let root: URL
+        let requests: FilesRequestStore
+        fileprivate let generation: Int
+    }
+
+    /// The packages of the app's list by path, with their ids. `isWhole`: false while the index is being made.
+    struct List: Sendable {
+        var packages: [String: String]
+        var isWhole: Bool
+    }
+
+    private struct State {
+        var target: Target?
+        var generation = 0
+        var paths: Set<String> = []
+        var looksAtModels = false
+        var looksAtEverything = false
+        var isScheduled = false
+        var batchDelay: TimeInterval = 0.5
+        var itemInterval: TimeInterval = 3
+        var list: @Sendable (any DataArea) -> List? = { ConversationManager.shared.files.packages(of: $0) }
+    }
+
+    private let state = OSAllocatedUnfairLock(uncheckedState: State())
+    private let queue = DispatchQueue(label: "wiki.qaq.flowdown.files-copy", qos: .utility)
+    /// Held while an item is put into the copy and while the copy goes away, so nothing of an account that was left gets
+    /// into the copy afterwards.
+    private let swapLock = NSLock()
+
+    // Only on `queue`.
+    private var catalog: FilesCopyCatalog?
+    private var copyState: FilesCopyState?
+    private var writtenState: FilesCopyState?
+    private var catalogGeneration = -1
+    private var catalogSavedAt = Date.distantPast
+    /// When an item may be copied again: a conversation being written to changes many times a second.
+    private var nextCopy: [String: Date] = [:]
+    private var loggedErrors: Set<String> = []
+
+    init() {}
+
+    var target: Target? { state.withLockUnchecked { $0.target } }
+
+    // MARK: The Data Area
+
+    /// A data area was opened. The copy, and what else Files keeps of the data, goes when it is not of the same account's
+    /// data; that comes before the new state is published. `areaId` is nil for local data, which needs no copy.
+    func open(area: any DataArea, areaId: String?, containerURL: URL) {
+        let root = FilesCopy.rootURL(containerURL: containerURL)
+        let published = FileProviderActiveAreaState.read(from: FileProviderBridgeContract.activeAreaStateURL(containerURL: containerURL))
+        let hasCopy = FileManager.default.fileExists(atPath: root.path)
+        swapLock.withLock {
+            state.withLockUnchecked { s in
+                s.generation += 1
+                s.target = areaId.map {
+                    Target(area: area, areaId: $0, root: root, requests: FilesRequestStore(containerURL: containerURL), generation: s.generation)
+                }
+                s.paths = []
+                s.looksAtModels = false
+                s.looksAtEverything = false
+            }
+            if hasCopy, areaId == nil || FilesCopyState.read(root: root)?.areaId != areaId { Self.removeCopy(root) }
+            if let published, published.areaId != areaId {
+                #if !targetEnvironment(macCatalyst)
+                    try? FileManager.default.removeItem(at: SharedFiles.mirrorURL(folderURL: SharedFiles.folderURL(containerURL: containerURL)))
+                #endif
+                try? FileManager.default.removeItem(at: FileProviderBridgeContract.conversationTitlesURL(containerURL: containerURL))
+            }
+        }
+        Self.removeLeftovers(beside: root)
+        target?.requests.removeLeftovers()
+    }
+
+    /// The data was wiped, or is about to be: the copy starts again from nothing.
+    func empty(containerURL: URL) {
+        swapLock.withLock {
+            state.withLockUnchecked { s in
+                s.generation += 1
+                guard let target = s.target else { return }
+                s.target = Target(area: target.area, areaId: target.areaId, root: target.root, requests: target.requests, generation: s.generation)
+            }
+            Self.removeCopy(FilesCopy.rootURL(containerURL: containerURL))
+        }
+        changed(everything: true)
+    }
+
+    /// Hidden first, which is one step however much there is, then removed.
+    private static func removeCopy(_ root: URL) {
+        let gone = root.deletingLastPathComponent().appendingPathComponent(goneName + UUID().uuidString, isDirectory: true)
+        guard rename(root.path, gone.path) == 0 else {
+            if errno != ENOENT { try? FileManager.default.removeItem(at: root) }
+            return
+        }
+        DispatchQueue.global(qos: .utility).async { try? FileManager.default.removeItem(at: gone) }
+    }
+
+    private static func removeLeftovers(beside root: URL) {
+        DispatchQueue.global(qos: .utility).async {
+            let folder = root.deletingLastPathComponent()
+            for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] where name.hasPrefix(goneName) {
+                try? FileManager.default.removeItem(at: folder.appendingPathComponent(name, isDirectory: true))
+            }
+        }
+    }
+
+    private static let goneName = ".FilesCopy-gone-"
+
+    // MARK: What Changed
+
+    /// Conversations changed, by path. What left the app's list is found without being named.
+    func changed(conversations paths: Set<String> = []) {
+        schedule { $0.paths.formUnion(paths) }
+    }
+
+    func changed(models: Bool) {
+        schedule { $0.looksAtModels = $0.looksAtModels || models }
+    }
+
+    /// Looks at every item once, by size and time: after the list was made, and when the data area was opened.
+    func changed(everything: Bool) {
+        schedule { $0.looksAtEverything = $0.looksAtEverything || everything }
+    }
+
+    private func schedule(after delay: TimeInterval? = nil, _ note: (inout State) -> Void) {
+        let wait = state.withLockUnchecked { s -> TimeInterval? in
+            guard s.target != nil else { return nil }
+            note(&s)
+            guard !s.isScheduled else { return nil }
+            s.isScheduled = true
+            return delay ?? s.batchDelay
+        }
+        guard let wait else { return }
+        queue.asyncAfter(deadline: .now() + wait) { [weak self] in self?.look() }
+    }
+
+    // MARK: Looking
+
+    private func look() {
+        let (target, paths, models, everything, listProvider) = state.withLockUnchecked { s in
+            defer {
+                s.isScheduled = false
+                s.paths = []
+                s.looksAtModels = false
+                s.looksAtEverything = false
+            }
+            return (s.target, s.paths, s.looksAtModels, s.looksAtEverything, s.list)
+        }
+        guard let target else { return }
+        // Without a list nothing can be told. The next one that is adopted asks for everything.
+        guard let list = listProvider(target.area) else { return }
+        DataAreaItems.withoutMaterializing {
+            var pass = Pass(target: target, waiting: waiting(in: target))
+            begin(&pass)
+            lookAtConversations(list, named: paths, everything: everything, &pass)
+            if models || everything { lookAtModels(&pass) }
+            guard isCurrent(target) else { return }
+            if everything, !pass.isCutShort {
+                if list.isWhole { copyState?.isComplete = true } else { pass.again = true }
+            }
+            finish(&pass, saves: everything)
+            let retry = pass.later.values.min().map { max($0.timeIntervalSinceNow, 0.1) }
+            if pass.again || pass.isCutShort {
+                schedule(after: pass.isCutShort ? 60 : 2) { $0.looksAtEverything = true }
+            } else if let retry {
+                let later = pass.later
+                schedule(after: retry) { s in
+                    s.paths.formUnion(later.keys.filter { !$0.isEmpty })
+                    if later[""] != nil { s.looksAtModels = true }
+                }
+            }
+        }
+    }
+
+    private struct Pass {
+        let target: Target
+        /// The requests not carried out yet, by the item's path and by the model's file name.
+        let waiting: (conversations: [String: Bool], models: [String: Bool])
+        var changed = false
+        /// Something in the copy itself could not be written, so it does not say all there is.
+        var isCutShort = false
+        var again = false
+        var copied = 0
+        /// Items to look at again, and when. "" for the models.
+        var later: [String: Date] = [:]
+    }
+
+    /// The items with a request, and whether one of those deletes it. `done`: a request that is carried out.
+    private func waiting(in target: Target, done: String? = nil) -> (conversations: [String: Bool], models: [String: Bool]) {
+        var conversations: [String: Bool] = [:]
+        var models: [String: Bool] = [:]
+        for request in target.requests.all() where request.areaId == target.areaId && request.id != done {
+            if request.action.isModel {
+                models[request.path] = (models[request.path] ?? false) || request.action.isDelete
+            } else {
+                conversations[request.path] = (conversations[request.path] ?? false) || request.action.isDelete
+            }
+        }
+        return (conversations, models)
+    }
+
+    private func isCurrent(_ target: Target) -> Bool { state.withLockUnchecked { $0.generation == target.generation } }
+
+    private func begin(_ pass: inout Pass) {
+        let target = pass.target
+        if catalogGeneration != target.generation {
+            catalogGeneration = target.generation
+            catalog = FilesCopyCatalog.read(root: target.root, areaId: target.areaId)
+            writtenState = FilesCopyState.read(root: target.root).flatMap { $0.areaId == target.areaId ? $0 : nil }
+            copyState = writtenState
+            nextCopy = [:]
+        } else if !FileManager.default.fileExists(atPath: target.root.path) {
+            // Wiped while the app runs.
+            catalog = nil
+            copyState = nil
+            writtenState = nil
+        }
+        catalog = catalog ?? FilesCopyCatalog(areaId: target.areaId)
+        copyState = copyState ?? FilesCopyState(areaId: target.areaId, isComplete: false)
+        guard !FileManager.default.fileExists(atPath: target.root.path) else { return }
+        do {
+            try FileManager.default.createDirectory(at: target.root, withIntermediateDirectories: true)
+            var root = target.root
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try root.setResourceValues(values)
+        } catch { failed(error, "the folder", &pass) }
+        pass.changed = true
+    }
+
+    private func finish(_ pass: inout Pass, saves: Bool) {
+        guard isCurrent(pass.target) else { return }
+        // A state that is not saved yet only means that items are copied again at the next launch.
+        if saves || Date().timeIntervalSince(catalogSavedAt) > 30 {
+            do {
+                try inCopy(pass.target) { try catalog?.write(root: pass.target.root) }
+                catalogSavedAt = Date()
+            } catch { failed(error, "catalog.json", &pass) }
+        }
+        if copyState != writtenState {
+            do {
+                try inCopy(pass.target) { try copyState?.write(root: pass.target.root) }
+                writtenState = copyState
+                pass.changed = true
+            } catch { failed(error, "copy.json", &pass) }
+        }
+        guard pass.changed else { return }
+        #if !targetEnvironment(macCatalyst)
+            SharedFilesDomain.signalChanges()
+        #endif
+    }
+
+    /// Runs `body` unless the copy went away meanwhile.
+    @discardableResult
+    private func inCopy(_ target: Target, _ body: () throws -> Void) rethrows -> Bool {
+        try swapLock.withLock {
+            guard isCurrent(target) else { return false }
+            try body()
+            return true
+        }
+    }
+
+    private func failed(_ error: Error, _ what: String, _ pass: inout Pass) {
+        pass.isCutShort = true
+        log(error, "cannot write \(what)")
+    }
+
+    private func log(_ error: Error, _ what: String) {
+        let error = error as NSError
+        guard loggedErrors.count < 100, loggedErrors.insert("\(what) \(error.domain) \(error.code)").inserted else { return }
+        Logger.app.errorFile("[FilesCopy] \(what): \(error.domain) \(error.code)")
+    }
+
+    // MARK: Conversations
+
+    private func lookAtConversations(_ list: List, named: Set<String>, everything: Bool, _ pass: inout Pass) {
+        let target = pass.target
+        let known = Set((catalog?.conversations ?? [:]).keys)
+        var held: Set<String>?
+        if everything {
+            let found = Self.packages(under: FilesCopy.conversationsURL(root: target.root))
+            held = found
+        }
+        for path in known.union(held ?? []) where list.packages[path] == nil && pass.waiting.conversations[path] == nil {
+            guard isCurrent(target) else { return }
+            if isGone(path, in: target) { remove(path, &pass) }
+        }
+        // Newest first: the folders are dates.
+        for path in everything ? list.packages.keys.sorted(by: >) : named.filter({ list.packages[$0] != nil }) {
+            guard isCurrent(target), !pass.isCutShort else { return }
+            autoreleasepool { lookAt(path, isHeld: held.map { $0.contains(path) } ?? true, &pass) }
+            if everything, pass.copied > 0, pass.copied % 200 == 0 { try? inCopy(target) { try catalog?.write(root: target.root) } }
+        }
+    }
+
+    /// Deleted, or really not there. A list without an item can also be one that is not whole yet.
+    private func isGone(_ path: String, in target: Target) -> Bool {
+        let package = target.area.conversationsURL.appendingPathComponent(path, isDirectory: true)
+        if DataAreaItems.status(of: package) == .missing { return true }
+        let copy = FilesCopy.conversationsURL(root: target.root).appendingPathComponent(path, isDirectory: true)
+        guard let id = Self.conversationId(ofPackage: FDConvStore.packageStatus(of: package) == .downloaded ? package : copy),
+              ConversationDeletion.isValidMarkerConversationId(id)
+        else { return false }
+        return ConversationDeletion.marker(at: ConversationDeletion.markerURL(root: target.area.conversationsURL, conversationId: id)) != nil
+    }
+
+    /// `FDConvStore.conversationId(ofPackage:)` coordinates its read, which would hold up iCloud.
+    private static func conversationId(ofPackage package: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: ConversationPackage.jsonlURL(package: package)) else { return nil }
+        defer { try? handle.close() }
+        guard let head = try? handle.read(upToCount: 1 << 16), let line = head.split(separator: UInt8(ascii: "\n"), maxSplits: 1).first else { return nil }
+        return ConversationFileContents.parse(Data(line) + Data("\n".utf8)).header?.id?.lowercased()
+    }
+
+    private func lookAt(_ path: String, isHeld: Bool, isForced: Bool = false, _ pass: inout Pass) {
+        let target = pass.target
+        if let isDeleted = pass.waiting.conversations[path], isDeleted || isHeld { return }
+        let source = target.area.conversationsURL.appendingPathComponent(path, isDirectory: true)
+        let known = isHeld && !isForced ? catalog?.conversations[path] : nil
+        switch FDConvStore.packageStatus(of: source) {
+        case .missing:
+            break
+        case .notDownloaded:
+            if known?.state != .notDownloaded { putPlaceholder(path, .notDownloaded, &pass) }
+        case .downloaded:
+            let stamp = Self.stamp(ofPackage: source)
+            if let known, known.stamp == stamp, known.state == .copied || known.state == .incomplete { return }
+            if !isForced, let next = nextCopy[path], next > Date() {
+                pass.later[path] = next
+                return
+            }
+            copy(path, from: source, stamp: stamp, &pass)
+        }
+    }
+
+    private func copy(_ path: String, from source: URL, stamp: String, _ pass: inout Pass) {
+        let target = pass.target
+        let destination = FilesCopy.conversationsURL(root: target.root).appendingPathComponent(path, isDirectory: true)
+        let staging = FilesCopy.stagingURL(root: target.root).appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: staging) }
+        do {
+            let isIncomplete = try FilesCopy.clonePackage(source, to: staging)
+            let isIn = try inCopy(target) {
+                try FilesCopy.swap(staging, into: destination)
+                unlink(FilesCopy.placeholderURL(for: destination).path)
+            }
+            guard isIn else { return }
+            catalog?.conversations[path] = .init(stamp: stamp, state: isIncomplete ? .incomplete : .copied)
+            copyState?.unreadableConversations[path] = nil
+            nextCopy[path] = Date().addingTimeInterval(state.withLockUnchecked { $0.itemInterval })
+            pass.copied += 1
+            pass.changed = true
+        } catch {
+            let status = FDConvStore.packageStatus(of: source)
+            if status == .missing { return }
+            if status == .notDownloaded || (error as? POSIXError)?.code == .EDEADLK { return putPlaceholder(path, .notDownloaded, &pass) }
+            log(error, "cannot copy a conversation")
+            pass.later[path] = Date().addingTimeInterval(600)
+            // What Files has of it from before is better than nothing.
+            let held = catalog?.conversations[path]?.state
+            if held == .copied || held == .incomplete, FileManager.default.fileExists(atPath: destination.path) { return }
+            let cause = error as NSError
+            copyState?.unreadableConversations[path] = .init(errorDomain: cause.domain, errorCode: cause.code)
+            if catalog?.conversations[path]?.state != .refused { putPlaceholder(path, .refused, &pass) }
+        }
+    }
+
+    private func putPlaceholder(_ path: String, _ itemState: FilesCopyCatalog.Item.State, _ pass: inout Pass) {
+        let destination = FilesCopy.conversationsURL(root: pass.target.root).appendingPathComponent(path, isDirectory: true)
+        do {
+            guard try inCopy(pass.target, { try Self.replaceByPlaceholder(destination) }) else { return }
+            catalog?.conversations[path] = .init(stamp: "", state: itemState)
+            if itemState != .refused { copyState?.unreadableConversations[path] = nil }
+            pass.changed = true
+        } catch { failed(error, "a placeholder", &pass) }
+    }
+
+    private static func replaceByPlaceholder(_ destination: URL) throws {
+        try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: FilesCopy.placeholderURL(for: destination))
+        do { try FileManager.default.removeItem(at: destination) } catch CocoaError.fileNoSuchFile {}
+    }
+
+    private func remove(_ path: String, _ pass: inout Pass) {
+        let folder = FilesCopy.conversationsURL(root: pass.target.root)
+        let destination = folder.appendingPathComponent(path, isDirectory: true)
+        guard inCopy(pass.target, {
+            try? FileManager.default.removeItem(at: destination)
+            unlink(FilesCopy.placeholderURL(for: destination).path)
+            // The folders of its date, when it was the last there.
+            var parent = destination.deletingLastPathComponent()
+            while parent.path.hasPrefix(folder.path + "/"), rmdir(parent.path) == 0 { parent = parent.deletingLastPathComponent() }
+        }) else { return }
+        catalog?.conversations[path] = nil
+        copyState?.unreadableConversations[path] = nil
+        nextCopy[path] = nil
+        pass.changed = true
+    }
+
+    /// The paths of the packages under `root`, placeholders too.
+    private static func packages(under root: URL) -> Set<String> {
+        var result: Set<String> = []
+        var folders = [""]
+        while let folder = folders.popLast() {
+            let url = folder.isEmpty ? root : root.appendingPathComponent(folder, isDirectory: true)
+            for item in DataAreaItems.list(in: url) {
+                let path = folder.isEmpty ? item.name : "\(folder)/\(item.name)"
+                if item.url.pathExtension.lowercased() == ConversationFileFormat.packageExtension {
+                    result.insert(path)
+                } else if item.isDirectory { folders.append(path) }
+            }
+        }
+        return result
+    }
+
+    /// Changes whenever the package does. Taken before the package is copied, so one that changes meanwhile is copied again.
+    static func stamp(ofPackage package: URL) -> String {
+        let attachments = DataAreaItems.list(in: package.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true))
+            .map { "\($0.name)|\($0.status == .downloaded)" }.sorted()
+        let names = attachments.isEmpty ? "" : SHA256.hash(data: Data(attachments.joined(separator: "\n").utf8))
+            .prefix(8).map { String(format: "%02x", $0) }.joined()
+        return stamp(ofFile: ConversationPackage.jsonlURL(package: package)) + "|" + names
+    }
+
+    static func stamp(ofFile url: URL) -> String {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return "" }
+        return "\(info.st_size)|\(info.st_mtimespec.tv_sec).\(info.st_mtimespec.tv_nsec)|\(info.st_ino)"
+    }
+
+    // MARK: Models
+
+    private func lookAtModels(_ pass: inout Pass) {
+        let target = pass.target
+        let items: [DataAreaItem]
+        do { items = try DataAreaItems.contents(of: target.area.modelsURL) } catch {
+            // Files keeps what it has. A folder that is not there is one of a data area being made or left.
+            if (error as NSError).code != CocoaError.fileReadNoSuchFile.rawValue { log(error, "cannot list the models") }
+            return
+        }
+        var deleted: Set<String> = []
+        for item in DataAreaItems.list(in: target.area.deletedURL) {
+            if let marker = SmallFileKind.parseMarkerName(item.name), marker.kind == .model { deleted.insert(marker.id.lowercased()) }
+        }
+        let held = Set(DataAreaItems.list(in: FilesCopy.modelsURL(root: target.root)).map(\.name))
+        var here: Set<String> = []
+        for item in items where !item.isDirectory {
+            guard let id = SmallFileKind.model.parseFileName(item.name), !deleted.contains(id.lowercased()) else { continue }
+            guard isCurrent(target), !pass.isCutShort else { return }
+            here.insert(item.name)
+            lookAt(model: item.name, id: id, isHeld: held.contains(item.name), &pass)
+        }
+        let known = held.union((catalog?.models ?? [:]).keys).union((copyState?.refusedModels ?? [:]).keys)
+        for name in known where !here.contains(name) && pass.waiting.models[name] == nil {
+            putModel(name, nil, .refused, stamp: nil, &pass)
+        }
+    }
+
+    private func lookAt(model name: String, id: String, isHeld: Bool, isForced: Bool = false, _ pass: inout Pass) {
+        let target = pass.target
+        if let isDeleted = pass.waiting.models[name], isDeleted || isHeld { return }
+        let source = target.area.modelsURL.appendingPathComponent(name, isDirectory: false)
+        let known = isForced ? nil : catalog?.models[name]
+        func refuse(_ reason: FilesCopyState.RefusedModel.Reason, name shown: String? = nil, error: NSError? = nil, modifiedMs: Int64? = nil, stamp: String) {
+            putModel(name, nil, .refused, stamp: stamp, &pass)
+            copyState?.refusedModels[name] = .init(
+                reason: reason, name: shown, errorDomain: error?.domain, errorCode: error?.code, modifiedMs: modifiedMs,
+            )
+        }
+        switch DataAreaItems.status(of: source) {
+        case .missing:
+            break
+        case .notDownloaded:
+            if known?.state != .notDownloaded || !isHeld { putModel(name, nil, .notDownloaded, stamp: "", &pass) }
+        case .downloaded:
+            let stamp = Self.stamp(ofFile: source)
+            if let known, known.stamp == stamp, known.state == .refused ? copyState?.refusedModels[name] != nil : isHeld { return }
+            let data: Data
+            do { data = try Data(contentsOf: source) } catch {
+                let error = error as NSError
+                let cause = error.userInfo[NSUnderlyingErrorKey] as? NSError ?? error
+                switch (cause.domain, cause.code) {
+                case (NSPOSIXErrorDomain, Int(ENOENT)): return
+                case (NSPOSIXErrorDomain, Int(EDEADLK)): return putModel(name, nil, .notDownloaded, stamp: "", &pass)
+                default:
+                    // No stamp: read again at the next look.
+                    refuse(.unreadable, error: cause, stamp: "")
+                    pass.later[""] = Date().addingTimeInterval(60)
+                    return
+                }
+            }
+            // The key never gets into the App Group, not for a moment: only what is safe to hand out is written.
+            switch FilesModelFile(data: data, storedSecret: ModelManager.shared.secretStore.readModelSecret(for: id)) {
+            case let .usable(_, data, isCleaned):
+                putModel(name, data, isCleaned ? .cleaned : .copied, stamp: stamp, &pass)
+            case let .unusable(keepsKey, payload, shown):
+                refuse(keepsKey ? .keepsKey : .damaged, name: shown, modifiedMs: payload?.effectiveModifiedMs, stamp: stamp)
+            }
+        }
+    }
+
+    /// Puts a model's safe contents into the copy, or its placeholder, or takes it out. `stamp` nil: it is gone.
+    private func putModel(_ name: String, _ data: Data?, _ itemState: FilesCopyCatalog.Item.State, stamp: String?, _ pass: inout Pass) {
+        let destination = FilesCopy.modelsURL(root: pass.target.root).appendingPathComponent(name, isDirectory: false)
+        do {
+            let isIn = try inCopy(pass.target) {
+                if let data {
+                    let staging = FilesCopy.stagingURL(root: pass.target.root)
+                    try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+                    let file = staging.appendingPathComponent(UUID().uuidString, isDirectory: false)
+                    defer { unlink(file.path) }
+                    try data.write(to: file)
+                    try FilesCopy.swap(file, into: destination)
+                    unlink(FilesCopy.placeholderURL(for: destination).path)
+                } else if itemState == .notDownloaded {
+                    try Self.replaceByPlaceholder(destination)
+                } else {
+                    unlink(destination.path)
+                    unlink(FilesCopy.placeholderURL(for: destination).path)
+                }
+            }
+            guard isIn else { return }
+            catalog?.models[name] = stamp.map { .init(stamp: $0, state: itemState) }
+            copyState?.refusedModels[name] = nil
+            pass.changed = true
+        } catch { failed(error, "a model", &pass) }
+    }
+
+    // MARK: After A Request
+
+    /// Makes one item of the copy again, whatever the app's list says, after request `id` for it was carried out. Not on
+    /// the main thread. An item with more requests waiting is left as the person sees it.
+    func refresh(_ path: String, isModel: Bool, done id: String) {
+        queue.sync {
+            guard let target else { return }
+            DataAreaItems.withoutMaterializing {
+                var pass = Pass(target: target, waiting: waiting(in: target, done: id))
+                guard pass.waiting.conversations[path] == nil || isModel, pass.waiting.models[path] == nil || !isModel else { return }
+                begin(&pass)
+                if isModel {
+                    guard let modelId = SmallFileKind.model.parseFileName(path) else { return }
+                    let source = target.area.modelsURL.appendingPathComponent(path, isDirectory: false)
+                    if DataAreaItems.status(of: source) == .missing || SmallFileStore.hasDeletionMarker(id: modelId, kind: .model, in: target.area) {
+                        putModel(path, nil, .refused, stamp: nil, &pass)
+                    } else {
+                        lookAt(model: path, id: modelId, isHeld: false, isForced: true, &pass)
+                    }
+                } else if isGone(path, in: target) {
+                    remove(path, &pass)
+                } else {
+                    lookAt(path, isHeld: false, isForced: true, &pass)
+                }
+                finish(&pass, saves: false)
+            }
+        }
+    }
+
+    // MARK: Tests
+
+    static func makeForTesting(batchDelay: TimeInterval = 0, itemInterval: TimeInterval = 0, list: @escaping @Sendable (any DataArea) -> List?) -> FilesCopyKeeper {
+        let keeper = FilesCopyKeeper()
+        keeper.state.withLockUnchecked { s in
+            s.batchDelay = batchDelay
+            s.itemInterval = itemInterval
+            s.list = list
+        }
+        return keeper
+    }
+
+    func closeForTesting() {
+        state.withLockUnchecked { s in
+            s.generation += 1
+            s.target = nil
+        }
+        queue.sync {}
+    }
+
+    /// Waits until everything asked for so far was looked at (not for what is put off to a later moment).
+    func drainForTesting() async {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                self.look()
+                continuation.resume()
+            }
+        }
+    }
+}

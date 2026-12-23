@@ -419,7 +419,7 @@ public enum DataAreaFiles {
     /// Inside a coordinated write: the bytes into a temporary file in the item replacement folder for `url` (on its
     /// volume, outside the data area, so nothing half written is ever in it or synced), flushed, then renamed over
     /// `url`.
-    static func replaceItem(at url: URL, with data: Data) throws {
+    public static func replaceItem(at url: URL, with data: Data) throws {
         let manager = FileManager.default
         let folder = try manager.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: url, create: true)
         defer { try? manager.removeItem(at: folder) }

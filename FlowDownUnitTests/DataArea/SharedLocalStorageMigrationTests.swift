@@ -42,7 +42,6 @@ struct SharedLocalStorageMigrationTests {
     func `bridge contract paths live under App Group FlowDown outside File Provider Storage`() {
         let container = URL(fileURLWithPath: "/tmp/mock-app-group", isDirectory: true)
         #expect(FileProviderBridgeContract.appGroupIdentifier == "group.wiki.qaq")
-        #expect(FileProviderBridgeContract.iCloudContainerIdentifier == "iCloud.wiki.qaq.flow.sync")
         #expect(FileProviderBridgeContract.darwinDidChangeNotificationName == "wiki.qaq.flowdown.fileprovider.didChange")
 
         let localData = FileProviderBridgeContract.sharedLocalDataURL(containerURL: container)

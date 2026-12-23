@@ -24,14 +24,13 @@
             let localDataURL: URL
             let localModelsURL: URL
             let bridgeStateURL: URL
-            let fakeICloudContainerURL: URL
+            /// FlowDown's copy of the data in iCloud.
+            let copyURL: URL
+            let requests: FilesRequestStore
 
             let darwinNotifyCount = OSAllocatedUnfairLock(initialState: 0)
-            let downloadRequests = OSAllocatedUnfairLock(initialState: [URL]())
-            let iCloudAvailable = OSAllocatedUnfairLock(initialState: true)
             let languageBox = OSAllocatedUnfairLock<String?>(initialState: "en")
             let nowBox = OSAllocatedUnfairLock<Date>(initialState: Date(timeIntervalSince1970: 1_766_400_000)) // 2025-12-22
-            let downloadHook = OSAllocatedUnfairLock<(@Sendable (URL) throws -> Void)?>(initialState: nil)
             /// Makes reading a model file fail, by file name.
             let modelReadErrors = OSAllocatedUnfairLock<[String: NSError]>(initialState: [:])
             /// Makes listing a folder fail, by folder name.
@@ -49,22 +48,18 @@
                 localDataURL = flowDownDir.appendingPathComponent("LocalData", isDirectory: true)
                 localModelsURL = flowDownDir.appendingPathComponent("Models.Local", isDirectory: true)
                 bridgeStateURL = flowDownDir.appendingPathComponent("FileProviderState", isDirectory: true)
-                fakeICloudContainerURL = tempRoot.appendingPathComponent("FakeICloud", isDirectory: true)
+                copyURL = FilesCopy.rootURL(containerURL: groupRoot)
+                requests = FilesRequestStore(containerURL: groupRoot)
 
                 _ = try SharedFiles.prepareFolder(at: sharedFolderURL)
                 try fm.createDirectory(at: localDataURL, withIntermediateDirectories: true)
                 try fm.createDirectory(at: bridgeStateURL, withIntermediateDirectories: true)
-                try fm.createDirectory(at: fakeICloudContainerURL, withIntermediateDirectories: true)
 
                 store = makeStore()
             }
 
             func makeStore() -> MappedFileProviderStore {
-                let containerURL = fakeICloudContainerURL
-                let availableBox = iCloudAvailable
                 let notifyBox = darwinNotifyCount
-                let dlReqBox = downloadRequests
-                let dlHookBox = downloadHook
                 let langBox = languageBox
                 let clockBox = nowBox
                 let readErrors = modelReadErrors
@@ -76,23 +71,13 @@
                     localDataURL: localDataURL,
                     localModelsURL: localModelsURL,
                     bridgeStateURL: bridgeStateURL,
-                    iCloudContainerIdentifier: MappedFileProviderContract.iCloudContainerIdentifier,
-                    iCloudContainerProvider: { _ in
-                        availableBox.withLock { $0 } ? containerURL : nil
-                    },
-                    startDownloading: { url in
-                        dlReqBox.withLock { $0.append(url) }
-                        if let hook = dlHookBox.withLock({ $0 }) {
-                            try hook(url)
-                        }
-                    },
+                    copyURL: copyURL,
+                    requests: requests,
                     darwinNotificationName: MappedFileProviderContract.darwinDidChangeNotification,
                     onDarwinNotify: {
                         notifyBox.withLock { $0 += 1 }
                     },
                     now: { clockBox.withLock { $0 } },
-                    downloadTimeout: 2.0,
-                    downloadPollInterval: 0.02,
                     localizationProvider: { langBox.withLock { $0 } },
                 )
                 config.textBundle = MappedFileProviderTests.extensionBundle
@@ -120,9 +105,18 @@
                     iCloudFolderName: iCloudFolderName,
                     updatedAtMs: ConversationTimestamp.milliseconds(of: nowBox.withLock { $0 }),
                     language: language,
+                    areaId: kind == "icloud" ? "area-1" : nil,
                 )
                 let data = try JSONEncoder().encode(record)
                 try data.write(to: bridgeStateURL.appendingPathComponent("active-area.json"), options: .atomic)
+                store.invalidateAreaCache()
+            }
+
+            /// FlowDown says that the copy is there, for the account whose data is open.
+            func publishCopy(isComplete: Bool = true, areaId: String = "area-1", _ change: (inout FilesCopyState) -> Void = { _ in }) throws {
+                var state = FilesCopyState(areaId: areaId, isComplete: isComplete)
+                change(&state)
+                try state.write(root: copyURL)
                 store.invalidateAreaCache()
             }
 
@@ -364,29 +358,24 @@
         // MARK: - 3. Evicted .icloud Placeholder Listing (Zero Materialization) & On-Demand Download
 
         @Test
-        func `evicted icloud placeholder is listed without materializing and downloads on demand`() throws {
+        func `a conversation that is not downloaded is listed as such and opens once FlowDown has it`() throws {
             let f = try Fixture()
             defer { f.cleanup() }
-            try f.writeActiveArea(kind: "icloud", isDebug: false, iCloudFolderName: "FlowDown")
+            try f.writeActiveArea(kind: "icloud")
+            try f.publishCopy()
 
-            let iCloudRoot = f.fakeICloudContainerURL.appendingPathComponent("FlowDown", isDirectory: true)
-            let dayDir = iCloudRoot.appendingPathComponent("Conversations/2026-12/2026-12-22", isDirectory: true)
-            try FileManager.default.createDirectory(at: dayDir, withIntermediateDirectories: true)
-
-            let pkgName = "08-04-27-a1b2c3d4.fdconv"
-            let relPath = "2026-12/2026-12-22/\(pkgName)"
-            let placeholderURL = dayDir.appendingPathComponent(".\(pkgName).icloud", isDirectory: false)
-            try Data("placeholder".utf8).write(to: placeholderURL)
-
-            let convId = "a1b2c3d4-0000-4000-8000-000000000001"
             let creationMs: Int64 = 1_797_926_667_000
+            let convId = "a1b2c3d4-0000-4000-8000-000000000001"
+            let (package, relPath) = try f.createConversationPackage(in: f.copyURL, id: convId, creationMs: creationMs)
+            let whole = f.tempRoot.appendingPathComponent("whole.fdconv")
+            try FileManager.default.moveItem(at: package, to: whole)
+            try Data().write(to: FilesCopy.placeholderURL(for: package))
             try f.writeTitles([
                 relPath: TitleBridgeEntry(id: convId, title: "Cloud Evicted Chat", creationMs: creationMs, modifiedMs: creationMs),
             ])
 
-            // Enumerate — must NOT trigger any download!
-            let entries = try f.store.children(of: NSFileProviderItemIdentifier("convdir:2026-12/2026-12-22"))
-            #expect(f.downloadRequests.withLock { $0.isEmpty })
+            let folder = NSFileProviderItemIdentifier("convdir:\((relPath as NSString).deletingLastPathComponent)")
+            let entries = try f.store.children(of: folder)
             #expect(entries.count == 1)
             let evicted = try #require(entries.first)
             #expect(evicted.identifier == "convpkg:\(relPath)")
@@ -397,38 +386,20 @@
             let ubiquitous = try #require(fpItem as? UbiquitousFileProviderItem)
             #expect(ubiquitous.responds(to: #selector(getter: NSFileProviderItemProtocol.isDownloaded)))
             #expect(ubiquitous.isDownloaded == false)
-
-            // Verify local-state registration points OUTSIDE the iCloud container!
-            let iCloudConvRoot = iCloudRoot.appendingPathComponent("Conversations", isDirectory: true)
-            let localState = FDConvStore.localStateFolder(forRoot: iCloudConvRoot)
-            #expect(!localState.path.hasPrefix(f.fakeICloudContainerURL.path))
-            #expect(localState.standardizedFileURL == f.bridgeStateURL.appendingPathComponent("local-state", isDirectory: true).standardizedFileURL)
-
-            // Simulate on-demand download when startProvidingItem is invoked.
-            let realPkgURL = dayDir.appendingPathComponent(pkgName, isDirectory: true)
-            f.downloadHook.withLock { hook in
-                hook = { requestedURL in
-                    if requestedURL.standardizedFileURL == realPkgURL.standardizedFileURL {
-                        try? FileManager.default.removeItem(at: placeholderURL)
-                        let header = PISessionHeader(id: convId, timestamp: ConversationTimestamp.string(milliseconds: creationMs))
-                        let jsonl = try ConversationFileWriter.newFile(header: header)
-                        try ConversationPackage.write(jsonl: jsonl, attachments: [:], to: realPkgURL)
-                    }
-                }
-            }
+            #expect(f.darwinNotifyCount.withLock { $0 } == 0)
 
             let mirrorURL = try #require(f.store.urlForItem(withPersistentIdentifier: evicted.itemIdentifier))
             #expect(mirrorURL.path.hasPrefix(f.mirrorRootURL.path))
-            try f.store.startProvidingItem(at: mirrorURL)
-            #expect(!f.downloadRequests.withLock { $0.isEmpty })
-            #expect(FileManager.default.fileExists(atPath: ConversationPackage.jsonlURL(package: mirrorURL).path))
+            let error = #expect(throws: MappedFileProviderError.self) { try f.store.startProvidingItem(at: mirrorURL) }
+            guard case .serverUnreachable? = error else { Issue.record("\(String(describing: error))"); return }
+            #expect(f.darwinNotifyCount.withLock { $0 } == 1)
+            #expect(f.requests.all().isEmpty)
 
-            // No iCloud container: told, not shown as an empty folder.
-            f.iCloudAvailable.withLock { $0 = false }
-            f.store.invalidateAreaCache()
-            #expect(throws: MappedFileProviderError.unavailable(.iCloudUnavailable)) {
-                try f.store.children(of: MappedRootKind.conversations.itemIdentifier)
-            }
+            try FilesCopy.swap(whole, into: package)
+            try FileManager.default.removeItem(at: FilesCopy.placeholderURL(for: package))
+            #expect(try f.store.entry(for: evicted.itemIdentifier).isDownloaded == true)
+            try f.store.startProvidingItem(at: mirrorURL)
+            #expect(FileManager.default.fileExists(atPath: ConversationPackage.jsonlURL(package: mirrorURL).path))
         }
 
         // MARK: - 4. Materialize + Edit Write-Back (Merge Concurrent Edits & Reject Corrupt JSONL)
@@ -628,7 +599,7 @@
             let imported1 = try f1.store.importDocument(at: backupPkgURL, toParentItemIdentifier: MappedRootKind.conversations.itemIdentifier)
             let imported2 = try f2.store.importDocument(at: backupPkgURL, toParentItemIdentifier: MappedRootKind.conversations.itemIdentifier)
 
-            let expectedNewId = MappedFileProviderStore.deterministicRestoredConversationId(oldId: oldId, deletedAtMs: deletedAtMs)
+            let expectedNewId = FilesConversationChange.restoredConversationId(oldId: oldId, deletedAtMs: deletedAtMs)
             #expect(expectedNewId != oldId)
             #expect(UUID(uuidString: expectedNewId) != nil)
             #expect(imported1.entry.identifier == imported2.entry.identifier)
@@ -690,13 +661,13 @@
             try Data("<<<not plist or json>>>".utf8).write(to: corruptURL)
 
             // Also verify JSON secret guard directly on JSON payloads
-            #expect(MappedModelSecretGuard.hasPlaintextSecrets(in: Data(#"{"objectId":"j1","token":"sk-1"}"#.utf8)))
-            #expect(MappedModelSecretGuard.hasPlaintextSecrets(in: Data(#"{"objectId":"j2","headers":{"X-Key":"abc"}}"#.utf8)))
-            #expect(MappedModelSecretGuard.hasPlaintextSecrets(in: Data(#"{"objectId":"j3","endpoint":"https://u:p@host/v1"}"#.utf8)))
-            #expect(MappedModelSecretGuard.hasPlaintextSecrets(in: Data(#"{"objectId":"j4","endpoint":"https://host/v1?key=livekey"}"#.utf8)))
-            #expect(MappedModelSecretGuard.hasPlaintextSecrets(in: Data(#"{"objectId":"j5","bodyFields":"{\"password\":\"p@ss\"}"}"#.utf8)))
-            #expect(MappedModelSecretGuard.hasPlaintextSecrets(in: Data("not-json".utf8)))
-            #expect(!MappedModelSecretGuard.hasPlaintextSecrets(in: Data(#"{"objectId":"j6","token":"","headers":{},"endpoint":"https://host/v1","bodyFields":"{\"max_tokens\":1024}"}"#.utf8)))
+            #expect(CloudModelSecretSanitizer.hasPlaintextSecrets(in: Data(#"{"objectId":"j1","token":"sk-1"}"#.utf8)))
+            #expect(CloudModelSecretSanitizer.hasPlaintextSecrets(in: Data(#"{"objectId":"j2","headers":{"X-Key":"abc"}}"#.utf8)))
+            #expect(CloudModelSecretSanitizer.hasPlaintextSecrets(in: Data(#"{"objectId":"j3","endpoint":"https://u:p@host/v1"}"#.utf8)))
+            #expect(CloudModelSecretSanitizer.hasPlaintextSecrets(in: Data(#"{"objectId":"j4","endpoint":"https://host/v1?key=livekey"}"#.utf8)))
+            #expect(CloudModelSecretSanitizer.hasPlaintextSecrets(in: Data(#"{"objectId":"j5","bodyFields":"{\"password\":\"p@ss\"}"}"#.utf8)))
+            #expect(CloudModelSecretSanitizer.hasPlaintextSecrets(in: Data("not-json".utf8)))
+            #expect(!CloudModelSecretSanitizer.hasPlaintextSecrets(in: Data(#"{"objectId":"j6","token":"","headers":{},"endpoint":"https://host/v1","bodyFields":"{\"max_tokens\":1024}"}"#.utf8)))
             // Sanitized placeholder model produced by CloudModelSecretSanitizer must be accepted!
             let rawWithSecrets = CloudModelFile(
                 objectId: "sanitized-placeholder-model",
@@ -713,7 +684,7 @@
             )
             let sanitized = CloudModelSecretSanitizer.sanitize(rawWithSecrets, isInAppEdit: true)
             let sanitizedBytes = try sanitized.file.encode()
-            #expect(!MappedModelSecretGuard.hasPlaintextSecrets(in: sanitizedBytes))
+            #expect(!CloudModelSecretSanitizer.hasPlaintextSecrets(in: sanitizedBytes))
             #expect(!String(decoding: sanitizedBytes, as: UTF8.self).contains("canary-"))
 
             let listed = try f.store.children(of: MappedRootKind.cloudModels.itemIdentifier)
@@ -884,7 +855,7 @@
         // MARK: - 11. Entitlements Verification
 
         @Test
-        func `file provider entitlements declare app group and iCloud container`() throws {
+        func `file provider entitlements declare the app group and nothing of iCloud`() throws {
             let testFileURL = URL(fileURLWithPath: #filePath)
             let repoRoot = testFileURL
                 .deletingLastPathComponent() // FileProvider/
@@ -897,14 +868,8 @@
             let groups = try #require(plist["com.apple.security.application-groups"] as? [String])
             #expect(groups.contains("group.wiki.qaq"))
 
-            let iCloudContainers = try #require(plist["com.apple.developer.icloud-container-identifiers"] as? [String])
-            #expect(iCloudContainers.contains("iCloud.wiki.qaq.flow.sync"))
-
-            let ubiquityContainers = try #require(plist["com.apple.developer.ubiquity-container-identifiers"] as? [String])
-            #expect(ubiquityContainers.contains("iCloud.wiki.qaq.flow.sync"))
-
-            let services = try #require(plist["com.apple.developer.icloud-services"] as? [String])
-            #expect(services.contains("CloudDocuments"))
+            // iCloud does not serve it, and the copy needs none.
+            #expect(plist.keys.sorted() == ["com.apple.security.application-groups"])
         }
 
         // MARK: - 12. The App's Language
@@ -952,7 +917,6 @@
         func `each reason for a folder has the error whose text in Files comes closest`() {
             let text = FilesText(language: "zh-Hans", bundle: Self.extensionBundle)
             let expected: [(FilesReason, domain: String, code: Int)] = [
-                (.iCloudUnavailable, NSCocoaErrorDomain, CocoaError.fileReadNoPermission.rawValue),
                 (.notOpenedYet, NSFileProviderErrorDomain, NSFileProviderError.notAuthenticated.rawValue),
                 (.dataUnreadable(FilesErrorCause(domain: NSCocoaErrorDomain, code: 257)), NSFileProviderErrorDomain, NSFileProviderError.cannotSynchronize.rawValue),
             ]
@@ -1049,14 +1013,13 @@
         }
 
         enum Trouble: String, CaseIterable, CustomTestStringConvertible {
-            case noICloudContainer, noICloudFolder, neverOpened, onlyEmptyFolders, noLocalFolder, damagedState, damagedStateBesideOldData
+            case noCopy, partOfCopy, copyOfOtherAccount, damagedCopyState, stateWithoutAccount, neverOpened, onlyEmptyFolders, noLocalFolder, damagedState, damagedStateBesideOldData
 
             var testDescription: String { rawValue }
             var reason: FilesReason {
                 switch self {
-                case .noICloudContainer: .iCloudUnavailable
-                case .neverOpened, .onlyEmptyFolders: .notOpenedYet
-                case .noICloudFolder, .noLocalFolder:
+                case .noCopy, .partOfCopy, .copyOfOtherAccount, .damagedCopyState, .stateWithoutAccount, .neverOpened, .onlyEmptyFolders: .notOpenedYet
+                case .noLocalFolder:
                     .dataUnreadable(FilesErrorCause(domain: NSCocoaErrorDomain, code: CocoaError.fileReadNoSuchFile.rawValue))
                 case .damagedState, .damagedStateBesideOldData:
                     .dataUnreadable(FilesErrorCause(domain: NSCocoaErrorDomain, code: CocoaError.coderReadCorrupt.rawValue))
@@ -1066,11 +1029,21 @@
 
         private func make(_ trouble: Trouble, _ f: Fixture) throws {
             switch trouble {
-            case .noICloudContainer:
-                f.iCloudAvailable.withLock { $0 = false }
+            case .noCopy, .partOfCopy, .copyOfOtherAccount, .damagedCopyState:
                 try f.writeActiveArea(kind: "icloud", language: "zh-Hans")
-            case .noICloudFolder:
-                try f.writeActiveArea(kind: "icloud", language: "zh-Hans")
+                guard trouble != .noCopy else { break }
+                _ = try f.createConversationPackage(in: f.copyURL, id: "11111111-1111-4111-8111-111111111111", creationMs: 1_766_400_000_000)
+                if trouble == .damagedCopyState {
+                    try Data("{".utf8).write(to: FilesCopy.stateURL(root: f.copyURL))
+                } else {
+                    try f.publishCopy(isComplete: trouble != .partOfCopy, areaId: trouble == .copyOfOtherAccount ? "area-2" : "area-1")
+                }
+            case .stateWithoutAccount:
+                // Written by the version before this one, with a copy that cannot be for it.
+                f.languageBox.withLock { $0 = "zh-Hans" }
+                try f.publishCopy()
+                try Data(#"{"version":1,"kind":"icloud","isDebug":false,"iCloudFolderName":"FlowDown","updatedAtMs":1}"#.utf8)
+                    .write(to: f.bridgeStateURL.appendingPathComponent("active-area.json"))
             case .neverOpened:
                 f.languageBox.withLock { $0 = "zh-Hans" }
             case .onlyEmptyFolders:
@@ -1217,46 +1190,11 @@
         }
 
         @Test
-        func `opening a folder that is not downloaded asks iCloud for it and the working set does not`() throws {
-            let f = try Fixture()
-            defer { f.cleanup() }
-            let area = f.fakeICloudContainerURL.appendingPathComponent("FlowDown", isDirectory: true)
-            let (_, rel) = try f.createConversationPackage(in: area, id: "11111111-1111-4111-8111-111111111111", creationMs: 1_766_400_000_000, title: "Chat")
-            _ = try f.writeCloudModelPlist(in: area, objectId: "m1", name: "M1")
-            try f.writeActiveArea(kind: "icloud")
-            let workingSet = FileProviderEnumerator(scope: .workingSet, store: f.store, snapshotStore: MappedFilesSnapshotStore())
-            let start = try #require(Self.anchor(of: workingSet))
-
-            let dataless = NSError(domain: NSPOSIXErrorDomain, code: Int(EDEADLK))
-            f.folderListErrors.withLock {
-                $0["Models"] = NSError(domain: NSCocoaErrorDomain, code: CocoaError.fileReadUnknown.rawValue, userInfo: [NSUnderlyingErrorKey: dataless])
-                $0["2025-12-22"] = dataless
-            }
-            let folders = [MappedRootKind.cloudModels.itemIdentifier, NSFileProviderItemIdentifier("convdir:2025-12/2025-12-22")]
-            #expect(f.store.workingSet().unlisted.map(\.itemIdentifier) == folders)
-            #expect(Self.items(of: workingSet).error == nil)
-            #expect(Self.changes(of: workingSet, from: start).deleted.isEmpty)
-            for folder in folders { #expect(try f.store.entry(for: folder).childCount == nil) }
-            #expect(f.downloadRequests.withLock { $0 }.isEmpty)
-
-            for (folder, name) in zip(folders, ["Models", "2025-12-22"]) {
-                f.downloadRequests.withLock { $0 = [] }
-                let enumerator = FileProviderEnumerator(scope: .container(folder), store: f.store, snapshotStore: MappedFilesSnapshotStore())
-                let listing = Self.items(of: enumerator)
-                #expect(listing.items.isEmpty && listing.error == NSFileProviderError(.serverUnreachable) as NSError)
-                #expect(f.downloadRequests.withLock { $0 }.map(\.lastPathComponent) == [name])
-            }
-
-            f.folderListErrors.withLock { $0 = [:] }
-            #expect(try f.store.children(of: folders[0]).map(\.name) == ["M1.fdmodel"])
-            #expect(try f.store.children(of: folders[1]).map(\.identifier) == ["convpkg:\(rel)"])
-        }
-
-        @Test
         func `the working set reports nothing as deleted while the data area is unavailable`() throws {
             let f = try Fixture()
             defer { f.cleanup() }
-            let area = f.fakeICloudContainerURL.appendingPathComponent("FlowDown", isDirectory: true)
+            let area = f.copyURL
+            try f.publishCopy()
             let (package, rel) = try f.createConversationPackage(in: area, id: "11111111-1111-4111-8111-111111111111", creationMs: 1_766_400_000_000, title: "Chat")
             _ = try f.writeCloudModelPlist(in: area, objectId: "m1", name: "M1")
             try f.writeActiveArea(kind: "icloud")
@@ -1266,7 +1204,7 @@
             #expect(before.isSuperset(of: ["convpkg:\(rel)", "cmodel:m1.fdmodel", "convdir:2025-12", "convdir:2025-12/2025-12-22"]))
             let start = try #require(Self.anchor(of: enumerator))
 
-            f.iCloudAvailable.withLock { $0 = false }
+            try f.publishCopy(isComplete: false)
             let away = Self.changes(of: enumerator, from: start)
             #expect(away.error == nil && away.deleted.isEmpty)
             #expect(Set(away.updated.map(\.itemIdentifier.rawValue)) == [MappedRootKind.conversations.rawValue, MappedRootKind.cloudModels.rawValue])
@@ -1285,7 +1223,7 @@
 
             // Back, with the conversation deleted meanwhile.
             try FileManager.default.removeItem(at: package)
-            f.iCloudAvailable.withLock { $0 = true }
+            try f.publishCopy()
             let back = Self.changes(of: enumerator, from: awayAnchor)
             #expect(back.error == nil)
             #expect(back.deleted.map(\.rawValue) == ["convpkg:\(rel)"])
@@ -1298,7 +1236,6 @@
             let f = try Fixture()
             defer { f.cleanup() }
             _ = try f.writeCloudModelPlist(in: f.localDataURL, objectId: "m1", name: "M1")
-            f.iCloudAvailable.withLock { $0 = false }
             try f.writeActiveArea(kind: "icloud")
 
             let signals = OSAllocatedUnfairLock(initialState: 0)
@@ -1323,12 +1260,12 @@
         }
 
         @Test
-        func `the folder of models is watched as soon as the iCloud container turns up`() async throws {
+        func `the folder of models is watched as soon as the copy is whole`() async throws {
             let f = try Fixture()
             defer { f.cleanup() }
-            let area = f.fakeICloudContainerURL.appendingPathComponent("FlowDown", isDirectory: true)
+            let area = f.copyURL
             _ = try f.writeCloudModelPlist(in: area, objectId: "m1", name: "M1")
-            f.iCloudAvailable.withLock { $0 = false }
+            try f.publishCopy(isComplete: false)
             try f.writeActiveArea(kind: "icloud")
             let signals = OSAllocatedUnfairLock(initialState: 0)
             let enumerator = FileProviderEnumerator(
@@ -1339,7 +1276,7 @@
             #expect(Self.items(of: enumerator).error != nil)
 
             // FlowDown's published state did not change.
-            f.iCloudAvailable.withLock { $0 = true }
+            try f.publishCopy()
             #expect(Self.items(of: enumerator).items.map(\.filename) == ["M1.fdmodel"])
             _ = try f.writeCloudModelPlist(in: area, objectId: "m2", name: "M2")
             #expect(await ModelTest.eventually(deadline: .seconds(5)) { signals.withLock { $0 } > 0 })
@@ -1389,7 +1326,7 @@
                 let mirror = try #require(f.store.urlForItem(withPersistentIdentifier: item.itemIdentifier))
                 try f.store.startProvidingItem(at: mirror)
                 let handedOut = try Data(contentsOf: mirror)
-                #expect(!MappedModelSecretGuard.hasPlaintextSecrets(in: handedOut))
+                #expect(!CloudModelSecretSanitizer.hasPlaintextSecrets(in: handedOut))
                 #expect(Int64(handedOut.count) == item.size)
                 #expect(try CloudModelFile.decode(from: handedOut).model_identifier == "gpt-test")
                 try Self.expectNoCanary(f, "\(item.name)")
@@ -1537,28 +1474,190 @@
             #expect(!FileManager.default.fileExists(atPath: models.appendingPathComponent("damaged.fdmodel").path))
         }
 
+        // MARK: - 15. FlowDown's Copy of the Data in iCloud
+
+        private static let firstId = "11111111-1111-4111-8111-111111111111"
+        private static let creationMs: Int64 = 1_766_300_000_000
+
+        /// A copy with one conversation and one model, and a source for imports.
+        private func makeCopy(_ f: Fixture) throws -> (package: URL, rel: String, model: URL) {
+            let (package, rel) = try f.createConversationPackage(
+                in: f.copyURL, id: Self.firstId, creationMs: Self.creationMs, title: "Chat",
+                messages: [("a1", nil, "one", Self.creationMs + 1)],
+            )
+            let model = try f.writeCloudModelPlist(in: f.copyURL, objectId: "m1", name: "M1")
+            try f.writeActiveArea(kind: "icloud")
+            try f.publishCopy()
+            return (package, rel, model)
+        }
+
+        private func open(_ id: String, _ f: Fixture) throws -> URL {
+            let mirror = try #require(f.store.urlForItem(withPersistentIdentifier: NSFileProviderItemIdentifier(id)))
+            try f.store.startProvidingItem(at: mirror)
+            return mirror
+        }
+
         @Test
-        func `a model whose bytes are still in iCloud counts as not downloaded`() throws {
+        func `every change to the copy is written down for FlowDown and shown at once`() throws {
             let f = try Fixture()
             defer { f.cleanup() }
-            let area = f.fakeICloudContainerURL.appendingPathComponent("FlowDown", isDirectory: true)
-            let dataless = NSError(domain: NSPOSIXErrorDomain, code: Int(EDEADLK))
-            f.modelReadErrors.withLock {
-                $0["plain.fdmodel"] = dataless
-                $0["wrapped.fdmodel"] = NSError(domain: NSCocoaErrorDomain, code: CocoaError.fileReadUnknown.rawValue, userInfo: [NSUnderlyingErrorKey: dataless])
+            let (package, rel, model) = try makeCopy(f)
+            let conversation = "convpkg:\(rel)"
+            let nowMs = ConversationTimestamp.milliseconds(of: f.nowBox.withLock { $0 })
+
+            // Edit
+            let mirror = try open(conversation, f)
+            let added = ConversationEntry(
+                id: "a2", parentId: "a1", timestamp: ConversationTimestamp.string(milliseconds: nowMs - 5),
+                body: .message(.user(PIUserMessage(content: .text("two"), timestamp: nowMs - 5))),
+            )
+            let jsonl = ConversationPackage.jsonlURL(package: mirror)
+            try ConversationFileWriter.appending(added, to: Data(contentsOf: jsonl)).write(to: jsonl)
+            try f.store.itemChanged(at: mirror)
+            var request = try #require(f.requests.all().last)
+            #expect(request.action == .editConversation && request.path == rel && request.areaId == "area-1" && request.conversationId == Self.firstId)
+            #expect(try FilesConversationChange.contents(ofPackage: f.requests.payloadURL(of: request)).contents.lines.contains { $0.id == "a2" })
+            #expect(try FilesConversationChange.contents(ofPackage: package).contents.lines.contains { $0.id == "a2" })
+
+            // Rename
+            #expect(try f.store.renameItem(withIdentifier: NSFileProviderItemIdentifier(conversation), toName: "Other.fdconv").entry.name == "Other.fdconv")
+            request = try #require(f.requests.all().last)
+            #expect(request.action == .renameConversation && request.name == "Other" && request.createdMs >= nowMs)
+            let renamed = try FilesConversationChange.contents(ofPackage: package).contents
+            #expect(ConversationInfo(contents: renamed).title == "Other")
+            // The very record FlowDown will write, so the two never add up to two.
+            #expect(renamed.lines.contains { $0.id == request.entryId })
+
+            // Models: rename, edit
+            let modelId = NSFileProviderItemIdentifier("cmodel:m1.fdmodel")
+            #expect(try f.store.renameItem(withIdentifier: modelId, toName: "Better.fdmodel").entry.name == "Better.fdmodel")
+            request = try #require(f.requests.all().last)
+            #expect(request.action == .renameModel && request.path == "m1.fdmodel" && request.name == "Better")
+            let modelMirror = try open("cmodel:m1.fdmodel", f)
+            var file = try CloudModelFile.decode(from: Data(contentsOf: modelMirror))
+            file.comment = "edited"
+            try file.encode().write(to: modelMirror)
+            try f.store.itemChanged(at: modelMirror)
+            request = try #require(f.requests.all().last)
+            #expect(request.action == .editModel)
+            for url in try [model, f.requests.payloadURL(of: request)] {
+                let written = try CloudModelFile.decode(from: Data(contentsOf: url))
+                #expect(written.comment == "edited" && written.name == "Better" && written.modifiedMs == request.createdMs)
             }
-            for id in ["plain", "wrapped", "here"] { _ = try f.writeCloudModelPlist(in: area, objectId: id, name: "Model \(id)") }
-            try f.writeActiveArea(kind: "icloud")
 
-            let listed = try f.store.children(of: MappedRootKind.cloudModels.itemIdentifier)
-            #expect(Dictionary(uniqueKeysWithValues: listed.map { ($0.name, $0.isDownloaded) }) == ["plain.fdmodel": false, "wrapped.fdmodel": false, "Model here.fdmodel": true])
-            #expect(listed.allSatisfy { $0.capabilities.contains(.allowsWriting) })
+            // Deletes hide the item, and stay hidden if FlowDown's copy of it comes back before it knows.
+            _ = try f.store.deleteItem(withIdentifier: NSFileProviderItemIdentifier(conversation))
+            _ = try f.store.deleteItem(withIdentifier: modelId)
+            #expect(f.requests.all().suffix(2).map(\.action) == [.deleteConversation, .deleteModel])
+            #expect(!FileManager.default.fileExists(atPath: package.path) && !FileManager.default.fileExists(atPath: model.path))
+            _ = try f.createConversationPackage(in: f.copyURL, id: Self.firstId, creationMs: Self.creationMs)
+            _ = try f.writeCloudModelPlist(in: f.copyURL, objectId: "m1", name: "M1")
+            #expect(try f.store.children(of: MappedItemID.conversationPackage(rel).parent.itemIdentifier).isEmpty)
+            #expect(try f.store.children(of: MappedRootKind.cloudModels.itemIdentifier).isEmpty)
+            #expect(try f.store.entry(for: MappedItemID.conversationPackage(rel).parent.itemIdentifier).childCount == 0)
 
-            // Opening one gets its bytes.
-            f.modelReadErrors.withLock { $0 = [:] }
-            let mirror = try #require(f.store.urlForItem(withPersistentIdentifier: NSFileProviderItemIdentifier("cmodel:plain.fdmodel")))
-            try f.store.startProvidingItem(at: mirror)
-            #expect(try CloudModelFile.decode(from: Data(contentsOf: mirror)).name == "Model plain")
+            // Imports
+            let elsewhere = f.tempRoot.appendingPathComponent("Elsewhere", isDirectory: true)
+            let (source, sourceRel) = try f.createConversationPackage(
+                in: elsewhere, id: "22222222-2222-4222-8222-222222222222", creationMs: Self.creationMs, title: "Brought", attachments: ["p.png": Data("p".utf8)],
+            )
+            let imported = try f.store.importDocument(at: source, toParentItemIdentifier: MappedRootKind.conversations.itemIdentifier)
+            #expect(imported.entry.name == "Brought.fdconv" && imported.entry.identifier == "convpkg:\(sourceRel)")
+            request = try #require(f.requests.all().last)
+            #expect(request.action == .importConversation && request.path == sourceRel)
+            let payload = f.requests.payloadURL(of: request)
+            #expect(try ConversationPackage.read(package: payload).attachments["p.png"] == Data("p".utf8))
+            let modelSource = try f.writeCloudModelPlist(in: elsewhere, objectId: "m2", name: "M2")
+            #expect(try f.store.importDocument(at: modelSource, toParentItemIdentifier: MappedRootKind.cloudModels.itemIdentifier).entry.name == "M2.fdmodel")
+            #expect(f.requests.all().last?.action == .importModel)
+
+            // In the order they were made, though the clock stood still.
+            let orders = f.requests.all().map(\.order)
+            #expect(orders.count == 8 && zip(orders, orders.dropFirst()).allSatisfy { $0 < $1 })
+        }
+
+        @Test
+        func `a change that cannot be made writes nothing down`() throws {
+            let f = try Fixture()
+            defer { f.cleanup() }
+            let (package, rel, model) = try makeCopy(f)
+            let before = try (Data(contentsOf: ConversationPackage.jsonlURL(package: package)), Data(contentsOf: model))
+
+            let mirror = try open("cmodel:m1.fdmodel", f)
+            var file = try CloudModelFile.decode(from: Data(contentsOf: mirror))
+            file.token = "canary-key"
+            try file.encode().write(to: mirror)
+            #expect(throws: MappedFileProviderError.plaintextSecretsRejected) { try f.store.itemChanged(at: mirror) }
+            let elsewhere = f.tempRoot.appendingPathComponent("Elsewhere", isDirectory: true)
+            let source = try f.writeCloudModelPlist(in: elsewhere, objectId: "m2", name: "M2", token: "canary-key")
+            #expect(throws: MappedFileProviderError.plaintextSecretsRejected) {
+                try f.store.importDocument(at: source, toParentItemIdentifier: MappedRootKind.cloudModels.itemIdentifier)
+            }
+
+            let conversation = try open("convpkg:\(rel)", f)
+            try Data("{broken".utf8).write(to: ConversationPackage.jsonlURL(package: conversation))
+            #expect(throws: MappedFileProviderError.self) { try f.store.itemChanged(at: conversation) }
+            #expect(throws: SharedFilesError.self) { try f.store.renameItem(withIdentifier: NSFileProviderItemIdentifier("convpkg:\(rel)"), toName: " .fdconv") }
+
+            #expect(f.requests.all().isEmpty)
+            #expect(try Data(contentsOf: ConversationPackage.jsonlURL(package: package)) == before.0)
+            #expect(try Data(contentsOf: model) == before.1)
+        }
+
+        @Test
+        func `what could not be copied is listed and opening it tells why`() throws {
+            let f = try Fixture()
+            defer { f.cleanup() }
+            let (_, rel, _) = try makeCopy(f)
+            let day = (rel as NSString).deletingLastPathComponent
+            let lost = "\(day)/00-00-01-aaaaaaaa.fdconv"
+            try Data().write(to: FilesCopy.placeholderURL(for: f.copyURL.appendingPathComponent("Conversations/\(lost)", isDirectory: true)))
+            try f.publishCopy { state in
+                state.unreadableConversations[lost] = .init(errorDomain: NSPOSIXErrorDomain, errorCode: Int(EACCES))
+                state.refusedModels = [
+                    "keeps.fdmodel": .init(reason: .keepsKey, name: "Keeps Key"),
+                    "damaged.fdmodel": .init(reason: .damaged),
+                    "locked.fdmodel": .init(reason: .unreadable, errorDomain: NSPOSIXErrorDomain, errorCode: Int(EACCES)),
+                ]
+            }
+            let cause = FilesErrorCause(domain: NSPOSIXErrorDomain, code: Int(EACCES))
+
+            let conversations = try f.store.children(of: NSFileProviderItemIdentifier("convdir:\(day)"))
+            #expect(Set(conversations.map(\.identifier)) == ["convpkg:\(rel)", "convpkg:\(lost)"])
+            // Not as something iCloud still has to bring.
+            #expect(conversations.allSatisfy { $0.isDownloaded == true })
+            #expect(throws: MappedFileProviderError.unavailable(.dataUnreadable(cause))) { try open("convpkg:\(lost)", f) }
+
+            let models = try f.store.children(of: MappedRootKind.cloudModels.itemIdentifier)
+            #expect(Set(models.map(\.name)) == ["M1.fdmodel", "Keeps Key.fdmodel", "damaged.fdmodel", "locked.fdmodel"])
+            let reasons: [String: FilesReason] = ["keeps": .modelKeepsKey, "damaged": .modelDamaged, "locked": .modelUnreadable(cause)]
+            for (id, reason) in reasons {
+                #expect(models.first { $0.identifier == "cmodel:\(id).fdmodel" }?.capabilities == [.allowsReading, .allowsDeleting])
+                #expect(throws: MappedFileProviderError.unavailable(reason)) { try open("cmodel:\(id).fdmodel", f) }
+            }
+            _ = try f.store.deleteItem(withIdentifier: NSFileProviderItemIdentifier("cmodel:damaged.fdmodel"))
+            #expect(f.requests.all().map(\.action) == [.deleteModel])
+            #expect(try f.store.children(of: MappedRootKind.cloudModels.itemIdentifier).count == 3)
+        }
+
+        @Test
+        func `something not downloaded can be renamed and deleted before it is here`() throws {
+            let f = try Fixture()
+            defer { f.cleanup() }
+            let (package, rel, model) = try makeCopy(f)
+            for url in [package, model] {
+                try FileManager.default.removeItem(at: url)
+                try Data().write(to: FilesCopy.placeholderURL(for: url))
+            }
+            let ids = ["convpkg:\(rel)", "cmodel:m1.fdmodel"].map { NSFileProviderItemIdentifier($0) }
+            #expect(try f.store.renameItem(withIdentifier: ids[0], toName: "Later.fdconv").entry.name == "Later.fdconv")
+            #expect(try f.store.renameItem(withIdentifier: ids[1], toName: "Later.fdmodel").entry.name == "Later.fdmodel")
+            for id in ids {
+                #expect(try f.store.entry(for: id).isDownloaded == false)
+                _ = try f.store.deleteItem(withIdentifier: id)
+                #expect(throws: SharedFilesError.self) { try f.store.entry(for: id) }
+            }
+            #expect(f.requests.all().map(\.action) == [.renameConversation, .renameModel, .deleteConversation, .deleteModel])
         }
     }
 

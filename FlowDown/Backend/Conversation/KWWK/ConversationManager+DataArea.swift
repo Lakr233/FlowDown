@@ -681,6 +681,22 @@ final class ConversationFileList: @unchecked Sendable {
         }
     }
 
+    /// Every package the list has in `area`, also one that is damaged or a duplicate, by path, for the copy Files reads
+    /// (`FilesCopyKeeper`). Nil while there is no list of that data area.
+    func packages(of area: any DataArea) -> FilesCopyKeeper.List? {
+        let (found, reconciler, index) = lock.withLock { () -> ([String: String]?, ConversationIndexReconciler?, ConversationIndex?) in
+            guard inUse, !holdsList else { return (nil, nil, nil) }
+            var found: [String: String] = [:]
+            for described in entries.values {
+                guard let path = described.packagePath, !path.isEmpty, !isDeletedLocked(described.id.lowercased()) else { continue }
+                found[path] = described.id
+            }
+            return (found, reconciler, index)
+        }
+        guard let found, let reconciler, reconciler.area === area, let index else { return nil }
+        return FilesCopyKeeper.List(packages: found, isWhole: !index.needsFullRebuild)
+    }
+
     /// Lowercased IDs of active conversations that are downloaded and have been indexed in `index.sqlite`.
     func indexedConversationIds() -> Set<String> {
         lock.withLock {
@@ -1443,6 +1459,7 @@ extension ConversationManager {
                     generation: token,
                 ) { shared.scanAll() }
                 shared.scheduleFileProviderTitleSnapshot(forceSignal: true)
+                Self.filesListed()
                 Logger.app.infoFile("[Index] warm launch listed \(cached.count) conversations from index without reading packages")
                 reconciler.start(
                     initialFullBuild: false,
@@ -1472,6 +1489,7 @@ extension ConversationManager {
                             generation: token,
                         ) { shared.scanAll() }
                         shared.scheduleFileProviderTitleSnapshot(forceSignal: true)
+                        Self.filesListed()
                         Logger.app.infoFile("[Index] cold launch listed \(entries.count) conversations (newest month first)")
                         finish.invokeOnce()
                     }
@@ -1513,6 +1531,13 @@ extension ConversationManager {
         ) else { return }
         scanAll()
         scheduleFileProviderTitleSnapshot(forceSignal: true)
+        Self.filesListed()
+    }
+
+    /// There is a new list: the copy for Files is compared with it, and what waits from Files can be carried out.
+    private static func filesListed() {
+        FilesCopyKeeper.shared.changed(everything: true)
+        FilesRequestRunner.shared.wake()
     }
 
     /// Applies what the reconciler changed on the main thread: only those rows are published. A selected placeholder (or
@@ -1552,6 +1577,8 @@ extension ConversationManager {
             session?.engine?.watcher?.check()
         }
         scheduleFileProviderTitleSnapshot(forceSignal: true)
+        FilesCopyKeeper.shared.changed(conversations: Set(changes.upserted.map(\.packagePath)))
+        FilesRequestRunner.shared.wake()
     }
 
     /// Publishes the list with only the rows of `keys` looked at again.
@@ -1978,8 +2005,10 @@ extension ConversationManager {
             return
         }
         let fileList = files
+        let path = FDConvStore.relativePath(ofPackage: packageURL, root: reconciler.area.conversationsURL)
         reconciler.reconcilePackage(at: packageURL) {
             if let gen { fileList.clearLocalInfoPending(identifier, ifAtMost: gen) }
+            if let path { FilesCopyKeeper.shared.changed(conversations: [path]) }
         }
     }
 
@@ -2091,7 +2120,10 @@ extension ConversationManager {
     /// off the list (`ConversationDeletion.delete`); the launch finishes a delete that stopped half-way. No row is marked:
     /// the marker says it is deleted, here and on every device. A send still running is stopped with the file closed
     /// first, as on step 2's path.
-    func deleteConversationInDataArea(identifier: Conversation.ID, session: ConversationSession?, package: URL?, root: URL) {
+    /// `deletedInFilesAt`: when it was deleted in Files, which can be long before this.
+    func deleteConversationInDataArea(
+        identifier: Conversation.ID, session: ConversationSession?, package: URL?, root: URL, deletedInFilesAt: Int64? = nil,
+    ) {
         let id = identifier.lowercased()
         let isPlaceholder = id.hasPrefix(ConversationIndex.placeholderIdPrefix)
         let list = FDConvSession.pendingDeletionsURL(root: root)
@@ -2099,7 +2131,7 @@ extension ConversationManager {
             ?? files.packagePath(for: identifier)
             ?? ConversationIndex.packagePath(fromPlaceholderId: id)
             ?? ""
-        let deletedAt = ConversationTimestamp.milliseconds(of: Date())
+        let deletedAt = deletedInFilesAt ?? ConversationTimestamp.milliseconds(of: Date())
         let pendingEntry = FDConvStore.PendingDeletion(conversationId: id, package: path, marked: true, deletedAt: deletedAt)
         // On the main thread, before anything else (step 3, commit 3.5): a small local file (`Local/`, never in the data
         // area nor coordinated, so iCloud never holds it), written first so an app killed right after the tap still
@@ -2131,7 +2163,7 @@ extension ConversationManager {
         } else {
             DataAreaQueue.conversation(id).enqueue {
                 do {
-                    let effectiveDeletedAt = max(deletedAt, ConversationTimestamp.milliseconds(of: Date()))
+                    let effectiveDeletedAt = deletedInFilesAt ?? max(deletedAt, ConversationTimestamp.milliseconds(of: Date()))
                     try ConversationDeletion.delete(conversationId: id, package: package, root: root, deletedAt: effectiveDeletedAt)
                     Logger.app.infoFile("[KWWK] deleted conversation \(id): marker written, file removed")
                 } catch {
@@ -2146,6 +2178,7 @@ extension ConversationManager {
         setRichEditorObject(identifier: identifier, nil)
         scanAll()
         scheduleFileProviderTitleSnapshot(forceSignal: true)
+        FilesCopyKeeper.shared.changed()
         ConversationSessionManager.shared.invalidateSession(for: identifier)
     }
 
@@ -2205,6 +2238,7 @@ extension ConversationManager {
     /// pass (stat-only scan on local areas; metadata refresh + off-main disk check on iCloud) without a full rebuild.
     func handleFileProviderExternalChange() {
         Logger.app.infoFile("[FileProvider] external change notification received; triggering incremental conversation delta")
+        FilesRequestRunner.shared.wake()
         checkForMissedConversationChanges()
         if let reconciler = files.activeReconciler,
            reconciler.area.kind == .iCloud,

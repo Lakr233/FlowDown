@@ -183,6 +183,7 @@ final class SmallFilesCoordinator: @unchecked Sendable {
             return true
         }
         guard shouldRun else { return }
+        FilesRequestRunner.shared.wake()
         DispatchQueue.main.async {
             ModelManager.shared.refreshSecretsOnForeground()
             MCPService.shared.refreshSecretsOnForeground()
@@ -243,6 +244,8 @@ final class SmallFilesCoordinator: @unchecked Sendable {
                         .dropFirst()
                         .debounce(for: .milliseconds(150), scheduler: DispatchQueue.global(qos: .utility))
                         .sink { _ in
+                            FilesCopyKeeper.shared.changed(models: true)
+                            FilesRequestRunner.shared.wake()
                             DataAreaQueue.smallFiles(.model).enqueue {
                                 SharedFilesDomain.signalChanges()
                             }

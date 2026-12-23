@@ -17,7 +17,6 @@
 
     enum MappedFileProviderContract {
         static let appGroupIdentifier = FileProviderBridgeContract.appGroupIdentifier
-        static let iCloudContainerIdentifier = FileProviderBridgeContract.iCloudContainerIdentifier
         static let darwinDidChangeNotification = FileProviderBridgeContract.darwinDidChangeNotificationName
 
         static let flowDownFolderName = "FlowDown"
@@ -39,6 +38,7 @@
         var iCloudFolderName: String // "FlowDown" | "FlowDown-Debug"
         var updatedAtMs: Int64
         var language: String? // The language FlowDown runs in; absent in older states
+        var areaId: String? // Whose iCloud data it is; absent for local data and in older states
 
         init(
             version: Int = 1,
@@ -47,6 +47,7 @@
             iCloudFolderName: String,
             updatedAtMs: Int64,
             language: String? = nil,
+            areaId: String? = nil,
         ) {
             self.version = version
             self.kind = kind
@@ -54,6 +55,7 @@
             self.iCloudFolderName = iCloudFolderName
             self.updatedAtMs = updatedAtMs
             self.language = language
+            self.areaId = areaId
         }
     }
 
@@ -550,444 +552,6 @@
         }
     }
 
-    // MARK: - Cloud Model Secret Guard (Fail-Closed)
-
-    /// Self-contained secret guard for `.fdmodel` payloads (XML/binary PropertyList and JSON).
-    /// Fails closed on any unparseable payload so credentials are never exposed through Files.
-    ///
-    /// Integration note: Once Slice 1 (`CloudModelSecretSanitizer.hasPlaintextSecrets`) is merged into `Storage`,
-    /// this guard can delegate directly to `CloudModelSecretSanitizer.hasPlaintextSecrets(in:)`.
-    enum MappedModelSecretGuard {
-        private static let safeModelParamKeys: Set<String> = [
-            "max_tokens", "max_completion_tokens", "max_output_tokens", "min_tokens",
-            "budget_tokens", "thinking_budget_tokens", "token_limit", "stop_tokens",
-            "maxtokens", "maxcompletiontokens", "maxoutputtokens", "mintokens",
-            "budgettokens", "prompt_cache_key", "cache_key", "safety_identifier",
-            "sort_key", "order_key", "api_version", "apiversion",
-        ]
-
-        private static let exactSecretKeys: Set<String> = [
-            "key", "api_key", "apikey", "x_api_key", "access_key", "secret_key", "private_key",
-            "signing_key", "session_key", "token", "api_token", "access_token", "refresh_token",
-            "auth_token", "id_token", "session_token", "bearer_token", "secret", "client_secret",
-            "app_secret", "password", "passwd", "pwd", "auth", "authorization", "bearer",
-            "credential", "credentials", "cookie", "jwt", "sig", "signature", "pat",
-        ]
-
-        private static let secretSubstrings: [String] = [
-            "api_key", "apikey", "secret", "password", "passwd", "authorization",
-            "private_key", "access_key", "access_token", "auth_token", "refresh_token",
-            "bearer", "credential", "x_api_key", "api_token", "session_token", "client_secret",
-        ]
-
-        private static let safeTokenPrefixes: Set<String> = [
-            "max", "min", "budget", "stop", "input", "output", "prompt", "completion",
-            "total", "cached", "reasoning", "thinking", "context", "target", "limit",
-        ]
-
-        private static let placeholderSentinels: Set<String> = [
-            "redacted", "[redacted]", "placeholder", "your_api_key", "your-api-key",
-            "your_key", "your-key", "your_token", "your-token", "changeme",
-            "xxx", "xxxx", "***", "****", "none", "null", "empty",
-        ]
-
-        /// Returns `true` if `data` contains plaintext secrets OR cannot be parsed cleanly (fail-closed).
-        /// Delegates directly to `Storage.CloudModelSecretSanitizer.hasPlaintextSecrets(in:)` as the single source of truth.
-        static func hasPlaintextSecrets(in data: Data) -> Bool {
-            CloudModelSecretSanitizer.hasPlaintextSecrets(in: data)
-        }
-
-        /// The secrets of a model file: what `CloudModelSecretSanitizer.sanitize` took out of it, and what its bytes have
-        /// under other credential keys. Without the ones under 8 characters: a word like "none" is in many texts.
-        static func secretValues(in data: Data, takenOut secret: ModelSecret?) -> Set<String> {
-            var values: Set<String> = []
-            func add(_ text: String) {
-                // The key of "Bearer <key>" alone too.
-                let words = text.split(whereSeparator: \.isWhitespace).map(String.init)
-                for value in [text.trimmingCharacters(in: .whitespacesAndNewlines)] + (words.count == 2 ? [words[1]] : []) {
-                    for value in [value, value.removingPercentEncoding ?? value]
-                        where value.count >= 8 && value != CloudModelSecretSanitizer.secretPlaceholder
-                    {
-                        values.insert(value)
-                    }
-                }
-            }
-            func addCredentials(in value: Any, underCredentialKey: Bool) {
-                if let text = value as? String, underCredentialKey { add(text) }
-                for (key, value) in value as? [String: Any] ?? [:] {
-                    addCredentials(in: value, underCredentialKey: underCredentialKey || CloudModelSecretSanitizer.isCredentialKey(key))
-                }
-                for value in value as? [Any] ?? [] { addCredentials(in: value, underCredentialKey: underCredentialKey) }
-            }
-
-            if let secret {
-                add(secret.token)
-                for (name, value) in secret.headers where CloudModel.defaultHeaders[name] != value {
-                    // The address of the server (`Host`, `Referer`) is no secret.
-                    let address = value.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-                    if !CloudModelSecretSanitizer.isCredentialKey(name), secret.boundEndpointOrigin?.contains(address) == true { continue }
-                    add(value)
-                }
-                for userinfo in [secret.endpointUserinfo, secret.modelListEndpointUserinfo].compactMap(\.self) {
-                    add(userinfo)
-                    userinfo.split(separator: ":", maxSplits: 1).forEach { add(String($0)) }
-                }
-                for values in [secret.endpointQuerySecrets, secret.modelListEndpointQuerySecrets, secret.bodyFieldSecrets] {
-                    values?.values.forEach(add)
-                }
-            }
-            if let contents = contents(of: data) { addCredentials(in: contents, underCredentialKey: false) }
-            return values
-        }
-
-        /// Whether one of `values` is somewhere in a string of `value`, also when that string is percent-encoded or JSON.
-        static func contains(_ values: Set<String>, in value: Any) -> Bool {
-            if let data = value as? Data {
-                guard let contents = contents(of: data) else { return true }
-                return contains(values, in: contents)
-            }
-            if let text = value as? String {
-                for text in [text, text.removingPercentEncoding ?? text] where values.contains(where: { text.contains($0) }) { return true }
-                guard let nested = try? JSONSerialization.jsonObject(with: Data(text.utf8)) else { return false }
-                return contains(values, in: nested)
-            }
-            if let dict = value as? [String: Any] {
-                return dict.contains { contains(values, in: $0.key) || contains(values, in: $0.value) }
-            }
-            return (value as? [Any])?.contains { contains(values, in: $0) } ?? false
-        }
-
-        private static func contents(of data: Data) -> Any? {
-            (try? PropertyListSerialization.propertyList(from: data, format: nil)) ?? (try? JSONSerialization.jsonObject(with: data))
-        }
-
-        static func hasPlaintextSecrets(in dict: [String: Any]) -> Bool {
-            // 1. Non-empty `token`
-            if let rawToken = dict["token"], !(rawToken is NSNull) {
-                guard let token = rawToken as? String else { return true }
-                if !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    return true
-                }
-            }
-
-            // 2. Non-empty `headers`
-            if let rawHeaders = dict["headers"], !(rawHeaders is NSNull) {
-                if let headersDict = rawHeaders as? [String: Any] {
-                    if !headersDict.isEmpty { return true }
-                } else if let headersString = rawHeaders as? String {
-                    if !headersString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
-                } else {
-                    return true
-                }
-            }
-
-            // 3. URL userinfo & secret query params in `endpoint` / `model_list_endpoint`
-            for urlKey in ["endpoint", "model_list_endpoint"] {
-                if let rawValue = dict[urlKey], !(rawValue is NSNull) {
-                    guard let urlString = rawValue as? String else { return true }
-                    if urlContainsPlaintextSecret(urlString) {
-                        return true
-                    }
-                }
-            }
-
-            // 4. Secret keys in `bodyFields` (JSON string or nested JSON object)
-            if let rawBodyFields = dict["bodyFields"], !(rawBodyFields is NSNull) {
-                if let bodyString = rawBodyFields as? String {
-                    let trimmed = bodyString.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty {
-                        guard let parsed = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8), options: []) else {
-                            // Fail closed when bodyFields is non-empty and unparseable JSON.
-                            return true
-                        }
-                        if jsonValueContainsPlaintextSecret(parsed) {
-                            return true
-                        }
-                    }
-                } else if rawBodyFields is [String: Any] || rawBodyFields is [Any] {
-                    if jsonValueContainsPlaintextSecret(rawBodyFields) {
-                        return true
-                    }
-                } else {
-                    return true
-                }
-            }
-
-            return false
-        }
-
-        static func urlContainsPlaintextSecret(_ rawURL: String) -> Bool {
-            let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return false }
-
-            // Check raw authority for userinfo (`scheme://user[:pass]@host`) even when template variables prevent URLComponents parsing.
-            if let schemeRange = trimmed.range(of: "://") {
-                let afterScheme = trimmed[schemeRange.upperBound...]
-                let authorityEnd = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
-                let authority = afterScheme[..<authorityEnd]
-                if let atIdx = authority.lastIndex(of: "@") {
-                    let userinfo = String(authority[..<atIdx])
-                    if !userinfo.isEmpty {
-                        let parts = userinfo.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
-                        if parts.contains(where: { !$0.isEmpty && !isPlaceholder($0) }) {
-                            return true
-                        }
-                    }
-                }
-            }
-
-            if let components = URLComponents(string: trimmed) {
-                if let user = components.user, !user.isEmpty, !isPlaceholder(user) { return true }
-                if let password = components.password, !password.isEmpty, !isPlaceholder(password) { return true }
-                if let queryItems = components.queryItems {
-                    for item in queryItems where isSecretKey(item.name) {
-                        if let value = item.value, !value.isEmpty, !isPlaceholder(value) {
-                            return true
-                        }
-                    }
-                }
-            }
-
-            // Fallback query parser for URLs containing unescaped template tokens like `$INFERENCE_ENDPOINT$`.
-            if let qIdx = trimmed.firstIndex(of: "?") {
-                let afterQ = trimmed[trimmed.index(after: qIdx)...]
-                let queryPart = afterQ.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
-                for pair in queryPart.split(separator: "&") {
-                    let kv = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-                    guard kv.count == 2 else { continue }
-                    let key = String(kv[0]).removingPercentEncoding ?? String(kv[0])
-                    let val = String(kv[1]).removingPercentEncoding ?? String(kv[1])
-                    if isSecretKey(key), !val.isEmpty, !isPlaceholder(val) {
-                        return true
-                    }
-                }
-            }
-
-            return false
-        }
-
-        private static func jsonValueContainsPlaintextSecret(_ value: Any) -> Bool {
-            if let dict = value as? [String: Any] {
-                for (key, nested) in dict {
-                    if isSecretKey(key) {
-                        if isNonPlaceholderSecretValue(nested) {
-                            return true
-                        }
-                    } else if jsonValueContainsPlaintextSecret(nested) {
-                        return true
-                    }
-                }
-                return false
-            }
-            if let array = value as? [Any] {
-                return array.contains { jsonValueContainsPlaintextSecret($0) }
-            }
-            return false
-        }
-
-        private static func isNonPlaceholderSecretValue(_ value: Any) -> Bool {
-            if value is NSNull { return false }
-            if let str = value as? String {
-                let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
-                return !trimmed.isEmpty && !isPlaceholder(trimmed)
-            }
-            if let dict = value as? [String: Any] {
-                return !dict.isEmpty && dict.values.contains { isNonPlaceholderSecretValue($0) }
-            }
-            if let array = value as? [Any] {
-                return !array.isEmpty && array.contains { isNonPlaceholderSecretValue($0) }
-            }
-            // Non-null numeric/bool value under an explicit secret key -> fail closed.
-            return true
-        }
-
-        static func isSecretKey(_ rawKey: String) -> Bool {
-            let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return false }
-            let normalized = trimmed.lowercased().replacingOccurrences(of: "-", with: "_").replacingOccurrences(of: ".", with: "_")
-            if safeModelParamKeys.contains(normalized) { return false }
-            if exactSecretKeys.contains(normalized) { return true }
-            if secretSubstrings.contains(where: { normalized.contains($0) }) { return true }
-
-            let words = splitIdentifierWords(trimmed)
-            if words.contains("pwd") || words.contains("jwt") || words.contains("auth") || words.contains("cookie") {
-                return true
-            }
-            if words.contains("token") {
-                let isSafeTokenParam = words.contains(where: { safeTokenPrefixes.contains($0) })
-                if !isSafeTokenParam { return true }
-            }
-            return false
-        }
-
-        private static func splitIdentifierWords(_ text: String) -> [String] {
-            var words: [String] = []
-            var current = ""
-            var previousWasLower = false
-            for ch in text {
-                if ch == "_" || ch == "-" || ch == "." || ch.isWhitespace {
-                    if !current.isEmpty {
-                        words.append(current.lowercased())
-                        current = ""
-                    }
-                    previousWasLower = false
-                } else if ch.isUppercase, previousWasLower {
-                    if !current.isEmpty {
-                        words.append(current.lowercased())
-                        current = ""
-                    }
-                    current.append(ch)
-                    previousWasLower = false
-                } else {
-                    current.append(ch)
-                    previousWasLower = ch.isLowercase
-                }
-            }
-            if !current.isEmpty { words.append(current.lowercased()) }
-            return words
-        }
-
-        static func isPlaceholder(_ rawValue: String) -> Bool {
-            let s = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if s.isEmpty { return true }
-            if s.hasPrefix("${"), s.hasSuffix("}"), s.count > 3 { return true }
-            if s.hasPrefix("{{"), s.hasSuffix("}}"), s.count > 4 { return true }
-            if s.hasPrefix("<"), s.hasSuffix(">"), s.count > 2 { return true }
-            if s.hasPrefix("$"), s.hasSuffix("$"), s.count > 2 {
-                let inner = s.dropFirst().dropLast()
-                if inner.allSatisfy({ $0.isUppercase || $0.isNumber || $0 == "_" }) { return true }
-            }
-            if s.hasPrefix("$"), s.count > 1 {
-                let inner = s.dropFirst()
-                if inner.first?.isUppercase == true, inner.allSatisfy({ $0.isUppercase || $0.isNumber || $0 == "_" }) {
-                    return true
-                }
-            }
-            if placeholderSentinels.contains(s.lowercased()) { return true }
-            return false
-        }
-    }
-
-    // MARK: - Cloud Model Payload Codec (XML PropertyList primary + JSON fallback)
-
-    private enum CloudModelPayloadCodec {
-        enum Payload {
-            case plist(CloudModelFile)
-            case json([String: Any])
-
-            var objectId: String {
-                switch self {
-                case let .plist(file): file.objectId
-                case let .json(dict): (dict["objectId"] as? String) ?? ""
-                }
-            }
-
-            var displayName: String {
-                switch self {
-                case let .plist(file):
-                    let trimmed = file.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty { return trimmed }
-                    let modelId = file.model_identifier.trimmingCharacters(in: .whitespacesAndNewlines)
-                    return modelId.isEmpty ? file.objectId : modelId
-                case let .json(dict):
-                    if let name = dict["name"] as? String, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        return name.trimmingCharacters(in: .whitespacesAndNewlines)
-                    }
-                    if let modelId = dict["model_identifier"] as? String, !modelId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        return modelId.trimmingCharacters(in: .whitespacesAndNewlines)
-                    }
-                    return objectId
-                }
-            }
-
-            var creationDate: Date? {
-                switch self {
-                case let .plist(file): file.creation
-                case let .json(dict): Self.parseDate(dict["creation"])
-                }
-            }
-
-            var effectiveModifiedMs: Int64 {
-                switch self {
-                case let .plist(file):
-                    return file.effectiveModifiedMs
-                case let .json(dict):
-                    if let ms = Self.parseInt64(dict["modifiedMs"]) { return ms }
-                    if let date = Self.parseDate(dict["modified"]) { return ConversationTimestamp.milliseconds(of: date) }
-                    if let date = Self.parseDate(dict["creation"]) { return ConversationTimestamp.milliseconds(of: date) }
-                    return 0
-                }
-            }
-
-            var modificationDate: Date? {
-                let ms = effectiveModifiedMs
-                return ms > 0 ? Date(timeIntervalSince1970: TimeInterval(ms) / 1000.0) : nil
-            }
-
-            private static func parseInt64(_ raw: Any?) -> Int64? {
-                if let n = raw as? Int64 { return n }
-                if let n = raw as? Int { return Int64(n) }
-                if let n = raw as? NSNumber { return n.int64Value }
-                return nil
-            }
-
-            private static func parseDate(_ raw: Any?) -> Date? {
-                if let d = raw as? Date { return d }
-                if let n = raw as? TimeInterval { return Date(timeIntervalSince1970: n) }
-                if let str = raw as? String, let ms = ConversationTimestamp.milliseconds(of: str) {
-                    return Date(timeIntervalSince1970: TimeInterval(ms) / 1000.0)
-                }
-                return nil
-            }
-        }
-
-        static func decode(_ data: Data) throws -> Payload {
-            if let modelFile = try? CloudModelFile.decode(from: data) {
-                return .plist(modelFile)
-            }
-            if let dict = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
-               let objectId = dict["objectId"] as? String,
-               SmallFileKind.isValidObjectId(objectId)
-            {
-                return .json(dict)
-            }
-            throw MappedFileProviderError.invalidDocument("Unreadable .fdmodel payload")
-        }
-
-        static func encode(_ payload: Payload) throws -> Data {
-            switch payload {
-            case let .plist(file):
-                return try file.encode()
-            case let .json(dict):
-                return try JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys, .withoutEscapingSlashes])
-            }
-        }
-
-        static func updating(
-            _ payload: Payload,
-            objectId: String? = nil,
-            name: String? = nil,
-            minimumModifiedMs: Int64,
-        ) -> Payload {
-            switch payload {
-            case var .plist(file):
-                if let objectId { file.objectId = objectId }
-                if let name { file.name = name }
-                let nextMs = max(file.effectiveModifiedMs + 1, minimumModifiedMs)
-                file.modifiedMs = nextMs
-                file.modified = Date(timeIntervalSince1970: TimeInterval(nextMs) / 1000.0)
-                return .plist(file)
-            case var .json(dict):
-                if let objectId { dict["objectId"] = objectId }
-                if let name { dict["name"] = name }
-                let existing = payload.effectiveModifiedMs
-                let nextMs = max(existing + 1, minimumModifiedMs)
-                dict["modifiedMs"] = nextMs
-                return .json(dict)
-            }
-        }
-    }
-
     // MARK: - Configuration & Resolved Active Area
 
     struct MappedFileProviderConfig: Sendable {
@@ -996,14 +560,13 @@
         var localDataURL: URL
         var localModelsURL: URL
         var bridgeStateURL: URL
-        var iCloudContainerIdentifier: String
-        var iCloudContainerProvider: @Sendable (String) -> URL?
-        var startDownloading: @Sendable (URL) throws -> Void
+        /// The copy FlowDown keeps of the data in iCloud, which an extension cannot read itself.
+        var copyURL: URL
+        /// Where the changes to that data are written down for FlowDown.
+        var requests: FilesRequestStore
         var darwinNotificationName: String
         var onDarwinNotify: (@Sendable () -> Void)?
         var now: @Sendable () -> Date
-        var downloadTimeout: TimeInterval
-        var downloadPollInterval: TimeInterval
         /// The language to speak while FlowDown has not published its own.
         var localizationProvider: @Sendable () -> String?
         /// Where the extension's strings are.
@@ -1035,15 +598,8 @@
                 localDataURL: flowDownDir.appendingPathComponent(MappedFileProviderContract.localDataFolderName, isDirectory: true),
                 localModelsURL: flowDownDir.appendingPathComponent(MappedFileProviderContract.localModelsFolderName, isDirectory: true),
                 bridgeStateURL: flowDownDir.appendingPathComponent(MappedFileProviderContract.bridgeStateFolderName, isDirectory: true),
-                iCloudContainerIdentifier: MappedFileProviderContract.iCloudContainerIdentifier,
-                iCloudContainerProvider: { identifier in
-                    DataAreaItems.withoutMaterializing {
-                        FileManager.default.url(forUbiquityContainerIdentifier: identifier)
-                    }
-                },
-                startDownloading: { url in
-                    try FileManager.default.startDownloadingUbiquitousItem(at: url)
-                },
+                copyURL: FilesCopy.rootURL(containerURL: groupURL),
+                requests: FilesRequestStore(containerURL: groupURL),
                 darwinNotificationName: notificationName,
                 onDarwinNotify: {
                     let center = CFNotificationCenterGetDarwinNotifyCenter()
@@ -1056,8 +612,6 @@
                     )
                 },
                 now: { Date() },
-                downloadTimeout: 20,
-                downloadPollInterval: 0.2,
                 localizationProvider: {
                     Bundle.main.preferredLocalizations.first ?? Locale.preferredLanguages.first
                 },
@@ -1072,7 +626,11 @@
         }
 
         let root: Root
-        let isUbiquitous: Bool
+        /// Set when `root` is FlowDown's copy of the data in iCloud.
+        var copy: FilesCopyState?
+
+        /// Whether items can be not downloaded.
+        var isUbiquitous: Bool { copy != nil }
 
         var rootURL: URL? {
             guard case let .folder(url) = root else { return nil }
@@ -1117,8 +675,7 @@
             var cachedArea: ResolvedDataArea?
             var activeAreaMtime: Date?
             var activeAreaCheckedAt: Date?
-            var iCloudContainerURL: URL?
-            var iCloudContainerCheckedAt: Date?
+            var copyMtime: Date?
             var mirrorIdBySlotKey: [String: String] = [:]
             var registeredLocalStateRoots: Set<String> = []
         }
@@ -1140,8 +697,7 @@
                 state.cachedArea = nil
                 state.activeAreaMtime = nil
                 state.activeAreaCheckedAt = nil
-                state.iCloudContainerURL = nil
-                state.iCloudContainerCheckedAt = nil
+                state.copyMtime = nil
             }
         }
 
@@ -1157,15 +713,18 @@
 
         private func resolveActiveAreaOffMain(forceRefresh: Bool) -> ResolvedDataArea {
             let now = config.now()
-            let activeFileURL = config.activeAreaFileURL
-            let fileMtime = (try? activeFileURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            func modified(_ url: URL) -> Date? {
+                (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            }
+            let fileMtime = modified(config.activeAreaFileURL)
+            let copyMtime = modified(FilesCopy.stateURL(root: config.copyURL))
 
             if !forceRefresh {
                 let hit = cache.withLock { state -> ResolvedDataArea? in
                     guard let cached = state.cachedArea,
                           let checkedAt = state.activeAreaCheckedAt,
                           now.timeIntervalSince(checkedAt) < 2.0,
-                          state.activeAreaMtime == fileMtime
+                          state.activeAreaMtime == fileMtime, state.copyMtime == copyMtime
                     else { return nil }
                     return cached
                 }
@@ -1176,27 +735,22 @@
             do {
                 let record = try publishedState()
                 if record.kind.lowercased() == DataAreaKind.iCloud.rawValue {
-                    let folderName = Self.sanitizedICloudFolderName(record.iCloudFolderName, isDebug: record.isDebug)
-                    if let container = lookupICloudContainer(now: now, forceRefresh: forceRefresh) {
-                        resolved = Self.area(at: container.appendingPathComponent(folderName, isDirectory: true), isUbiquitous: true)
+                    // Only a whole copy of the data that is open now: never another account's, and never a part that looks
+                    // like everything.
+                    if let copy = FilesCopyState.read(root: config.copyURL), copy.isComplete, copy.areaId == record.areaId {
+                        resolved = ResolvedDataArea(root: .folder(config.copyURL), copy: copy)
                     } else {
-                        resolved = ResolvedDataArea(root: .unavailable(.iCloudUnavailable), isUbiquitous: true)
+                        resolved = ResolvedDataArea(root: .unavailable(.notOpenedYet))
                     }
                 } else {
-                    resolved = Self.area(at: config.localDataURL, isUbiquitous: false)
+                    resolved = Self.area(at: config.localDataURL)
                 }
             } catch CocoaError.fileReadNoSuchFile {
-                // Nothing published yet: prefer LocalData if it holds anything; otherwise check the iCloud container.
-                if hasLocalContent() {
-                    resolved = ResolvedDataArea(root: .folder(config.localDataURL), isUbiquitous: false)
-                } else if let existing = existingICloudArea(now: now, forceRefresh: forceRefresh) {
-                    resolved = ResolvedDataArea(root: .folder(existing), isUbiquitous: true)
-                } else {
-                    resolved = ResolvedDataArea(root: .unavailable(.notOpenedYet), isUbiquitous: false)
-                }
+                // Nothing published yet.
+                resolved = ResolvedDataArea(root: hasLocalContent() ? .folder(config.localDataURL) : .unavailable(.notOpenedYet))
             } catch {
                 // Published, but not readable. What is in LocalData may be left from before a switch to iCloud.
-                resolved = ResolvedDataArea(root: .unavailable(.dataUnreadable(FilesErrorCause(error))), isUbiquitous: false)
+                resolved = ResolvedDataArea(root: .unavailable(.dataUnreadable(FilesErrorCause(error))))
             }
 
             if case let .unavailable(reason) = resolved.root { logOnce(reason) }
@@ -1207,6 +761,7 @@
             cache.withLock { state in
                 state.cachedArea = resolved
                 state.activeAreaMtime = fileMtime
+                state.copyMtime = copyMtime
                 state.activeAreaCheckedAt = now
             }
             return resolved
@@ -1231,18 +786,13 @@
         }
 
         /// The data area in `folder`. Its root is always there once FlowDown opened it, so a missing one is not an empty one.
-        private static func area(at folder: URL, isUbiquitous: Bool) -> ResolvedDataArea {
+        private static func area(at folder: URL) -> ResolvedDataArea {
             do {
                 guard try isFolder(folder) else { throw CocoaError(.fileReadNoSuchFile) }
-                return ResolvedDataArea(root: .folder(folder), isUbiquitous: isUbiquitous)
+                return ResolvedDataArea(root: .folder(folder))
             } catch {
-                return ResolvedDataArea(root: .unavailable(reason(for: error, at: folder)), isUbiquitous: isUbiquitous)
+                return ResolvedDataArea(root: .unavailable(.dataUnreadable(FilesErrorCause(error))))
             }
-        }
-
-        private static func reason(for error: Error, at folder: URL) -> FilesReason {
-            let cause = FilesErrorCause(error)
-            return cause.isNotDownloaded ? .folderNotDownloaded(folder) : .dataUnreadable(cause)
         }
 
         /// Whether a folder is at `url`. Throws when that cannot be told, where `FileManager.fileExists` answers no.
@@ -1263,7 +813,7 @@
                 guard try Self.isFolder(folder) else { return [] }
                 return try config.listFolder(folder)
             } catch {
-                let reason = Self.reason(for: error, at: folder)
+                let reason = FilesReason.dataUnreadable(FilesErrorCause(error))
                 logOnce(reason)
                 throw MappedFileProviderError.unavailable(reason)
             }
@@ -1273,43 +823,6 @@
         private func logOnce(_ reason: FilesReason) {
             guard Self.loggedReasons.withLock({ $0.insert(reason.logText).inserted }) else { return }
             Self.logger.error("[FPMap] \(reason.logText, privacy: .public)")
-        }
-
-        private func existingICloudArea(now: Date, forceRefresh: Bool) -> URL? {
-            guard let container = lookupICloudContainer(now: now, forceRefresh: forceRefresh) else { return nil }
-            let defaultFolder = DataAreaLayout.iCloudFolderName(isDebug: DataAreaEnvironment.isDebugBuild)
-            let candidates = defaultFolder == "FlowDown" ? ["FlowDown"] : [defaultFolder, "FlowDown"]
-            return candidates
-                .map { container.appendingPathComponent($0, isDirectory: true) }
-                .first { FileManager.default.fileExists(atPath: $0.path) }
-        }
-
-        private func lookupICloudContainer(now: Date, forceRefresh: Bool) -> URL? {
-            if !forceRefresh {
-                let cached = cache.withLock { state -> (hit: Bool, url: URL?) in
-                    guard let checkedAt = state.iCloudContainerCheckedAt else { return (false, nil) }
-                    let ttl: TimeInterval = state.iCloudContainerURL != nil ? 30.0 : 5.0
-                    guard now.timeIntervalSince(checkedAt) < ttl else { return (false, nil) }
-                    return (true, state.iCloudContainerURL)
-                }
-                if cached.hit { return cached.url }
-            }
-            let url = DataAreaItems.withoutMaterializing {
-                config.iCloudContainerProvider(config.iCloudContainerIdentifier)
-            }
-            cache.withLock { state in
-                state.iCloudContainerURL = url
-                state.iCloudContainerCheckedAt = now
-            }
-            return url
-        }
-
-        private static func sanitizedICloudFolderName(_ raw: String, isDebug: Bool) -> String {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty || trimmed.contains("/") || trimmed.contains("\\") || trimmed.hasPrefix(".") || trimmed == ".." {
-                return DataAreaLayout.iCloudFolderName(isDebug: isDebug)
-            }
-            return trimmed
         }
 
         private func registerLocalStateIfNeeded(forConversationsRoot conversationsURL: URL) {
@@ -1379,7 +892,7 @@
             // Unknown, not 0, while the data area cannot be read.
             let childCount: Int? = switch kind {
             case .conversations:
-                area.conversationsURL.flatMap { countConversationFolderChildren(at: $0) }
+                area.conversationsURL.flatMap { countConversationFolderChildren(at: $0, relativeFolder: nil, area: area) }
             case .cloudModels:
                 try? listCloudModelEntries(area: area).count
             case .localModels:
@@ -1452,7 +965,7 @@
                         size: 0,
                         creationDate: values?.creationDate,
                         modificationDate: values?.contentModificationDate,
-                        childCount: countConversationFolderChildren(at: dirURL),
+                        childCount: countConversationFolderChildren(at: dirURL, relativeFolder: rel, area: area),
                         isDownloaded: nil,
                         isDownloading: nil,
                         capabilities: [.allowsContentEnumerating, .allowsAddingSubItems],
@@ -1485,16 +998,12 @@
             }
         }
 
-        /// What is in a folder the user opened. Asks iCloud for it when it is not downloaded, which `workingSet()` never does.
+        /// What is in a folder the user opened.
         func children(of containerIdentifier: NSFileProviderItemIdentifier) throws -> [MappedFileProviderEntry] {
             guard let id = MappedItemID.parse(containerIdentifier) else {
                 throw SharedFilesError.noSuchItem(containerIdentifier.rawValue)
             }
-            let area = resolveActiveArea(forceRefresh: true)
-            do { return try children(of: id, area: area) } catch {
-                if case let MappedFileProviderError.unavailable(.folderNotDownloaded(folder)) = error { try? config.startDownloading(folder) }
-                throw error
-            }
+            return try children(of: id, area: resolveActiveArea(forceRefresh: true))
         }
 
         private func children(of id: MappedItemID, area: ResolvedDataArea) throws -> [MappedFileProviderEntry] {
@@ -1544,13 +1053,13 @@
             do {
                 guard try Self.isFolder(url) else { throw SharedFilesError.noSuchItem(id.rawIdentifier) }
             } catch let error as POSIXError {
-                let reason = Self.reason(for: error, at: url)
+                let reason = FilesReason.dataUnreadable(FilesErrorCause(error))
                 logOnce(reason)
                 throw MappedFileProviderError.unavailable(reason)
             }
         }
 
-        /// Working-set enumeration (metadata-only, never triggers iCloud downloads). Never throws: what cannot be listed now
+        /// Working-set enumeration (metadata-only). Never throws: what cannot be listed now
         /// is in `unlisted`.
         func workingSet() -> MappedWorkingSet {
             let area = resolveActiveArea(forceRefresh: true)
@@ -2132,7 +1641,7 @@
                     let encoder = JSONEncoder()
                     encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
                     let encoded = try encoder.encode(file)
-                    try Self.replaceFileAtomically(at: actual, with: encoded)
+                    try DataAreaFiles.replaceItem(at: actual, with: encoded)
                 }
             } catch {
                 Self.logger.error("[FPMap] failed updating titles.json cache: \(error.localizedDescription, privacy: .public)")
@@ -2140,12 +1649,14 @@
         }
 
         /// Nil when the folder cannot be listed.
-        private func countConversationFolderChildren(at dirURL: URL) -> Int? {
+        private func countConversationFolderChildren(at dirURL: URL, relativeFolder: String?, area: ResolvedDataArea) -> Int? {
             DataAreaItems.withoutMaterializing {
                 guard let items = try? items(in: dirURL) else { return nil }
+                let deleted = waitingChanges(in: area, models: false).deleted
                 var count = 0
                 for item in items {
                     if item.url.pathExtension.lowercased() == ConversationFileFormat.packageExtension {
+                        guard !deleted.contains(relativeFolder.map { "\($0)/\(item.name)" } ?? item.name) else { continue }
                         if item.status == .notDownloaded || DataAreaItems.status(of: ConversationPackage.jsonlURL(package: item.url)) != .missing {
                             count += 1
                         }
@@ -2174,6 +1685,7 @@
                 guard !items.isEmpty else { return [] }
 
                 let titles = readTitleBridge()?.entries ?? [:]
+                let waiting = waitingChanges(in: area, models: false)
                 let parentId = relativeFolder.map { MappedItemID.conversationDir($0).rawIdentifier }
                     ?? MappedRootKind.conversations.rawValue
 
@@ -2203,7 +1715,10 @@
                         if effectiveStatus == .missing {
                             continue
                         }
+                        guard !waiting.deleted.contains(childRel) else { continue }
                         let isLocallyDownloaded = (effectiveStatus == .downloaded)
+                        // Could not be copied, which opening it tells. Not something iCloud still has to bring.
+                        let isUnreadable = area.copy?.unreadableConversations[childRel] != nil
                         let bridge = titles[childRel]
 
                         var resolvedId = bridge?.id.lowercased()
@@ -2252,8 +1767,8 @@
                         pkgCandidates.append(PkgCandidate(
                             relPath: childRel,
                             url: item.url,
-                            isDownloaded: isLocallyDownloaded,
-                            title: resolvedTitle ?? "",
+                            isDownloaded: isLocallyDownloaded || isUnreadable,
+                            title: waiting.names[childRel] ?? resolvedTitle ?? "",
                             fallbackStem: fallbackStem,
                             shortId: shortId,
                             size: resourceSize,
@@ -2271,7 +1786,7 @@
                             size: 0,
                             creationDate: values?.creationDate,
                             modificationDate: values?.contentModificationDate,
-                            childCount: countConversationFolderChildren(at: item.url),
+                            childCount: countConversationFolderChildren(at: item.url, relativeFolder: childRel, area: area),
                             isDownloaded: nil,
                             isDownloading: nil,
                             capabilities: [.allowsContentEnumerating, .allowsAddingSubItems],
@@ -2340,67 +1855,65 @@
             return total
         }
 
-        private func ensureConversationDownloaded(_ packageURL: URL, area: ResolvedDataArea) throws {
+        /// Throws when the conversation cannot be read here: it is gone, FlowDown could not copy it, or iCloud still has it.
+        private func requireConversation(_ rel: String, in area: ResolvedDataArea, orNotDownloaded: Bool = false) throws -> URL {
+            let packageURL = try area.folder(DataAreaLayout.conversations).appendingPathComponent(rel, isDirectory: true)
+            if let cause = area.copy?.unreadableConversations[rel] {
+                throw MappedFileProviderError.unavailable(.dataUnreadable(FilesErrorCause(domain: cause.errorDomain, code: cause.errorCode)))
+            }
             let status = DataAreaItems.status(of: packageURL)
-            if status == .missing {
-                throw SharedFilesError.noSuchItem(packageURL.lastPathComponent)
-            }
-            guard area.isUbiquitous else { return }
+            if status == .missing { throw SharedFilesError.noSuchItem(packageURL.lastPathComponent) }
+            if status == .notDownloaded, area.isUbiquitous, !orNotDownloaded { throw notDownloaded(packageURL) }
+            return packageURL
+        }
 
-            let deadline = config.now().addingTimeInterval(config.downloadTimeout)
-            if status == .notDownloaded {
-                try? config.startDownloading(packageURL)
-                try waitUntilDownloaded(packageURL, deadline: deadline)
-            }
+        /// FlowDown looks for what is new when it gets the notification. This extension cannot ask iCloud for anything.
+        private func notDownloaded(_ url: URL) -> MappedFileProviderError {
+            postDarwinDidChangeNotification()
+            return .serverUnreachable("\(url.lastPathComponent) is not downloaded")
+        }
 
-            let jsonlURL = ConversationPackage.jsonlURL(package: packageURL)
-            if DataAreaItems.status(of: jsonlURL) == .notDownloaded {
-                try? config.startDownloading(jsonlURL)
-                try waitUntilDownloaded(jsonlURL, deadline: deadline)
-            }
+        // MARK: Changes To The Copy
 
-            let attachmentsURL = packageURL.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
-            let evictedAttachments = DataAreaItems.withoutMaterializing {
-                DataAreaItems.list(in: attachmentsURL).filter { !$0.isDirectory && $0.status == .notDownloaded }
+        /// The changes FlowDown has not carried out yet, as Files has to show them.
+        private func waitingChanges(in area: ResolvedDataArea, models: Bool) -> (deleted: Set<String>, names: [String: String]) {
+            var result: (deleted: Set<String>, names: [String: String]) = ([], [:])
+            guard let areaId = area.copy?.areaId else { return result }
+            for request in config.requests.all() where request.areaId == areaId && request.action.isModel == models {
+                switch request.action {
+                case .deleteConversation, .deleteModel: result.deleted.insert(request.path)
+                case .importConversation, .importModel: result.deleted.remove(request.path)
+                case .renameConversation, .renameModel: result.names[request.path] = request.name
+                case .editConversation, .editModel: result.names[request.path] = nil
+                }
             }
-            for item in evictedAttachments {
-                try? config.startDownloading(item.url)
-            }
-            for item in evictedAttachments {
-                try waitUntilDownloaded(item.url, deadline: deadline)
+            return result
+        }
+
+        /// Writes a change down for FlowDown, then shows it in the copy. Once it is written down the change is safe, so what
+        /// goes wrong in the copy after that is only logged: FlowDown makes the item again.
+        private func change(_ request: FilesRequest, payload: ((URL) throws -> Void)? = nil, inCopy apply: (URL) throws -> Void) throws {
+            let written = try config.requests.add(request, payload: payload)
+            do { try apply(config.requests.payloadURL(of: written)) } catch {
+                Self.logger.error("[FPMap] a change is written down but not in the copy: \(FilesErrorCause(error).text, privacy: .public)")
             }
         }
 
-        private func ensureSingleFileDownloaded(_ fileURL: URL, area: ResolvedDataArea) throws {
-            let status = DataAreaItems.status(of: fileURL)
-            if status == .missing {
-                throw SharedFilesError.noSuchItem(fileURL.lastPathComponent)
-            }
-            guard area.isUbiquitous, status == .notDownloaded else { return }
-            let deadline = config.now().addingTimeInterval(config.downloadTimeout)
-            try? config.startDownloading(fileURL)
-            try waitUntilDownloaded(fileURL, deadline: deadline)
-        }
-
-        private func waitUntilDownloaded(_ url: URL, deadline: Date) throws {
-            while DataAreaItems.status(of: url) == .notDownloaded {
-                if config.now() >= deadline {
-                    throw MappedFileProviderError.serverUnreachable("Timed out downloading \(url.lastPathComponent)")
+        /// Runs a change of Storage's, with the errors of this store.
+        private static func checked<Value>(_ work: () throws -> Value) throws -> Value {
+            do { return try work() } catch let error as FilesChangeError {
+                throw switch error {
+                case let .invalidDocument(reason): MappedFileProviderError.invalidDocument(reason)
+                case .plaintextSecrets: MappedFileProviderError.plaintextSecretsRejected
+                case .modelKeepsKey: MappedFileProviderError.unavailable(.modelKeepsKey)
+                case .modelDamaged: MappedFileProviderError.unavailable(.modelDamaged)
                 }
-                if config.downloadPollInterval > 0 {
-                    Thread.sleep(forTimeInterval: min(config.downloadPollInterval, max(0.01, deadline.timeIntervalSince(config.now()))))
-                }
-            }
-            if DataAreaItems.status(of: url) == .missing {
-                throw SharedFilesError.noSuchItem(url.lastPathComponent)
             }
         }
 
         private func materializeConversation(relativePath rel: String, to mirrorURL: URL) throws {
             let area = resolveActiveArea()
-            let convRoot = try area.folder(DataAreaLayout.conversations)
-            let realPackageURL = convRoot.appendingPathComponent(rel, isDirectory: true)
-            try ensureConversationDownloaded(realPackageURL, area: area)
+            let realPackageURL = try requireConversation(rel, in: area)
 
             let currentStamp = packageStamp(for: realPackageURL)
             let stampURL = mirrorURL.deletingLastPathComponent().appendingPathComponent(Self.mirrorStampSidecarName, isDirectory: false)
@@ -2437,135 +1950,86 @@
 
         private func writeBackConversationChange(relativePath rel: String, mirrorURL: URL) throws {
             let area = resolveActiveArea()
-            let convRoot = try area.folder(DataAreaLayout.conversations)
-            let realPackageURL = convRoot.appendingPathComponent(rel, isDirectory: true)
-            let mirrorJsonlURL = ConversationPackage.jsonlURL(package: mirrorURL)
-            guard FileManager.default.fileExists(atPath: mirrorJsonlURL.path) else {
-                throw MappedFileProviderError.invalidDocument("Edited .fdconv package is missing conversation.jsonl")
+            let realPackageURL = try requireConversation(rel, in: area, orNotDownloaded: true)
+            let editedId = try Self.checked { try FilesConversationChange.contents(ofPackage: mirrorURL) }.id
+            let nowMs = ConversationTimestamp.milliseconds(of: config.now())
+            var merged: ConversationMerge.Result?
+            func merge(_ edited: URL) throws {
+                merged = try DataAreaFiles.writing(realPackageURL, options: .forMerging) { try FilesConversationChange.merge(edited, into: $0) }
             }
-            let editedData = try Data(contentsOf: mirrorJsonlURL)
-            let parsedEdited = ConversationFileContents.parse(editedData)
-            guard let editedHeaderId = parsedEdited.header?.id?.lowercased(),
-                  !editedHeaderId.isEmpty,
-                  parsedEdited.skippedLineNumbers.isEmpty
-            else {
-                throw MappedFileProviderError.invalidDocument("Edited conversation.jsonl is malformed or missing header")
+            if let areaId = area.copy?.areaId {
+                let isHere = FDConvStore.packageStatus(of: realPackageURL) == .downloaded
+                if isHere, let id = FDConvStore.conversationId(ofPackage: realPackageURL)?.lowercased(), id != editedId {
+                    throw ConversationMerge.MergeError.headerMismatch([id, editedId].sorted())
+                }
+                try change(
+                    FilesRequest(areaId: areaId, createdMs: nowMs, action: .editConversation, path: rel, conversationId: editedId),
+                    payload: { _ = try FilesCopy.clonePackage(mirrorURL, to: $0) },
+                    inCopy: { if isHere { try merge($0) } },
+                )
+            } else {
+                try Self.checked { try merge(mirrorURL) }
             }
+            guard let merged else { return }
 
-            try ensureConversationDownloaded(realPackageURL, area: area)
+            // Keep mirror synced with merged output and refresh stamp.
+            try? merged.data.write(to: ConversationPackage.jsonlURL(package: mirrorURL), options: .atomic)
+            let stamp = packageStamp(for: realPackageURL)
+            let stampURL = mirrorURL.deletingLastPathComponent().appendingPathComponent(Self.mirrorStampSidecarName, isDirectory: false)
+            try? Data(stamp.utf8).write(to: stampURL, options: .atomic)
 
-            var mergedResult: ConversationMerge.Result?
-            try DataAreaFiles.writing(realPackageURL, options: .forMerging) { coordinatedReal in
-                let realJsonlURL = ConversationPackage.jsonlURL(package: coordinatedReal)
-                let fm = FileManager.default
-                let output: ConversationMerge.Result
-                if fm.fileExists(atPath: realJsonlURL.path) {
-                    let realData = try Data(contentsOf: realJsonlURL)
-                    let parsedReal = ConversationFileContents.parse(realData)
-                    if let realHeaderId = parsedReal.header?.id?.lowercased(), realHeaderId != editedHeaderId {
-                        throw ConversationMerge.MergeError.headerMismatch([realHeaderId, editedHeaderId].sorted())
-                    }
-                    output = try ConversationMerge.merge([realData, editedData])
-                } else {
-                    output = try ConversationMerge.merge([editedData])
-                }
-
-                // Copy any newly added attachment files from mirror into real attachments/
-                let mirrorAttachments = mirrorURL.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
-                let realAttachments = coordinatedReal.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
-                if fm.fileExists(atPath: mirrorAttachments.path) {
-                    let names = (try? fm.contentsOfDirectory(atPath: mirrorAttachments.path)) ?? []
-                    if !names.filter({ !$0.hasPrefix(".") }).isEmpty {
-                        try fm.createDirectory(at: realAttachments, withIntermediateDirectories: true)
-                    }
-                    for name in names where !name.hasPrefix(".") {
-                        let dst = realAttachments.appendingPathComponent(name, isDirectory: false)
-                        if !fm.fileExists(atPath: dst.path) {
-                            try fm.copyItem(at: mirrorAttachments.appendingPathComponent(name, isDirectory: false), to: dst)
-                        }
-                    }
-                }
-
-                try Self.replaceFileAtomically(at: realJsonlURL, with: output.data)
-                mergedResult = output
-            }
-
-            if let mergedResult {
-                // Keep mirror synced with merged output and refresh stamp.
-                try? mergedResult.data.write(to: mirrorJsonlURL, options: .atomic)
-                let stamp = packageStamp(for: realPackageURL)
-                let stampURL = mirrorURL.deletingLastPathComponent().appendingPathComponent(Self.mirrorStampSidecarName, isDirectory: false)
-                try? Data(stamp.utf8).write(to: stampURL, options: .atomic)
-
-                let updatedInfo = ConversationInfo(contents: mergedResult.contents)
-                let nowMs = ConversationTimestamp.milliseconds(of: config.now())
-                let creationMs = mergedResult.contents.header?.timestampMilliseconds
-                    ?? ConversationPackage.creationMilliseconds(fromRelativePath: rel)
-                    ?? nowMs
-                updateTitleBridge { entries in
-                    let existing = entries[rel]
-                    entries[rel] = TitleBridgeEntry(
-                        id: editedHeaderId,
-                        title: updatedInfo.title ?? existing?.title ?? "",
-                        creationMs: existing?.creationMs ?? creationMs,
-                        modifiedMs: max(existing?.modifiedMs ?? 0, nowMs),
-                    )
-                }
+            let updatedInfo = ConversationInfo(contents: merged.contents)
+            let creationMs = merged.contents.header?.timestampMilliseconds
+                ?? ConversationPackage.creationMilliseconds(fromRelativePath: rel)
+                ?? nowMs
+            updateTitleBridge { entries in
+                let existing = entries[rel]
+                entries[rel] = TitleBridgeEntry(
+                    id: editedId,
+                    title: updatedInfo.title ?? existing?.title ?? "",
+                    creationMs: existing?.creationMs ?? creationMs,
+                    modifiedMs: max(existing?.modifiedMs ?? 0, nowMs),
+                )
             }
         }
 
         private func renameConversation(relativePath rel: String, toName rawName: String) throws -> MappedFileProviderEntry {
             let area = resolveActiveArea()
-            let convRoot = try area.folder(DataAreaLayout.conversations)
-            let strippedTitle = Self.stripExtension(rawName, ext: ConversationFileFormat.packageExtension)
+            let title = Self.stripExtension(rawName, ext: ConversationFileFormat.packageExtension)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !strippedTitle.isEmpty, !strippedTitle.contains("/"), !strippedTitle.contains("\0") else {
+            guard !title.isEmpty, !title.contains("/"), !title.contains("\0") else {
                 throw SharedFilesError.invalidName(rawName)
             }
 
-            let realPackageURL = convRoot.appendingPathComponent(rel, isDirectory: true)
-            try ensureConversationDownloaded(realPackageURL, area: area)
-
+            let realPackageURL = try requireConversation(rel, in: area, orNotDownloaded: true)
             let jsonlURL = ConversationPackage.jsonlURL(package: realPackageURL)
             let nowMs = ConversationTimestamp.milliseconds(of: config.now())
-            var resolvedConversationId: String?
-            var resolvedCreationMs: Int64?
-
-            try DataAreaFiles.writing(jsonlURL) { coordinatedJsonl in
-                let data = try Data(contentsOf: coordinatedJsonl)
-                let parsed = ConversationFileContents.parse(data)
-                guard let headerId = parsed.header?.id?.lowercased(), !headerId.isEmpty else {
-                    throw MappedFileProviderError.invalidDocument("Conversation package has no session header")
+            var renamed: FilesConversationChange.Rename?
+            func rename(entryId: String) throws {
+                renamed = try DataAreaFiles.writing(jsonlURL) { url in
+                    let atMs = try FilesConversationChange.time(ofChangeTo: .parse(Data(contentsOf: url)), nowMs: nowMs)
+                    return try FilesConversationChange.rename(url, to: title, atMs: atMs, entryId: entryId)
                 }
-                resolvedConversationId = headerId
-                resolvedCreationMs = parsed.header?.timestampMilliseconds
-                let tree = ConversationTree(contents: parsed)
-                let parentId = tree.activeLeafId
-                let latestMs = ([parsed.header?.timestampMilliseconds].compactMap { $0 } + parsed.lines.compactMap(\.timestampMilliseconds)).max()
-                let parentMs = parentId.flatMap { tree.line(id: $0)?.timestampMilliseconds }
-                var nextMs = nowMs
-                if let latestMs { nextMs = max(nextMs, latestMs + 1) }
-                if let parentMs { nextMs = max(nextMs, parentMs + 1) }
-
-                let entry = ConversationEntry(
-                    id: FDConvStore.newId(),
-                    parentId: parentId,
-                    timestamp: ConversationTimestamp.string(milliseconds: nextMs),
-                    body: .sessionInfo(name: strippedTitle),
+            }
+            if let areaId = area.copy?.areaId {
+                let contents = conversationContents(of: realPackageURL)
+                let request = FilesRequest(
+                    areaId: areaId, createdMs: contents.map { FilesConversationChange.time(ofChangeTo: $0, nowMs: nowMs) } ?? nowMs,
+                    action: .renameConversation, path: rel,
+                    conversationId: contents?.header?.id?.lowercased() ?? readTitleBridge()?.entries[rel]?.id.lowercased(), name: title,
                 )
-                try ConversationFileWriter.append(entry, toFileAt: coordinatedJsonl)
-                let handle = try FileHandle(forUpdating: coordinatedJsonl)
-                defer { try? handle.close() }
-                try handle.synchronize()
+                try change(request, inCopy: { _ in if contents != nil { try rename(entryId: request.entryId) } })
+            } else {
+                try Self.checked { try rename(entryId: FDConvStore.newId()) }
             }
 
-            if let convId = resolvedConversationId {
+            if let renamed {
                 updateTitleBridge { entries in
                     let existing = entries[rel]
                     entries[rel] = TitleBridgeEntry(
-                        id: convId,
-                        title: strippedTitle,
-                        creationMs: existing?.creationMs ?? resolvedCreationMs ?? ConversationPackage.creationMilliseconds(fromRelativePath: rel) ?? nowMs,
+                        id: renamed.conversationId,
+                        title: title,
+                        creationMs: existing?.creationMs ?? renamed.creationMs ?? ConversationPackage.creationMilliseconds(fromRelativePath: rel) ?? nowMs,
                         modifiedMs: max(existing?.modifiedMs ?? 0, nowMs),
                     )
                 }
@@ -2577,122 +2041,105 @@
             return try entry(for: .conversationPackage(rel))
         }
 
+        /// Nil when the conversation is not here as a whole.
+        private func conversationContents(of packageURL: URL) -> ConversationFileContents? {
+            guard FDConvStore.packageStatus(of: packageURL) == .downloaded else { return nil }
+            return (try? Data(contentsOf: ConversationPackage.jsonlURL(package: packageURL))).map(ConversationFileContents.parse)
+        }
+
         private func deleteConversation(relativePath rel: String) throws {
             let area = resolveActiveArea()
             let convRoot = try area.folder(DataAreaLayout.conversations)
-            registerLocalStateIfNeeded(forConversationsRoot: convRoot)
             let realPackageURL = convRoot.appendingPathComponent(rel, isDirectory: true)
-            let status = DataAreaItems.status(of: realPackageURL)
-            guard status != .missing else {
+            guard DataAreaItems.status(of: realPackageURL) != .missing else {
                 throw SharedFilesError.noSuchItem(MappedItemID.conversationPackage(rel).rawIdentifier)
             }
 
-            var conversationId: String? = readTitleBridge()?.entries[rel]?.id.lowercased()
-            if conversationId.map({ !ConversationDeletion.isValidMarkerConversationId($0) }) ?? true {
-                if status == .downloaded, DataAreaItems.status(of: ConversationPackage.jsonlURL(package: realPackageURL)) == .downloaded {
-                    conversationId = FDConvStore.conversationId(ofPackage: realPackageURL)?.lowercased()
-                } else if area.isUbiquitous {
-                    try ensureConversationDownloaded(realPackageURL, area: area)
-                    conversationId = FDConvStore.conversationId(ofPackage: realPackageURL)?.lowercased()
-                }
-            }
-
+            let contents = conversationContents(of: realPackageURL)
+            var conversationId = contents?.header?.id?.lowercased() ?? readTitleBridge()?.entries[rel]?.id.lowercased()
+            if let id = conversationId, !ConversationDeletion.isValidMarkerConversationId(id) { conversationId = nil }
             let nowMs = ConversationTimestamp.milliseconds(of: config.now())
-            guard let resolvedId = conversationId, ConversationDeletion.isValidMarkerConversationId(resolvedId) else {
-                throw MappedFileProviderError.invalidDocument("Cannot determine valid conversation ID for deletion")
-            }
 
-            // 1. Write Deleted/<id> marker FIRST (coordinated).
-            let markerURL = ConversationDeletion.markerURL(root: convRoot, conversationId: resolvedId)
-            try ConversationDeletion.writeMarker(at: markerURL, deletedAt: nowMs)
-
-            // 2. Remove real .fdconv package via NSFileCoordinator (only if downloaded).
-            if FDConvStore.packageStatus(of: realPackageURL) == .downloaded || DataAreaItems.status(of: realPackageURL) == .downloaded {
+            if let areaId = area.copy?.areaId {
+                // Later than all the person saw: only what came after the delete can keep the conversation.
+                let atMs = contents.map { FilesConversationChange.time(ofChangeTo: $0, nowMs: nowMs) } ?? nowMs
+                try change(FilesRequest(areaId: areaId, createdMs: atMs, action: .deleteConversation, path: rel, conversationId: conversationId)) { _ in
+                    try Self.removeFromCopy(realPackageURL)
+                }
+            } else {
+                guard let conversationId else {
+                    throw MappedFileProviderError.invalidDocument("Cannot determine valid conversation ID for deletion")
+                }
+                registerLocalStateIfNeeded(forConversationsRoot: convRoot)
+                // The marker first, so a delete that stops half-way is finished, not undone.
+                try ConversationDeletion.writeMarker(at: ConversationDeletion.markerURL(root: convRoot, conversationId: conversationId), deletedAt: nowMs)
                 try DataAreaFiles.remove(realPackageURL)
             }
 
-            // 3. Remove mirror cache and titles.json entry.
             removeMirrorSlot(category: "conv", key: rel)
             updateTitleBridge { entries in
                 entries.removeValue(forKey: rel)
             }
         }
 
+        private static func removeFromCopy(_ url: URL) throws {
+            for url in [url, FilesCopy.placeholderURL(for: url)] {
+                do { try FileManager.default.removeItem(at: url) } catch CocoaError.fileNoSuchFile {}
+            }
+        }
+
         private func importConversation(from sourceURL: URL) throws -> (entry: MappedFileProviderEntry, changedContainers: [NSFileProviderItemIdentifier]) {
             let area = resolveActiveArea()
             let convRoot = try area.folder(DataAreaLayout.conversations)
-            registerLocalStateIfNeeded(forConversationsRoot: convRoot)
 
-            // Coordinated read of source package (jsonl + attachments).
-            let (sourceJsonl, sourceAttachments): (Data, [String: Data]) = try DataAreaFiles.reading(sourceURL) { coordinatedSource in
-                let jsonlURL = ConversationPackage.jsonlURL(package: coordinatedSource)
-                guard FileManager.default.fileExists(atPath: jsonlURL.path) else {
-                    throw MappedFileProviderError.invalidDocument("Imported .fdconv is missing conversation.jsonl")
-                }
-                return try ConversationPackage.read(package: coordinatedSource)
+            let staged = FileManager.default.temporaryDirectory
+                .appendingPathComponent("import-\(UUID().uuidString).\(ConversationFileFormat.packageExtension)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: staged) }
+            try DataAreaFiles.reading(sourceURL) { try FileManager.default.copyItem(at: $0, to: staged) }
+            let (_, contents, id) = try Self.checked { try FilesConversationChange.contents(ofPackage: staged) }
+            guard let header = contents.headerValue(), ConversationDeletion.isValidMarkerConversationId(header.id) else {
+                throw MappedFileProviderError.invalidDocument("Imported conversation.jsonl lacks a valid session header")
             }
-
-            let parsed = ConversationFileContents.parse(sourceJsonl)
-            guard let header = parsed.headerValue(),
-                  ConversationDeletion.isValidMarkerConversationId(header.id),
-                  parsed.skippedLineNumbers.isEmpty
-            else {
-                throw MappedFileProviderError.invalidDocument("Imported conversation.jsonl is corrupt or lacks a valid session header")
-            }
-
-            let sourceId = header.id.lowercased()
             let nowMs = ConversationTimestamp.milliseconds(of: config.now())
-            let creationMs = ConversationTimestamp.milliseconds(of: header.timestamp) ?? nowMs
-
-            // Check Deleted/<sourceId> marker.
-            let markerURL = ConversationDeletion.markerURL(root: convRoot, conversationId: sourceId)
-            var marker = ConversationDeletion.marker(at: markerURL)
-            if marker == .notDownloaded {
-                try ensureSingleFileDownloaded(markerURL, area: area)
-                marker = ConversationDeletion.marker(at: markerURL)
+            var target = DataAreaItems.withoutMaterializing { FDConvStore.existingPackage(conversationId: id, root: convRoot) }
+                ?? ConversationPackage.packageURL(
+                    root: convRoot, conversationId: id, creationMilliseconds: ConversationTimestamp.milliseconds(of: header.timestamp) ?? nowMs,
+                )
+            var imported: FilesConversationChange.Import?
+            func importPackage(_ source: URL) throws {
+                let step = try FilesConversationChange.importPackage(source, root: convRoot, nowMs: nowMs) { target, write in
+                    try DataAreaFiles.writing(target, options: .forMerging, write)
+                }
+                guard case let .imported(result) = step else { return }
+                imported = result
+                target = result.package
             }
-
-            let finalConversationId: String
-            let finalJsonlData: Data
-            let targetPackageURL: URL
-
-            if case let .deletedAt(deletedAtMs)? = marker {
-                // Restore under deterministic new conversation ID derived from SHA256("restore:" + oldId + ":" + deletedAtMs).
-                let restoredId = Self.deterministicRestoredConversationId(oldId: sourceId, deletedAtMs: deletedAtMs)
-                let rewritten = Self.rewriteConversationContents(parsed, newConversationId: restoredId)
-                finalConversationId = restoredId
-                finalJsonlData = rewritten.serialized()
-                targetPackageURL = ConversationPackage.packageURL(root: convRoot, conversationId: restoredId, creationMilliseconds: creationMs)
+            if let areaId = area.copy?.areaId {
+                guard let path = FDConvStore.relativePath(ofPackage: target, root: convRoot) else {
+                    throw MappedFileProviderError.invalidDocument("Failed to compute relative path for imported conversation")
+                }
+                try change(
+                    FilesRequest(areaId: areaId, createdMs: nowMs, action: .importConversation, path: path, conversationId: id),
+                    payload: { try FileManager.default.copyItem(at: staged, to: $0) },
+                    inCopy: importPackage,
+                )
             } else {
-                finalConversationId = sourceId
-                finalJsonlData = sourceJsonl
-                let existing = DataAreaItems.withoutMaterializing {
-                    FDConvStore.existingPackage(conversationId: sourceId, root: convRoot)
-                }
-                if let existing {
-                    try ensureConversationDownloaded(existing, area: area)
-                    targetPackageURL = existing
-                } else {
-                    targetPackageURL = ConversationPackage.packageURL(root: convRoot, conversationId: sourceId, creationMilliseconds: creationMs)
-                }
+                registerLocalStateIfNeeded(forConversationsRoot: convRoot)
+                try Self.checked { try importPackage(staged) }
             }
 
-            try DataAreaFiles.writing(targetPackageURL, options: .forMerging) { coordinatedTarget in
-                try ConversationPackage.write(jsonl: finalJsonlData, attachments: sourceAttachments, to: coordinatedTarget)
-            }
-
-            guard let relPath = FDConvStore.relativePath(ofPackage: targetPackageURL, root: convRoot) else {
+            guard let relPath = FDConvStore.relativePath(ofPackage: target, root: convRoot) else {
                 throw MappedFileProviderError.invalidDocument("Failed to compute relative path for imported conversation")
             }
-
-            let finalInfo = ConversationInfo(contents: ConversationFileContents.parse(finalJsonlData))
-            updateTitleBridge { entries in
-                entries[relPath] = TitleBridgeEntry(
-                    id: finalConversationId,
-                    title: finalInfo.title ?? "",
-                    creationMs: creationMs,
-                    modifiedMs: nowMs,
-                )
+            if let imported {
+                updateTitleBridge { entries in
+                    entries[relPath] = TitleBridgeEntry(
+                        id: imported.conversationId,
+                        title: imported.title ?? "",
+                        creationMs: imported.creationMs,
+                        modifiedMs: nowMs,
+                    )
+                }
             }
 
             let itemEntry = try entry(for: .conversationPackage(relPath))
@@ -2704,126 +2151,39 @@
             return (itemEntry, containers)
         }
 
-        /// Deterministic restore UUID matching Ato 6238:
-        /// `SHA256("restore:" + oldId.lowercased() + ":" + String(deletedAtMs))` formatted as lowercase UUID.
-        static func deterministicRestoredConversationId(oldId: String, deletedAtMs: Int64) -> String {
-            deterministicUUID(seed: "restore:\(oldId.lowercased()):\(deletedAtMs)")
-        }
-
-        private static func deterministicUUID(seed: String) -> String {
-            var bytes = Array(SHA256.hash(data: Data(seed.utf8)).prefix(16))
-            bytes[6] = (bytes[6] & 0x0F) | 0x50
-            bytes[8] = (bytes[8] & 0x3F) | 0x80
-            let uuid = UUID(uuid: (
-                bytes[0], bytes[1], bytes[2], bytes[3],
-                bytes[4], bytes[5], bytes[6], bytes[7],
-                bytes[8], bytes[9], bytes[10], bytes[11],
-                bytes[12], bytes[13], bytes[14], bytes[15],
-            ))
-            return uuid.uuidString.lowercased()
-        }
-
-        private static func rewriteConversationContents(
-            _ contents: ConversationFileContents,
-            newConversationId: String,
-        ) -> ConversationFileContents {
-            var newHeader: ConversationLine?
-            if let oldHeader = contents.header, var fields = oldHeader.json.objectValue {
-                fields["id"] = .string(newConversationId)
-                newHeader = ConversationLine(json: .object(fields))
-            }
-
-            var idMap: [String: String] = [:]
-            for line in contents.lines {
-                guard let oldId = line.id else { continue }
-                idMap[oldId] = deterministicUUID(seed: "restore-entry:\(newConversationId):\(oldId.lowercased())")
-            }
-
-            let rewrittenLines: [ConversationLine] = contents.lines.map { line in
-                guard var fields = line.json.objectValue else { return line }
-                if let oldId = fields["id"]?.stringValue, let mapped = idMap[oldId] {
-                    fields["id"] = .string(mapped)
-                }
-                if let oldParent = fields["parentId"]?.stringValue, let mapped = idMap[oldParent] {
-                    fields["parentId"] = .string(mapped)
-                }
-                if let oldTarget = fields["targetId"]?.stringValue, let mapped = idMap[oldTarget] {
-                    fields["targetId"] = .string(mapped)
-                }
-                if let oldFrom = fields["fromId"]?.stringValue, let mapped = idMap[oldFrom] {
-                    fields["fromId"] = .string(mapped)
-                }
-                if let oldKept = fields["firstKeptEntryId"]?.stringValue, let mapped = idMap[oldKept] {
-                    fields["firstKeptEntryId"] = .string(mapped)
-                }
-                if var fd = fields["fd"]?.objectValue,
-                   let oldErasedBy = fd["erasedBy"]?.stringValue,
-                   let mapped = idMap[oldErasedBy]
-                {
-                    fd["erasedBy"] = .string(mapped)
-                    fields["fd"] = .object(fd)
-                }
-                if var message = fields["message"]?.objectValue,
-                   var mfd = message["fd"]?.objectValue,
-                   let oldVersionOf = mfd["versionOf"]?.stringValue,
-                   let mapped = idMap[oldVersionOf]
-                {
-                    mfd["versionOf"] = .string(mapped)
-                    message["fd"] = .object(mfd)
-                    fields["message"] = .object(message)
-                }
-                return ConversationLine(json: .object(fields))
-            }
-
-            return ConversationFileContents(header: newHeader, lines: rewrittenLines)
-        }
-
         // MARK: - Cloud Models Implementation
 
-        /// A model file, as far as Files may have it.
-        private enum CloudModelFileContents {
-            /// `data` is what Files gets. `isCleaned`: a key was taken out of it, so it must never be written back.
-            case usable(CloudModelPayloadCodec.Payload, data: Data, isCleaned: Bool)
-            /// `name`: the model's name, when it is known and does not contain the key.
-            case unusable(FilesReason, CloudModelPayloadCodec.Payload?, name: String?)
+        private static func reason(_ refused: FilesCopyState.RefusedModel) -> FilesReason {
+            switch refused.reason {
+            case .keepsKey: .modelKeepsKey
+            case .damaged: .modelDamaged
+            case .unreadable: .modelUnreadable(FilesErrorCause(domain: refused.errorDomain ?? NSCocoaErrorDomain, code: refused.errorCode ?? CocoaError.fileReadUnknown.rawValue))
+            }
         }
 
-        /// `.usable` only with bytes that hold no key.
-        private static func contents(ofModelData data: Data) -> CloudModelFileContents {
-            guard let payload = try? CloudModelPayloadCodec.decode(data) else { return .unusable(.modelDamaged, nil, name: nil) }
-            guard MappedModelSecretGuard.hasPlaintextSecrets(in: data) else {
-                return .usable(payload, data: data, isCleaned: false)
-            }
-            let file: CloudModelFile? = switch payload {
-            case let .plist(file): file
-            case .json: try? JSONDecoder().decode(CloudModelFile.self, from: data)
-            }
-            guard let file else { return .unusable(.modelKeepsKey, payload, name: nil) }
-            let sanitized = CloudModelSecretSanitizer.sanitize(file, isInAppEdit: true)
-            // Taking the key out of its field leaves it in the name, the comment, a URL's path or the middle of a text.
-            let secrets = MappedModelSecretGuard.secretValues(in: data, takenOut: sanitized.secret)
-            guard let cleaned = try? sanitized.file.encode(),
-                  !MappedModelSecretGuard.hasPlaintextSecrets(in: cleaned),
-                  !MappedModelSecretGuard.contains(secrets, in: cleaned)
-            else {
-                let name = payload.displayName
-                return .unusable(.modelKeepsKey, payload, name: MappedModelSecretGuard.contains(secrets, in: name) ? nil : name)
-            }
-            return .usable(payload, data: cleaned, isCleaned: true)
+        /// Throws when the model cannot be read here: it is gone, FlowDown may not hand it out, or iCloud still has it.
+        private func requireModel(_ fileName: String, in area: ResolvedDataArea, orNotDownloaded: Bool = false) throws -> URL {
+            let url = try area.folder(DataAreaLayout.models).appendingPathComponent(fileName, isDirectory: false)
+            if let refused = area.copy?.refusedModels[fileName] { throw MappedFileProviderError.unavailable(Self.reason(refused)) }
+            let status = DataAreaItems.status(of: url)
+            if status == .missing { throw SharedFilesError.noSuchItem(fileName) }
+            if status == .notDownloaded, area.isUbiquitous, !orNotDownloaded { throw notDownloaded(url) }
+            return url
         }
 
         /// Reads a model file. Throws the reason when nothing of it may be handed out.
-        private func readCloudModel(at url: URL) throws -> (payload: CloudModelPayloadCodec.Payload, data: Data, isCleaned: Bool) {
-            let contents: CloudModelFileContents
-            do {
-                contents = try Self.contents(ofModelData: DataAreaFiles.reading(url, config.readModelFile))
-            } catch {
-                contents = .unusable(.modelUnreadable(FilesErrorCause(error)), nil, name: nil)
+        private func readCloudModel(at url: URL) throws -> (payload: FilesModelPayload, data: Data, isCleaned: Bool) {
+            let data: Data
+            do { data = try DataAreaFiles.reading(url, config.readModelFile) } catch {
+                let reason = FilesReason.modelUnreadable(FilesErrorCause(error))
+                logOnce(reason)
+                throw MappedFileProviderError.unavailable(reason)
             }
-            switch contents {
+            switch FilesModelFile(data: data) {
             case let .usable(payload, data, isCleaned):
                 return (payload, data, isCleaned)
-            case let .unusable(reason, _, _):
+            case let .unusable(keepsKey, _, _):
+                let reason: FilesReason = keepsKey ? .modelKeepsKey : .modelDamaged
                 logOnce(reason)
                 throw MappedFileProviderError.unavailable(reason)
             }
@@ -2831,10 +2191,20 @@
 
         /// A model file's own contents, for changing it. Throws the reason when it still holds a key too: what Files has is a
         /// copy without it, and writing that back would lose the key.
-        private func readChangeableCloudModel(at url: URL) throws -> CloudModelPayloadCodec.Payload {
+        private func readChangeableCloudModel(at url: URL) throws -> FilesModelPayload {
             let model = try readCloudModel(at: url)
             guard !model.isCleaned else { throw MappedFileProviderError.unavailable(.modelKeepsKey) }
             return model.payload
+        }
+
+        /// The model's own contents, or nil when they are not here. In the copy it never holds a key.
+        private func changeableCloudModelIfHere(at url: URL) throws -> FilesModelPayload? {
+            DataAreaItems.status(of: url) == .downloaded ? try readChangeableCloudModel(at: url) : nil
+        }
+
+        /// The time of a change made now to `model`: later than what it says.
+        private func time(ofChangeTo model: FilesModelPayload?) -> Int64 {
+            max(ConversationTimestamp.milliseconds(of: config.now()), (model?.effectiveModifiedMs ?? 0) + 1)
         }
 
         /// Every model that is not deleted. One that cannot be handed out is listed too, and opening it tells why.
@@ -2860,13 +2230,19 @@
                     var capabilities: NSFileProviderItemCapabilities = [.allowsReading, .allowsDeleting]
                 }
                 var candidates: [ModelCandidate] = []
+                let waiting = waitingChanges(in: area, models: true)
 
                 for item in try items(in: modelsURL) where !item.isDirectory {
-                    guard let objectId = SmallFileKind.model.parseFileName(item.name) else { continue }
+                    guard let objectId = SmallFileKind.model.parseFileName(item.name), !waiting.deleted.contains(item.name),
+                          area.copy?.refusedModels[item.name] == nil
+                    else { continue }
                     guard !deletedIds.contains(objectId.lowercased()) else { continue }
 
                     var candidate = ModelCandidate(fileName: item.name, objectId: objectId, displayName: objectId)
-                    defer { candidates.append(candidate) }
+                    defer {
+                        if let name = waiting.names[item.name] { candidate.displayName = name }
+                        candidates.append(candidate)
+                    }
                     var data: Data?
                     var failure: FilesErrorCause?
                     if item.status == .downloaded, !item.isPlaceholder {
@@ -2886,23 +2262,30 @@
                         continue
                     }
 
-                    let payload: CloudModelPayloadCodec.Payload?
-                    switch Self.contents(ofModelData: data) {
+                    let payload: FilesModelPayload?
+                    switch FilesModelFile(data: data) {
                     case let .usable(usable, contents, isCleaned):
                         payload = usable
                         candidate.displayName = usable.displayName
                         candidate.size = Int64(contents.count)
                         if !isCleaned { candidate.capabilities.formUnion([.allowsWriting, .allowsRenaming]) }
-                    case let .unusable(reason, known, name):
+                    case let .unusable(keepsKey, known, name):
                         payload = known
                         if let name { candidate.displayName = name }
                         candidate.size = Int64(data.count)
-                        logOnce(reason)
+                        logOnce(keepsKey ? .modelKeepsKey : .modelDamaged)
                     }
 
                     candidate.creationDate = payload?.creationDate ?? values?.creationDate
                     candidate.modificationDate = [payload?.modificationDate, values?.contentModificationDate].compactMap(\.self).max()
                     if let payload, !payload.objectId.isEmpty { candidate.objectId = payload.objectId }
+                }
+                for (fileName, refused) in area.copy?.refusedModels ?? [:] where !waiting.deleted.contains(fileName) {
+                    guard let objectId = SmallFileKind.model.parseFileName(fileName) else { continue }
+                    var candidate = ModelCandidate(fileName: fileName, objectId: objectId, displayName: refused.name ?? objectId)
+                    candidate.modificationDate = refused.modifiedMs.map { Date(timeIntervalSince1970: TimeInterval($0) / 1000) }
+                    candidates.append(candidate)
+                    logOnce(Self.reason(refused))
                 }
 
                 let names = MappedFilenameSanitizer.assignDisplayNames(
@@ -2943,12 +2326,8 @@
         /// reason is thrown.
         private func materializeCloudModel(fileName: String, to mirrorURL: URL) throws {
             let area = resolveActiveArea()
-            let modelsURL = try area.folder(DataAreaLayout.models)
-            let realURL = modelsURL.appendingPathComponent(fileName, isDirectory: false)
-            try ensureSingleFileDownloaded(realURL, area: area)
-
             let data: Data
-            do { data = try readCloudModel(at: realURL).data } catch {
+            do { data = try readCloudModel(at: requireModel(fileName, in: area)).data } catch {
                 try? FileManager.default.removeItem(at: mirrorURL)
                 throw error
             }
@@ -2958,55 +2337,55 @@
 
         private func writeBackCloudModelChange(fileName: String, mirrorURL: URL) throws {
             let area = resolveActiveArea()
-            let modelsURL = try area.folder(DataAreaLayout.models)
             guard let expectedObjectId = SmallFileKind.model.parseFileName(fileName) else {
                 throw SharedFilesError.noSuchItem(MappedItemID.cloudModel(fileName).rawIdentifier)
             }
+            let realURL = try area.folder(DataAreaLayout.models).appendingPathComponent(fileName, isDirectory: false)
             let editedData = try Data(contentsOf: mirrorURL)
-            guard !MappedModelSecretGuard.hasPlaintextSecrets(in: editedData) else {
+            guard !CloudModelSecretSanitizer.hasPlaintextSecrets(in: editedData) else {
                 throw MappedFileProviderError.plaintextSecretsRejected
             }
-            let editedPayload = try CloudModelPayloadCodec.decode(editedData)
-
-            let realURL = modelsURL.appendingPathComponent(fileName, isDirectory: false)
-            let existingMs = DataAreaItems.status(of: realURL) == .missing ? 0 : try readChangeableCloudModel(at: realURL).effectiveModifiedMs
-            let nowMs = ConversationTimestamp.milliseconds(of: config.now())
-            let updatedPayload = CloudModelPayloadCodec.updating(
-                editedPayload,
-                objectId: expectedObjectId,
-                name: nil,
-                minimumModifiedMs: max(existingMs + 1, nowMs),
-            )
-            let updatedData = try CloudModelPayloadCodec.encode(updatedPayload)
-            guard !MappedModelSecretGuard.hasPlaintextSecrets(in: updatedData) else {
+            let edited = try Self.checked { try FilesModelPayload(data: editedData) }
+            if area.copy?.refusedModels[fileName] != nil { _ = try requireModel(fileName, in: area) }
+            let existing = area.copy == nil && DataAreaItems.status(of: realURL) != .missing
+                ? try readChangeableCloudModel(at: realURL) : try changeableCloudModelIfHere(at: realURL)
+            let atMs = time(ofChangeTo: existing)
+            let updatedData = try edited.updating(objectId: expectedObjectId, modifiedMs: atMs).encoded()
+            guard !CloudModelSecretSanitizer.hasPlaintextSecrets(in: updatedData) else {
                 throw MappedFileProviderError.plaintextSecretsRejected
             }
-            try DataAreaFiles.writeSmallFile(updatedData, to: realURL)
+            if let areaId = area.copy?.areaId {
+                try change(
+                    FilesRequest(areaId: areaId, createdMs: atMs, action: .editModel, path: fileName),
+                    payload: { try updatedData.write(to: $0) },
+                    inCopy: { _ in if existing != nil { try DataAreaFiles.writeSmallFile(updatedData, to: realURL) } },
+                )
+            } else {
+                try DataAreaFiles.writeSmallFile(updatedData, to: realURL)
+            }
             try? updatedData.write(to: mirrorURL, options: .atomic)
         }
 
         private func renameCloudModel(fileName: String, toName rawName: String) throws -> MappedFileProviderEntry {
             let area = resolveActiveArea()
-            let modelsURL = try area.folder(DataAreaLayout.models)
             let newName = Self.stripExtension(rawName, ext: SmallFileKind.model.fileExtension)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !newName.isEmpty, !newName.contains("/"), !newName.contains("\0") else {
                 throw SharedFilesError.invalidName(rawName)
             }
 
-            let realURL = modelsURL.appendingPathComponent(fileName, isDirectory: false)
-            try ensureSingleFileDownloaded(realURL, area: area)
-
-            let existingPayload = try readChangeableCloudModel(at: realURL)
-            let nowMs = ConversationTimestamp.milliseconds(of: config.now())
-            let updatedPayload = CloudModelPayloadCodec.updating(
-                existingPayload,
-                objectId: nil,
-                name: newName,
-                minimumModifiedMs: max(existingPayload.effectiveModifiedMs + 1, nowMs),
-            )
-            let updatedData = try CloudModelPayloadCodec.encode(updatedPayload)
-            try DataAreaFiles.writeSmallFile(updatedData, to: realURL)
+            let realURL = try requireModel(fileName, in: area, orNotDownloaded: true)
+            if let areaId = area.copy?.areaId {
+                let existing = try changeableCloudModelIfHere(at: realURL)
+                let atMs = time(ofChangeTo: existing)
+                try change(FilesRequest(areaId: areaId, createdMs: atMs, action: .renameModel, path: fileName, name: newName)) { _ in
+                    guard let existing else { return }
+                    try DataAreaFiles.writeSmallFile(existing.updating(name: newName, modifiedMs: atMs).encoded(), to: realURL)
+                }
+            } else {
+                let existing = try readChangeableCloudModel(at: realURL)
+                try DataAreaFiles.writeSmallFile(existing.updating(name: newName, modifiedMs: time(ofChangeTo: existing)).encoded(), to: realURL)
+            }
 
             removeMirrorSlot(category: "cmodel", key: fileName)
             return try entry(for: .cloudModel(fileName))
@@ -3014,26 +2393,26 @@
 
         private func deleteCloudModel(fileName: String) throws {
             let area = resolveActiveArea()
-            let modelsURL = try area.folder(DataAreaLayout.models)
             let deletedURL = try area.folder(DataAreaLayout.deleted)
-            guard let objectId = SmallFileKind.model.parseFileName(fileName) else {
-                throw SharedFilesError.noSuchItem(MappedItemID.cloudModel(fileName).rawIdentifier)
-            }
-            let realURL = modelsURL.appendingPathComponent(fileName, isDirectory: false)
-            guard DataAreaItems.status(of: realURL) != .missing else {
+            let realURL = try area.folder(DataAreaLayout.models).appendingPathComponent(fileName, isDirectory: false)
+            guard let objectId = SmallFileKind.model.parseFileName(fileName),
+                  DataAreaItems.status(of: realURL) != .missing || area.copy?.refusedModels[fileName] != nil
+            else {
                 throw SharedFilesError.noSuchItem(MappedItemID.cloudModel(fileName).rawIdentifier)
             }
 
-            // 1. Write Deleted/<objectId>.fdmodel marker FIRST (coordinated).
-            let markerURL = deletedURL.appendingPathComponent(SmallFileKind.model.fileName(for: objectId), isDirectory: false)
-            try DataAreaFiles.writeSmallFile(Data(), to: markerURL)
-
-            // 2. Remove real .fdmodel file via NSFileCoordinator (only if downloaded).
-            if DataAreaItems.status(of: realURL) == .downloaded {
+            if let areaId = area.copy?.areaId {
+                let refusedMs = area.copy?.refusedModels[fileName]?.modifiedMs.map { $0 + 1 } ?? 0
+                let atMs = max(time(ofChangeTo: try? changeableCloudModelIfHere(at: realURL)), refusedMs)
+                try change(FilesRequest(areaId: areaId, createdMs: atMs, action: .deleteModel, path: fileName)) { _ in
+                    try Self.removeFromCopy(realURL)
+                }
+            } else {
+                // The marker first, so a delete that stops half-way is finished, not undone.
+                try DataAreaFiles.writeSmallFile(Data(), to: deletedURL.appendingPathComponent(SmallFileKind.model.fileName(for: objectId), isDirectory: false))
                 try DataAreaFiles.remove(realURL)
             }
 
-            // 3. Remove mirror cache.
             removeMirrorSlot(category: "cmodel", key: fileName)
         }
 
@@ -3044,16 +2423,33 @@
 
             let data = try DataAreaFiles.read(sourceURL)
             // CRITICAL SECRET GUARD: reject any imported .fdmodel containing plaintext secrets or corrupt payload.
-            guard !MappedModelSecretGuard.hasPlaintextSecrets(in: data) else {
+            guard !CloudModelSecretSanitizer.hasPlaintextSecrets(in: data) else {
                 throw MappedFileProviderError.plaintextSecretsRejected
             }
-            let payload = try CloudModelPayloadCodec.decode(data)
-            var targetObjectId = payload.objectId
-            guard SmallFileKind.isValidObjectId(targetObjectId) else {
+            let payload = try Self.checked { try FilesModelPayload(data: data) }
+            guard SmallFileKind.isValidObjectId(payload.objectId) else {
                 throw MappedFileProviderError.invalidDocument("Cloud model objectId is invalid")
             }
 
+            if let areaId = area.copy?.areaId {
+                let fileName = SmallFileKind.model.fileName(for: payload.objectId)
+                let realURL = modelsURL.appendingPathComponent(fileName, isDirectory: false)
+                if area.copy?.refusedModels[fileName] != nil { _ = try requireModel(fileName, in: area) }
+                let atMs = try time(ofChangeTo: changeableCloudModelIfHere(at: realURL))
+                let imported = try payload.updating(modifiedMs: atMs).encoded()
+                try change(
+                    FilesRequest(areaId: areaId, createdMs: atMs, action: .importModel, path: fileName),
+                    payload: { try imported.write(to: $0) },
+                    inCopy: { _ in
+                        guard DataAreaItems.status(of: realURL) != .notDownloaded else { return }
+                        try DataAreaFiles.writeSmallFile(imported, to: realURL)
+                    },
+                )
+                return try entry(for: .cloudModel(fileName))
+            }
+
             // Small-file tombstones always win: if Deleted/<id>.fdmodel exists, assign a fresh objectId so it isn't immediately purged.
+            var targetObjectId = payload.objectId
             let existingDeletedMarker = deletedURL.appendingPathComponent(SmallFileKind.model.fileName(for: targetObjectId), isDirectory: false)
             let isDeleted = DataAreaItems.status(of: existingDeletedMarker) != .missing
                 || DataAreaItems.list(in: deletedURL).contains {
@@ -3063,28 +2459,16 @@
             let finalData: Data
             if isDeleted {
                 targetObjectId = UUID().uuidString
-                let rekeyed = CloudModelPayloadCodec.updating(
-                    payload,
-                    objectId: targetObjectId,
-                    name: nil,
-                    minimumModifiedMs: ConversationTimestamp.milliseconds(of: config.now()),
-                )
-                finalData = try CloudModelPayloadCodec.encode(rekeyed)
+                finalData = try payload.updating(objectId: targetObjectId, modifiedMs: time(ofChangeTo: payload)).encoded()
             } else {
-                finalData = try CloudModelPayloadCodec.encode(payload)
+                finalData = try payload.encoded()
             }
 
             let fileName = SmallFileKind.model.fileName(for: targetObjectId)
             let targetURL = modelsURL.appendingPathComponent(fileName, isDirectory: false)
             // Never over a model file that still holds its key, or is damaged and may hold it, which would be lost: the copies
             // Files has come without it.
-            if let existing = try DataAreaFiles.readIfPresent(targetURL) {
-                switch Self.contents(ofModelData: existing) {
-                case .usable(_, _, isCleaned: false): break
-                case .usable: throw MappedFileProviderError.unavailable(.modelKeepsKey)
-                case let .unusable(reason, _, _): throw MappedFileProviderError.unavailable(reason)
-                }
-            }
+            if DataAreaItems.status(of: targetURL) != .missing { _ = try readChangeableCloudModel(at: targetURL) }
             try DataAreaFiles.writeSmallFile(finalData, to: targetURL)
 
             return try entry(for: .cloudModel(fileName))
@@ -3100,7 +2484,7 @@
                 guard try Self.isFolder(dirURL) else { return [] }
                 names = try FileManager.default.contentsOfDirectory(atPath: dirURL.path)
             } catch {
-                let reason = Self.reason(for: error, at: dirURL)
+                let reason = FilesReason.dataUnreadable(FilesErrorCause(error))
                 logOnce(reason)
                 throw MappedFileProviderError.unavailable(reason)
             }
@@ -3314,26 +2698,6 @@
                 _ = try fm.replaceItemAt(destination, withItemAt: staging, backupItemName: nil, options: [])
             } else {
                 try fm.moveItem(at: staging, to: destination)
-            }
-        }
-
-        private static func replaceFileAtomically(at url: URL, with data: Data) throws {
-            let fm = FileManager.default
-            let folder = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: url, create: true)
-            defer { try? fm.removeItem(at: folder) }
-            let temporary = folder.appendingPathComponent(url.lastPathComponent, isDirectory: false)
-            try data.write(to: temporary)
-            let handle = try FileHandle(forUpdating: temporary)
-            try handle.synchronize()
-            try handle.close()
-            guard rename(temporary.path, url.path) == 0 else {
-                throw CocoaError(
-                    .fileWriteUnknown,
-                    userInfo: [
-                        NSFilePathErrorKey: url.path,
-                        NSUnderlyingErrorKey: POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO),
-                    ],
-                )
             }
         }
     }

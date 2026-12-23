@@ -9,14 +9,10 @@
     /// Why Files cannot show something of FlowDown's. Files gets an error for every case, so a folder that cannot be read
     /// never looks like an empty one.
     enum FilesReason: Hashable, Sendable {
-        /// FlowDown keeps its data in iCloud, and this extension gets no iCloud container.
-        case iCloudUnavailable
-        /// FlowDown has not said yet where its data is, and there is none to fall back to.
+        /// FlowDown has not said yet where its data is, or has not finished the copy of its data in iCloud.
         case notOpenedYet
         /// The data area, or a folder in it, is there but cannot be read.
         case dataUnreadable(FilesErrorCause)
-        /// The folder is in iCloud, and what is in it is not known here yet.
-        case folderNotDownloaded(URL)
         /// The key in a model file cannot be taken out, so the file is not handed out.
         case modelKeepsKey
         case modelDamaged
@@ -25,10 +21,8 @@
         /// For the log: which reason, without paths, names or contents.
         var logText: String {
             switch self {
-            case .iCloudUnavailable: "FlowDown uses iCloud, but the extension gets no iCloud container"
-            case .notOpenedYet: "no published state and no local data"
+            case .notOpenedYet: "no published state and no local data, or no whole copy of the data in iCloud"
             case let .dataUnreadable(cause): "the data area cannot be read: \(cause.text)"
-            case .folderNotDownloaded: "a folder is not downloaded from iCloud"
             case .modelKeepsKey: "a model file keeps a key that cannot be taken out"
             case .modelDamaged: "a model file is damaged"
             case let .modelUnreadable(cause): "a model file cannot be read: \(cause.text)"
@@ -39,19 +33,13 @@
         /// each cause takes the code whose text comes closest. The exact reason is in the log.
         func error(_ text: FilesText) -> NSError {
             switch self {
-            case .iCloudUnavailable:
-                // "You don't have permission to see its contents."
-                CocoaError(.fileReadNoPermission) as NSError
             case .notOpenedYet:
                 // "You need to authenticate in the FlowDown app", with a button that opens FlowDown, which then says where
-                // its data is.
+                // its data is and makes the copy.
                 NSFileProviderError(.notAuthenticated) as NSError
             case .dataUnreadable:
                 // "An unknown error."
                 NSFileProviderError(.cannotSynchronize) as NSError
-            case .folderNotDownloaded:
-                // "The connection to the server timed out."
-                NSFileProviderError(.serverUnreachable) as NSError
             case .modelKeepsKey:
                 Self.modelError(text.modelKeepsKey)
             case .modelDamaged:

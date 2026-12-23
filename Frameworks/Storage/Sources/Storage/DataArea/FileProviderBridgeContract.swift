@@ -9,7 +9,6 @@ import os
 /// or resetting a File Provider domain can never delete user conversations, models, or bridge state.
 public enum FileProviderBridgeContract {
     public static let appGroupIdentifier = "group.wiki.qaq"
-    public static let iCloudContainerIdentifier = "iCloud.wiki.qaq.flow.sync"
     public static let darwinDidChangeNotificationName = "wiki.qaq.flowdown.fileprovider.didChange"
 
     /// Virtual root folder identifiers exposed by `FlowDownFileProvider` in the Files app.
@@ -74,6 +73,9 @@ public struct FileProviderActiveAreaState: Codable, Equatable, Sendable {
     /// The language the app runs in (`zh-Hans`, `en`), so the extension speaks it too. Nil in states written by a
     /// version that did not publish it yet.
     public var language: String?
+    /// Which iCloud account's data the app uses (`FilesAreaIdentity`): only a copy with the same id may be shown. Nil for
+    /// local data, and in states written by a version without the copy.
+    public var areaId: String?
 
     public init(
         version: Int = Self.currentVersion,
@@ -82,6 +84,7 @@ public struct FileProviderActiveAreaState: Codable, Equatable, Sendable {
         iCloudFolderName: String,
         updatedAtMs: Int64,
         language: String? = nil,
+        areaId: String? = nil,
     ) {
         self.version = version
         self.kind = kind
@@ -89,6 +92,7 @@ public struct FileProviderActiveAreaState: Codable, Equatable, Sendable {
         self.iCloudFolderName = iCloudFolderName
         self.updatedAtMs = updatedAtMs
         self.language = language
+        self.areaId = areaId
     }
 
     public static func read(from url: URL) -> FileProviderActiveAreaState? {
