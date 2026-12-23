@@ -101,15 +101,16 @@ extension RichEditorView {
         }
     }
 
-    func insertTextAttachment(content: String, preferredName: String?) {
+    func insertTextAttachment(content: String, preferredName: String?, into target: TemporaryStorage? = nil) {
         guard !content.isEmpty else { return }
+        let target = target ?? storage
         let fallback = NSLocalizedString("Pasteboard", comment: "") + "-\(UUID().uuidString)"
         let invalid = CharacterSet(charactersIn: "/\\:?%*|\"<>")
         let parts = (preferredName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").components(separatedBy: invalid).filter { !$0.isEmpty }
-        let url = storage.storageDir.appendingPathComponent(parts.isEmpty ? fallback : parts.joined(separator: "-")).appendingPathExtension("txt")
+        let url = target.storageDir.appendingPathComponent(parts.isEmpty ? fallback : parts.joined(separator: "-")).appendingPathExtension("txt")
         do {
             try content.write(to: url, atomically: true, encoding: .utf8)
-            process(file: url)
+            importPlainTextFile(url, into: target)
         } catch {
             delegate?.onRichEditorError(NSLocalizedString("Failed to save text.", comment: ""))
         }
@@ -192,10 +193,19 @@ extension RichEditorView {
         }
     }
 
-    func handleDroppedText(_ text: String) {
-        guard !text.isEmpty, delegate?.onRichEditorIsReadOnly() != true, !toolApproval.isPresenting else { return }
+    /// `target` is the draft the text was dropped in, the open one if there is none.
+    func handleDroppedText(_ text: String, into target: TemporaryStorage? = nil) {
+        guard !text.isEmpty else { return }
+        let target = target ?? storage
+        if isOpen(target) {
+            guard delegate?.onRichEditorIsReadOnly() != true, !toolApproval.isPresenting else { return }
+        }
         if EditorBehavior.pasteLargeTextContentAsFile, text.count > 512 {
-            insertTextAttachment(content: text, preferredName: nil)
+            insertTextAttachment(content: text, preferredName: nil, into: target)
+            return
+        }
+        guard isOpen(target) else {
+            changeDraft(of: target) { $0.text += text }
             return
         }
         let existing = inputEditor.textView.text ?? ""
@@ -204,21 +214,27 @@ extension RichEditorView {
         handleTextChanged(updated)
     }
 
-    /// Adds to the draft of the conversation an attachment was chosen in, which may not be the open one any more.
-    /// `target` may be another object than `storage` for the same conversation: each opening makes a new one.
-    private func insert(_ attachment: Object.Attachment, into target: TemporaryStorage, replacing photo: LoadingPhoto.ID? = nil) {
-        if target.id == storage.id {
-            attachmentsBar.insert(item: attachment, replacingLoading: photo)
-            return
-        }
+    /// Compares ids: each opening of a conversation makes a new `storage`.
+    private func isOpen(_ target: TemporaryStorage) -> Bool { target.id == storage.id }
+
+    /// Changes the stored draft of a conversation that is not open. False if the conversation is gone.
+    @discardableResult
+    private func changeDraft(of target: TemporaryStorage, _ change: (inout Object) -> Void) -> Bool {
         let manager = ConversationManager.shared
-        guard manager.conversation(identifier: target.id) != nil else {
-            try? FileManager.default.removeItem(at: target.absoluteURL(attachment.storageSuffix))
-            return
-        }
+        guard manager.conversation(identifier: target.id) != nil else { return false }
         var draft = manager.getRichEditorObject(identifier: target.id) ?? Object()
-        draft.attachments.append(attachment)
+        change(&draft)
         manager.setRichEditorObject(identifier: target.id, draft)
+        return true
+    }
+
+    /// Adds to the draft of the conversation an attachment was chosen in, which may not be the open one any more.
+    private func insert(_ attachment: Object.Attachment, into target: TemporaryStorage, replacing photo: LoadingPhoto.ID? = nil) {
+        if isOpen(target) {
+            attachmentsBar.insert(item: attachment, replacingLoading: photo)
+        } else if !changeDraft(of: target, { $0.attachments.append(attachment) }) {
+            try? FileManager.default.removeItem(at: target.absoluteURL(attachment.storageSuffix))
+        }
     }
 
     // MARK: Photos on Their Way
@@ -232,7 +248,7 @@ extension RichEditorView {
     }
 
     func showLoadingPhotos() {
-        attachmentsBar.show(loading: loadingPhotos.filter { $0.target.id == storage.id }.map(\.id))
+        attachmentsBar.show(loading: loadingPhotos.filter { isOpen($0.target) }.map(\.id))
     }
 
     func cancelLoadingPhoto(_ id: LoadingPhoto.ID) {
@@ -337,7 +353,7 @@ extension RichEditorView {
                 try? FileManager.default.removeItem(at: cleanupDir)
             }
         }
-        guard target.id != storage.id || delegate?.onRichEditorIsReadOnly() != true else { return }
+        guard !isOpen(target) || delegate?.onRichEditorIsReadOnly() != true else { return }
         if let photo, !loadingPhotos.contains(where: { $0.id == photo }) { return }
         let fileType = UTType(filenameExtension: file.pathExtension)
         if fileType?.conforms(to: .audio) == true {
@@ -544,7 +560,7 @@ extension RichEditorView {
                 await Object.Attachment.makeImageAttachment(image: image, storage: $0)
             }
         }
-        guard target.id == storage.id else { return }
+        guard isOpen(target) else { return }
         await Self.presentAlertAndWait(on: presenter, title: "Success", message: "Successfully imported \(images.count) page(s) from PDF.")
     }
 
@@ -718,7 +734,7 @@ extension RichEditorView: UIDropInteractionDelegate {
                         guard let text = reading as? String else { return }
                         Task { @MainActor [weak self] in
                             self?.importQueue.enqueue { [weak self] in
-                                self?.handleDroppedText(text)
+                                self?.handleDroppedText(text, into: target)
                             }
                         }
                     }
@@ -727,7 +743,7 @@ extension RichEditorView: UIDropInteractionDelegate {
                         guard let data, let text = String(data: data, encoding: .utf8) else { return }
                         Task { @MainActor [weak self] in
                             self?.importQueue.enqueue { [weak self] in
-                                self?.handleDroppedText(text)
+                                self?.handleDroppedText(text, into: target)
                             }
                         }
                     }
