@@ -353,6 +353,7 @@ final class LiveBackgroundSyncPerformer: BackgroundSyncPerforming, @unchecked Se
             maxPackagesToParse: maxPackagesToParse,
             maxDownloadRequests: maxDownloadRequests,
             maxMarkerDownloadRequests: maxMarkerDownloadRequests,
+            launchWait: min(10, timeLimit / 2),
             isCancelled: isCancelled,
         )
         output.skippedNeedsFullRebuild = indexOutcome.skippedNeedsFullRebuild
@@ -433,36 +434,14 @@ final class LiveBackgroundSyncPerformer: BackgroundSyncPerforming, @unchecked Se
         maxPackagesToParse: Int,
         maxDownloadRequests: Int,
         maxMarkerDownloadRequests: Int,
+        launchWait: TimeInterval,
         isCancelled: @escaping @Sendable () -> Bool,
     ) async -> ConversationIndexReconciler.IncrementalBackgroundResult {
-        if let reconciler = ConversationManager.shared.files.activeReconciler, reconciler.area === area {
-            return await reconciler.reconcileIncrementalBounded(
-                maxPackagesToParse: maxPackagesToParse,
-                maxDownloadRequests: maxDownloadRequests,
-                maxMarkerDownloadRequests: maxMarkerDownloadRequests,
-                shouldCancel: isCancelled,
-            )
-        }
-
-        // Cold background launch before `ConversationManager` attached a reconciler: reuse an existing warm index
-        // without creating or rebuilding from scratch.
-        let indexURL = ConversationIndex.defaultFileURL(for: area)
-        guard FileManager.default.fileExists(atPath: indexURL.path) else {
+        // Only the launch's own index: a second one would write rows the list never hears of.
+        guard let reconciler = await ConversationManager.shared.files.startedReconciler(for: area, within: launchWait) else {
             return ConversationIndexReconciler.IncrementalBackgroundResult(skippedNeedsFullRebuild: true)
         }
-        guard let tempIndex = try? ConversationIndex(fileURL: indexURL, rootIdentity: area.identity) else {
-            return ConversationIndexReconciler.IncrementalBackgroundResult(skippedNeedsFullRebuild: true)
-        }
-        defer { tempIndex.close() }
-        guard !tempIndex.needsFullRebuild else {
-            return ConversationIndexReconciler.IncrementalBackgroundResult(skippedNeedsFullRebuild: true)
-        }
-        let tempReconciler = ConversationIndexReconciler(
-            area: area,
-            index: tempIndex,
-            scanner: LocalDirectoryPackageScanner(area: area),
-        )
-        return await tempReconciler.reconcileIncrementalBounded(
+        return await reconciler.reconcileIncrementalBounded(
             maxPackagesToParse: maxPackagesToParse,
             maxDownloadRequests: maxDownloadRequests,
             maxMarkerDownloadRequests: maxMarkerDownloadRequests,

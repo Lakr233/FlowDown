@@ -245,6 +245,9 @@ final class ConversationFileList: @unchecked Sendable {
     private var generation = 0
     private var reconciler: ConversationIndexReconciler?
     private var index: ConversationIndex?
+    /// The launch started `reconciler`: what it changes is published.
+    private var isReconcilerStarted = false
+    private var startWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
 
     private func isDeletedLocked(_ key: String) -> Bool {
         remoteDeletedIds.contains(key) || localPendingDeletes[key] != nil
@@ -869,6 +872,41 @@ final class ConversationFileList: @unchecked Sendable {
     /// Whether `generation` is still the current launch generation.
     func isCurrentGeneration(_ token: Int) -> Bool { lock.withLock { generation == token } }
 
+    /// The reconciler attached was started: whoever waits for it goes on.
+    func reconcilerStarted(_ started: ConversationIndexReconciler) {
+        let waiters: [CheckedContinuation<Void, Never>] = lock.withLock {
+            guard reconciler === started else { return [] }
+            isReconcilerStarted = true
+            defer { startWaiters.removeAll() }
+            return Array(startWaiters.values)
+        }
+        for waiter in waiters { waiter.resume() }
+    }
+
+    private func stopWaitingForStart(_ id: UUID) {
+        lock.withLock { startWaiters.removeValue(forKey: id) }?.resume()
+    }
+
+    /// The reconciler of `area` once the launch has started it; nil when there is none after `timeout`, or the task is
+    /// cancelled.
+    func startedReconciler(for area: any DataArea, within timeout: TimeInterval) async -> ConversationIndexReconciler? {
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let waits: Bool = lock.withLock {
+                    guard reconciler == nil || !isReconcilerStarted || reconciler?.area !== area, !Task.isCancelled else { return false }
+                    startWaiters[id] = continuation
+                    return true
+                }
+                guard waits else { return continuation.resume() }
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) { self.stopWaitingForStart(id) }
+            }
+        } onCancel: {
+            stopWaitingForStart(id)
+        }
+        return lock.withLock { isReconcilerStarted && reconciler?.area === area ? reconciler : nil }
+    }
+
     /// Attaches the data area's reconciler and index if `token` is still current. Returns false when superseded.
     @discardableResult
     func attach(reconciler newReconciler: ConversationIndexReconciler, index newIndex: ConversationIndex, generation token: Int) -> Bool {
@@ -877,6 +915,7 @@ final class ConversationFileList: @unchecked Sendable {
             let oldR = reconciler
             let oldI = index
             reconciler = newReconciler
+            isReconcilerStarted = false
             index = newIndex
             // Made while there was no reconciler (the data area was being opened).
             for key in optimisticCreatedIds {
@@ -1482,6 +1521,7 @@ extension ConversationManager {
                     onChange: onChange,
                     onReload: onReload,
                 )
+                shared.files.reconcilerStarted(reconciler)
                 finish.invokeOnce()
             }
         } else {
@@ -1524,6 +1564,7 @@ extension ConversationManager {
                     }
                 },
             )
+            shared.files.reconcilerStarted(reconciler)
         }
     }
 

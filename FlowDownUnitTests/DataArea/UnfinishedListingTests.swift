@@ -298,7 +298,6 @@ struct UnfinishedListingTests {
             }
         }
 
-        // Today: the list is only ["Here"]; the new conversation is in the index and appears after the next start.
         @Test @MainActor
         func `a conversation a background refresh found while the app was being opened is in the list`() async throws {
             try await Self.openDuringRefresh("opened during a refresh", refreshes: true)
