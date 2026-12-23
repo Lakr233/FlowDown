@@ -292,6 +292,8 @@ final class FDConvSession: @unchecked Sendable {
         var cancelled = false
         var failed = false
         var followsToolResults = false
+        /// The last reply was cut by the model's output limit.
+        var reachedLengthLimit = false
         /// A holder of an image a model generated was written: a stopped retry that wrote one is not undone, so the image
         /// is kept.
         var wroteImages = false
@@ -2240,6 +2242,7 @@ final class FDConvSession: @unchecked Sendable {
             turn.live = nil
         }
         if let summary = turn.summary, KWWKToolBridge.reachedRoundLimit(summary) { appendHint(KWWKToolBridge.roundLimitHint) }
+        if turn.reachedLengthLimit, !turn.cancelled, !turn.failed { appendHint(String(localized: "The reply reached the length limit and stopped here.")) }
         if turn.cancelled, turn.retrying != nil, !turn.wroteReply(in: store.tree), !turn.wroteImages {
             // A retry stopped before any of its reply arrived: undone (what it wrote is erased), so the reply it was for
             // stays shown, as nothing replaced it.
@@ -2738,6 +2741,7 @@ final class FDConvSession: @unchecked Sendable {
                 publishGeneratedImages(live)
             }
             turn.followsToolResults = false
+            turn.reachedLengthLimit = reply.stopReason == .length
         }
         show()
     }

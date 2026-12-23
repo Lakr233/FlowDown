@@ -39,7 +39,6 @@ struct ReplyEndTests {
         return hints
     }
 
-    // Today: no hint; the rows are only the question and "The answer is".
     @Test @MainActor
     func `a reply cut by the output limit is followed by a notice`() async throws {
         let hints = try await Self.hintsAfterReply(finish: "length")
