@@ -62,6 +62,8 @@
     struct TitleBridgeEntry: Codable, Equatable, Sendable {
         var id: String
         var title: String
+        /// `FileProviderConversationTitleEntry.isDate`.
+        var isDate: Bool?
         var creationMs: Int64
         var modifiedMs: Int64
 
@@ -105,7 +107,7 @@
         case cloudModel(String) // <objectId>.fdmodel under Models/
         case localModel(String) // relativePath under Models.Local/
 
-        static let convDirPrefix = "convdir:"
+        static let convDirPrefix = FileProviderBridgeContract.conversationFolderPrefix
         static let convPkgPrefix = "convpkg:"
         static let cloudModelPrefix = "cmodel:"
         static let localModelPrefix = "lmodel:"
@@ -1427,29 +1429,42 @@
                     return changed
                 } catch {
                     let atMs = ConversationTimestamp.milliseconds(of: config.now())
-                    let reason = Self.unsavedReason(error, atMs: atMs)
+                    let reason = Self.unsavedReason(error, isModel: url.pathExtension.lowercased() == SmallFileKind.model.fileExtension, atMs: atMs)
                     Self.logger.error("[FPMap] a change was not saved: \(reason.kind.rawValue, privacy: .public) \(reason.domain, privacy: .public) \(reason.code)")
                     guard let id else { return [] }
                     do {
-                        try unsaved.keep(url, containsKey: reason.kind == .containsKey, atMs: atMs)
+                        try unsaved.keep(url, atMs: atMs)
                     } catch { Self.logger.error("[FPMap] what was not saved cannot be kept: \(FilesErrorCause(error).text, privacy: .public)") }
                     do { try unsaved.set(reason, for: id.rawIdentifier) } catch {
                         Self.logger.error("[FPMap] cannot mark an item as not saved: \(FilesErrorCause(error).text, privacy: .public)")
                     }
+                    if case .cloudModel = id { Self.removeKey(fromMirror: url) }
                     try? FileManager.default.removeItem(at: url.deletingLastPathComponent().appendingPathComponent(Self.mirrorStampSidecarName, isDirectory: false))
                     return [id.parent.itemIdentifier, id.itemIdentifier]
                 }
             }
         }
 
-        private static func unsavedReason(_ error: Error, atMs: Int64) -> FilesUnsavedReason {
+        private static func unsavedReason(_ error: Error, isModel: Bool, atMs: Int64) -> FilesUnsavedReason {
             let cause = FilesErrorCause(error)
             let kind: FilesUnsavedReason.Kind = switch error {
+            case MappedFileProviderError.invalidDocument where isModel: .modelFormat
             case MappedFileProviderError.plaintextSecretsRejected: .containsKey
             case MappedFileProviderError.invalidDocument, is ConversationMerge.MergeError: .damaged
             default: .failed
             }
             return FilesUnsavedReason(kind: kind, domain: cause.domain, code: cause.code, atMs: atMs)
+        }
+
+        /// A refused model stays where other apps read it until it is opened again, so the key goes at once: out of the file,
+        /// or with the file when it cannot be told where the key is.
+        private static func removeKey(fromMirror url: URL) {
+            guard let data = try? Data(contentsOf: url), let clean = FilesModelFile.withoutKey(data) else {
+                try? FileManager.default.removeItem(at: url)
+                return
+            }
+            guard clean != data else { return }
+            do { try clean.write(to: url, options: .atomic) } catch { try? FileManager.default.removeItem(at: url) }
         }
 
         private func withUnsavedReasons(_ entries: [MappedFileProviderEntry]) -> [MappedFileProviderEntry] {
@@ -1832,7 +1847,10 @@
                         let bridge = titles[childRel]
 
                         var resolvedId = bridge?.id.lowercased()
-                        var resolvedTitle = bridge?.title
+                        // It is here now, so it says its title itself.
+                        var resolvedTitle = isLocallyDownloaded && bridge?.isDate == true ? nil : bridge?.title
+                        // A name can have no ":", and this has to look like the time FlowDown shows.
+                        if bridge?.isDate == true { resolvedTitle = resolvedTitle?.replacingOccurrences(of: ":", with: "\u{2236}") }
                         var creationMs = bridge?.creationMs
                         var modifiedMs = bridge?.modifiedMs
 
@@ -2120,7 +2138,7 @@
                 let existing = entries[rel]
                 entries[rel] = TitleBridgeEntry(
                     id: editedId,
-                    title: updatedInfo.title ?? existing?.title ?? "",
+                    title: updatedInfo.title ?? (existing?.isDate == true ? nil : existing?.title) ?? "",
                     creationMs: existing?.creationMs ?? creationMs,
                     modifiedMs: max(existing?.modifiedMs ?? 0, nowMs),
                 )
@@ -2150,7 +2168,7 @@
                 let request = FilesRequest(
                     areaId: areaId, createdMs: contents.map { FilesConversationChange.time(ofChangeTo: $0, nowMs: nowMs) } ?? nowMs,
                     action: .renameConversation, path: rel,
-                    conversationId: contents?.header?.id?.lowercased() ?? readTitleBridge()?.entries[rel]?.id.lowercased(), name: title,
+                    conversationId: knownConversationId(contents, rel), name: title,
                 )
                 try change(request, inCopy: { _ in if contents != nil { try rename(entryId: request.entryId) } })
             } else {
@@ -2174,6 +2192,12 @@
             return entry
         }
 
+        /// Nil for one FlowDown has not downloaded yet: the id it has in the app until then says nothing in the archive.
+        private func knownConversationId(_ contents: ConversationFileContents?, _ rel: String) -> String? {
+            let id = contents?.header?.id?.lowercased() ?? readTitleBridge()?.entries[rel]?.id.lowercased()
+            return id.flatMap { ConversationDeletion.isValidMarkerConversationId($0) ? $0 : nil }
+        }
+
         /// Nil when the conversation is not here as a whole.
         private func conversationContents(of packageURL: URL) -> ConversationFileContents? {
             guard FDConvStore.packageStatus(of: packageURL) == .downloaded else { return nil }
@@ -2189,8 +2213,7 @@
             }
 
             let contents = conversationContents(of: realPackageURL)
-            var conversationId = contents?.header?.id?.lowercased() ?? readTitleBridge()?.entries[rel]?.id.lowercased()
-            if let id = conversationId, !ConversationDeletion.isValidMarkerConversationId(id) { conversationId = nil }
+            let conversationId = knownConversationId(contents, rel)
             let nowMs = ConversationTimestamp.milliseconds(of: config.now())
 
             if let areaId = area.copy?.areaId {
@@ -2476,12 +2499,10 @@
             guard let expectedObjectId = SmallFileKind.model.parseFileName(fileName) else {
                 throw SharedFilesError.noSuchItem(MappedItemID.cloudModel(fileName).rawIdentifier)
             }
-            let realURL = try area.folder(DataAreaLayout.models).appendingPathComponent(fileName, isDirectory: false)
+            // What the person wrote first: what is wrong with it can be told also when the data cannot be reached.
             let editedData = try Data(contentsOf: mirrorURL)
-            guard !CloudModelSecretSanitizer.hasPlaintextSecrets(in: editedData) else {
-                throw MappedFileProviderError.plaintextSecretsRejected
-            }
-            let edited = try Self.checked { try FilesModelPayload(data: editedData) }
+            let edited = try Self.checked { try FilesModelFile.edited(editedData) }
+            let realURL = try area.folder(DataAreaLayout.models).appendingPathComponent(fileName, isDirectory: false)
             if area.copy?.refusedModels[fileName] != nil { _ = try requireModel(fileName, in: area) }
             let existing = area.copy == nil && DataAreaItems.status(of: realURL) != .missing
                 ? try readChangeableCloudModel(at: realURL) : try changeableCloudModelIfHere(at: realURL)
@@ -2561,10 +2582,7 @@
 
             let data = try DataAreaFiles.read(sourceURL)
             // CRITICAL SECRET GUARD: reject any imported .fdmodel containing plaintext secrets or corrupt payload.
-            guard !CloudModelSecretSanitizer.hasPlaintextSecrets(in: data) else {
-                throw MappedFileProviderError.plaintextSecretsRejected
-            }
-            let payload = try Self.checked { try FilesModelPayload(data: data) }
+            let payload = try Self.checked { try FilesModelFile.edited(data) }
             guard SmallFileKind.isValidObjectId(payload.objectId) else {
                 throw MappedFileProviderError.invalidDocument("Cloud model objectId is invalid")
             }

@@ -116,7 +116,14 @@
                 completionHandler(nil)
                 return
             }
-            completionHandler(NSFileProviderSyncAnchor(snapshotStore.remember(MappedFilesSnapshot(entries: listing.entries))))
+            let snapshot = MappedFilesSnapshot(entries: listing.entries)
+            guard listing.unlisted.isEmpty else {
+                // Remembered, it would say that what cannot be listed now was never there, and its delete later would be
+                // told to nobody. An anchor that is not known expires once everything can be listed (`enumerateChanges`).
+                completionHandler(NSFileProviderSyncAnchor(Data("unlisted".utf8) + snapshot.anchor))
+                return
+            }
+            completionHandler(NSFileProviderSyncAnchor(snapshotStore.remember(snapshot)))
         }
 
         private func currentEntries() throws -> MappedWorkingSet {

@@ -44,6 +44,26 @@ public enum FilesModelFile {
         self = .usable(payload, data: cleaned, isCleaned: true)
     }
 
+    /// What can be left of a model file where others may read it: nothing that is, or may be, a key. Nil when that is not sure.
+    public static func withoutKey(_ data: Data) -> Data? {
+        guard case let .usable(_, data, _) = FilesModelFile(data: data), !CloudModelSecretSanitizer.hasPlaintextSecrets(in: data) else { return nil }
+        return data
+    }
+
+    /// The model in what another app wrote. A file that is not one, or in which a field cannot be read, is told apart from
+    /// one with a key.
+    public static func edited(_ data: Data) throws -> FilesModelPayload {
+        let payload = try FilesModelPayload(data: data)
+        guard CloudModelSecretSanitizer.hasPlaintextSecrets(in: data) else { return payload }
+        guard let file = payload.decodedFile else { throw FilesChangeError.invalidDocument("a field of the .fdmodel file cannot be read") }
+        if case .usable(_, _, isCleaned: true) = FilesModelFile(data: data) { throw FilesChangeError.plaintextSecrets }
+        let sanitized = CloudModelSecretSanitizer.sanitize(file, isInAppEdit: true)
+        guard sanitized.didExtractSecrets || !secretValues(in: data, takenOut: nil).isEmpty else {
+            throw FilesChangeError.invalidDocument("a field of the .fdmodel file cannot be read")
+        }
+        throw FilesChangeError.plaintextSecrets
+    }
+
     // MARK: Finding The Key
 
     /// The secrets of a model file: what `CloudModelSecretSanitizer.sanitize` took out of it, and what its bytes have

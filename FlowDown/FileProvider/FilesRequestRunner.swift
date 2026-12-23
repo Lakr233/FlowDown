@@ -235,9 +235,8 @@ final class FilesRequestRunner: @unchecked Sendable {
         guard FileManager.default.fileExists(atPath: payload.path) else { return true }
         guard let containerURL = FDConvDataArea.fileProviderContainerURLProvider() else { return false }
         do {
-            let containsKey = try request.action.isModel && CloudModelSecretSanitizer.hasPlaintextSecrets(in: Data(contentsOf: payload))
             try FilesUnsavedFolder.keep(
-                payload, as: (request.path as NSString).lastPathComponent, containsKey: containsKey, atMs: request.createdMs,
+                payload, as: (request.path as NSString).lastPathComponent, atMs: request.createdMs,
                 stateFolder: FileProviderBridgeContract.stateDirectoryURL(containerURL: containerURL),
             )
             return true

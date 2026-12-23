@@ -109,56 +109,56 @@
         }
       }
     },
-    "FlowDown couldn't read this (%@). Open FlowDown and try again." : {
+    "FlowDown couldn't read this. Open FlowDown and try again." : {
       "comment" : "Shown by the Files app in place of the folder's contents, or when a model file is opened",
       "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "FlowDown konnte dies nicht lesen (%@). Öffne FlowDown und versuche es erneut."
+            "value" : "FlowDown konnte dies nicht lesen. Öffne FlowDown und versuche es erneut."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "FlowDown couldn't read this (%@). Open FlowDown and try again."
+            "value" : "FlowDown couldn't read this. Open FlowDown and try again."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "FlowDown no pudo leer esto (%@). Abre FlowDown e inténtalo de nuevo."
+            "value" : "FlowDown no pudo leer esto. Abre FlowDown e inténtalo de nuevo."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "FlowDown n’a pas pu lire cet élément (%@). Ouvrez FlowDown et réessayez."
+            "value" : "FlowDown n’a pas pu lire cet élément. Ouvrez FlowDown et réessayez."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "FlowDown はこれを読み込めませんでした（%@）。FlowDown を開いてからもう一度お試しください。"
+            "value" : "FlowDown はこれを読み込めませんでした。FlowDown を開いてからもう一度お試しください。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "FlowDown에서 이 항목을 읽지 못했습니다(%@). FlowDown을 열고 다시 시도하세요."
+            "value" : "FlowDown에서 이 항목을 읽지 못했습니다. FlowDown을 열고 다시 시도하세요."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "浮望读不了这一项（%@）。请打开浮望，再试一次。"
+            "value" : "浮望读不了这一项。请打开浮望，再试一次。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "浮望讀不了這一項（%@）。請打開浮望，再試一次。"
+            "value" : "浮望讀不了這一項。請打開浮望，再試一次。"
           }
         }
       }
@@ -217,56 +217,56 @@
         }
       }
     },
-    "The change couldn't be saved (%@). Open FlowDown and try again." : {
+    "The change couldn't be saved. Open FlowDown and try again." : {
       "comment" : "Shown by the Files app in place of the folder's contents, or when a model file is opened",
       "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Die Änderung konnte nicht gesichert werden (%@). Öffne FlowDown und versuche es erneut."
+            "value" : "Die Änderung konnte nicht gesichert werden. Öffne FlowDown und versuche es erneut."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The change couldn't be saved (%@). Open FlowDown and try again."
+            "value" : "The change couldn't be saved. Open FlowDown and try again."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "No se pudo guardar el cambio (%@). Abre FlowDown e inténtalo de nuevo."
+            "value" : "No se pudo guardar el cambio. Abre FlowDown e inténtalo de nuevo."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Impossible d’enregistrer la modification (%@). Ouvrez FlowDown et réessayez."
+            "value" : "Impossible d’enregistrer la modification. Ouvrez FlowDown et réessayez."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "変更を保存できませんでした（%@）。FlowDown を開いてからもう一度お試しください。"
+            "value" : "変更を保存できませんでした。FlowDown を開いてからもう一度お試しください。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "변경 사항을 저장하지 못했습니다(%@). FlowDown을 열고 다시 시도하세요."
+            "value" : "변경 사항을 저장하지 못했습니다. FlowDown을 열고 다시 시도하세요."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "这次改动没能保存（%@）。请打开浮望，再试一次。"
+            "value" : "这次改动没能保存。请打开浮望，再试一次。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "這次改動沒能儲存（%@）。請打開浮望，再試一次。"
+            "value" : "這次改動沒能儲存。請打開浮望，再試一次。"
           }
         }
       }
@@ -325,110 +325,110 @@
         }
       }
     },
-    "This is still in iCloud. Open it in FlowDown to download it." : {
+    "This hasn't been downloaded from iCloud yet. Open it in FlowDown." : {
       "comment" : "Shown by the Files app in place of the folder's contents, or when a model file is opened",
       "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Dies ist noch in iCloud. Öffne es in FlowDown, um es zu laden."
+            "value" : "Dies wurde noch nicht aus iCloud geladen. Öffne es in FlowDown."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This is still in iCloud. Open it in FlowDown to download it."
+            "value" : "This hasn't been downloaded from iCloud yet. Open it in FlowDown."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Esto todavía está en iCloud. Ábrelo en FlowDown para descargarlo."
+            "value" : "Esto aún no se ha descargado de iCloud. Ábrelo en FlowDown."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Cet élément est encore dans iCloud. Ouvrez-le dans FlowDown pour le télécharger."
+            "value" : "Cet élément n’a pas encore été téléchargé depuis iCloud. Ouvrez-le dans FlowDown."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "これはまだ iCloud にあります。FlowDown で開くとダウンロードされます。"
+            "value" : "これはまだ iCloud からダウンロードされていません。FlowDown で開いてください。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "아직 iCloud에 있습니다. FlowDown에서 열어 다운로드하세요."
+            "value" : "아직 iCloud에서 다운로드되지 않았습니다. FlowDown에서 열어 주세요."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "这一项还在 iCloud 里，请在浮望里打开它来下载。"
+            "value" : "这一项还没有从 iCloud 下载，请在浮望里打开它。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "這一項還在 iCloud 裡，請在浮望裡打開它來下載。"
+            "value" : "這一項還沒有從 iCloud 下載，請在浮望裡打開它。"
           }
         }
       }
     },
-    "This model file can't be read (%@)." : {
+    "This model file can't be read." : {
       "comment" : "Shown by the Files app in place of the folder's contents, or when a model file is opened",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This model file can't be read (%@)."
+            "value" : "This model file can't be read."
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Diese Modelldatei kann nicht gelesen werden (%@)."
+            "value" : "Diese Modelldatei kann nicht gelesen werden."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "No se puede leer este archivo de modelo (%@)."
+            "value" : "No se puede leer este archivo de modelo."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Impossible de lire ce fichier de modèle (%@)."
+            "value" : "Impossible de lire ce fichier de modèle."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "このモデルファイルを読み込めません（%@）。"
+            "value" : "このモデルファイルを読み込めません。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "이 모델 파일을 읽을 수 없습니다(%@)."
+            "value" : "이 모델 파일을 읽을 수 없습니다."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "读不了这个模型文件（%@）。"
+            "value" : "读不了这个模型文件。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "讀不了這個模型檔案（%@）。"
+            "value" : "讀不了這個模型檔案。"
           }
         }
       }
@@ -482,7 +482,7 @@
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "這個模型檔案裡有密鑰，所以沒有儲存。請去掉密鑰，再到浮望裡填寫。"
+            "value" : "這個模型檔案裡有金鑰，所以沒有儲存。請去掉金鑰，再到浮望裡填寫。"
           }
         }
       }
@@ -590,7 +590,59 @@
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "這個模型檔案裡還留著密鑰，請在浮望裡打開這個模型，重新儲存一次。"
+            "value" : "這個模型檔案裡還留著金鑰，請在浮望裡打開這個模型，重新儲存一次。"
+          }
+        }
+      }
+    },
+    "There is a mistake in the format of this model file, so the change wasn't saved." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Das Format dieser Modelldatei ist fehlerhaft, deshalb wurde die Änderung nicht gesichert."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "There is a mistake in the format of this model file, so the change wasn't saved."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El formato de este archivo de modelo tiene un error, así que el cambio no se ha guardado."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le format de ce fichier de modèle contient une erreur, la modification n’a donc pas été enregistrée."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このモデルファイルの形式に誤りがあるため、変更は保存されませんでした。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 모델 파일의 형식에 오류가 있어 변경 사항이 저장되지 않았습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这个模型文件的格式有问题，所以这次改动没有保存。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "這個模型檔案的格式有問題，所以這次改動沒有儲存。"
           }
         }
       }

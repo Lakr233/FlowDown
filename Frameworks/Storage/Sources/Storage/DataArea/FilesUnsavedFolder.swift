@@ -4,20 +4,24 @@ import Foundation
 public enum FilesUnsavedFolder {
     static let keptCount = 20
 
-    /// Keeps a copy of what was written. A model with a key is kept without it, or not at all when it cannot be taken out.
-    public static func keep(_ url: URL, as name: String, containsKey: Bool, atMs: Int64, stateFolder: URL) throws {
+    /// Keeps a copy of what was written. A model is kept without its key, whatever the caller knows of it, and not at all
+    /// when the key cannot be taken out, or when the file cannot be read as a model: a key may be anywhere in it then.
+    public static func keep(_ url: URL, as name: String, atMs: Int64, stateFolder: URL) throws {
         let folder = stateFolder.appendingPathComponent(FileProviderBridgeContract.unsavedFolderName, isDirectory: true)
         let manager = FileManager.default
         try manager.createDirectory(at: folder, withIntermediateDirectories: true)
         let kept = folder.appendingPathComponent("\(atMs)-\(UUID().uuidString.prefix(8))-\(name)")
-        if containsKey {
-            guard case let .usable(_, data, _) = try FilesModelFile(data: Data(contentsOf: url)),
-                  !CloudModelSecretSanitizer.hasPlaintextSecrets(in: data) else { return }
+        if [url.lastPathComponent, name].contains(where: isModel) {
+            guard let data = try FilesModelFile.withoutKey(Data(contentsOf: url)) else { return }
             try data.write(to: kept, options: .atomic)
         } else {
             try manager.copyItem(at: url, to: kept)
         }
         let names = try manager.contentsOfDirectory(atPath: folder.path).sorted()
         for name in names.dropLast(keptCount) { try? manager.removeItem(at: folder.appendingPathComponent(name)) }
+    }
+
+    private static func isModel(_ name: String) -> Bool {
+        (name as NSString).pathExtension.lowercased() == SmallFileKind.model.fileExtension
     }
 }

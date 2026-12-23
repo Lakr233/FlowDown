@@ -913,7 +913,9 @@
                 let sentence = reason.error(f.store.text()).localizedDescription
                 #expect((sentence == reason.error(english).localizedDescription) == (language == "en"), "\(reason) is not translated")
                 #expect(!sentence.contains("%@") && !sentence.contains("\u{00B7}"))
-                #expect(sentence.contains(unreadable.text) == (reason == .modelUnreadable(unreadable)))
+                // The system error is for the log only.
+                #expect(!sentence.contains(unreadable.domain))
+                #expect(reason.logText.contains(unreadable.text) == (reason == .modelUnreadable(unreadable)))
             }
         }
 
@@ -1162,6 +1164,24 @@
             f.folderListErrors.withLock { $0["Deleted"] = CocoaError(.fileReadNoPermission) as NSError }
             try FileManager.default.createDirectory(at: f.localDataURL.appendingPathComponent("Deleted"), withIntermediateDirectories: true)
             #expect(throws: MappedFileProviderError.unavailable(reason)) { try f.store.children(of: MappedRootKind.cloudModels.itemIdentifier) }
+        }
+
+        @Test
+        func `an anchor from when not everything could be listed hides no delete later`() throws {
+            let f = try Fixture()
+            defer { f.cleanup() }
+            try f.writeActiveArea(kind: "local")
+            _ = try f.createConversationPackage(in: f.localDataURL, id: "11111111-1111-4111-8111-111111111111", creationMs: 1_766_400_000_000)
+            let model = try f.writeCloudModelPlist(in: f.localDataURL, objectId: "m1", name: "M1")
+            f.folderListErrors.withLock { $0["Models"] = CocoaError(.fileReadNoPermission) as NSError }
+            let enumerator = FileProviderEnumerator(scope: .workingSet, store: f.store, snapshotStore: MappedFilesSnapshotStore())
+            let partial = try #require(Self.anchor(of: enumerator))
+            f.folderListErrors.withLock { $0 = [:] }
+            try FileManager.default.removeItem(at: model)
+            // Everything is asked for again, so what Files has of the model goes.
+            let changes = Self.changes(of: enumerator, from: partial)
+            #expect((changes.error as? NSFileProviderError)?.code == .syncAnchorExpired)
+            #expect(try Self.anchor(of: enumerator) != partial)
         }
 
         @Test
@@ -1729,6 +1749,63 @@
             #expect(error.localizedDescription == "This model file contains a key, so it wasn't saved. Remove the key, then enter it in FlowDown.")
         }
 
+        /// The files of the App Group that have `text` in them.
+        private func files(with text: String, _ f: Fixture) throws -> [String] {
+            let all = FileManager.default.enumerator(at: f.tempRoot, includingPropertiesForKeys: nil)?.compactMap { $0 as? URL } ?? []
+            return try all.filter { !$0.hasDirectoryPath && $0.resolvingSymlinksInPath().isFileURL }
+                .filter { try Data(contentsOf: $0).range(of: Data(text.utf8)) != nil }.map(\.lastPathComponent)
+        }
+
+        @Test
+        func `a key in a refused model is nowhere in the shared folder, also while the copy is made`() throws {
+            let f = try Fixture()
+            defer { f.cleanup() }
+            f.languageBox.withLock { $0 = "en" }
+            _ = try makeCopy(f)
+            let id = NSFileProviderItemIdentifier("cmodel:m1.fdmodel")
+            let mirror = try open(id.rawValue, f)
+            var file = try CloudModelFile.decode(from: Data(contentsOf: mirror))
+            file.token = "canary-key"
+            file.comment = "my words"
+            try file.encode().write(to: mirror)
+            try f.publishCopy(isComplete: false)
+            #expect(!f.store.saveChange(at: mirror).isEmpty)
+            #expect(try files(with: "canary", f) == [])
+            // Without the key it is still there: aside, and in what is open.
+            #expect(try files(with: "my words", f).count == 2)
+            try f.publishCopy()
+            #expect(try f.store.entry(for: id).unsavedReason?.contains("contains a key") == true)
+
+            // A caller that knows nothing of keys.
+            try file.encode().write(to: mirror)
+            try FilesUnsavedFolder.keep(mirror, as: "m1.fdmodel", atMs: 1, stateFolder: f.bridgeStateURL)
+            try FileManager.default.removeItem(at: mirror)
+            #expect(try files(with: "canary", f) == [])
+        }
+
+        @Test
+        func `a model file with a mistake in its format is not said to have a key, and is not left behind`() throws {
+            let f = try Fixture()
+            defer { f.cleanup() }
+            f.languageBox.withLock { $0 = "en" }
+            _ = try makeCopy(f)
+            let id = NSFileProviderItemIdentifier("cmodel:m1.fdmodel")
+            let mirror = try open(id.rawValue, f)
+            let real = try Data(contentsOf: mirror)
+            var badBody = try CloudModelFile.decode(from: real)
+            badBody.bodyFields = "{broken"
+            // Whether the first one has a key cannot be told, so its bytes stay nowhere.
+            for data in try [Data("<plist>token canary-key".utf8), badBody.encode()] {
+                try data.write(to: mirror)
+                #expect(!f.store.saveChange(at: mirror).isEmpty)
+                #expect(try f.store.entry(for: id).unsavedReason == "There is a mistake in the format of this model file, so the change wasn't saved.")
+                #expect(try files(with: "canary", f) == [] && files(with: "{broken", f) == [])
+                try f.store.startProvidingItem(at: mirror)
+                #expect(try Data(contentsOf: mirror) == real)
+            }
+            #expect(try unsaved(f).isEmpty && f.requests.all().isEmpty)
+        }
+
         @Test
         func `a change FlowDown cannot take now is told with its cause`() throws {
             let f = try Fixture()
@@ -1745,13 +1822,12 @@
         @Test(arguments: ["en", "zh-Hans", "zh-Hant", "ja", "ko", "de", "fr", "es"])
         func `every reason has words in every language`(language: String) {
             let text = FilesText(language: language, bundle: Self.extensionBundle), english = FilesText(language: "en", bundle: Self.extensionBundle)
-            let cause = FilesErrorCause(domain: "D", code: 7)
             func all(_ text: FilesText) -> [String] {
-                [text.notDownloaded, text.unreadable(cause), text.modelContainsKey, text.changeDamaged, text.changeFailed(cause)]
+                [text.notDownloaded, text.unreadable, text.modelContainsKey, text.modelFormatWrong, text.changeDamaged, text.changeFailed]
             }
             #expect(text.localization == language)
             for (mine, theirs) in zip(all(text), all(english)) { #expect(!mine.isEmpty && (language == "en") == (mine == theirs), "\(mine)") }
-            #expect(all(text)[1].contains("D 7") && all(text)[4].contains("D 7"))
+            #expect((all(text) + [text.modelUnreadable, text.modelKeepsKey]).allSatisfy { !$0.contains("%") && !$0.contains("Domain") && !$0.contains("密鑰") })
         }
 
         @Test
@@ -1772,7 +1848,7 @@
             let error = try #require(#expect(throws: MappedFileProviderError.self) { try f.store.startProvidingItem(at: mirror) })
             let shown = FileProviderEnumerator.fileProviderError(error, store: f.store) as NSError
             #expect(shown.code == NSFileProviderError.serverUnreachable.rawValue)
-            #expect(shown.localizedDescription == "This is still in iCloud. Open it in FlowDown to download it.")
+            #expect(shown.localizedDescription == "This hasn't been downloaded from iCloud yet. Open it in FlowDown.")
 
             try FileManager.default.removeItem(at: FilesCopy.placeholderURL(for: picture))
             try Data("p".utf8).write(to: picture)

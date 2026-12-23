@@ -9,10 +9,10 @@
 
     /// Why what another app wrote into an item was not saved.
     struct FilesUnsavedReason: Codable, Equatable, Sendable {
-        enum Kind: String, Codable, Sendable { case containsKey, damaged, failed }
+        enum Kind: String, Codable, Sendable { case containsKey, modelFormat, damaged, failed }
 
         var kind: Kind
-        /// The system error, for `failed`.
+        /// The system error, for the log.
         var domain: String
         var code: Int
         var atMs: Int64
@@ -20,8 +20,9 @@
         func sentence(_ text: FilesText) -> String {
             switch kind {
             case .containsKey: text.modelContainsKey
+            case .modelFormat: text.modelFormatWrong
             case .damaged: text.changeDamaged
-            case .failed: text.changeFailed(FilesErrorCause(domain: domain, code: code))
+            case .failed: text.changeFailed
             }
         }
     }
@@ -56,8 +57,8 @@
         }
 
         /// Keeps a copy of what was written (`FilesUnsavedFolder`).
-        func keep(_ url: URL, containsKey: Bool, atMs: Int64) throws {
-            try FilesUnsavedFolder.keep(url, as: url.lastPathComponent, containsKey: containsKey, atMs: atMs, stateFolder: stateFolder)
+        func keep(_ url: URL, atMs: Int64) throws {
+            try FilesUnsavedFolder.keep(url, as: url.lastPathComponent, atMs: atMs, stateFolder: stateFolder)
         }
 
         private func read() -> [String: FilesUnsavedReason] {

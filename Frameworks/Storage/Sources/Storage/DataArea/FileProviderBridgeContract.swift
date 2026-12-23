@@ -15,6 +15,8 @@ public enum FileProviderBridgeContract {
     public static let conversationsContainerIdentifier = "__fd_conversations__"
     public static let cloudModelsContainerIdentifier = "__fd_cloud_models__"
     public static let localModelsContainerIdentifier = "__fd_local_models__"
+    /// Before the path of a folder of conversations, in its identifier.
+    public static let conversationFolderPrefix = "convdir:"
 
     /// App Group container root (`group.wiki.qaq`), or nil when entitlements are unavailable.
     public static func appGroupContainerURL(fileManager: FileManager = .default) -> URL? {
@@ -117,12 +119,16 @@ public struct FileProviderActiveAreaState: Codable, Equatable, Sendable {
 public struct FileProviderConversationTitleEntry: Codable, Equatable, Sendable {
     public var id: String
     public var title: String
+    /// The title is not the conversation's: FlowDown shows its date until it is downloaded. Good for a name in the list, and
+    /// for nothing that is written.
+    public var isDate: Bool?
     public var creationMs: Int64
     public var modifiedMs: Int64
 
-    public init(id: String, title: String, creationMs: Int64, modifiedMs: Int64) {
+    public init(id: String, title: String, isDate: Bool = false, creationMs: Int64, modifiedMs: Int64) {
         self.id = id
         self.title = title
+        self.isDate = isDate ? true : nil
         self.creationMs = creationMs
         self.modifiedMs = modifiedMs
     }
