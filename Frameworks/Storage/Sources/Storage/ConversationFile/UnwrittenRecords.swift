@@ -144,13 +144,13 @@ final class UnwrittenRecords: @unchecked Sendable {
         reply.content.contains { if case .toolCall = $0 { true } else { false } }
     }
 
-    /// Writes the draft of a reply being received, unless the draft there holds one that is nowhere else. A tool step gives
-    /// way to the answer after it.
+    /// Writes the draft of a reply being received, unless the draft there holds one that is nowhere else, whole or, when that
+    /// could not be written, as last kept while it was received. A tool step gives way to the answer after it.
     func writeDraft(_ draft: FDConvStore.ReplyDraft) throws {
         let isTaken = lock.withLock {
-            keptReply.map { kept in
+            draftReply.map { drafted in
                 pending.contains { line in
-                    guard line.id == kept, !line.isErased, case let .message(.assistant(reply))? = try? line.entry().body else { return false }
+                    guard line.id == drafted, !line.isErased, case let .message(.assistant(reply))? = try? line.entry().body else { return false }
                     return !Self.isToolStep(reply)
                 }
             } ?? false
