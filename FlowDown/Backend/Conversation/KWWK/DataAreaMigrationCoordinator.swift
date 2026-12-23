@@ -21,7 +21,7 @@ struct DataAreaReimportOutcome: Equatable, Sendable {
 
 /// Keeps the old data: it may be a conversation of it that was moved, and nothing in the file says so any more.
 struct UnreadableConversationFile: Error, Equatable {
-    /// The name the person gave its package.
+    /// The name of its package, as Files shows it.
     let name: String
 }
 

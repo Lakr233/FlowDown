@@ -529,6 +529,9 @@ extension SettingController.SettingContent {
                         throw error
                     } catch {
                         Logger.app.errorFile("[LegacyDataCleanup] the old data cannot be moved: \(error)")
+                        if let file = error as? UnreadableConversationFile {
+                            throw LegacyDataCleanupError.unreadableFile(name: (file.name as NSString).deletingPathExtension)
+                        }
                         isMoved = false
                     }
                     guard isMoved else {

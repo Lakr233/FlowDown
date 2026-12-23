@@ -75654,6 +75654,110 @@
         }
       }
     },
+    "“%@” can't be read and may be one of your old conversations, so the old data was not deleted. Try again later. If it still can't be read and you don't need it, you can delete it in the Files app." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "“%@” can't be read and may be one of your old conversations, so the old data was not deleted. Try again later. If it still can't be read and you don't need it, you can delete it in the Files app."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未能读取“%@”，它可能是某个旧对话，所以没有删除旧版数据。请稍后再试。如果还是读不出来，而你也不需要这个文件，可以在“文件”App 中删除它。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法讀取「%@」，它可能是某個舊對話，所以沒有刪除舊版資料。請稍後再試。如果還是讀不出來，而你也不需要這個檔案，可以在「檔案」App 中刪除它。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "「%@」を読み込めません。以前の会話の可能性があるため、古いデータは削除されませんでした。しばらくしてからもう一度お試しください。それでも読み込めず、このファイルが不要な場合は、「ファイル」App で削除できます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "‘%@’ 파일을 읽을 수 없습니다. 이전 대화일 수 있어 이전 데이터를 삭제하지 않았습니다. 나중에 다시 시도하세요. 그래도 읽을 수 없고 필요하지 않은 파일이라면 파일 앱에서 삭제할 수 있습니다."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "„%@“ kann nicht gelesen werden und ist möglicherweise eine deiner alten Unterhaltungen. Die alten Daten wurden deshalb nicht gelöscht. Versuche es später erneut. Wenn die Datei weiterhin nicht gelesen werden kann und du sie nicht brauchst, kannst du sie in der App „Dateien“ löschen."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se puede leer “%@” y podría ser una de tus conversaciones antiguas, por lo que no se han eliminado los datos antiguos. Inténtalo de nuevo más tarde. Si sigue sin poder leerse y no lo necesitas, puedes eliminarlo en la app Archivos."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "« %@ » est illisible et correspond peut-être à l’une de vos anciennes conversations. Les anciennes données n’ont donc pas été supprimées. Réessayez plus tard. Si le fichier reste illisible et que vous n’en avez pas besoin, vous pouvez le supprimer dans l’app Fichiers."
+          }
+        }
+      }
+    },
+    "“%@” can't be read and may be one of your old conversations, so the old data was not deleted. Try again later." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "“%@” can't be read and may be one of your old conversations, so the old data was not deleted. Try again later."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未能读取“%@”，它可能是某个旧对话，所以没有删除旧版数据。请稍后再试。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法讀取「%@」，它可能是某個舊對話，所以沒有刪除舊版資料。請稍後再試。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "「%@」を読み込めません。以前の会話の可能性があるため、古いデータは削除されませんでした。しばらくしてからもう一度お試しください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "‘%@’ 파일을 읽을 수 없습니다. 이전 대화일 수 있어 이전 데이터를 삭제하지 않았습니다. 나중에 다시 시도하세요."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "„%@“ kann nicht gelesen werden und ist möglicherweise eine deiner alten Unterhaltungen. Die alten Daten wurden deshalb nicht gelöscht. Versuche es später erneut."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se puede leer “%@” y podría ser una de tus conversaciones antiguas, por lo que no se han eliminado los datos antiguos. Inténtalo de nuevo más tarde."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "« %@ » est illisible et correspond peut-être à l’une de vos anciennes conversations. Les anciennes données n’ont donc pas été supprimées. Réessayez plus tard."
+          }
+        }
+      }
+    },
     "The old data in iCloud could not be deleted. Check your internet connection and iCloud settings, then try again." : {
       "localizations" : {
         "en" : {

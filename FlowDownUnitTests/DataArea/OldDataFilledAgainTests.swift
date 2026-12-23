@@ -134,7 +134,9 @@ struct OldDataFilledAgainTests {
                 #expect(try String(contentsOf: file, encoding: .utf8).contains(Self.texts[0]))
                 #expect(device.conversationIds(in: area) == Self.chats)
             } else {
-                await #expect(throws: LegacyDataCleanupError.localDeleteFailed) { try await settings.deleteOldData() }
+                let error = await #expect(throws: LegacyDataCleanupError.unreadableFile(name: "My trip")) { try await settings.deleteOldData() }
+                let message = try #require(error?.localizedDescription)
+                #expect(message.contains("My trip") && !message.contains(".fdconv"))
                 #expect(settings.isOldDataUntouched)
                 #expect(device.conversationIds(in: area) == [Self.chats[1]], "it may be deleted: it is not made again")
             }
@@ -152,6 +154,30 @@ struct OldDataFilledAgainTests {
                 Self.replace(ConversationPackage.jsonlURL(package: renamed), with: Data("damaged".utf8))
             }
             await #expect(throws: UnreadableConversationFile(name: "My trip.fdconv")) {
+                try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
+                    _ = try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion()
+                }
+            }
+            await device.settle()
+        }
+    }
+
+    @Test @MainActor
+    func `of several files that cannot be read the first is named, on this device by the title Files shows`() async throws {
+        try await SyncedDevice.with("fill-titled", puller: NothingInOldCloud(), oldDatabase: OldAppData.seed) { device in
+            SyncSettings.setSyncEnabled(false)
+            let area = try await device.launch()
+            try #require(area.kind == .local)
+            let packages = try Self.chats.map { try Self.package($0, in: area) }
+            await device.startAgain {
+                for (package, name) in zip(packages, ["My trip", "Your trip"]) {
+                    let file = ConversationPackage.jsonlURL(package: package)
+                    let rest = (try? Data(contentsOf: file))?.drop { $0 != UInt8(ascii: "\n") } ?? Data()
+                    Self.replace(file, with: Data("{broken".utf8) + rest)
+                    try? FileManager.default.moveItem(at: package, to: package.deletingLastPathComponent().appendingPathComponent("\(name).fdconv"))
+                }
+            }
+            await #expect(throws: UnreadableConversationFile(name: "\(OldAppData.chatTitles[0]).fdconv")) {
                 try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
                     _ = try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion()
                 }

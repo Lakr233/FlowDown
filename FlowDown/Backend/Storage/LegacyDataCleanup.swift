@@ -199,6 +199,8 @@ enum LegacyDataCleanupError: LocalizedError, Equatable {
     case cloudDeleteFailed
     case iCloudUnavailable
     case migrationNotFinished
+    /// It may be an old conversation. `name` is the one Files shows, without the extension.
+    case unreadableFile(name: String)
 
     var errorDescription: String? {
         switch self {
@@ -210,6 +212,12 @@ enum LegacyDataCleanupError: LocalizedError, Equatable {
             String(localized: "iCloud data cannot be accessed right now. Check your iCloud settings and try again.")
         case .migrationNotFinished:
             String(localized: "Old data can be deleted after everything from the earlier version has been moved to this version.")
+        case let .unreadableFile(name):
+            #if targetEnvironment(macCatalyst)
+                String(localized: "“\(name)” can't be read and may be one of your old conversations, so the old data was not deleted. Try again later.")
+            #else
+                String(localized: "“\(name)” can't be read and may be one of your old conversations, so the old data was not deleted. Try again later. If it still can't be read and you don't need it, you can delete it in the Files app.")
+            #endif
         }
     }
 }

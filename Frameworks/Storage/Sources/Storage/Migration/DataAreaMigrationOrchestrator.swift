@@ -100,7 +100,7 @@ public struct MigrationRunResult: Equatable, Sendable {
     public var conversationsDeferredNotDownloaded = 0
     /// Whether this run completed a legacy CloudKit pull (its conversations and deletions are migrated in the same run).
     public var legacyPullCompleted = false
-    /// The name of a package that cannot be read and may be the one of an old conversation: nothing says whose it is.
+    /// The name Files shows of a package that cannot be read and may be the one of an old conversation: nothing says whose it is.
     public var unreadablePackage: String?
     public var state: MigrationState = .init()
 
@@ -1925,7 +1925,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             case let .package(url): damagedPackage = url
             case let .unknownPackage(url):
                 guard wasMovedWhole else { break }
-                unreadablePackage = url.lastPathComponent
+                unreadablePackage = nameInFiles(of: url)
                 Logger.database.errorFile("[Migration] a package that cannot be read may be the one of conversation \(lower)")
                 return .failed
             }
@@ -2106,12 +2106,22 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         for package in renamed {
             let path = FDConvStore.relativePath(ofPackage: package, root: area.conversationsURL)
             guard let row = path.flatMap({ (try? reconciler?.index.entry(packagePath: $0)) ?? nil }), row.problem == nil, !row.isPlaceholderId else {
-                unknown = package
+                unknown = unknown ?? package
                 continue
             }
             if row.id == lowerId { return .package(package) }
         }
         return unknown.map(Damage.unknownPackage) ?? .none
+    }
+
+    /// What a package that cannot be read is called in Files. The iCloud Drive folder shows its name. Data on this device is only
+    /// in FlowDown's own location there, which shows the title while the file still has one (`MappedFileProviderStore`).
+    private func nameInFiles(of package: URL) -> String {
+        guard area.kind == .local,
+              let data = try? DataAreaFiles.read(ConversationPackage.jsonlURL(package: package)),
+              let title = ConversationInfo(contents: .parse(data)).title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty
+        else { return package.lastPathComponent }
+        return title.replacingOccurrences(of: "[/:]", with: "-", options: .regularExpression) + "." + package.pathExtension
     }
 
     /// Whether a conversation that was moved before has no package any more, as far as this device can tell: not when only
