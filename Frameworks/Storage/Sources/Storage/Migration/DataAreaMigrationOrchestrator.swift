@@ -1837,7 +1837,14 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         if !touchedByPull, let doneMs = state.completedConversations[lower], doneMs >= maxModifiedMs {
             guard configuration.restoresLostConversations, !snapshot.conversation.removed,
                   isGone(lower, packages: packages, onlyInICloud: onlyInICloud)
-            else { return .skipped }
+            else {
+                // It only could not be read in between. What failed with changes from the old iCloud history still needs those.
+                if state.failedItems[failKey] != nil, state.legacyPullBlockedItems?.contains(failKey) != true {
+                    state.failedItems.removeValue(forKey: failKey)
+                    try writer.markItemChanged(touchedFailureKey: failKey, state: state)
+                }
+                return .skipped
+            }
         }
 
         let area = self.area

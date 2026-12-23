@@ -101,10 +101,11 @@ public enum ICloudMoveStore {
     }
 
     /// Erases what waits for the account with the rest of its data; it would be put into the erased iCloud later.
-    public static func erase(_ identity: String, token: Data?, from local: any DataArea, at url: URL) throws {
+    public static func erase(_ identity: String, token: Data?, from local: any DataArea, at url: URL, didErase: () -> Void = {}) throws {
         guard let account = try read(from: url)?.account(of: identity, token: token) else { return }
         for path in account.items {
             try DataAreaFiles.remove(self.url(of: path, in: local))
+            didErase()
         }
         try forget(identity, token: token, at: url)
     }
