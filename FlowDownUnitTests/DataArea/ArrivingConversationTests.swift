@@ -125,7 +125,6 @@ struct ArrivingConversationTests {
         await manager.files.resetAndStopReconciler()
     }
 
-    // Today: nil under the conversation's own id; the temporary id, which nothing shows any more, holds "hello" (not open) or "" (open).
     @Test(arguments: [true, false]) @MainActor
     func `a draft written while a conversation downloads is there when it arrives`(isOpen: Bool) async throws {
         try await Self.withPending("draft") { pending in
@@ -170,7 +169,6 @@ struct ArrivingConversationTests {
         }
     }
 
-    // Today: the composer is empty.
     @Test @MainActor
     func `text typed in a conversation that is still downloading stays in the composer when it arrives`() async throws {
         try await Self.typeWhileArriving("typing while it downloads", inPending: true)
@@ -181,7 +179,6 @@ struct ArrivingConversationTests {
         try await Self.typeWhileArriving("control, typing", inPending: false)
     }
 
-    // Today: the title stays "Arrived"; the rename is dropped without a word.
     @Test @MainActor
     func `a rename confirmed just after a conversation arrived is applied`() async throws {
         try await Self.withPending("rename") { pending in

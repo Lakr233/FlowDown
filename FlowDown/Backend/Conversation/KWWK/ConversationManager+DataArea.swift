@@ -739,6 +739,19 @@ final class ConversationFileList: @unchecked Sendable {
         }
     }
 
+    /// The conversation a temporary id stood for, once its package has arrived; nil while it has not, and for other ids.
+    func arrivedConversationId(for id: String) -> String? {
+        let key = id.lowercased()
+        guard let path = ConversationIndex.packagePath(fromPlaceholderId: key) else { return nil }
+        return lock.withLock {
+            guard inUse, entries[key] == nil else { return nil }
+            return entries.first { entry in
+                entry.value.problem == nil && !entry.key.hasPrefix(ConversationIndex.placeholderIdPrefix)
+                    && entry.value.packagePath?.lowercased() == path && !isDeletedLocked(entry.key)
+            }?.value.id
+        }
+    }
+
     /// Last-message preview from the index for `id`. `found == false` means the conversation is not in the index (caller
     /// falls back to pre-6.0 database rows).
     func lastMessagePreview(for id: String) -> (found: Bool, preview: String?) {
@@ -1458,6 +1471,7 @@ extension ConversationManager {
                     unreadablePackages: reconciler.unreadablePackagePaths,
                     generation: token,
                 ) { shared.scanAll() }
+                shared.moveDraftsOfArrivedConversations()
                 shared.scheduleFileProviderTitleSnapshot(forceSignal: true)
                 Self.filesListed()
                 Logger.app.infoFile("[Index] warm launch listed \(cached.count) conversations from index without reading packages")
@@ -1488,6 +1502,7 @@ extension ConversationManager {
                             unreadablePackages: unreadable,
                             generation: token,
                         ) { shared.scanAll() }
+                        shared.moveDraftsOfArrivedConversations()
                         shared.scheduleFileProviderTitleSnapshot(forceSignal: true)
                         Self.filesListed()
                         Logger.app.infoFile("[Index] cold launch listed \(entries.count) conversations (newest month first)")
@@ -1529,6 +1544,7 @@ extension ConversationManager {
             unreadablePackages: unreadablePackages,
             generation: token,
         ) else { return }
+        moveDraftsOfArrivedConversations()
         scanAll()
         scheduleFileProviderTitleSnapshot(forceSignal: true)
         Self.filesListed()
@@ -1554,6 +1570,7 @@ extension ConversationManager {
         // The selection moves to the real id before the list without the placeholder is published, so the open
         // conversation is never one the list does not have.
         let replaced = changes.replacedPlaceholders.filter { $0.key != $0.value }
+        moveDraftsOfArrivedConversations(replaced)
         var replacedSelectedIds: [String] = []
         for (oldId, newId) in replaced where ChatSelection.shared.latestSelection.identifier?.lowercased() == oldId.lowercased() {
             if let currentSelected = ChatSelection.shared.latestSelection.identifier {
@@ -1580,6 +1597,20 @@ extension ConversationManager {
         scheduleFileProviderTitleSnapshot(forceSignal: true)
         FilesCopyKeeper.shared.changed(conversations: Set(changes.upserted.map(\.packagePath)))
         FilesRequestRunner.shared.wake()
+    }
+
+    /// What was typed under the temporary id of a conversation that has arrived since goes to the conversation, unless
+    /// something is typed there already. `replaced` names those whose package arrived at another place.
+    private func moveDraftsOfArrivedConversations(_ replaced: [String: String] = [:]) {
+        for (oldId, draft) in temporaryEditorObjects where oldId.lowercased().hasPrefix(ConversationIndex.placeholderIdPrefix) {
+            let arrived = replaced.first { $0.key.lowercased() == oldId.lowercased() }.map { files.entry(for: $0.value)?.id ?? $0.value }
+            guard let newId = arrived ?? files.arrivedConversationId(for: oldId), ConversationIndex.packageProblem(ofRowId: newId) == nil else { continue }
+            if !draft.text.isEmpty || !draft.attachments.isEmpty {
+                if let own = getRichEditorObject(identifier: newId), !own.text.isEmpty || !own.attachments.isEmpty { continue }
+                setRichEditorObject(identifier: newId, draft)
+            }
+            setRichEditorObject(identifier: oldId, nil)
+        }
     }
 
     /// Publishes the list with only the rows of `keys` looked at again.

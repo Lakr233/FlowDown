@@ -185,6 +185,8 @@ class ConversationManager: NSObject {
     }
 
     func editConversation(identifier: Conversation.ID, block: @escaping (inout Conversation) -> Void) {
+        // A dialog may have been opened on the temporary id of a conversation that arrived since.
+        let identifier = files.arrivedConversationId(for: identifier) ?? identifier
         if let root = dataAreaConversationsRoot() { return editConversationInDataArea(identifier: identifier, root: root, block: block) }
         if isOpeningDataArea { return editConversationInDataArea(identifier: identifier, root: nil, block: block) }
         Logger.database.errorFile("[KWWK] data area unavailable; refusing conversation edit for \(identifier)")
