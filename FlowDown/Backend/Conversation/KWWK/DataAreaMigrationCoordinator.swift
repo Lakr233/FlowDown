@@ -599,12 +599,15 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         MigrationStateStore.read(from: MigrationStateStore.fileURL(for: area)).completedConversations(inArea: area.identity)
     }
 
-    /// They count as moved into `area`, too, where the migration would make them again.
+    /// They count as moved into `area`, too, where the migration would make them again. An old iCloud history that was not
+    /// read to its end is still due there, as it is without them.
     func leaveOut(_ deleted: [String: Int64], of area: any DataArea) {
         guard !deleted.isEmpty else { return }
         do {
             let updated = try MigrationStateStore.update(at: MigrationStateStore.fileURL(for: area)) { state in
+                let isHistoryDue = state.pendingLegacyCloudPull && !state.legacyPullCompletedOnce
                 state.prepareForAreaIdentity(area.identity)
+                if isHistoryDue { state.pendingLegacyCloudPull = true }
                 state.completedConversations.merge(deleted, uniquingKeysWith: max)
             }
             state.withLock { $0.openedMigrationState = updated }
