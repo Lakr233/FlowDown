@@ -49,6 +49,8 @@ struct MigrationFlowSnapshot: Equatable, Sendable {
     var conversationFailedCount: Int
     var totalFailedCount: Int
     var isReimportMode: Bool
+    /// The migration goes on later: something of it is still to come, however this run ended.
+    var isUnfinished: Bool
     /// Conversations of this device's old data that are in this version now. Nil when that is not known.
     var deviceConversationCount: Int?
     /// Conversations this device did not have, from the previous iCloud history. Nil when that is not known.
@@ -72,6 +74,7 @@ struct MigrationFlowSnapshot: Equatable, Sendable {
         conversationFailedCount: Int = 0,
         totalFailedCount: Int = 0,
         isReimportMode: Bool = false,
+        isUnfinished: Bool = false,
         deviceConversationCount: Int? = nil,
         addedConversationCount: Int? = nil,
         deletedConversationCount: Int = 0,
@@ -89,6 +92,7 @@ struct MigrationFlowSnapshot: Equatable, Sendable {
         self.conversationFailedCount = conversationFailedCount
         self.totalFailedCount = totalFailedCount
         self.isReimportMode = isReimportMode
+        self.isUnfinished = isUnfinished
         self.deviceConversationCount = deviceConversationCount
         self.addedConversationCount = addedConversationCount
         self.deletedConversationCount = deletedConversationCount
@@ -2054,6 +2058,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             conversationFailedCount: convFailed,
             totalFailedCount: totalFailed,
             isReimportMode: s.isReimportMode,
+            isUnfinished: s.session?.isFinished == false,
             isMovingPulledHistory: s.latestProgress.isMigrating && s.legacyPullSucceededThisRun && s.hadMovedDeviceAtPull,
             isFirstUpgrade: s.firstUpgradeConfirmed && !s.isReimportMode,
         )

@@ -96,6 +96,7 @@ struct MigrationProgressViewState: Equatable, Sendable {
     static func make(from snapshot: MigrationFlowSnapshot, deletion: OldDataDeletion = .unavailable) -> MigrationProgressViewState {
         let phase = snapshot.progress.phase
         let totalFailed = max(snapshot.totalFailedCount, snapshot.progress.failedCount)
+        let isPaused = isPaused(snapshot, totalFailed: totalFailed)
 
         let title: String
         let subtitle: String
@@ -104,25 +105,17 @@ struct MigrationProgressViewState: Equatable, Sendable {
             title = String(localized: "Moving Your Data")
             subtitle = String(localized: "Data from the earlier version of FlowDown is being converted to the new format. The original data is not changed.")
         case .completed:
-            if snapshot.isReimportMode, snapshot.legacyCloudPullDeferred, totalFailed == 0 {
+            if isPaused {
                 title = String(localized: "Update Paused")
-                subtitle = String(localized: "Check your internet connection and iCloud settings, then try again.")
+                subtitle = snapshot.legacyCloudPullDeferred
+                    ? String(localized: "Check your internet connection and iCloud settings, then try again.")
+                    : String(localized: "The update paused before finishing. You can try again now.")
             } else if totalFailed == 1 {
                 title = String(localized: "All Set")
                 subtitle = String(localized: "Your original data is untouched. 1 item could not be updated and remains readable.")
             } else if totalFailed > 1 {
                 title = String(localized: "All Set")
                 subtitle = String(localized: "Your original data is untouched. \(totalFailed) items could not be updated and remain readable.")
-            } else if snapshot.showsLegacyCloudStep, snapshot.legacyCloudPullDeferred {
-                // Not "Everything": the previous iCloud history was not read.
-                title = String(localized: "All Set")
-                subtitle = if snapshot.updatedConversationCount == 1 {
-                    String(localized: "Updated 1 conversation. All your data is ready.")
-                } else if snapshot.updatedConversationCount > 1 {
-                    String(localized: "Updated \(snapshot.updatedConversationCount) conversations. All your data is ready.")
-                } else {
-                    String(localized: "All your data is ready.")
-                }
             } else {
                 title = String(localized: "All Moved")
                 subtitle = String(localized: "Everything from the earlier version is now in this version.")
@@ -138,9 +131,14 @@ struct MigrationProgressViewState: Equatable, Sendable {
             title: title,
             subtitle: subtitle,
             groups: groups,
-            deletion: phase == .completed && totalFailed == 0 ? deletion : .unavailable,
-            actionBar: actionBar(snapshot, totalFailed: totalFailed, isDeleting: deletion == .running),
+            deletion: phase == .completed && totalFailed == 0 && !isPaused ? deletion : .unavailable,
+            actionBar: actionBar(snapshot, totalFailed: totalFailed, isPaused: isPaused, isDeleting: deletion == .running),
         )
+    }
+
+    /// The run is over, but not the migration: the finishing button would end what is still to come.
+    private static func isPaused(_ snapshot: MigrationFlowSnapshot, totalFailed: Int) -> Bool {
+        snapshot.isUnfinished || snapshot.showsLegacyCloudStep && snapshot.legacyCloudPullDeferred && totalFailed == 0
     }
 
     // The numbers go up all the time: without grouping separators, like the counts with a bar.
@@ -245,7 +243,9 @@ struct MigrationProgressViewState: Equatable, Sendable {
         )
     }
 
-    private static func actionBar(_ snapshot: MigrationFlowSnapshot, totalFailed: Int, isDeleting: Bool) -> MigrationActionBarState {
+    private static func actionBar(
+        _ snapshot: MigrationFlowSnapshot, totalFailed: Int, isPaused: Bool, isDeleting: Bool,
+    ) -> MigrationActionBarState {
         let finish = snapshot.isFirstUpgrade ? String(localized: "Get Started") : String(localized: "Done")
         switch snapshot.progress.phase {
         case .idle, .smallFiles:
@@ -269,7 +269,7 @@ struct MigrationProgressViewState: Equatable, Sendable {
                 secondaryAction: .none,
             )
         case .completed:
-            if snapshot.isReimportMode, snapshot.legacyCloudPullDeferred, totalFailed == 0 {
+            if isPaused {
                 return MigrationActionBarState(
                     primaryTitle: String(localized: "Try Again"),
                     isPrimaryEnabled: true,
@@ -391,6 +391,7 @@ struct MigrationProgressViewState: Equatable, Sendable {
                     legacyCloudPullDeferred: true,
                     legacyCloudPullCompleted: false,
                     updatedConversationCount: 15,
+                    isUnfinished: true,
                     deviceConversationCount: 15,
                     isFirstUpgrade: true,
                 )

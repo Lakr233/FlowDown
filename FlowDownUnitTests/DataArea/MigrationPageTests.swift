@@ -138,7 +138,7 @@ struct MigrationPageTests {
     }
 
     @Test
-    func `without sync only this device is shown, and offline nothing claims to be all`() {
+    func `without sync only this device is shown, and offline it is paused, not finished`() {
         let off = MigrationProgressViewState.make(from: Self.finished { $0.showsLegacyCloudStep = false })
         #expect(off.groups.map(\.place) == [.device])
 
@@ -146,7 +146,8 @@ struct MigrationPageTests {
             $0.legacyCloudPullDeferred = true
             $0.legacyCloudPullCompleted = false
         })
-        #expect(offline.title == String(localized: "All Set"))
+        #expect(offline.title == String(localized: "Update Paused"))
+        #expect(offline.actionBar.primaryAction == .tryAgain && offline.actionBar.secondaryAction == .dismissLater)
         #expect(offline.steps.map(\.status) == [.completed, .completed, .skippedOffline])
     }
 

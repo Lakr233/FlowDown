@@ -430,7 +430,7 @@ struct MigrationFlowTests {
         #expect(completeZero.actionBar.isPrimaryEnabled)
         #expect(completeZero.actionBar.secondaryTitle == nil)
 
-        // All Set (1 conversation -> singular phrasing), the previous iCloud history not read
+        // Update Paused, the previous iCloud history not read
         let completeOne = MigrationProgressViewState.make(from: MigrationFlowSnapshot(
             progress: MigrationProgress(phase: .completed, completed: 1, total: 1, failedCount: 0),
             smallFilesCompleted: true,
@@ -439,8 +439,8 @@ struct MigrationFlowTests {
             legacyCloudPullDeferred: true,
             updatedConversationCount: 1,
         ))
-        #expect(completeOne.title == String(localized: "All Set"))
-        #expect(completeOne.subtitle == String(localized: "Updated 1 conversation. All your data is ready."))
+        #expect(completeOne.title == String(localized: "Update Paused"))
+        #expect(completeOne.subtitle == String(localized: "Check your internet connection and iCloud settings, then try again."))
 
         // All Moved (42 conversations)
         let completeMany = MigrationProgressViewState.make(from: MigrationFlowSnapshot(
@@ -516,7 +516,7 @@ struct MigrationFlowTests {
     }
 
     @Test
-    func `offline re-import maps to Update Paused with Try Again and Skipped Offline while regular offline upgrade finishes All Set`() {
+    func `offline re-import maps to Update Paused with Try Again and Skipped Offline and so does a regular offline upgrade`() {
         // Offline Settings re-import (completed with deferred cloud pull and 0 failures) -> Paused + Try Again + Later
         let offlineReimport = MigrationProgressViewState.make(from: MigrationFlowSnapshot(
             progress: MigrationProgress(phase: .completed, completed: 0, total: 0, failedCount: 0),
@@ -539,7 +539,7 @@ struct MigrationFlowTests {
         #expect(offlineReimport.actionBar.secondaryTitle == String(localized: "Later"))
         #expect(offlineReimport.actionBar.secondaryAction == .dismissLater)
 
-        // Regular launch upgrade completed offline (isReimportMode == false) still finishes as All Set with Skipped Offline
+        // Regular launch upgrade completed offline (isReimportMode == false): what iCloud has is still to come
         let offlineUpgrade = MigrationProgressViewState.make(from: MigrationFlowSnapshot(
             progress: MigrationProgress(phase: .completed, completed: 3, total: 3, failedCount: 0),
             smallFilesCompleted: true,
@@ -551,10 +551,10 @@ struct MigrationFlowTests {
             isReimportMode: false,
             isFirstUpgrade: true,
         ))
-        #expect(offlineUpgrade.title == String(localized: "All Set"))
+        #expect(offlineUpgrade.title == String(localized: "Update Paused"))
         #expect(offlineUpgrade.steps[2].status == .skippedOffline)
-        #expect(offlineUpgrade.actionBar.primaryTitle == String(localized: "Get Started"))
-        #expect(offlineUpgrade.actionBar.secondaryTitle == nil)
+        #expect(offlineUpgrade.actionBar.primaryTitle == String(localized: "Try Again"))
+        #expect(offlineUpgrade.actionBar.secondaryTitle == String(localized: "Later"))
     }
 
     @Test @MainActor
