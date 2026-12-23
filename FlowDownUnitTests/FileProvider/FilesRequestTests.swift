@@ -40,6 +40,12 @@
                 ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = false
                 ConversationManager.shouldShowGuideMessage = false
                 SyncSettings.setSyncEnabled(true)
+                // What an erase would otherwise touch outside the sandbox.
+                let localModels = group.appendingPathComponent("LocalModels", isDirectory: true)
+                DataMaintenance.secretStore = secrets
+                DataMaintenance.localModelDirProvider = { localModels }
+                DataMaintenance.appGroupCloudModelsURL = { nil }
+                DataMaintenance.evaluationDeleteHandler = {}
             }
 
             var requests: FilesRequestStore { FilesRequestStore(containerURL: group) }
@@ -96,6 +102,7 @@
 
             func finish() async {
                 await quit()
+                DataMaintenance.resetHooksForTesting()
                 FDConvSession.packageRootSource = savedSource
                 SyncSettings.setSyncEnabled(savedSync)
                 ConversationManager.shouldShowGuideMessage = savedGuide
