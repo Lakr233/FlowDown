@@ -3,6 +3,7 @@ import UIKit
 final class ErrorMessageView: MessageListRowView {
     static let chevronSpacing: CGFloat = 4
     static let minimumAnchorWidth: CGFloat = 120
+    static let maximumLines = 2
     var onOpenDetails: ((UIView, CGRect) -> Void)?
 
     private let button = UIControl().with {
@@ -10,7 +11,7 @@ final class ErrorMessageView: MessageListRowView {
         $0.accessibilityTraits = .button
         $0.accessibilityHint = String(localized: "View Details")
     }
-    private let label = UILabel.chatLabel(color: .systemRed).with {
+    private let label = UILabel.chatLabel(color: .systemRed, lines: ErrorMessageView.maximumLines).with {
         $0.lineBreakMode = .byTruncatingTail
         $0.isAccessibilityElement = false
         $0.isUserInteractionEnabled = false
@@ -45,13 +46,30 @@ final class ErrorMessageView: MessageListRowView {
     static func font(from body: UIFont) -> UIFont {
         body.fontDescriptor.withSymbolicTraits(.traitBold).map { UIFont(descriptor: $0, size: body.pointSize) } ?? body
     }
-    static func height(font body: UIFont) -> CGFloat { ActivitySummaryView.headerHeight(font: font(from: body)) }
+    static func height(for description: String, font body: UIFont, width: CGFloat) -> CGFloat {
+        let font = font(from: body)
+        return textSize(of: line(of: description), font: font, width: width - chevronSpacing - (chevron(for: font)?.size.width ?? 0)).height
+    }
+
+    /// One line is as high as the rows around it; a second one adds the height the label needs for it.
+    private static func textSize(of line: String, font: UIFont, width: CGFloat) -> CGSize {
+        sizingLabel.font = font
+        sizingLabel.text = line
+        let size = sizingLabel.sizeThatFits(CGSize(width: max(0, width), height: .greatestFiniteMagnitude))
+        let oneLine = ActivitySummaryView.headerHeight(font: font)
+        return CGSize(width: min(ceil(size.width), max(0, width)), height: size.height > oneLine * 1.5 ? ceil(size.height) : oneLine)
+    }
+
+    private static let sizingLabel = UILabel.chatLabel(lines: ErrorMessageView.maximumLines).with { $0.lineBreakMode = .byTruncatingTail }
+    private static func chevron(for font: UIFont) -> UIImage? {
+        UIImage(systemName: "chevron.forward", withConfiguration: UIImage.SymbolConfiguration(pointSize: font.pointSize, weight: .heavy, scale: .small))
+    }
 
     override func themeDidUpdate() {
         let font = Self.font(from: theme.fonts.body)
         guard label.font != font else { return }
         label.font = font
-        chevronView.image = UIImage(systemName: "chevron.forward", withConfiguration: UIImage.SymbolConfiguration(pointSize: font.pointSize, weight: .heavy, scale: .small))
+        chevronView.image = Self.chevron(for: font)
     }
 
     var detailsAnchor: CGRect {
@@ -76,13 +94,12 @@ final class ErrorMessageView: MessageListRowView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let height = Self.height(font: theme.fonts.body)
         let chevronSize = chevronView.image?.size ?? .zero
-        let textWidth = min(ceil(label.intrinsicContentSize.width), max(0, contentView.bounds.width - chevronSize.width - Self.chevronSpacing))
-        let width = textWidth + Self.chevronSpacing + chevronSize.width
-        button.frame = contentView.directionalFrame(CGRect(x: 0, y: 0, width: width, height: height))
-        label.frame = button.directionalFrame(CGRect(x: 0, y: 0, width: textWidth, height: height))
-        chevronView.frame = button.directionalFrame(CGRect(x: textWidth + Self.chevronSpacing, y: 0, width: chevronSize.width, height: height))
+        let text = Self.textSize(of: label.text ?? "", font: label.font, width: contentView.bounds.width - chevronSize.width - Self.chevronSpacing)
+        let width = text.width + Self.chevronSpacing + chevronSize.width
+        button.frame = contentView.directionalFrame(CGRect(x: 0, y: 0, width: width, height: text.height))
+        label.frame = button.directionalFrame(CGRect(x: 0, y: 0, width: text.width, height: text.height))
+        chevronView.frame = button.directionalFrame(CGRect(x: text.width + Self.chevronSpacing, y: 0, width: chevronSize.width, height: text.height))
     }
 }
 
