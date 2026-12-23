@@ -33,11 +33,16 @@ public struct DataAreaMergeReport: Equatable, Sendable {
 public enum DataAreaMerger {
     /// Mode A (turning sync ON): merges `local` into `icloud`, preserving deletion markers symmetrically both ways.
     /// Refuses all writes and leaves both sides untouched if `icloud` is read-only.
+    /// `excluding`: items in `local` that wait for another iCloud account (`ICloudMoveRecord`), left alone. `mergesMarkers` is
+    /// false when only the rest is moved. Once `isStillCurrent` says no, everything left stays and is reported as failed.
     @discardableResult
     public static func mergeLocalIntoICloud(
         local: any DataArea,
         icloud: any DataArea,
         secretStore: SecretStore? = nil,
+        excluding excluded: Set<String> = [],
+        mergesMarkers: Bool = true,
+        isStillCurrent: () -> Bool = { true },
     ) throws -> DataAreaMergeReport {
         try DataAreaQueue.offMain("merge local data area into iCloud") {
             var report = DataAreaMergeReport()
@@ -49,20 +54,28 @@ public enum DataAreaMerger {
             try ensureStandardFolders(in: icloud)
 
             // 1. Merge deletion markers symmetrically both ways (Ato 2.M.2).
-            let convMarkerMerge = try ConversationDeletion.mergeMarkers(of: local, and: icloud)
-            report.conversationMarkersWritten += convMarkerMerge.written.count
-            for id in convMarkerMerge.waiting {
-                report.waitingForDownload.append("Deleted/\(id)")
+            if mergesMarkers {
+                let convMarkerMerge = try ConversationDeletion.mergeMarkers(of: local, and: icloud)
+                report.conversationMarkersWritten += convMarkerMerge.written.count
+                for id in convMarkerMerge.waiting {
+                    report.waitingForDownload.append("Deleted/\(id)")
+                }
+                let smallMarkerMerge = try SmallFileStore.mergeSmallFileMarkers(of: local, and: icloud)
+                report.smallFileMarkersWritten += smallMarkerMerge.writtenFirst.count + smallMarkerMerge.writtenSecond.count
             }
-            let smallMarkerMerge = try SmallFileStore.mergeSmallFileMarkers(of: local, and: icloud)
-            report.smallFileMarkersWritten += smallMarkerMerge.writtenFirst.count + smallMarkerMerge.writtenSecond.count
 
             // 2. Merge conversations from local -> iCloud.
             let icloudMarkers = ConversationDeletion.markers(in: icloud.deletedURL)
             let localMarkers = ConversationDeletion.markers(in: local.deletedURL)
 
             for item in FDConvStore.packageItems(root: local.conversationsURL) {
-                guard let relPath = FDConvStore.relativePath(ofPackage: item.url, root: local.conversationsURL) else {
+                guard let relPath = FDConvStore.relativePath(ofPackage: item.url, root: local.conversationsURL),
+                      !excluded.contains(relPath)
+                else {
+                    continue
+                }
+                guard isStillCurrent() else {
+                    report.failedItems.append(relPath)
                     continue
                 }
                 guard item.status == .downloaded else {
@@ -147,8 +160,8 @@ public enum DataAreaMerger {
 
             // Enforce merged conversation deletion markers on iCloud (removing packages deleted on Local while sync was
             // off, while still honoring table 2.13 post-delete replies on iCloud and clearing stale local markers).
-            let cleanUp = ConversationDeletion.cleanUp(root: icloud.conversationsURL)
-            for resurrectedId in cleanUp.cameBack {
+            let cameBack = mergesMarkers && isStillCurrent() ? ConversationDeletion.cleanUp(root: icloud.conversationsURL).cameBack : []
+            for resurrectedId in cameBack {
                 report.conversationsResurrected += 1
                 if !local.access.isReadOnly {
                     let localMarkerURL = ConversationDeletion.markerURL(root: local.conversationsURL, conversationId: resurrectedId)
@@ -157,9 +170,18 @@ public enum DataAreaMerger {
             }
 
             // 3. Merge small files (`Models/`, `MCP/`, `Templates/`) from local -> iCloud.
-            mergeSmallFiles(CloudModelFile.self, from: local, into: icloud, secretStore: secretStore, report: &report)
-            mergeSmallFiles(MCPServerFile.self, from: local, into: icloud, secretStore: secretStore, report: &report)
-            mergeSmallFiles(ChatTemplateFile.self, from: local, into: icloud, secretStore: secretStore, report: &report)
+            mergeSmallFiles(
+                CloudModelFile.self, from: local, into: icloud, secretStore: secretStore, excluding: excluded, isStillCurrent: isStillCurrent,
+                report: &report,
+            )
+            mergeSmallFiles(
+                MCPServerFile.self, from: local, into: icloud, secretStore: secretStore, excluding: excluded, isStillCurrent: isStillCurrent,
+                report: &report,
+            )
+            mergeSmallFiles(
+                ChatTemplateFile.self, from: local, into: icloud, secretStore: secretStore, excluding: excluded, isStillCurrent: isStillCurrent,
+                report: &report,
+            )
 
             report.waitingForDownload = Array(Set(report.waitingForDownload)).sorted()
             report.failedItems = Array(Set(report.failedItems)).sorted()
@@ -487,6 +509,8 @@ public enum DataAreaMerger {
         from local: any DataArea,
         into icloud: any DataArea,
         secretStore: SecretStore?,
+        excluding excluded: Set<String>,
+        isStillCurrent: () -> Bool,
         report: inout DataAreaMergeReport,
     ) {
         let kind = T.kind
@@ -495,6 +519,11 @@ public enum DataAreaMerger {
         for item in DataAreaItems.list(in: kind.folderURL(in: local)) where !item.isDirectory {
             guard let id = kind.parseFileName(item.name) else { continue }
             let label = "\(kind.folderName)/\(item.name)"
+            guard !excluded.contains(label) else { continue }
+            guard isStillCurrent() else {
+                report.failedItems.append(label)
+                continue
+            }
 
             if deletedLowerIds.contains(id.lowercased()) {
                 if item.status == .downloaded, !local.access.isReadOnly {

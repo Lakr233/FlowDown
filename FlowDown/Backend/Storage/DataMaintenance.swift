@@ -182,6 +182,7 @@ enum DataMaintenance {
                             knownMCPIds: legacyMCPServerIds,
                             knownTemplateIds: legacyTemplateIds,
                         )
+                        try DataAreaSwitchCoordinator.shared.eraseWaitingMoveOnQueue(for: area)
                         try DataAreaMigrationCoordinator.shared.markOldDatabaseErasedOnQueue(for: area)
                         DataAreaMigrationCoordinator.shared.markMigrationCompletedAfterEraseOnQueue(for: area)
                     }
@@ -279,6 +280,7 @@ enum DataMaintenance {
             let iCloudIdentity = wasUsingICloud
                 ? activeArea?.identity
                 : FDConvDataArea.accountToken.map(DataAreaChooser.identity(token:))
+            let iCloudToken = FDConvDataArea.activeResult?.state.ubiquityIdentityToken
             if wasUsingICloud {
                 FDConvDataArea.clearActiveArea()
             }
@@ -315,6 +317,10 @@ enum DataMaintenance {
                 // operational without immediately recreating `<container>/FlowDown/`.
                 SyncSettings.setSyncEnabled(false)
                 BackgroundSyncCoordinator.shared.cancelAllPendingTasks(reason: "iCloud data deleted")
+                // What had not gone into iCloud yet is not deleted with it, but used on this device again.
+                if let iCloudIdentity, let directories = try? await DataAreaQueue.shared.perform({ try FDConvDataArea.directoriesProvider() }) {
+                    await DataAreaSwitchCoordinator.shared.forgetMove(to: iCloudIdentity, token: iCloudToken, directories: directories)
+                }
                 if let next = try? await DataAreaQueue.shared.perform({
                     let directories = try FDConvDataArea.directoriesProvider()
                     let environment = FDConvDataArea.currentEnvironment(syncEnabled: false)

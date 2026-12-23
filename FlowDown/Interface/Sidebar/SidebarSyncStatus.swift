@@ -25,7 +25,7 @@ struct SidebarSyncStatusInput: Equatable {
         case .notSignedIn: .notSignedIn
         case .iCloudDriveDisabled: .iCloudDriveOff
         case .readOnlyNewerFormat: .readOnlyNewerFormat
-        case .syncOff, .switching, .downloading, .synced: nil
+        case .syncOff, .switching, .downloading, .uploading, .synced: nil
         }
     }
 }

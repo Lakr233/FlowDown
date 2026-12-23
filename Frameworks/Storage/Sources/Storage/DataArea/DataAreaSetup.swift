@@ -310,10 +310,11 @@ public enum DataAreaSetup {
     /// In order: the local folders; the local state step 2 kept in its root and packages (reply drafts, the list of
     /// deletions) moved to `Local/`; the data area chosen, its format read (written the first time), its folders made;
     /// step 2's packages moved (or merged) into it; `state.json` written and a change of data area reported. Off the
-    /// main thread (from it, this waits).
+    /// main thread (from it, this waits). `recordsMove`: at a launch, where iCloud can be open for the first time with
+    /// everything made until now still on this device (`ICloudMoveRecord`); a switch moves it itself.
     public static func run(
         environment: DataAreaEnvironment, directories: LocalDirectories, versions: any DataAreaVersionProvider = FileVersionProvider(),
-        post: Bool = true, formatDownloadWait: TimeInterval = 5,
+        post: Bool = true, formatDownloadWait: TimeInterval = 5, recordsMove: Bool = false,
     ) throws -> Result {
         try DataAreaQueue.offMain("set up the data area") {
             try directories.prepare()
@@ -361,7 +362,20 @@ public enum DataAreaSetup {
                 formatVersion: format.version,
                 ubiquityIdentityToken: activeToken,
             )
-            if previous != state { try state.write(to: directories.state) }
+            var isMoveRecorded = true
+            if recordsMove, previous?.kind == .local, area.kind == .iCloud {
+                do {
+                    try ICloudMoveStore.begin(
+                        from: LocalDataArea(rootURL: directories.localData, versions: versions),
+                        to: area.identity, token: activeToken, at: ICloudMoveStore.fileURL(in: directories.local),
+                    )
+                } catch {
+                    // `state.json` goes on naming the data area on this device, so that the next launch tries again.
+                    isMoveRecorded = false
+                    Logger.database.errorFile("[DataArea] cannot record what has to be moved into iCloud: \(error)")
+                }
+            }
+            if previous != state, isMoveRecorded { try state.write(to: directories.state) }
             let change = previous.flatMap { $0.sameAccount(as: state) ? nil : DataAreaRootChange(previous: $0, current: state) }
             Logger.database.infoFile("[DataArea] using the \(area.kind.rawValue) data area (\(area.identity))\(change.map { ", was \($0.previous.identity)" } ?? "")")
             if post {

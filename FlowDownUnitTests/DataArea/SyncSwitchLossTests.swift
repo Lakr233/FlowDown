@@ -125,7 +125,6 @@ struct SyncSwitchLossTests {
     @Test @MainActor
     func `a chat written while signed out is there after signing in with the app closed`() async throws {
         let result = try await Self.signIn("sign-in-closed", appIsClosed: true)
-        // Today: the list is empty, the chat is only in LocalData, and the status is .synced ("Up to date with iCloud.").
         #expect(result.inApp == ["Written while signed out"], "in the app after signing in: \(result.inApp)")
         #expect(result.inICloud == ["chat: Written while signed out", "template: Made while signed out"], "in iCloud after signing in: \(result.inICloud)")
         #expect(result.leftOnDevice.isEmpty || result.status != .synced, "the status says \(result.status) while only this device has \(result.leftOnDevice)")
@@ -196,7 +195,6 @@ struct SyncSwitchLossTests {
     @Test @MainActor
     func `a reply written while sync was off is there once the iCloud copy is downloaded`() async throws {
         let result = try await Self.turnSyncOn("placeholder", iCloudCopyIsDownloaded: false)
-        // Today: the chat has only "Question" and "Answer"; the later two are only in LocalData, and the status is .synced.
         #expect(result.inApp == result.written, "shown in the chat: \(result.inApp)")
         #expect(result.inICloud == result.written, "in the iCloud file: \(result.inICloud)")
         #expect(result.leftOnDevice.isEmpty || result.status != .synced, "the status says \(result.status) while LocalData still has \(result.leftOnDevice)")
@@ -295,7 +293,6 @@ struct SyncSwitchLossTests {
     @Test @MainActor
     func `every chat is there after the app was killed while sync was being turned on`() async throws {
         let result = try await Self.killWhileTurningSyncOn("killed", midway: true)
-        // Today: one of the two chats is missing, it is only in LocalData, and the status is .synced.
         #expect(result.inApp == ["First chat", "Second chat"], "in the app after the next launch: \(result.inApp)")
         #expect(result.inICloud == ["chat: First chat", "chat: Second chat"], "in iCloud after the next launch: \(result.inICloud)")
         #expect(result.leftOnDevice.isEmpty || result.status != .synced, "the status says \(result.status) while only this device has \(result.leftOnDevice)")
@@ -404,6 +401,189 @@ struct SyncSwitchLossTests {
         return result
     }
 
+    // MARK: While Something Waits For iCloud
+
+    @Test @MainActor
+    func `what waits for one iCloud account does not go into the iCloud of another one`() async throws {
+        try await Self.withWaitingChat("waits-other-account") { phone, chat in
+            let sandbox = phone.sandbox
+            // Signed out, where the chat is used on this device and another one is written.
+            phone.signedIn.withLock { $0 = false }
+            await DataAreaSwitchCoordinator.shared.handleAccountIdentityChange()
+            try #require(FDConvDataArea.activeArea?.kind == .local)
+            let new = await phone.makeChat("Written while signed out", saying: ["Question", "Answer"])
+
+            let otherContainer = sandbox.folder.appendingPathComponent("OtherContainer", isDirectory: true)
+            try FileManager.default.createDirectory(at: otherContainer, withIntermediateDirectories: true)
+            phone.otherContainer.withLock { $0 = otherContainer }
+            phone.signedIn.withLock { $0 = true }
+            await DataAreaSwitchCoordinator.shared.handleAccountIdentityChange()
+            let other = try #require(FDConvDataArea.activeArea)
+            sandbox.track(other)
+            try #require(other.kind == .iCloud && other.rootURL.path.hasPrefix(otherContainer.path))
+            await phone.settle()
+            let labels = [chat.id.lowercased(): "waiting", new.lowercased(): "new"]
+            #expect(Self.contents(of: other.rootURL, labels: labels) == ["new"])
+            #expect(try Self.messages(in: Data(contentsOf: ConversationPackage.jsonlURL(package: chat.localPackage))) == chat.written)
+
+            // Back in the first account, where the download arrived.
+            try chat.arrive()
+            phone.otherContainer.withLock { $0 = nil }
+            await DataAreaSwitchCoordinator.shared.handleAccountIdentityChange()
+            await phone.settle()
+            #expect(try Self.messages(in: Data(contentsOf: ConversationPackage.jsonlURL(package: chat.iCloudPackage))) == chat.written)
+            #expect(!FileManager.default.fileExists(atPath: chat.record.path), "nothing waits any more")
+            #expect(await DataAreaSyncStatusMonitor.shared.refreshNow() == .synced)
+        }
+    }
+
+    @Test @MainActor
+    func `the status names what waits for iCloud`() async throws {
+        try await Self.withWaitingChat("waits-status") { _, chat in
+            #expect(await DataAreaSyncStatusMonitor.shared.refreshNow() != .synced)
+            #expect(DataAreaSyncStatusMonitor.shared.transfer.value.uploadingConversations == 1)
+            // Only the upload is left to say once the download is there.
+            try chat.arrive()
+            let reconciler = try #require(ConversationManager.shared.files.activeReconciler)
+            _ = try await ConvTest.runOffMain { reconciler.reconcileNow() }
+            // Nothing but the arrival makes it go on.
+            try await ConvTest.waitUntil(timeout: .seconds(15)) { DataAreaSyncStatusMonitor.shared.status.value == .synced }
+            #expect(try Self.messages(in: Data(contentsOf: ConversationPackage.jsonlURL(package: chat.iCloudPackage))) == chat.written)
+            #expect(DataAreaSyncStatusMonitor.shared.transfer.value.uploadingConversations == 0)
+        }
+    }
+
+    @Test @MainActor
+    func `what waited for iCloud does not come back after everything was erased`() async throws {
+        try await Self.withWaitingChat("waits-erased") { phone, chat in
+            try await DataMaintenance.eraseAllData()
+            await phone.settle()
+            #expect(!FileManager.default.fileExists(atPath: chat.localPackage.path))
+            #expect(!FileManager.default.fileExists(atPath: chat.record.path))
+            await phone.quit()
+            phone.install(on: phone.sandbox)
+            await phone.launch()
+            await DataAreaSwitchCoordinator.shared.handleAccountIdentityChange()
+            await phone.settle()
+            #expect(!FileManager.default.fileExists(atPath: ConversationPackage.jsonlURL(package: chat.iCloudPackage).path))
+            #expect(ConversationManager.shared.conversations.value[chat.id] == nil)
+        }
+    }
+
+    @Test @MainActor
+    func `what waited for iCloud is used on this device after the iCloud data was deleted`() async throws {
+        try await Self.withWaitingChat("waits-icloud-deleted") { phone, chat in
+            try await DataMaintenance.deleteICloudData()
+            await phone.settle()
+            try #require(FDConvDataArea.activeArea?.kind == .local)
+            #expect(ConversationManager.shared.conversations.value[chat.id]?.title == "Shared chat")
+            #expect(try Self.messages(in: Data(contentsOf: ConversationPackage.jsonlURL(package: chat.localPackage))) == chat.written)
+            #expect(!FileManager.default.fileExists(atPath: chat.record.path))
+        }
+    }
+
+    @Test @MainActor
+    func `with a damaged record what waited for iCloud stays on this device and is there with sync off`() async throws {
+        try await Self.withWaitingChat("waits-damaged") { phone, chat in
+            await phone.quit()
+            try Data("{ damaged".utf8).write(to: chat.record)
+            phone.install(on: phone.sandbox)
+            await phone.launch()
+            await DataAreaSwitchCoordinator.shared.handleAccountIdentityChange()
+            await phone.settle()
+            try #require(FDConvDataArea.activeArea?.kind == .iCloud)
+            #expect(try Self.messages(in: Data(contentsOf: ConversationPackage.jsonlURL(package: chat.localPackage))) == chat.written)
+            #expect(!FileManager.default.fileExists(atPath: chat.record.path), "moved aside")
+
+            _ = try await DataAreaSwitchCoordinator.shared.setSyncEnabled(false)
+            await phone.settle()
+            #expect(ConversationManager.shared.conversations.value[chat.id]?.title == "Shared chat")
+            #expect(try Self.messages(in: Data(contentsOf: ConversationPackage.jsonlURL(package: chat.localPackage))) == chat.written)
+        }
+    }
+
+    @Test
+    func `iCloud is opened for the first time again when what has to be moved could not be recorded`() throws {
+        try Sandbox.with("move-not-recorded") { sandbox in
+            let directories = sandbox.directories
+            let record = ICloudMoveStore.fileURL(in: directories.local)
+            try sandbox.setup(sandbox.environment(iCloud: true, syncEnabled: false))
+            let id = F.newId()
+            let package = ConversationPackage.packageURL(
+                root: directories.localData.appendingPathComponent("Conversations", isDirectory: true), conversationId: id, creationMilliseconds: F.creationMs,
+            )
+            try ConversationPackage.write(jsonl: Self.chatFile(id: id, title: "Chat", messages: ["Question", "Answer"]), attachments: [:], to: package)
+
+            // Something that cannot be read or replaced is in the way.
+            try FileManager.default.createDirectory(at: record.appendingPathComponent("folder", isDirectory: true), withIntermediateDirectories: true)
+            func launch() throws -> DataAreaKind {
+                let result = try DataAreaSetup.run(
+                    environment: sandbox.environment(iCloud: true, syncEnabled: true), directories: directories, versions: FakeVersionProvider(),
+                    post: false, recordsMove: true,
+                )
+                sandbox.track(result.area)
+                return result.area.kind
+            }
+            #expect(try launch() == .iCloud)
+            #expect(DataAreaState.read(directories.state)?.kind == .local)
+
+            try FileManager.default.removeItem(at: record)
+            #expect(try launch() == .iCloud)
+            #expect(DataAreaState.read(directories.state)?.kind == .iCloud)
+            let accounts = try #require(try ICloudMoveStore.read(from: record)).accounts
+            #expect(accounts.values.map(\.items.count) == [1])
+        }
+    }
+
+    private struct WaitingChat {
+        var id: String
+        var localPackage: URL
+        var iCloudPackage: URL
+        var placeholder: URL
+        var record: URL
+        var before: Data
+        var written: [String]
+
+        /// The download arrives.
+        func arrive() throws {
+            try FileManager.default.removeItem(at: placeholder)
+            try ConversationPackage.write(jsonl: before, attachments: [:], to: iCloudPackage)
+        }
+    }
+
+    /// Sync was turned on while the iCloud copy of a chat with two messages more on this device is not downloaded.
+    @MainActor
+    private static func withWaitingChat(_ label: String, _ body: @MainActor (Phone, WaitingChat) async throws -> Void) async throws {
+        try await withPhone(label) { phone in
+            let sandbox = phone.sandbox
+            let id = F.newId()
+            let before = try chatFile(id: id, title: "Shared chat", messages: ["Question", "Answer"])
+            let now = try appending(["Asked with sync off", "Answered with sync off"], to: before)
+            let local = sandbox.directories.localData.appendingPathComponent("Conversations", isDirectory: true)
+            let iCloud = sandbox.container.appendingPathComponent("FlowDown/Conversations", isDirectory: true)
+            let localPackage = ConversationPackage.packageURL(root: local, conversationId: id, creationMilliseconds: F.creationMs)
+            let iCloudPackage = ConversationPackage.packageURL(root: iCloud, conversationId: id, creationMilliseconds: F.creationMs)
+            try ConversationPackage.write(jsonl: now, attachments: [:], to: localPackage)
+            phone.signedIn.withLock { $0 = true }
+            SyncSettings.setSyncEnabled(false)
+            phone.install(on: sandbox)
+            await phone.launch()
+            let chat = try WaitingChat(
+                id: id, localPackage: localPackage, iCloudPackage: iCloudPackage, placeholder: F.placeholder(for: iCloudPackage),
+                record: ICloudMoveStore.fileURL(in: sandbox.directories.local), before: before, written: messages(in: now),
+            )
+            guard case let .switched(area, report) = try await DataAreaSwitchCoordinator.shared.setSyncEnabled(true), area.kind == .iCloud else {
+                Issue.record("sync was not turned on")
+                return
+            }
+            sandbox.track(area)
+            await phone.settle()
+            try #require(report.waitingForDownload.count == 1)
+            try #require(FileManager.default.fileExists(atPath: chat.record.path))
+            try await body(phone, chat)
+        }
+    }
+
     // MARK: Reading A Data Area
 
     /// What `root` holds, by the names in `labels` (by lowercased id), sorted.
@@ -504,6 +684,8 @@ struct SyncSwitchLossTests {
     private final class Phone {
         let sandbox: Sandbox
         let signedIn = OSAllocatedUnfairLock(initialState: false)
+        /// Set: signed in to another account, with this container.
+        let otherContainer = OSAllocatedUnfairLock<URL?>(initialState: nil)
         private let secretStore = SecretStore(backend: FakeKeychainBackend())
         private let emptyLegacyReader: LegacySQLiteReader
         private let previousEnvironment: AppEnvironment.Container?
@@ -532,7 +714,12 @@ struct SyncSwitchLossTests {
             FDConvDataArea.resetForTesting()
             FDConvDataArea.directoriesProvider = { directories }
             FDConvDataArea.versionProviderFactory = { FakeVersionProvider() }
-            FDConvDataArea.environmentProvider = { sync in sandbox.environment(iCloud: signedIn.withLock { $0 }, syncEnabled: sync) }
+            let otherContainer = otherContainer
+            FDConvDataArea.environmentProvider = { sync in
+                let own = sandbox.environment(iCloud: signedIn.withLock { $0 }, syncEnabled: sync)
+                guard own.ubiquityContainer != nil, let other = otherContainer.withLock({ $0 }) else { return own }
+                return DataAreaEnvironment(ubiquityContainer: other, ubiquityIdentityToken: Data("another account".utf8), syncEnabled: sync, isDebug: own.isDebug)
+            }
             FDConvSession.packageRootSource = .init(resolve: { try FDConvDataArea.conversationsRoot() }, state: { FDConvDataArea.rootState() })
             ConversationManager.prepareDataAreaAtLaunch = { _ = try FDConvDataArea.prepare() }
             ConversationManager.shouldShowGuideMessage = false

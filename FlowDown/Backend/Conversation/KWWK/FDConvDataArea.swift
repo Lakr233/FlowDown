@@ -150,6 +150,7 @@ enum FDConvDataArea {
                         environment: environment,
                         directories: directories,
                         versions: versionsFactory(),
+                        recordsMove: true,
                     )
                 } catch {
                     state.withLock { if $0.opened == nil { $0.failed = true } }
@@ -160,6 +161,7 @@ enum FDConvDataArea {
                     s.opened = result
                     s.failed = false
                 }
+                DataAreaSwitchCoordinator.shared.loadWaitingMove(for: result, directories: directories)
                 publishFileProviderActiveAreaState(for: result, environment: environment, directories: directories)
                 observeAccountChanges()
                 Task { @MainActor in DataAreaSyncStatusMonitor.shared.refresh() }
@@ -209,6 +211,7 @@ enum FDConvDataArea {
                     s.opened = result
                     s.failed = false
                 }
+                DataAreaSwitchCoordinator.shared.loadWaitingMove(for: result, directories: resolvedDirectories)
                 publishFileProviderActiveAreaState(for: result, environment: resolvedEnvironment, directories: resolvedDirectories)
                 observeAccountChanges()
                 return result

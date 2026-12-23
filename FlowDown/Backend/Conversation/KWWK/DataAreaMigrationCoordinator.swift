@@ -680,6 +680,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
 
         // Reveal the conversation list (deduplicated merge of indexed files + not-yet-migrated / failed legacy rows).
         await ConversationManager.attachDataAreaForLaunch(area: area, token: listToken)
+        DataAreaSwitchCoordinator.shared.continueMoveAfterLaunch()
 
         guard isCurrentGeneration(generation) else { return }
 

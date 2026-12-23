@@ -15,6 +15,8 @@ enum DataAreaSyncStatus: Equatable, Sendable {
     case readOnlyNewerFormat(version: Int?)
     case storageFull
     case downloading(count: Int)
+    /// Items on this device that still have to go into iCloud.
+    case uploading(count: Int)
     case synced
 
     var iconName: String {
@@ -26,6 +28,7 @@ enum DataAreaSyncStatus: Equatable, Sendable {
         case .readOnlyNewerFormat: "lock.icloud"
         case .storageFull: "exclamationmark.icloud"
         case .downloading: "icloud.and.arrow.down"
+        case .uploading: "icloud.and.arrow.up"
         case .synced: "checkmark.icloud"
         }
     }
@@ -34,7 +37,7 @@ enum DataAreaSyncStatus: Equatable, Sendable {
         switch self {
         case .notSignedIn, .iCloudDriveDisabled, .readOnlyNewerFormat, .storageFull:
             true
-        case .syncOff, .switching, .downloading, .synced:
+        case .syncOff, .switching, .downloading, .uploading, .synced:
             false
         }
     }
@@ -57,6 +60,7 @@ enum DataAreaSyncStatus: Equatable, Sendable {
         case .readOnlyNewerFormat: String(localized: "Read Only")
         case .storageFull: String(localized: "Storage Full")
         case .downloading: String(localized: "Downloading")
+        case .uploading: String(localized: "Updating...")
         case .synced: String(localized: "On")
         }
     }
@@ -77,6 +81,8 @@ enum DataAreaSyncStatus: Equatable, Sendable {
             String(localized: "iCloud storage is full. New changes stay on this device.")
         case .downloading:
             String(localized: "Downloading from iCloud...")
+        case let .uploading(count):
+            String(localized: "\(SidebarSyncStatusModel.transferText(uploading: count, downloading: 0) ?? "").")
         case .synced:
             String(localized: "Up to date with iCloud.")
         }
@@ -263,10 +269,13 @@ final class DataAreaSyncStatusMonitor {
         if case .readOnly = activeArea.access { return }
         if quotaTracker.isStorageFull(for: activeArea) { return }
         let downloadingCount = currentDownloadingCount(precomputedDownloadingConversations: downloadingConversations)
-        let next: DataAreaSyncStatus = downloadingCount > 0 ? .downloading(count: downloadingCount) : .synced
+        let waitingCount = DataAreaSwitchCoordinator.shared.waitingMoveCount(for: activeArea)
+        let next: DataAreaSyncStatus = downloadingCount > 0
+            ? .downloading(count: downloadingCount) : waitingCount > 0 ? .uploading(count: waitingCount) : .synced
         if status.value != next {
             status.send(next)
         }
+        if waitingCount > 0 { DataAreaSwitchCoordinator.shared.continueMoveAfterDownloads() }
     }
 
     /// Triggers an asynchronous refresh without blocking the main thread.
@@ -368,7 +377,8 @@ final class DataAreaSyncStatusMonitor {
         let downloading = precomputedDownloadingConversations
             ?? downloadingConversationCountProvider?()
             ?? ConversationManager.shared.downloadingConversationCount
-        return DataAreaSyncTransfer(uploadingConversations: uploading, downloadingConversations: downloading)
+        let waiting = DataAreaSwitchCoordinator.shared.waitingMoveCount(for: activeArea)
+        return DataAreaSyncTransfer(uploadingConversations: uploading + waiting, downloadingConversations: downloading)
     }
 
     func updateTransfer(precomputedDownloadingConversations: Int? = nil) {
@@ -430,7 +440,8 @@ final class DataAreaSyncStatusMonitor {
             if downloadingCount > 0 {
                 return .downloading(count: downloadingCount)
             }
-            return .synced
+            let waitingCount = DataAreaSwitchCoordinator.shared.waitingMoveCount(for: activeArea)
+            return waitingCount > 0 ? .uploading(count: waitingCount) : .synced
         }
 
         // Sync is enabled, but active area is local (or not yet switched to iCloud): check iCloud Drive vs account
