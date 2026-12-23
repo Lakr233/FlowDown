@@ -63,7 +63,7 @@ struct PublicFolderTests {
     // MARK: When
 
     @Test
-    func `nothing goes to iCloud Drive unless iCloud is there and sync is on`() {
+    func `a Mac puts nothing into iCloud Drive unless iCloud is there and sync is on`() {
         #expect(PublicFolder.isEnabled(iCloudSignedIn: true, syncEnabled: true))
         #expect(!PublicFolder.isEnabled(iCloudSignedIn: true, syncEnabled: false))
         #expect(!PublicFolder.isEnabled(iCloudSignedIn: false, syncEnabled: true))
@@ -241,31 +241,26 @@ struct PublicFolderTests {
         #expect(try Self.listing(local) == before)
     }
 
-    @Test
-    func `only the local folders are renamed at launch and those in iCloud Drive keep their names`() throws {
-        let local = try Self.temporaryFolder()
-        let documents = try Self.temporaryFolder()
-        defer { for url in [local, documents] { try? FileManager.default.removeItem(at: url) } }
-        for root in [local, documents] {
-            for (kind, name) in [(PublicFolder.Kind.exports, "エクスポート"), (.generatedImages, "生成された画像")] {
-                let folder = try PublicFolder.folder(kind, in: root, preferredName: name)
-                try Data(name.utf8).write(to: folder.appendingPathComponent("a.txt"))
-            }
+    @Test(arguments: [true, false])
+    func `folders are renamed at launch in Files and keep their names in iCloud Drive`(isFiles: Bool) throws {
+        let root = try Self.temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for (kind, name) in [(PublicFolder.Kind.exports, "エクスポート"), (.generatedImages, "生成された画像")] {
+            let folder = try PublicFolder.folder(kind, in: root, preferredName: name)
+            try Data(name.utf8).write(to: folder.appendingPathComponent("a.txt"))
         }
-        let iCloudBefore = try Self.listing(documents)
 
-        let folders = PublicFolder.prepareFolders(local: local, in: [local, documents])
-        let exports = PublicFolder.Kind.exports.localizedName
-        let images = PublicFolder.Kind.generatedImages.localizedName
-        #expect(folders.map(\.lastPathComponent) == [exports, "エクスポート", images, "生成された画像"])
-        #expect(try Self.listing(local) == [
+        let folders = PublicFolder.prepareFolders(in: root, renaming: isFiles)
+        let exports = isFiles ? PublicFolder.Kind.exports.localizedName : "エクスポート"
+        let images = isFiles ? PublicFolder.Kind.generatedImages.localizedName : "生成された画像"
+        #expect(folders.map(\.lastPathComponent) == [exports, images])
+        #expect(try Self.listing(root) == [
             "/\(exports)": Data(), "/\(exports)/a.txt": Data("エクスポート".utf8),
             "/\(images)": Data(), "/\(images)/a.txt": Data("生成された画像".utf8),
         ])
-        #expect(try Self.listing(documents) == iCloudBefore)
     }
 
-    // MARK: Local folder and iCloud Drive
+    // MARK: One place only
 
     /// A local Files folder as a user has it: an old backup folder and a file of their own already there.
     static func seededLocalRoot() throws -> URL {
@@ -305,21 +300,23 @@ struct PublicFolderTests {
     }
 
     @Test(arguments: [(true, true), (true, false), (false, true), (false, false)])
-    func `the local folder is always a place and iCloud Drive only when on`(signedIn: Bool, sync: Bool) {
+    func `iPhone and iPad save in Files only and a Mac in iCloud Drive only when on`(signedIn: Bool, sync: Bool) {
         let local = URL(fileURLWithPath: "/tmp/PublicFolderTests/local", isDirectory: true)
         let container = URL(fileURLWithPath: "/tmp/PublicFolderTests/container", isDirectory: true)
-        let documents = PublicFolder.documentsURL(in: container)
-        let iOS = PublicFolder.roots(local: local, iCloudContainer: container, iCloudSignedIn: signedIn, syncEnabled: sync)
-        let mac = PublicFolder.roots(local: nil, iCloudContainer: container, iCloudSignedIn: signedIn, syncEnabled: sync)
-        if signedIn, sync {
-            #expect(iOS == [local, documents])
-            #expect(mac == [documents])
-        } else {
-            #expect(iOS == [local])
-            #expect(mac.isEmpty)
+        func root(hasLocalFolder: Bool, local: URL?, container: URL?) -> URL? {
+            PublicFolder.root(
+                hasLocalFolder: hasLocalFolder, local: local, iCloudContainer: {
+                    #expect(!hasLocalFolder, "iPhone and iPad must not even look for the iCloud container")
+                    return container
+                }, iCloudSignedIn: signedIn, syncEnabled: sync,
+            )
         }
-        // No container (iCloud Drive off for the app): the local folder only.
-        #expect(PublicFolder.roots(local: local, iCloudContainer: nil, iCloudSignedIn: true, syncEnabled: true) == [local])
+        #expect(root(hasLocalFolder: true, local: local, container: container) == local)
+        // Files cannot be reached: nothing is saved, and nothing goes to iCloud Drive instead.
+        #expect(root(hasLocalFolder: true, local: nil, container: container) == nil)
+        let mac = root(hasLocalFolder: false, local: nil, container: container)
+        #expect(mac == (signedIn && sync ? PublicFolder.documentsURL(in: container) : nil))
+        #expect(root(hasLocalFolder: false, local: nil, container: nil) == nil)
     }
 
     @Test
@@ -328,7 +325,7 @@ struct PublicFolderTests {
         defer { try? FileManager.default.removeItem(at: local) }
         let before = try Self.listing(local)
 
-        let made = PublicFolder.folders(.exports, in: [local]) + PublicFolder.folders(.generatedImages, in: [local])
+        let made = PublicFolder.prepareFolders(in: local, renaming: true)
         #expect(made.map(\.lastPathComponent) == [PublicFolder.Kind.exports.localizedName, PublicFolder.Kind.generatedImages.localizedName])
         for folder in made {
             var isDirectory: ObjCBool = false
@@ -341,103 +338,54 @@ struct PublicFolderTests {
         #expect(after.count == before.count + 2)
     }
 
-    @Test(arguments: [false, true])
-    func `an export goes into the local folder always and into iCloud Drive too when on`(iCloudOn: Bool) throws {
-        let local = try Self.seededLocalRoot()
-        let container = try Self.temporaryFolder()
+    @Test
+    func `an export is kept once and nothing already there changes`() throws {
+        let root = try Self.seededLocalRoot()
         let source = try Self.temporaryFolder()
-        defer { for url in [local, container, source] { try? FileManager.default.removeItem(at: url) } }
-        let before = try Self.listing(local)
+        defer { for url in [root, source] { try? FileManager.default.removeItem(at: url) } }
+        let before = try Self.listing(root)
         let item = source.appendingPathComponent("Conversation.md")
         try Data("# Hello".utf8).write(to: item)
 
-        let roots = PublicFolder.roots(local: local, iCloudContainer: container, iCloudSignedIn: iCloudOn, syncEnabled: true)
-        let written = PublicFolder.saveExport([item], into: roots)
-
-        let localCopy = local.appendingPathComponent(PublicFolder.Kind.exports.localizedName).appendingPathComponent("Conversation.md")
-        let cloudCopy = PublicFolder.documentsURL(in: container)
-            .appendingPathComponent(PublicFolder.Kind.exports.localizedName).appendingPathComponent("Conversation.md")
-        #expect(try Data(contentsOf: localCopy) == Data("# Hello".utf8))
-        #expect(FileManager.default.fileExists(atPath: cloudCopy.path) == iCloudOn)
-        if iCloudOn { #expect(try Data(contentsOf: cloudCopy) == Data("# Hello".utf8)) }
-        #expect(written.count == (iCloudOn ? 2 : 1))
-        #expect(Set(written.map(\.lastPathComponent)) == ["Conversation.md"])
+        let exports = root.appendingPathComponent(PublicFolder.Kind.exports.localizedName)
+        #expect(PublicFolder.saveExport([item], into: root).map(\.lastPathComponent) == ["Conversation.md"])
+        #expect(PublicFolder.saveExport([item], into: root).map(\.lastPathComponent) == ["Conversation 2.md"])
+        for name in ["Conversation.md", "Conversation 2.md"] {
+            #expect(try Data(contentsOf: exports.appendingPathComponent(name)) == Data("# Hello".utf8))
+        }
         #expect(FileManager.default.fileExists(atPath: item.path))
-        let after = try Self.listing(local)
+        let after = try Self.listing(root)
         for (path, data) in before {
             #expect(after[path] == data, "\(path) changed")
         }
+        #expect(after.count == before.count + 3)
     }
 
     @Test
-    func `a copy gets the same name in both places even when one already has that name`() throws {
-        let local = try Self.temporaryFolder()
-        let container = try Self.temporaryFolder()
-        defer { for url in [local, container] { try? FileManager.default.removeItem(at: url) } }
-        let roots = PublicFolder.roots(local: local, iCloudContainer: container, iCloudSignedIn: true, syncEnabled: true)
-        // Only the iCloud Drive copy is there (the user deleted the local one, which does not reach iCloud Drive).
-        let cloudExports = try PublicFolder.folder(.exports, in: roots[1])
-        try Data("old".utf8).write(to: cloudExports.appendingPathComponent("Chat.md"))
-        let source = try Self.temporaryFolder()
-        defer { try? FileManager.default.removeItem(at: source) }
-        let staged = source.appendingPathComponent("Chat.md")
-        try Data("new".utf8).write(to: staged)
-
-        let written = PublicFolder.saveExport([staged], into: roots)
-        #expect(written.map(\.lastPathComponent) == ["Chat 2.md", "Chat 2.md"])
-        #expect(try Data(contentsOf: cloudExports.appendingPathComponent("Chat.md")) == Data("old".utf8))
-        #expect(PublicFolder.uniqueName(for: "a.png", in: [local, container]) { _ in false } == "a.png")
-    }
-
-    @Test(arguments: [false, true])
-    func `a generated image goes into the local folder always and into iCloud Drive too when on`(iCloudOn: Bool) throws {
-        let local = try Self.seededLocalRoot()
-        let container = try Self.temporaryFolder()
-        defer { for url in [local, container] { try? FileManager.default.removeItem(at: url) } }
-        let before = try Self.listing(local)
+    func `a generated image is kept once and nothing already there changes`() throws {
+        let root = try Self.seededLocalRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let before = try Self.listing(root)
         let png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3])
         let date = Date(timeIntervalSince1970: 1_798_000_000)
-        let name = PublicFolder.imageFileName(date: date, pathExtension: "png")
 
-        let roots = PublicFolder.roots(local: local, iCloudContainer: container, iCloudSignedIn: true, syncEnabled: iCloudOn)
-        let written = PublicFolder.saveGeneratedImage(png, date: date, into: roots)
-
-        let localCopy = local.appendingPathComponent(PublicFolder.Kind.generatedImages.localizedName).appendingPathComponent(name)
-        let cloudCopy = PublicFolder.documentsURL(in: container)
-            .appendingPathComponent(PublicFolder.Kind.generatedImages.localizedName).appendingPathComponent(name)
-        #expect(try Data(contentsOf: localCopy) == png)
-        #expect(FileManager.default.fileExists(atPath: cloudCopy.path) == iCloudOn)
-        #expect(written.count == (iCloudOn ? 2 : 1))
-        let after = try Self.listing(local)
+        let written = try #require(PublicFolder.saveGeneratedImage(png, date: date, into: root))
+        #expect(written.lastPathComponent == PublicFolder.imageFileName(date: date, pathExtension: "png"))
+        #expect(written.deletingLastPathComponent().lastPathComponent == PublicFolder.Kind.generatedImages.localizedName)
+        #expect(try Data(contentsOf: written) == png)
+        let after = try Self.listing(root)
         for (path, data) in before {
             #expect(after[path] == data, "\(path) changed")
         }
-    }
-
-    @Test
-    func `a Mac without iCloud saves nothing and with iCloud only into iCloud Drive`() throws {
-        let container = try Self.temporaryFolder()
-        let source = try Self.temporaryFolder()
-        defer { for url in [container, source] { try? FileManager.default.removeItem(at: url) } }
-        let item = source.appendingPathComponent("Export.txt")
-        try Data("x".utf8).write(to: item)
-
-        let off = PublicFolder.roots(local: nil, iCloudContainer: container, iCloudSignedIn: true, syncEnabled: false)
-        #expect(PublicFolder.saveExport([item], into: off).isEmpty)
-        #expect(PublicFolder.saveGeneratedImage(Data([0xFF, 0xD8, 0xFF, 0xE0]), date: Date(), into: off).isEmpty)
-        #expect(try FileManager.default.contentsOfDirectory(atPath: container.path).isEmpty)
-
-        let on = PublicFolder.roots(local: nil, iCloudContainer: container, iCloudSignedIn: true, syncEnabled: true)
-        let written = PublicFolder.saveExport([item], into: on)
-        #expect(written.count == 1)
-        #expect(written.allSatisfy { Self.isInside($0, PublicFolder.documentsURL(in: container)) })
+        #expect(after.count == before.count + 2)
     }
 
     @Test
     func `bytes that are not an image are not saved`() throws {
         let local = try Self.temporaryFolder()
         defer { try? FileManager.default.removeItem(at: local) }
-        #expect(PublicFolder.saveGeneratedImage(Data("hello".utf8), date: Date(), into: [local]).isEmpty)
-        #expect(PublicFolder.saveGeneratedImage(Data(), date: Date(), into: [local]).isEmpty)
+        #expect(PublicFolder.saveGeneratedImage(Data("hello".utf8), date: Date(), into: local) == nil)
+        #expect(PublicFolder.saveGeneratedImage(Data(), date: Date(), into: local) == nil)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: local.path).isEmpty)
     }
 }

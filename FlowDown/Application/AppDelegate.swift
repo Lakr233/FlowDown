@@ -86,8 +86,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         #if !targetEnvironment(macCatalyst)
             SharedFilesDomain.register()
         #endif
-        // Exports and Generated Images, made in the background: in the local Files folder on iPhone and iPad, and in
-        // the public iCloud Drive folder when iCloud is there and sync is on.
+        // Exports and Generated Images, made in the background: in the Files app on iPhone and iPad, in iCloud Drive on a
+        // Mac when iCloud is there and sync is on.
         if !isRunningTests {
             PublicFolder.prepare()
             #if DEBUG

@@ -743,13 +743,14 @@ struct CloudModelSecretSanitizerTests {
         try Data("CANARY_MCP_SECRET".utf8).write(to: mcpExport)
         try Data("# Safe conversation".utf8).write(to: safeExport)
 
-        let roots = PublicFolder.roots(local: local, iCloudContainer: container, iCloudSignedIn: true, syncEnabled: true)
-        let writtenModelOnly = PublicFolder.saveExport([modelExport, mcpExport], into: roots)
-        #expect(writtenModelOnly.isEmpty, ".fdmodel and .fdmcp exports must never be copied into public Exports")
+        // Files on iPhone and iPad, iCloud Drive on a Mac.
+        for root in [local, PublicFolder.documentsURL(in: container)] {
+            let writtenModelOnly = PublicFolder.saveExport([modelExport, mcpExport], into: root)
+            #expect(writtenModelOnly.isEmpty, ".fdmodel and .fdmcp exports must never be copied into public Exports")
 
-        let writtenMixed = PublicFolder.saveExport([modelExport, safeExport, mcpExport], into: roots)
-        #expect(writtenMixed.count == 2)
-        #expect(Set(writtenMixed.map(\.lastPathComponent)) == ["Conversation.md"])
+            let writtenMixed = PublicFolder.saveExport([modelExport, safeExport, mcpExport], into: root)
+            #expect(writtenMixed.map(\.lastPathComponent) == ["Conversation.md"])
+        }
 
         // Ensure DisposableExporter created with keepsPublicCopy: false does not save public copies.
         let modelExporter = DisposableExporter(

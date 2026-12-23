@@ -330,7 +330,7 @@ final class FDConvSession: @unchecked Sendable {
         var seenImages = 0
         /// When the reply received so far was last kept beside the file (`writeDraft`).
         var draftWrittenAt: Date?
-        /// How many of `images` have had their copy kept in the public iCloud Drive folder (`publishGeneratedImages`).
+        /// How many of `images` have had their copy kept in Generated Images (`publishGeneratedImages`).
         var publishedImages = 0
 
         init(row: Row) { self.row = row }
@@ -2811,7 +2811,7 @@ final class FDConvSession: @unchecked Sendable {
     }
 
     /// The generated images of a reply written into the conversation, each copied once (one way) into Generated Images
-    /// (`PublicFolder`: the local Files folder on iPhone and iPad, and iCloud Drive when on). Nothing there is ever read back.
+    /// (`PublicFolder`: the Files app on iPhone and iPad, iCloud Drive on a Mac). Nothing there is ever read back.
     private func publishGeneratedImages(_ live: Live) {
         guard live.publishedImages < live.images.count else { return }
         for image in live.images.dropFirst(live.publishedImages) {

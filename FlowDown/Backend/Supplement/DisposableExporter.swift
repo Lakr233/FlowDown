@@ -9,8 +9,8 @@ final class DisposableExporter: NSObject {
     private let items: [URL]
     private let cleanupTargets: [URL]
     private let title: String?
-    /// Whether an export (`.file`) also keeps a copy in Exports (`PublicFolder`: the local Files folder on iPhone and
-    /// iPad, and iCloud Drive when on). Off for local model packages, which are too large (often gigabytes) to
+    /// Whether an export (`.file`) also keeps a copy in Exports (`PublicFolder`: the Files app on iPhone and iPad,
+    /// iCloud Drive on a Mac). Off for local model packages, which are too large (often gigabytes) to
     /// duplicate on the device or put into the user's iCloud storage unasked.
     let keepsPublicCopy: Bool
 
@@ -102,8 +102,7 @@ final class DisposableExporter: NSObject {
         guard let presenter, !items.isEmpty else { return cleanup() }
         Self.activeExporters[identifier] = self
 
-        // An export (`.file`) also keeps a copy in Exports (local Files folder, and iCloud Drive when on); a share
-        // (`.text`) does not.
+        // An export (`.file`) also keeps a copy in Exports (`PublicFolder`); a share (`.text`) does not.
         // The share sheet below is unchanged.
         if savesPublicCopy(mode: mode) { PublicFolder.saveExportCopies(of: items) }
 
