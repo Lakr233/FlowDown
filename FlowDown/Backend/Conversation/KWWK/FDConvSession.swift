@@ -238,6 +238,8 @@ final class FDConvSession: @unchecked Sendable {
     /// Rows added since the rows were last built from the file, in order: a send's rows, and the rows other features add.
     private var tail: [Row] = []
     private var tailAttachments: [Row.ID: [Attachment]] = [:]
+    /// Says that something shown is not in the file yet (`FDConvStore.unwrittenError`); in memory only.
+    private lazy var unwrittenNotice = newRow(.assistant, id: "\(conversationId).unwritten")
     /// Rows other features added that are not in the file yet (see `save()`).
     private var pending: [Row.ID: Pending] = [:]
     /// The send in progress: set while `perform` runs. Sends never overlap (`send`); the agent's events go to the turn
@@ -860,6 +862,10 @@ final class FDConvSession: @unchecked Sendable {
                 conversationId, packageURL: store.packageURL, clearPendingWrites: !store.hasAsyncWritesInFlight,
             )
         }
+        store.onUnwrittenChanged = { [weak self] in
+            guard let self, !isDeleted else { return }
+            show()
+        }
     }
 
     /// The package of the open conversation was found elsewhere, or nowhere (main thread). Moved: the store writes at its new
@@ -1358,11 +1364,17 @@ final class FDConvSession: @unchecked Sendable {
         if let shownUpTo, let index = rows.firstIndex(where: { $0.objectId == shownUpTo.id }) {
             rows.removeSubrange((shownUpTo.including ? index + 1 : index)...)
         }
-        let displayed = rows + tail
+        var displayed = rows + tail
         if !isOpening, openError == nil {
             let shows = displayed.contains { $0.role == .user || $0.role == .assistant }
             Self.shownMessages.withLock { $0[conversationId.lowercased()] = shows }
             ConversationManager.shared.files.updateHasChatMessages(conversationId, hasChatMessages: shows)
+            // Not during a send: its next record may still get them written.
+            if turn == nil, let error = store.unwrittenError {
+                let notice = ReplyErrorDocument.document(for: String(localized: "This reply hasn't been saved yet: \(error.localizedDescription)"))
+                if unwrittenNotice.document != notice { unwrittenNotice.update(\.document, to: notice) }
+                displayed.append(unwrittenNotice)
+            }
         }
         session?.showRows(displayed, attachments: baseAttachments.merging(tailAttachments) { _, added in added }, sent: sent)
     }

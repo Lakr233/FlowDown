@@ -172,7 +172,6 @@ struct ReplyKeptTests {
         }
     }
 
-    // Today: the rows end at "user Tell me.", there is no draft and no error row, and it is the same opened again.
     @Test @MainActor
     func `a finished reply that cannot be written is not lost, and the conversation says so`() async throws {
         try await Self.finishReply("reply on a full disk", onFullDisk: true)
@@ -221,7 +220,6 @@ struct ReplyKeptTests {
         }
     }
 
-    // Today: records are only "user Tell me."; the reply is in neither the file nor the draft, though the disk works again.
     @Test @MainActor
     func `a reply is not lost when only an earlier record of its turn could not be written`() async throws {
         try await Self.finishReplyAfterFault("fault at the start of the turn", faulty: true)
@@ -253,7 +251,6 @@ struct ReplyKeptTests {
         }
     }
 
-    // Today: the active path is ["second"]; the old question and answer are not in the conversation any more.
     @Test @MainActor
     func `the history stays when a record is written whose parent could not be`() async throws {
         try await Self.appendTwo("parent not written", faulty: true)
@@ -262,6 +259,69 @@ struct ReplyKeptTests {
     @Test @MainActor
     func `control: the history stays when both records are written`() async throws {
         try await Self.appendTwo("control, both written", faulty: false)
+    }
+
+    /// A reply that could not be written is written, whole and once, before the next message; the notice then goes.
+    @Test @MainActor
+    func `a finished reply that could not be written is written with the next message, and the notice goes`() async throws {
+        try await S.run(script: Script([.held(Streaming.partial, then: Streaming.rest), .stream(Script.text("Yes."))])) { h in
+            try await Self.withWriteFaults(h.conversation.id) { faults in
+                @MainActor func notices() -> [String] { h.session.messages.compactMap { ReplyErrorDocument.description(in: $0.document) } }
+                let finished = h.send("Tell me.")
+                try await Streaming.waitForPartial(h)
+                faults.fail(next: .max)
+                h.script.release()
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
+                try await Self.quiet(h.store)
+                #expect(notices().count == 1, "\(h.rows)")
+
+                faults.stop()
+                try await h.sendAndWait("Still there?")
+                try await Self.quiet(h.store)
+                #expect(notices().isEmpty, "\(h.rows)")
+                let records = ["user Tell me.", "assistant stop thinking[Let me think.] Partial answer.", "user Still there?", "assistant stop Yes."]
+                #expect(h.records == records, "\(h.records)")
+                #expect(!FileManager.default.fileExists(atPath: h.store.replyDraftURL.path), "nothing is left to keep beside the file")
+                await h.reopen()
+                #expect(h.records == records, "opened again: \(h.records)")
+            }
+        }
+    }
+
+    /// A record that is nowhere but in memory is deleted while nothing can be written: it stays deleted, and its text never
+    /// gets into the file; what comes after it does.
+    @Test @MainActor
+    func `a record that could not be written can be deleted`() async throws {
+        try await DataAreaSandbox.withAsync("unwritten") { sandbox in
+            let root = try ConvArea.area(sandbox).conversationsURL
+            let id = F.newId()
+            try ConversationIndexTests.writeConversation(id: id, messages: [("u1", "user", "Old question"), ("a1", "assistant", "Old answer")], creationMs: F.creationMs, root: root)
+            let store = try await DataAreaQueue.conversation(id).perform { try FDConvStore.open(conversationId: id, creation: ConvArea.creation(), root: root) }
+            func shown(_ store: FDConvStore) -> [String] {
+                store.tree.activePath.filter { entry in
+                    guard !entry.isErased, case .message = entry.body else { return false }
+                    return true
+                }.map(\.id)
+            }
+            try await Self.withWriteFaults(id) { faults in
+                faults.fail(next: .max)
+                try store.append(.init(id: "first", parentId: "a1", body: ConvArea.user("first", parent: nil, ms: 0, text: "First").body))
+                try await Self.quiet(store)
+                #expect(shown(store) == ["u1", "a1", "first"] && store.unwrittenError != nil, "\(shown(store))")
+                try store.erase(["first"])
+                try await Self.quiet(store)
+                #expect(shown(store) == ["u1", "a1"] && store.unwrittenError == nil, "\(shown(store))")
+
+                faults.stop()
+                try store.append(.init(id: "second", parentId: store.activeLeafId, body: ConvArea.user("second", parent: nil, ms: 0, text: "Second").body))
+                try await Self.quiet(store)
+                #expect(shown(store) == ["u1", "a1", "second"], "\(shown(store))")
+                let file = try await DataAreaQueue.conversation(id).perform { try Data(contentsOf: store.jsonlURL) }
+                #expect(!String(decoding: file, as: UTF8.self).contains("First"))
+                let opened = try await DataAreaQueue.conversation(id).perform { try FDConvStore.open(conversationId: id, creation: ConvArea.creation(), root: root) }
+                #expect(shown(opened) == ["u1", "a1", "second"], "opened again: \(shown(opened))")
+            }
+        }
     }
 
     enum Ending { case error, stop }
@@ -315,7 +375,6 @@ struct ReplyKeptTests {
         }
     }
 
-    // Today: only the error row is left.
     @Test @MainActor
     func `the conversation stays when a reply breaks off with an error and its half cannot be written`() async throws {
         try await Self.breakOff("error, half not written", .error, faulty: true)
@@ -326,7 +385,6 @@ struct ReplyKeptTests {
         try await Self.breakOff("control, error", .error, faulty: false)
     }
 
-    // Today: only "User cancelled the operation." is left.
     @Test @MainActor
     func `the conversation stays when a reply is stopped and its half cannot be written`() async throws {
         try await Self.breakOff("stop, half not written", .stop, faulty: true)

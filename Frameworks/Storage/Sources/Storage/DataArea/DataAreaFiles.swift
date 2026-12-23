@@ -382,6 +382,10 @@ public enum DataAreaFiles {
         try writing(url, filePresenter: filePresenter) { try ConversationFileWriter.append(entry, toFileAt: $0) }
     }
 
+    static func append(_ line: ConversationLine, to url: URL, filePresenter: (any NSFilePresenter)? = nil) throws {
+        try writing(url, filePresenter: filePresenter) { try ConversationFileWriter.append(line, toFileAt: $0) }
+    }
+
     /// Flushes a file to the disk (`fsync`; not `F_FULLFSYNC`), in a coordinated write. Nothing when it is not there.
     public static func synchronize(_ url: URL, filePresenter: (any NSFilePresenter)? = nil) throws {
         try writing(url, filePresenter: filePresenter) { actual in
