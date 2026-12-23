@@ -627,12 +627,12 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
 
     /// For `DataMaintenance.eraseAllData()`, on `DataAreaQueue`: what waits to go into the erased iCloud would come back there.
     /// When the data on this device was erased, nothing is left that could wait.
-    func eraseWaitingMoveOnQueue(for area: any DataArea) throws {
+    func eraseWaitingMoveOnQueue(for area: any DataArea, didErase: () -> Void = {}) throws {
         let directories = try FDConvDataArea.directoriesProvider()
         let recordURL = ICloudMoveStore.fileURL(in: directories.local)
         if area.kind == .iCloud {
             let token = FDConvDataArea.activeResult?.state.ubiquityIdentityToken
-            try withLocalArea(in: directories) { try ICloudMoveStore.erase(area.identity, token: token, from: $0, at: recordURL) }
+            try withLocalArea(in: directories) { try ICloudMoveStore.erase(area.identity, token: token, from: $0, at: recordURL, didErase: didErase) }
         } else {
             try ICloudMoveStore.restore(nil, at: recordURL)
         }
