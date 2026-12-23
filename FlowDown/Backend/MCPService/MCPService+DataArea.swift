@@ -208,6 +208,11 @@ final class MCPDataAreaBox: @unchecked Sendable {
         }
     }
 
+    /// For a write that is done, as `CloudModelDataAreaBox` does it: a load from before the write may still be on its way.
+    func clearPendingWriteAfterEarlierLoads(id: String, generation: Int) {
+        DispatchQueue.main.async { self.clearPendingWrite(id: id, generation: generation) }
+    }
+
     func clearPendingWrite(id: String, generation: Int) {
         let key = id.lowercased()
         state.withLock { s in
@@ -492,7 +497,7 @@ extension MCPService {
         }
         let weakService = WeakMCPService(self)
         DataAreaQueue.smallFiles(.mcp).enqueue {
-            defer { box.clearPendingWrite(id: serverId, generation: writeGen) }
+            defer { box.clearPendingWriteAfterEarlierLoads(id: serverId, generation: writeGen) }
             let targetArea: (any DataArea)? = capturedArea ?? (try? FDConvSession.packageRoot()).flatMap {
                 DataAreaRegistry.area(containing: $0)
             }

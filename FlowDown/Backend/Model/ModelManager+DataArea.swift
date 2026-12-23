@@ -231,6 +231,12 @@ final class CloudModelDataAreaBox: @unchecked Sendable {
         }
     }
 
+    /// For a write that is done. A load that read the files before it may still be on its way to the main thread, and would
+    /// take the item away again: the write counts as pending until that one is adopted.
+    func clearPendingWriteAfterEarlierLoads(id: String, generation: Int) {
+        DispatchQueue.main.async { self.clearPendingWrite(id: id, generation: generation) }
+    }
+
     func clearPendingWrite(id: String, generation: Int) {
         let key = id.lowercased()
         state.withLock { s in
@@ -376,7 +382,7 @@ extension ModelManager {
                 let gen = box.recordOptimisticWrite(cleanFile, areaRootPath: areaPath)
                 let modelId = cleanFile.objectId
                 DataAreaQueue.smallFiles(.model).enqueue {
-                    defer { box.clearPendingWrite(id: modelId, generation: gen) }
+                    defer { box.clearPendingWriteAfterEarlierLoads(id: modelId, generation: gen) }
                     guard DataAreaRegistry.area(containing: area.rootURL) === area, !area.access.isReadOnly else {
                         return
                     }
@@ -719,7 +725,7 @@ extension ModelManager {
         }
         let weakManager = WeakModelManager(self)
         DataAreaQueue.smallFiles(.model).enqueue {
-            defer { box.clearPendingWrite(id: modelId, generation: writeGen) }
+            defer { box.clearPendingWriteAfterEarlierLoads(id: modelId, generation: writeGen) }
             let targetArea: (any DataArea)? = capturedArea ?? (try? FDConvSession.packageRoot()).flatMap {
                 DataAreaRegistry.area(containing: $0)
             }

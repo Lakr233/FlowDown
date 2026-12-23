@@ -133,6 +133,11 @@ final class ChatTemplateDataAreaBox: @unchecked Sendable {
         }
     }
 
+    /// For writes that are done, as `CloudModelDataAreaBox` does it: a load from before them may still be on its way.
+    func clearPendingWritesAfterEarlierLoads(_ tokens: [String: Int]) {
+        DispatchQueue.main.async { self.clearPendingWrites(tokens) }
+    }
+
     func clearPendingWrites(_ tokens: [String: Int]) {
         state.withLock { s in
             for (key, token) in tokens where s.pendingWriteGeneration[key] == token {
@@ -429,7 +434,7 @@ extension ChatTemplateManager {
         }
         let weakManager = WeakChatTemplateManager(self)
         DataAreaQueue.smallFiles(.template).enqueue {
-            defer { box.clearPendingWrites(tokens) }
+            defer { box.clearPendingWritesAfterEarlierLoads(tokens) }
             let targetArea: (any DataArea)? = capturedArea ?? (try? FDConvSession.packageRoot()).flatMap {
                 DataAreaRegistry.area(containing: $0)
             }
