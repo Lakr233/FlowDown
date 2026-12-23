@@ -4,9 +4,13 @@ import os
 @testable import Storage
 import Testing
 
-/// The 5.x data is moved to the end, whatever comes in between.
+/// The 5.x data stays, and is moved to the end, as long as something of it is not whole in this version.
 @Suite(.serialized, .globalAppState)
 struct OldDataUntilMovedTests {
+    private struct NothingInOldCloud: LegacyCloudKitPulling {
+        func pull(sinceChangeToken _: Data?, force _: Bool, timeout _: TimeInterval) async -> LegacyCloudKitPullResult { .completed(LegacyPullDelta()) }
+    }
+
     private static let chats = OldAppData.chatIds
 
     // MARK: Signing Out And In Again
@@ -40,6 +44,74 @@ struct OldDataUntilMovedTests {
             #expect(device.titlesInApp == OldAppData.chatTitles)
             let state = MigrationStateStore.read(from: MigrationStateStore.fileURL(for: again))
             #expect(state.conversationsCompleted && state.failedItems.isEmpty)
+        }
+    }
+
+    // MARK: Delete Old Data
+
+    /// What is wrong with one conversation when the person deletes the old data.
+    enum Trouble: CaseIterable, Sendable {
+        case cannotBeMoved
+        /// It is still to be moved, into a file another device made.
+        case isNotDownloaded
+    }
+
+    @Test(arguments: Trouble.allCases) @MainActor
+    func `Delete Old Data deletes nothing while a conversation is not whole in this version`(trouble: Trouble) async throws {
+        try await SyncedDevice.with("delete-trouble", puller: NothingInOldCloud(), oldDatabase: OldAppData.seed) { device in
+            let area = try await device.launch()
+            try #require(device.conversationIds(in: area) == Self.chats)
+            let chat = Self.chats[0]
+            let package = try #require(FDConvStore.existingPackage(conversationId: chat, root: area.conversationsURL))
+            let away = device.sandbox.folder.appendingPathComponent("away.fdconv", isDirectory: true)
+            try FileManager.default.copyItem(at: package, to: away)
+
+            let (defaults, suite) = try StorageUnitTestSupport.makeDefaults("DeleteTrouble")
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let folder = device.sandbox.folder
+            let database = AppEnvironment.current.legacyDatabase.databaseLocation
+            let zoneDeletions = OSAllocatedUnfairLock(initialState: 0)
+            let page = SettingController.SettingContent.MaintenanceController()
+            page.legacyCleanupDependencies = LegacyDataCleanup.Dependencies(
+                documentsDirectory: { folder },
+                fileManager: .default,
+                closeLegacyReader: { AppEnvironment.current.legacyDatabase.close() },
+                deleteCloudZone: { zoneDeletions.withLock { $0 += 1 } },
+                defaults: defaults,
+            )
+            page.loadViewIfNeeded()
+
+            switch trouble {
+            case .cannotBeMoved:
+                DataAreaMigrationCoordinator.shared.itemFailureHook = { if $0.id == chat { throw CocoaError(.fileWriteUnknown) } }
+            case .isNotDownloaded:
+                try MigrationStateStore.update(at: MigrationStateStore.fileURL(for: area)) { $0.completedConversations[chat] = nil }
+                try FileManager.default.removeItem(at: package)
+                try DataAreaFixtures.placeholder(for: package)
+            }
+            await #expect(throws: LegacyDataCleanupError.localDeleteFailed) { try await page.performLegacyDataDeletion() }
+            await device.settle()
+            #expect(FileManager.default.fileExists(atPath: database.path))
+            #expect(zoneDeletions.withLock { $0 } == 0)
+
+            // Once it is whole the old data can go.
+            DataAreaMigrationCoordinator.shared.itemFailureHook = nil
+            if trouble == .isNotDownloaded {
+                let day = package.deletingLastPathComponent()
+                for item in try FileManager.default.contentsOfDirectory(at: day, includingPropertiesForKeys: nil)
+                    where item.lastPathComponent.contains(ConversationPackage.shortId(chat))
+                {
+                    try FileManager.default.removeItem(at: item)
+                }
+                try FileManager.default.copyItem(at: away, to: package)
+            }
+            try await DataAreaMigrationCoordinator.shared.retryFailedItems()
+            await device.settle()
+            try await page.performLegacyDataDeletion()
+            await device.settle()
+            #expect(!FileManager.default.fileExists(atPath: database.path))
+            #expect(zoneDeletions.withLock { $0 } == 1)
+            #expect(device.conversationIds(in: area) == Self.chats)
         }
     }
 }
