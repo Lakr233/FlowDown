@@ -16,6 +16,8 @@ public struct ConversationIndexChangeSet: Equatable, Sendable {
     /// Deletion markers that appeared and disappeared in `Deleted/`.
     public var deletedMarkersAdded: Set<String> = []
     public var deletedMarkersRemoved: Set<String> = []
+    /// Only this app's own write to one package led to this.
+    public var isOwnWrite = false
 
     public init() {}
 

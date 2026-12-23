@@ -430,7 +430,6 @@ struct ConversationWorkPaceTests {
         }
     }
 
-    // Today: 84 whole reads for 43 saved records, 42 by the index and 42 by the conversation's own watcher.
     @Test @MainActor
     func `twenty tool steps in a long conversation do not read the whole conversation again at every step`() async throws {
         let steps = 20

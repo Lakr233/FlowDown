@@ -1591,7 +1591,7 @@ extension ConversationManager {
             let displayId = entry.problem == nil ? entry.originalId : entry.id
             let session = ConversationSessionManager.shared.cachedSession(for: displayId)
                 ?? ConversationSessionManager.shared.cachedSession(for: entry.id)
-            session?.engine?.watcher?.check()
+            session?.engine?.rowDidChange(isOwnWrite: changes.isOwnWrite)
             session?.engine?.lookForMissingPackageNow()
         }
         scheduleFileProviderTitleSnapshot(forceSignal: true)
@@ -2038,7 +2038,7 @@ extension ConversationManager {
         }
         let fileList = files
         let path = FDConvStore.relativePath(ofPackage: packageURL, root: reconciler.area.conversationsURL)
-        reconciler.reconcilePackage(at: packageURL) {
+        reconciler.refreshAfterOwnWrite(at: packageURL) {
             if let gen { fileList.clearLocalInfoPending(identifier, ifAtMost: gen) }
             if let path { FilesCopyKeeper.shared.changed(conversations: [path]) }
         }

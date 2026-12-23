@@ -413,6 +413,8 @@ final class FDConvSession: @unchecked Sendable {
     private var nextFolderSearch = Date.distantPast
     private var networkRecoveryObserver: NSObjectProtocol?
     private let openedAt = Date()
+    /// A look at the file was left out while a reply ran (`rowDidChange`).
+    private var owesLook = false
 
     /// The session's `loadState`, sent when it changes (main thread).
     private func publishLoadState(_ state: ConversationSession.LoadState) {
@@ -2300,6 +2302,23 @@ final class FDConvSession: @unchecked Sendable {
         Logger.app.infoFile("[KWWK] send done in \(conversationId)\(turn.cancelled ? " (stopped)" : "")\(turn.failed ? " (failed)" : "")")
         if ran, !turn.cancelled, !turn.failed, !Task.isCancelled, session.shouldAutoRename { await session.updateTitleAndIcon() }
         session.endActivity()
+        // Once the last writes of the run are done.
+        DataAreaQueue.conversation(conversationId).enqueue { [weak self] in
+            DispatchQueue.main.async { self?.runEnded() }
+        }
+    }
+
+    /// The index takes what the run wrote last, and the look left out while it ran is taken.
+    private func runEnded() {
+        ConversationManager.shared.files.activeReconciler?.refreshWaitingOwnWrites()
+        if owesLook, turn == nil { rowDidChange(isOwnWrite: false) }
+    }
+
+    /// The list took a change of this conversation's file (main thread): it may be another device's. Not what this app
+    /// writes while a reply runs, which would read the whole file at every step.
+    func rowDidChange(isOwnWrite: Bool) {
+        owesLook = isOwnWrite && turn.map { !$0.ended } ?? false
+        if !owesLook { watcher?.check() }
     }
 
     private func appendHint(_ text: String) {
