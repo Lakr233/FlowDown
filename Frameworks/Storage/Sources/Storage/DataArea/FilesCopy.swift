@@ -34,7 +34,8 @@ public enum FilesCopy {
         }
     }
 
-    /// Clones what is downloaded of a conversation package, file by file. Returns whether attachments are missing.
+    /// Clones what is downloaded of a conversation package, file by file. An attachment that is not gets a placeholder, so
+    /// Files can tell that the package is not whole. Returns whether there are any.
     public static func clonePackage(_ source: URL, to destination: URL) throws -> Bool {
         let manager = FileManager.default
         try manager.createDirectory(at: destination, withIntermediateDirectories: true)
@@ -42,20 +43,24 @@ public enum FilesCopy {
         let attachments = source.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
         var isIncomplete = false
         var made = false
+        func leaveOut(_ item: DataAreaItem, in folder: URL) throws {
+            isIncomplete = true
+            try Data().write(to: placeholderURL(for: folder.appendingPathComponent(item.name, isDirectory: false)))
+        }
         for item in DataAreaItems.list(in: attachments) where !item.isDirectory {
-            guard item.status == .downloaded else {
-                isIncomplete = true
-                continue
-            }
             let folder = destination.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
             if !made {
                 try manager.createDirectory(at: folder, withIntermediateDirectories: true)
                 made = true
             }
+            guard item.status == .downloaded else {
+                try leaveOut(item, in: folder)
+                continue
+            }
             do { try clone(item.url, to: folder.appendingPathComponent(item.name, isDirectory: false)) } catch let error as POSIXError {
                 // Evicted since it was listed, or its download just replaced the placeholder.
                 guard [.EDEADLK, .ENOENT].contains(error.code) else { throw error }
-                isIncomplete = true
+                try leaveOut(item, in: folder)
             }
         }
         return isIncomplete

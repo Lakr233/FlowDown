@@ -109,6 +109,60 @@
         }
       }
     },
+    "FlowDown couldn't read this (%@). Open FlowDown and try again." : {
+      "comment" : "Shown by the Files app in place of the folder's contents, or when a model file is opened",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDown konnte dies nicht lesen (%@). Öffne FlowDown und versuche es erneut."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDown couldn't read this (%@). Open FlowDown and try again."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDown no pudo leer esto (%@). Abre FlowDown e inténtalo de nuevo."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDown n’a pas pu lire cet élément (%@). Ouvrez FlowDown et réessayez."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDown はこれを読み込めませんでした（%@）。FlowDown を開いてからもう一度お試しください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDown에서 이 항목을 읽지 못했습니다(%@). FlowDown을 열고 다시 시도하세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "浮望读不了这一项（%@）。请打开浮望，再试一次。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "浮望讀不了這一項（%@）。請打開浮望，再試一次。"
+          }
+        }
+      }
+    },
     "Local Models" : {
       "comment" : "Folder in the Files app",
       "extractionState" : "manual",
@@ -163,6 +217,168 @@
         }
       }
     },
+    "The change couldn't be saved (%@). Open FlowDown and try again." : {
+      "comment" : "Shown by the Files app in place of the folder's contents, or when a model file is opened",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die Änderung konnte nicht gesichert werden (%@). Öffne FlowDown und versuche es erneut."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The change couldn't be saved (%@). Open FlowDown and try again."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se pudo guardar el cambio (%@). Abre FlowDown e inténtalo de nuevo."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Impossible d’enregistrer la modification (%@). Ouvrez FlowDown et réessayez."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "変更を保存できませんでした（%@）。FlowDown を開いてからもう一度お試しください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "변경 사항을 저장하지 못했습니다(%@). FlowDown을 열고 다시 시도하세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这次改动没能保存（%@）。请打开浮望，再试一次。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "這次改動沒能儲存（%@）。請打開浮望，再試一次。"
+          }
+        }
+      }
+    },
+    "The changed file is damaged, so the change wasn't saved." : {
+      "comment" : "Shown by the Files app in place of the folder's contents, or when a model file is opened",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die geänderte Datei ist beschädigt, deshalb wurde die Änderung nicht gesichert."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The changed file is damaged, so the change wasn't saved."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El archivo modificado está dañado, así que el cambio no se guardó."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le fichier modifié est endommagé, la modification n’a donc pas été enregistrée."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "変更後のファイルが破損しているため、変更は保存されませんでした。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "변경된 파일이 손상되어 변경 사항이 저장되지 않았습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "改过的文件已损坏，所以这次改动没有保存。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "改過的檔案已損壞，所以這次改動沒有儲存。"
+          }
+        }
+      }
+    },
+    "This is still in iCloud. Open it in FlowDown to download it." : {
+      "comment" : "Shown by the Files app in place of the folder's contents, or when a model file is opened",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dies ist noch in iCloud. Öffne es in FlowDown, um es zu laden."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This is still in iCloud. Open it in FlowDown to download it."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esto todavía está en iCloud. Ábrelo en FlowDown para descargarlo."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cet élément est encore dans iCloud. Ouvrez-le dans FlowDown pour le télécharger."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "これはまだ iCloud にあります。FlowDown で開くとダウンロードされます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "아직 iCloud에 있습니다. FlowDown에서 열어 다운로드하세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这一项还在 iCloud 里，请在浮望里打开它来下载。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "這一項還在 iCloud 裡，請在浮望裡打開它來下載。"
+          }
+        }
+      }
+    },
     "This model file can't be read (%@)." : {
       "comment" : "Shown by the Files app in place of the folder's contents, or when a model file is opened",
       "extractionState" : "manual",
@@ -213,6 +429,60 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "讀不了這個模型檔案（%@）。"
+          }
+        }
+      }
+    },
+    "This model file contains a key, so it wasn't saved. Remove the key, then enter it in FlowDown." : {
+      "comment" : "Shown by the Files app in place of the folder's contents, or when a model file is opened",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Diese Modelldatei enthält einen Schlüssel und wurde deshalb nicht gesichert. Entferne den Schlüssel und gib ihn in FlowDown ein."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This model file contains a key, so it wasn't saved. Remove the key, then enter it in FlowDown."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este archivo de modelo contiene una clave, así que no se guardó. Quita la clave e introdúcela en FlowDown."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ce fichier de modèle contient une clé et n’a donc pas été enregistré. Retirez la clé, puis saisissez-la dans FlowDown."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このモデルファイルにはキーが含まれているため、保存されませんでした。キーを削除し、FlowDown で入力してください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 모델 파일에 키가 들어 있어 저장되지 않았습니다. 키를 지운 다음 FlowDown에서 입력하세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这个模型文件里有密钥，所以没有保存。请去掉密钥，再到浮望里填写。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "這個模型檔案裡有密鑰，所以沒有儲存。請去掉密鑰，再到浮望裡填寫。"
           }
         }
       }

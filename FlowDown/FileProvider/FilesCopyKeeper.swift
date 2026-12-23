@@ -36,6 +36,7 @@ final class FilesCopyKeeper: @unchecked Sendable {
         var isScheduled = false
         var batchDelay: TimeInterval = 0.5
         var itemInterval: TimeInterval = 3
+        var beforeSwap: (@Sendable (String) -> Void)?
         var list: @Sendable (any DataArea) -> List? = { ConversationManager.shared.files.packages(of: $0) }
     }
 
@@ -63,7 +64,9 @@ final class FilesCopyKeeper: @unchecked Sendable {
 
     /// A data area was opened. The copy, and what else Files keeps of the data, goes when it is not of the same account's
     /// data; that comes before the new state is published. `areaId` is nil for local data, which needs no copy.
-    func open(area: any DataArea, areaId: String?, containerURL: URL) {
+    /// `isOtherAccount`: the data takes the place of another account's. Only then the files other apps have open go too:
+    /// after a sync switch or an update they are still the same person's, and may hold an edit that is not saved yet.
+    func open(area: any DataArea, areaId: String?, isOtherAccount: Bool = false, containerURL: URL) {
         let root = FilesCopy.rootURL(containerURL: containerURL)
         let published = FileProviderActiveAreaState.read(from: FileProviderBridgeContract.activeAreaStateURL(containerURL: containerURL))
         let hasCopy = FileManager.default.fileExists(atPath: root.path)
@@ -78,10 +81,8 @@ final class FilesCopyKeeper: @unchecked Sendable {
                 s.looksAtEverything = false
             }
             if hasCopy, areaId == nil || FilesCopyState.read(root: root)?.areaId != areaId { Self.removeCopy(root) }
+            if isOtherAccount { Self.removeOpenedFiles(containerURL) }
             if let published, published.areaId != areaId {
-                #if !targetEnvironment(macCatalyst)
-                    try? FileManager.default.removeItem(at: SharedFiles.mirrorURL(folderURL: SharedFiles.folderURL(containerURL: containerURL)))
-                #endif
                 try? FileManager.default.removeItem(at: FileProviderBridgeContract.conversationTitlesURL(containerURL: containerURL))
             }
         }
@@ -98,8 +99,20 @@ final class FilesCopyKeeper: @unchecked Sendable {
                 s.target = Target(area: target.area, areaId: target.areaId, root: target.root, requests: target.requests, generation: s.generation)
             }
             Self.removeCopy(FilesCopy.rootURL(containerURL: containerURL))
+            Self.removeOpenedFiles(containerURL)
         }
         changed(everything: true)
+    }
+
+    /// What Files gave to other apps to open, and what they wrote that could not be saved.
+    private static func removeOpenedFiles(_ containerURL: URL) {
+        #if !targetEnvironment(macCatalyst)
+            try? FileManager.default.removeItem(at: SharedFiles.mirrorURL(folderURL: SharedFiles.folderURL(containerURL: containerURL)))
+        #endif
+        let state = FileProviderBridgeContract.stateDirectoryURL(containerURL: containerURL)
+        for name in [FileProviderBridgeContract.unsavedFolderName, FileProviderBridgeContract.unsavedStateFileName] {
+            try? FileManager.default.removeItem(at: state.appendingPathComponent(name))
+        }
     }
 
     /// Hidden first, which is one step however much there is, then removed.
@@ -200,6 +213,8 @@ final class FilesCopyKeeper: @unchecked Sendable {
         var copied = 0
         /// Items to look at again, and when. "" for the models.
         var later: [String: Date] = [:]
+        /// The request that is carried out, when the pass is for it (`refresh`).
+        var done: String?
     }
 
     /// The items with a request, and whether one of those deletes it. `done`: a request that is carried out.
@@ -313,7 +328,8 @@ final class FilesCopyKeeper: @unchecked Sendable {
     /// Deleted, or really not there. A list without an item can also be one that is not whole yet.
     private func isGone(_ path: String, in target: Target) -> Bool {
         let package = target.area.conversationsURL.appendingPathComponent(path, isDirectory: true)
-        if DataAreaItems.status(of: package) == .missing { return true }
+        if Self.isMissing(package) { return true }
+        if Self.lstatError(package) == 0, Self.isMissing(ConversationPackage.jsonlURL(package: package)) { return true }
         let copy = FilesCopy.conversationsURL(root: target.root).appendingPathComponent(path, isDirectory: true)
         guard let id = Self.conversationId(ofPackage: FDConvStore.packageStatus(of: package) == .downloaded ? package : copy),
               ConversationDeletion.isValidMarkerConversationId(id)
@@ -336,7 +352,15 @@ final class FilesCopyKeeper: @unchecked Sendable {
         let known = isHeld && !isForced ? catalog?.conversations[path] : nil
         switch FDConvStore.packageStatus(of: source) {
         case .missing:
-            break
+            // Also what cannot be looked at counts as missing there. Only what is really gone is left out.
+            guard !Self.isMissing(source) else { return }
+            let packageError = Self.lstatError(source)
+            let reason = packageError == 0 ? Self.lstatError(ConversationPackage.jsonlURL(package: source)) : packageError
+            if reason == EDEADLK {
+                if known?.state != .notDownloaded { putPlaceholder(path, .notDownloaded, &pass) }
+            } else {
+                refuse(path, NSError(domain: NSPOSIXErrorDomain, code: Int(reason == 0 ? ENOENT : reason)), &pass)
+            }
         case .notDownloaded:
             if known?.state != .notDownloaded { putPlaceholder(path, .notDownloaded, &pass) }
         case .downloaded:
@@ -357,11 +381,16 @@ final class FilesCopyKeeper: @unchecked Sendable {
         defer { try? FileManager.default.removeItem(at: staging) }
         do {
             let isIncomplete = try FilesCopy.clonePackage(source, to: staging)
+            state.withLockUnchecked { $0.beforeSwap }?(path)
+            var isWaiting = false
             let isIn = try inCopy(target) {
+                // Changed in Files since this pass began: what the person sees there stays.
+                isWaiting = waiting(in: target, done: pass.done).conversations[path] != nil
+                guard !isWaiting else { return }
                 try FilesCopy.swap(staging, into: destination)
                 unlink(FilesCopy.placeholderURL(for: destination).path)
             }
-            guard isIn else { return }
+            guard isIn, !isWaiting else { return }
             catalog?.conversations[path] = .init(stamp: stamp, state: isIncomplete ? .incomplete : .copied)
             copyState?.unreadableConversations[path] = nil
             nextCopy[path] = Date().addingTimeInterval(state.withLockUnchecked { $0.itemInterval })
@@ -371,15 +400,31 @@ final class FilesCopyKeeper: @unchecked Sendable {
             let status = FDConvStore.packageStatus(of: source)
             if status == .missing { return }
             if status == .notDownloaded || (error as? POSIXError)?.code == .EDEADLK { return putPlaceholder(path, .notDownloaded, &pass) }
-            log(error, "cannot copy a conversation")
-            pass.later[path] = Date().addingTimeInterval(600)
-            // What Files has of it from before is better than nothing.
-            let held = catalog?.conversations[path]?.state
-            if held == .copied || held == .incomplete, FileManager.default.fileExists(atPath: destination.path) { return }
-            let cause = error as NSError
-            copyState?.unreadableConversations[path] = .init(errorDomain: cause.domain, errorCode: cause.code)
-            if catalog?.conversations[path]?.state != .refused { putPlaceholder(path, .refused, &pass) }
+            refuse(path, error as NSError, &pass)
         }
+    }
+
+    /// The conversation is there but cannot be copied. It is listed in Files with the reason, and tried again later.
+    private func refuse(_ path: String, _ cause: NSError, _ pass: inout Pass) {
+        log(cause, "cannot copy a conversation")
+        pass.later[path] = Date().addingTimeInterval(600)
+        // What Files has of it from before is better than nothing.
+        let destination = FilesCopy.conversationsURL(root: pass.target.root).appendingPathComponent(path, isDirectory: true)
+        let held = catalog?.conversations[path]?.state
+        if held == .copied || held == .incomplete, FileManager.default.fileExists(atPath: destination.path) { return }
+        copyState?.unreadableConversations[path] = .init(errorDomain: cause.domain, errorCode: cause.code)
+        if held != .refused { putPlaceholder(path, .refused, &pass) }
+    }
+
+    /// 0 when something is at `url`. `FileManager.fileExists` answers no to every error.
+    private static func lstatError(_ url: URL) -> Int32 {
+        var info = stat()
+        return lstat(url.path, &info) == 0 ? 0 : errno
+    }
+
+    /// Neither the item nor its placeholder is there, for certain.
+    private static func isMissing(_ url: URL) -> Bool {
+        lstatError(url) == ENOENT && lstatError(FilesCopy.placeholderURL(for: url)) == ENOENT
     }
 
     private func putPlaceholder(_ path: String, _ itemState: FilesCopyCatalog.Item.State, _ pass: inout Pass) {
@@ -451,9 +496,14 @@ final class FilesCopyKeeper: @unchecked Sendable {
         let target = pass.target
         let items: [DataAreaItem]
         do { items = try DataAreaItems.contents(of: target.area.modelsURL) } catch {
-            // Files keeps what it has. A folder that is not there is one of a data area being made or left.
-            if (error as NSError).code != CocoaError.fileReadNoSuchFile.rawValue { log(error, "cannot list the models") }
-            return
+            // No folder in a data area that is there otherwise: no models. Anything else is not known, so Files keeps what
+            // it has, and a copy that was never whole does not become so.
+            guard Self.isMissing(target.area.modelsURL), Self.lstatError(target.area.conversationsURL) == 0 else {
+                log(error, "cannot list the models")
+                pass.isCutShort = true
+                return
+            }
+            items = []
         }
         var deleted: Set<String> = []
         for item in DataAreaItems.list(in: target.area.deletedURL) {
@@ -520,7 +570,10 @@ final class FilesCopyKeeper: @unchecked Sendable {
     private func putModel(_ name: String, _ data: Data?, _ itemState: FilesCopyCatalog.Item.State, stamp: String?, _ pass: inout Pass) {
         let destination = FilesCopy.modelsURL(root: pass.target.root).appendingPathComponent(name, isDirectory: false)
         do {
+            var isWaiting = false
             let isIn = try inCopy(pass.target) {
+                isWaiting = waiting(in: pass.target, done: pass.done).models[name] != nil
+                guard !isWaiting else { return }
                 if let data {
                     let staging = FilesCopy.stagingURL(root: pass.target.root)
                     try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
@@ -536,7 +589,7 @@ final class FilesCopyKeeper: @unchecked Sendable {
                     unlink(FilesCopy.placeholderURL(for: destination).path)
                 }
             }
-            guard isIn else { return }
+            guard isIn, !isWaiting else { return }
             catalog?.models[name] = stamp.map { .init(stamp: $0, state: itemState) }
             copyState?.refusedModels[name] = nil
             pass.changed = true
@@ -552,6 +605,7 @@ final class FilesCopyKeeper: @unchecked Sendable {
             guard let target else { return }
             DataAreaItems.withoutMaterializing {
                 var pass = Pass(target: target, waiting: waiting(in: target, done: id))
+                pass.done = id
                 guard pass.waiting.conversations[path] == nil || isModel, pass.waiting.models[path] == nil || !isModel else { return }
                 begin(&pass)
                 if isModel {
@@ -583,6 +637,8 @@ final class FilesCopyKeeper: @unchecked Sendable {
         }
         return keeper
     }
+
+    func setBeforeSwapForTesting(_ hook: (@Sendable (String) -> Void)?) { state.withLockUnchecked { $0.beforeSwap = hook } }
 
     func closeForTesting() {
         state.withLockUnchecked { s in

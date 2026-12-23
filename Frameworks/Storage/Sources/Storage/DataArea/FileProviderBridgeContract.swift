@@ -35,6 +35,10 @@ public enum FileProviderBridgeContract {
             .appendingPathComponent("Models.Local", isDirectory: true)
     }
 
+    /// In the state folder: what other apps wrote that could not be saved, and why, by item.
+    public static let unsavedFolderName = "Unsaved"
+    public static let unsavedStateFileName = "unsaved.json"
+
     /// `<container>/FlowDown/FileProviderState`: bridge metadata directory shared with the File Provider extension.
     public static func stateDirectoryURL(containerURL: URL) -> URL {
         containerURL

@@ -391,7 +391,10 @@
             let mirrorURL = try #require(f.store.urlForItem(withPersistentIdentifier: evicted.itemIdentifier))
             #expect(mirrorURL.path.hasPrefix(f.mirrorRootURL.path))
             let error = #expect(throws: MappedFileProviderError.self) { try f.store.startProvidingItem(at: mirrorURL) }
-            guard case .serverUnreachable? = error else { Issue.record("\(String(describing: error))"); return }
+            guard case .serverUnreachable? = error else {
+                Issue.record("\(String(describing: error))")
+                return
+            }
             #expect(f.darwinNotifyCount.withLock { $0 } == 1)
             #expect(f.requests.all().isEmpty)
 
@@ -1658,6 +1661,205 @@
                 #expect(throws: SharedFilesError.self) { try f.store.entry(for: id) }
             }
             #expect(f.requests.all().map(\.action) == [.renameConversation, .renameModel, .deleteConversation, .deleteModel])
+        }
+
+        // MARK: 16. Changes That Are Not Saved, Attachments, Dates and Many Conversations
+
+        private func unsaved(_ f: Fixture) throws -> [URL] {
+            let folder = f.bridgeStateURL.appendingPathComponent(FileProviderBridgeContract.unsavedFolderName)
+            guard FileManager.default.fileExists(atPath: folder.path) else { return [] }
+            return try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        }
+
+        @Test
+        func `a damaged change is told on the item and kept aside and never shown as saved`() throws {
+            let f = try Fixture()
+            defer { f.cleanup() }
+            f.languageBox.withLock { $0 = "zh-Hans" }
+            let (package, rel, _) = try makeCopy(f)
+            let id = NSFileProviderItemIdentifier("convpkg:\(rel)")
+            let real = try Data(contentsOf: ConversationPackage.jsonlURL(package: package))
+            let mirror = try open(id.rawValue, f)
+            let jsonl = ConversationPackage.jsonlURL(package: mirror)
+            let versionBefore = try f.store.entry(for: id).metadataVersion
+            try Data("{broken".utf8).write(to: jsonl)
+
+            #expect(f.store.saveChange(at: mirror) == [MappedItemID.conversationPackage(rel).parent.itemIdentifier, id])
+            let entry = try f.store.entry(for: id)
+            #expect(entry.unsavedReason == "改过的文件已损坏，所以这次改动没有保存。")
+            #expect(entry.metadataVersion != versionBefore)
+            let item = FileProviderItem.make(entry: entry, rootName: "FlowDown") as? UnsavedFileProviderItem
+            #expect(item?.isUploaded == false && item?.uploadingError?.localizedDescription == entry.unsavedReason)
+            let kept = try unsaved(f)
+            #expect(try kept.count == 1 && Data(contentsOf: ConversationPackage.jsonlURL(package: kept[0])) == Data("{broken".utf8))
+            #expect(f.requests.all().isEmpty)
+
+            // Opened again: what FlowDown has.
+            try f.store.startProvidingItem(at: mirror)
+            #expect(try Data(contentsOf: jsonl) == real)
+            // A change that is saved takes the mark away.
+            try ConversationFileWriter.appending(DataAreaFixtures.entry("a9", parent: "a1"), to: real).write(to: jsonl)
+            _ = f.store.saveChange(at: mirror)
+            #expect(try f.store.entry(for: id).unsavedReason == nil)
+            #expect(f.requests.all().map(\.action) == [.editConversation])
+        }
+
+        @Test
+        func `a change with a key is told and kept without the key`() throws {
+            let f = try Fixture()
+            defer { f.cleanup() }
+            f.languageBox.withLock { $0 = "en" }
+            _ = try makeCopy(f)
+            let mirror = try open("cmodel:m1.fdmodel", f)
+            var file = try CloudModelFile.decode(from: Data(contentsOf: mirror))
+            file.token = "canary-key"
+            file.comment = "my words"
+            try file.encode().write(to: mirror)
+            #expect(!f.store.saveChange(at: mirror).isEmpty)
+            #expect(try f.store.entry(for: NSFileProviderItemIdentifier("cmodel:m1.fdmodel")).unsavedReason?.contains("contains a key") == true)
+            let kept = try unsaved(f)
+            let words = try CloudModelFile.decode(from: Data(contentsOf: #require(kept.first)))
+            #expect(words.comment == "my words" && words.token.isEmpty)
+            try f.store.startProvidingItem(at: mirror)
+            #expect(try CloudModelFile.decode(from: Data(contentsOf: mirror)).comment != "my words")
+
+            let error = FileProviderEnumerator.fileProviderError(MappedFileProviderError.plaintextSecretsRejected, store: f.store)
+            #expect(error.localizedDescription == "This model file contains a key, so it wasn't saved. Remove the key, then enter it in FlowDown.")
+        }
+
+        @Test
+        func `a change FlowDown cannot take now is told with its cause`() throws {
+            let f = try Fixture()
+            defer { f.cleanup() }
+            let (_, rel, _) = try makeCopy(f)
+            let mirror = try open("convpkg:\(rel)", f)
+            try f.publishCopy(isComplete: false)
+            #expect(!f.store.saveChange(at: mirror).isEmpty)
+            try f.publishCopy()
+            #expect(try f.store.entry(for: NSFileProviderItemIdentifier("convpkg:\(rel)")).unsavedReason != nil)
+            #expect(try unsaved(f).count == 1)
+        }
+
+        @Test(arguments: ["en", "zh-Hans", "zh-Hant", "ja", "ko", "de", "fr", "es"])
+        func `every reason has words in every language`(language: String) {
+            let text = FilesText(language: language, bundle: Self.extensionBundle), english = FilesText(language: "en", bundle: Self.extensionBundle)
+            let cause = FilesErrorCause(domain: "D", code: 7)
+            func all(_ text: FilesText) -> [String] {
+                [text.notDownloaded, text.unreadable(cause), text.modelContainsKey, text.changeDamaged, text.changeFailed(cause)]
+            }
+            #expect(text.localization == language)
+            for (mine, theirs) in zip(all(text), all(english)) { #expect(!mine.isEmpty && (language == "en") == (mine == theirs), "\(mine)") }
+            #expect(all(text)[1].contains("D 7") && all(text)[4].contains("D 7"))
+        }
+
+        @Test
+        func `opening something that is not whole here says to open FlowDown`() throws {
+            let f = try Fixture()
+            defer { f.cleanup() }
+            f.languageBox.withLock { $0 = "en" }
+            let (package, rel, _) = try makeCopy(f)
+            let id = NSFileProviderItemIdentifier("convpkg:\(rel)")
+            #expect(try f.store.entry(for: id).isDownloaded == true)
+            let attachments = package.appendingPathComponent("attachments", isDirectory: true)
+            try FileManager.default.createDirectory(at: attachments, withIntermediateDirectories: true)
+            let picture = attachments.appendingPathComponent("p.png")
+            try Data().write(to: FilesCopy.placeholderURL(for: picture))
+
+            #expect(try f.store.entry(for: id).isDownloaded == false)
+            let mirror = try #require(f.store.urlForItem(withPersistentIdentifier: id))
+            let error = try #require(#expect(throws: MappedFileProviderError.self) { try f.store.startProvidingItem(at: mirror) })
+            let shown = FileProviderEnumerator.fileProviderError(error, store: f.store) as NSError
+            #expect(shown.code == NSFileProviderError.serverUnreachable.rawValue)
+            #expect(shown.localizedDescription == "This is still in iCloud. Open it in FlowDown to download it.")
+
+            try FileManager.default.removeItem(at: FilesCopy.placeholderURL(for: picture))
+            try Data("p".utf8).write(to: picture)
+            #expect(try f.store.entry(for: id).isDownloaded == true)
+            try f.store.startProvidingItem(at: mirror)
+            #expect(FileManager.default.fileExists(atPath: mirror.appendingPathComponent("attachments/p.png").path))
+
+            let rel2 = rel
+            try f.publishCopy { $0.unreadableConversations[rel2] = .init(errorDomain: NSPOSIXErrorDomain, errorCode: Int(EACCES)) }
+            #expect(try f.store.entry(for: id).capabilities == [.allowsReading, .allowsDeleting])
+        }
+
+        @Test
+        func `a file that is open elsewhere moves along with a rename and can still be saved`() throws {
+            let f = try Fixture()
+            defer { f.cleanup() }
+            let (_, rel, _) = try makeCopy(f)
+            for (id, name) in [("convpkg:\(rel)", "New.fdconv"), ("cmodel:m1.fdmodel", "New.fdmodel")] {
+                let mirror = try open(id, f)
+                if id.hasPrefix("convpkg") {
+                    let jsonl = ConversationPackage.jsonlURL(package: mirror)
+                    try ConversationFileWriter.appending(DataAreaFixtures.entry("a7", parent: "a1"), to: Data(contentsOf: jsonl)).write(to: jsonl)
+                }
+                _ = try f.store.renameItem(withIdentifier: NSFileProviderItemIdentifier(id), toName: name)
+                let moved = mirror.deletingLastPathComponent().appendingPathComponent(name)
+                #expect(!FileManager.default.fileExists(atPath: mirror.path) && FileManager.default.fileExists(atPath: moved.path))
+                #expect(f.store.urlForItem(withPersistentIdentifier: NSFileProviderItemIdentifier(id))?.lastPathComponent == name)
+                #expect(f.store.persistentIdentifierForItem(at: moved)?.rawValue == id)
+                #expect(!f.store.saveChange(at: moved).isEmpty)
+                #expect(try f.store.entry(for: NSFileProviderItemIdentifier(id)).unsavedReason == nil)
+            }
+            let edit = try #require(f.requests.all().first { $0.action == .editConversation })
+            #expect(try FilesConversationChange.contents(ofPackage: f.requests.payloadURL(of: edit)).contents.lines.contains { $0.id == "a7" })
+        }
+
+        @Test
+        func `dates in the copy are those of the data and sorting by date uses them`() throws {
+            let f = try Fixture()
+            defer { f.cleanup() }
+            let (_, rel, model) = try makeCopy(f)
+            let day = MappedItemID.conversationPackage(rel).parent
+            let entry = try f.store.entry(for: day.itemIdentifier)
+            let parts = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day], from: try #require(entry.modificationDate))
+            #expect(entry.name == String(format: "%04d-%02d-%02d", parts.year!, parts.month!, parts.day!))
+            #expect(try f.store.children(of: day.parent.itemIdentifier).first?.modificationDate == entry.modificationDate)
+            let modified = try CloudModelFile.decode(from: Data(contentsOf: model)).modifiedMs
+            let listed = try f.store.entry(for: NSFileProviderItemIdentifier("cmodel:m1.fdmodel"))
+            #expect(listed.modificationDate.map(ConversationTimestamp.milliseconds(of:)) == modified)
+
+            func item(_ name: String, _ seconds: TimeInterval) -> MappedFileProviderEntry {
+                MappedFileProviderEntry(
+                    identifier: name, parentIdentifier: "p", name: name, isDirectory: false, typeIdentifier: "public.data", size: 0,
+                    creationDate: nil, modificationDate: Date(timeIntervalSince1970: seconds), childCount: nil, capabilities: [],
+                )
+            }
+            #expect(MappedFilesPaging.sorted([item("a", 1), item("b", 3), item("c", 2)], by: .date).map(\.name) == ["b", "c", "a"])
+        }
+
+        @Test
+        func `listing 2000 conversations`() throws {
+            let f = try Fixture()
+            defer { f.cleanup() }
+            try f.writeActiveArea(kind: "icloud")
+            try f.publishCopy()
+            var titles: [String: TitleBridgeEntry] = [:]
+            // Five a day over 400 days. One in fifty is not in the list of titles, as a damaged one.
+            for index in 0 ..< 2000 {
+                let id = UUID().uuidString.lowercased(), ms = Self.creationMs - Int64(index / 5) * 86_400_000 + Int64(index % 5) * 1000
+                let (_, rel) = try f.createConversationPackage(in: f.copyURL, id: id, creationMs: ms, title: "Chat \(index)", messages: [("a", nil, String(repeating: "word ", count: 200), ms + 1)])
+                if index % 50 != 0 { titles[rel] = TitleBridgeEntry(id: id, title: "Chat \(index)", creationMs: ms, modifiedMs: ms) }
+            }
+            try f.writeTitles(titles)
+            let clock = ContinuousClock()
+            var set = MappedWorkingSet()
+            for name in ["first", "second", "third"] {
+                let time = clock.measure { set = f.store.workingSet() }
+                print("MEASURE working set, \(name): \(time), \(set.entries.count) entries")
+            }
+            #expect(set.unlisted.isEmpty && set.entries.count { $0.identifier.hasPrefix("convpkg:") } == 2000)
+            let conversation = try #require(set.entries.first { $0.identifier.hasPrefix("convpkg:") })
+            f.store.invalidateAreaCache()
+            try print("MEASURE one day: \(clock.measure { _ = try f.store.children(of: conversation.parentItemIdentifier) })")
+            try print("MEASURE Conversations: \(clock.measure { _ = try f.store.children(of: MappedRootKind.conversations.itemIdentifier) })")
+            try print("MEASURE one item: \(clock.measure { _ = try f.store.entry(for: conversation.itemIdentifier) })")
+
+            // A changed list of titles is read again.
+            titles[String(conversation.identifier.dropFirst("convpkg:".count))] = TitleBridgeEntry(id: UUID().uuidString, title: "Changed", creationMs: 1, modifiedMs: 1)
+            try f.writeTitles(titles)
+            #expect(try f.store.entry(for: conversation.itemIdentifier).name == "Changed.fdconv")
         }
     }
 

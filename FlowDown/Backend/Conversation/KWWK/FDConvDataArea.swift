@@ -281,18 +281,20 @@ enum FDConvDataArea {
             for result: DataAreaSetup.Result, environment: DataAreaEnvironment, directories: LocalDirectories, containerURL: URL,
         ) -> String? {
             var areaId: String?
+            var isOtherAccount = false
             do {
                 let folderName = DataAreaLayout.iCloudFolderName(isDebug: environment.isDebug)
                 let identity = try FilesAreaIdentity.resolve(state: result.state, folderName: folderName, local: directories.local)
                 areaId = identity.id
-                if identity.replaced != nil {
+                isOtherAccount = identity.replaced != nil
+                if isOtherAccount {
                     let count = FilesRequestStore(containerURL: containerURL).removeAll(exceptFor: identity.id)
                     Logger.app.infoFile("[FilesCopy] another iCloud account: \(count) changes from Files dropped")
                 }
             } catch {
                 Logger.app.errorFile("[FilesCopy] no copy for Files, whose data it is cannot be kept: \(error)")
             }
-            FilesCopyKeeper.shared.open(area: result.area, areaId: areaId, containerURL: containerURL)
+            FilesCopyKeeper.shared.open(area: result.area, areaId: areaId, isOtherAccount: isOtherAccount, containerURL: containerURL)
             return areaId
         }
     #endif

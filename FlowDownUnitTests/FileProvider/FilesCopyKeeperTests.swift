@@ -228,7 +228,8 @@
                 f.open()
                 await f.makeWhole()
                 #expect(FilesCopyState.read(root: f.copy)?.isComplete == true)
-                #expect(try ConversationPackage.read(package: f.inCopy(item.path)).attachments.keys.sorted() == ["here.png"])
+                #expect(try ConversationPackage.read(package: f.inCopy(item.path)).attachments["here.png"] == Data("h".utf8))
+                #expect(FileManager.default.fileExists(atPath: FilesCopy.placeholderURL(for: f.inCopy(item.path).appendingPathComponent("attachments/away.png")).path))
                 #expect(FileManager.default.fileExists(atPath: FilesCopy.placeholderURL(for: f.inCopy(whole.path)).path))
                 #expect(FilesCopyCatalog.read(root: f.copy, areaId: "area-1")?.conversations[item.path]?.state == .incomplete)
 
@@ -259,7 +260,10 @@
                         release.wait()
                     }
                 }
-                await withCheckedContinuation { done in DispatchQueue.global().async { held.wait(); done.resume() } }
+                await withCheckedContinuation { done in DispatchQueue.global().async {
+                    held.wait()
+                    done.resume()
+                } }
                 defer { release.signal() }
                 let accesses = DataAreaNotes<URL>()
                 let saved = DataAreaFiles.accessProbe
@@ -352,6 +356,120 @@
                     try f.requests.remove(request)
                 }
                 for item in [deleted, edited] { #expect(try f.jsonl(f.inCopy(item.path)) == f.jsonl(item.url)) }
+            }
+        }
+
+        @Test
+        func `models that cannot be listed keep the copy from being whole`() async throws {
+            try await with("copy-models-locked") { f in
+                _ = try f.addModel("m1")
+                try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: f.area.modelsURL.path)
+                defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: f.area.modelsURL.path) }
+                f.open()
+                await f.makeWhole()
+                #expect(FilesCopyState.read(root: f.copy)?.isComplete == false)
+                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: f.area.modelsURL.path)
+                await f.makeWhole()
+                #expect(FilesCopyState.read(root: f.copy)?.isComplete == true)
+                let model = FilesCopy.modelsURL(root: f.copy).appendingPathComponent("m1.fdmodel")
+                #expect(FileManager.default.fileExists(atPath: model.path))
+
+                // Once whole, it keeps what it has.
+                try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: f.area.modelsURL.path)
+                await f.makeWhole()
+                #expect(FileManager.default.fileExists(atPath: model.path))
+            }
+        }
+
+        @Test
+        func `no folder of models in data that is there means no models`() async throws {
+            try await with("copy-no-models") { f in
+                let item = try f.add()
+                try? FileManager.default.removeItem(at: f.area.modelsURL)
+                f.open()
+                await f.makeWhole()
+                #expect(FilesCopyState.read(root: f.copy)?.isComplete == true)
+                #expect(FileManager.default.fileExists(atPath: f.inCopy(item.path).path))
+
+                // The data itself is not there: nothing is known.
+                f.keeper.closeForTesting()
+                try FileManager.default.removeItem(at: f.copy)
+                let away = f.sandbox.folder.appendingPathComponent("away")
+                try FileManager.default.moveItem(at: f.area.rootURL, to: away)
+                f.packages.withLock { $0 = [:] }
+                f.open()
+                await f.makeWhole()
+                #expect(FilesCopyState.read(root: f.copy)?.isComplete != true)
+                try FileManager.default.moveItem(at: away, to: f.area.rootURL)
+            }
+        }
+
+        @Test
+        func `a conversation whose place cannot be looked at is listed with the reason and never taken for gone`() async throws {
+            try await with("copy-locked-day") { f in
+                let item = try f.add()
+                let day = item.url.deletingLastPathComponent().path
+                func setMode(_ mode: Int) throws { try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: day) }
+                defer { try? setMode(0o755) }
+                try setMode(0)
+                f.open()
+                await f.makeWhole()
+                let state = try #require(FilesCopyState.read(root: f.copy))
+                #expect(state.isComplete && state.unreadableConversations[item.path]?.errorCode == Int(EACCES))
+                #expect(FileManager.default.fileExists(atPath: FilesCopy.placeholderURL(for: f.inCopy(item.path)).path))
+                try setMode(0o755)
+                await f.makeWhole()
+                #expect(FileManager.default.fileExists(atPath: f.inCopy(item.path).path))
+
+                try setMode(0)
+                f.packages.withLock { $0 = [:] }
+                await f.makeWhole()
+                #expect(FileManager.default.fileExists(atPath: f.inCopy(item.path).path))
+            }
+        }
+
+        @Test
+        func `what the person changes in Files during a pass is not covered by the older one`() async throws {
+            try await with("copy-swap") { f in
+                let item = try f.add(["a"])
+                f.open()
+                await f.makeWhole()
+                let shown = try DataAreaFixtures.jsonl(id: item.id, entries: ["a", "in-files"])
+                let copied = ConversationPackage.jsonlURL(package: f.inCopy(item.path))
+                try DataAreaFixtures.jsonl(id: item.id, entries: ["a", "in-app"]).write(to: ConversationPackage.jsonlURL(package: item.url))
+                let requests = f.requests
+                f.keeper.setBeforeSwapForTesting { path in
+                    _ = try? requests.add(FilesRequest(areaId: "area-1", createdMs: 1, action: .renameConversation, path: path, name: "n"))
+                    try? shown.write(to: copied)
+                }
+                await f.makeWhole()
+                f.keeper.setBeforeSwapForTesting(nil)
+                #expect(f.requests.all().count == 1)
+                #expect(try Data(contentsOf: copied) == shown)
+            }
+        }
+
+        @Test
+        func `files open in other apps go only with another account's data or a wipe`() async throws {
+            try await with("copy-open-files") { f in
+                let mirror = SharedFiles.mirrorURL(folderURL: SharedFiles.folderURL(containerURL: f.group))
+                func openFile() throws { try FileManager.default.createDirectory(at: mirror.appendingPathComponent("conv/x"), withIntermediateDirectories: true) }
+                func publish(_ areaId: String?) throws {
+                    try FileProviderActiveAreaState(version: 1, kind: areaId == nil ? .local : .iCloud, isDebug: false, iCloudFolderName: "FlowDown", updatedAtMs: 1, language: nil, areaId: areaId)
+                        .write(to: FileProviderBridgeContract.activeAreaStateURL(containerURL: f.group))
+                }
+                try openFile()
+                // Updated from a version without ids, sync off and on again, the same account.
+                for (before, now) in [(nil, "area-1"), ("area-1", nil), (nil, "area-1"), ("area-1", "area-1")] as [(String?, String?)] {
+                    try publish(before)
+                    f.open(now)
+                    #expect(FileManager.default.fileExists(atPath: mirror.path))
+                }
+                f.keeper.open(area: f.area, areaId: "area-2", isOtherAccount: true, containerURL: f.group)
+                #expect(!FileManager.default.fileExists(atPath: mirror.path))
+                try openFile()
+                f.keeper.empty(containerURL: f.group)
+                #expect(!FileManager.default.fileExists(atPath: mirror.path))
             }
         }
     }

@@ -37,22 +37,22 @@
                 // "You need to authenticate in the FlowDown app", with a button that opens FlowDown, which then says where
                 // its data is and makes the copy.
                 NSFileProviderError(.notAuthenticated) as NSError
-            case .dataUnreadable:
-                // "An unknown error."
-                NSFileProviderError(.cannotSynchronize) as NSError
+            case let .dataUnreadable(cause):
+                // A folder shows "An unknown error." all the same.
+                Self.sentenceError(.cannotSynchronize, text.unreadable(cause))
             case .modelKeepsKey:
-                Self.modelError(text.modelKeepsKey)
+                Self.sentenceError(.cannotSynchronize, text.modelKeepsKey)
             case .modelDamaged:
-                Self.modelError(text.modelDamaged)
+                Self.sentenceError(.cannotSynchronize, text.modelDamaged)
             case let .modelUnreadable(cause):
-                Self.modelError(text.modelUnreadable(cause))
+                Self.sentenceError(.cannotSynchronize, text.modelUnreadable(cause))
             }
         }
 
-        private static func modelError(_ sentence: String) -> NSError {
+        static func sentenceError(_ code: NSFileProviderError.Code, _ sentence: String) -> NSError {
             NSError(
                 domain: NSFileProviderErrorDomain,
-                code: NSFileProviderError.cannotSynchronize.rawValue,
+                code: code.rawValue,
                 userInfo: [NSLocalizedDescriptionKey: sentence],
             )
         }
@@ -121,6 +121,17 @@
         var modelDamaged: String { string("This model file is damaged.") }
         func modelUnreadable(_ cause: FilesErrorCause) -> String {
             String(format: string("This model file can't be read (%@)."), cause.text)
+        }
+
+        var notDownloaded: String { string("This is still in iCloud. Open it in FlowDown to download it.") }
+        func unreadable(_ cause: FilesErrorCause) -> String {
+            String(format: string("FlowDown couldn't read this (%@). Open FlowDown and try again."), cause.text)
+        }
+
+        var modelContainsKey: String { string("This model file contains a key, so it wasn't saved. Remove the key, then enter it in FlowDown.") }
+        var changeDamaged: String { string("The changed file is damaged, so the change wasn't saved.") }
+        func changeFailed(_ cause: FilesErrorCause) -> String {
+            String(format: string("The change couldn't be saved (%@). Open FlowDown and try again."), cause.text)
         }
 
         private func string(_ key: String) -> String {

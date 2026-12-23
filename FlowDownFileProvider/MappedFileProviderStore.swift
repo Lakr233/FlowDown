@@ -228,6 +228,8 @@
         let isDownloaded: Bool?
         let isDownloading: Bool?
         let capabilities: NSFileProviderItemCapabilities
+        /// Set when the last change another app wrote into the item could not be saved: the sentence that says why.
+        var unsavedReason: String?
 
         var isRoot: Bool { identifier == SharedFilesFolder.rootIdentifier }
 
@@ -241,7 +243,7 @@
 
         var version: String {
             let dl = isDownloaded.map { $0 ? "1" : "0" } ?? "n"
-            return "\(name)|\(contentVersionText)|\(childCount ?? -1)|\(dl)|\(capabilities.rawValue)"
+            return "\(name)|\(contentVersionText)|\(childCount ?? -1)|\(dl)|\(capabilities.rawValue)|\(unsavedReason ?? "")"
         }
 
         var contentVersion: Data { SharedFilesEntry.digest(contentVersionText) }
@@ -384,7 +386,7 @@
             case .date:
                 entries.sorted {
                     let lhs = $0.modificationDate ?? .distantPast
-                    let rhs = $0.modificationDate ?? .distantPast
+                    let rhs = $1.modificationDate ?? .distantPast
                     return lhs == rhs ? $0.name.localizedStandardCompare($1.name) == .orderedAscending : lhs > rhs
                 }
             }
@@ -619,6 +621,12 @@
         }
     }
 
+    /// Changes FlowDown has not carried out yet, by path or file name.
+    struct WaitingChanges: Equatable, Sendable {
+        var deleted: Set<String> = []
+        var names: [String: String] = [:]
+    }
+
     struct ResolvedDataArea: Equatable, Sendable {
         enum Root: Equatable, Sendable {
             case folder(URL)
@@ -628,6 +636,9 @@
         let root: Root
         /// Set when `root` is FlowDown's copy of the data in iCloud.
         var copy: FilesCopyState?
+        /// The changes waiting for FlowDown, read once for a listing that goes through many folders.
+        var waitingConversations: WaitingChanges?
+        var waitingModels: WaitingChanges?
 
         /// Whether items can be not downloaded.
         var isUbiquitous: Bool { copy != nil }
@@ -677,6 +688,9 @@
             var activeAreaCheckedAt: Date?
             var copyMtime: Date?
             var mirrorIdBySlotKey: [String: String] = [:]
+            var slotLocks: [String: NSLock] = [:]
+            var titles: (stamp: String, file: TitleBridgeFile?)?
+            var scans: [String: (stamp: String, meta: ConversationScanMeta)] = [:]
             var registeredLocalStateRoots: Set<String> = []
         }
 
@@ -684,8 +698,11 @@
         /// For the whole process, which can have several stores one after the other.
         private static let loggedReasons = OSAllocatedUnfairLock<Set<String>>(initialState: [])
 
+        private let unsaved: FilesUnsavedStore
+
         init(config: MappedFileProviderConfig) {
             self.config = config
+            unsaved = FilesUnsavedStore(stateFolder: config.bridgeStateURL)
             sharedFolder = SharedFilesFolder(root: config.sharedFolderURL)
         }
 
@@ -963,8 +980,8 @@
                         isDirectory: true,
                         typeIdentifier: UTType.folder.identifier,
                         size: 0,
-                        creationDate: values?.creationDate,
-                        modificationDate: values?.contentModificationDate,
+                        creationDate: area.copy == nil ? values?.creationDate : Self.date(ofFolder: rel),
+                        modificationDate: area.copy == nil ? values?.contentModificationDate : Self.date(ofFolder: rel),
                         childCount: countConversationFolderChildren(at: dirURL, relativeFolder: rel, area: area),
                         isDownloaded: nil,
                         isDownloading: nil,
@@ -1003,7 +1020,15 @@
             guard let id = MappedItemID.parse(containerIdentifier) else {
                 throw SharedFilesError.noSuchItem(containerIdentifier.rawValue)
             }
-            return try children(of: id, area: resolveActiveArea(forceRefresh: true))
+            return try children(of: id, area: areaForListing())
+        }
+
+        /// The data area as it is now, with the changes that wait.
+        private func areaForListing() -> ResolvedDataArea {
+            var area = resolveActiveArea(forceRefresh: true)
+            area.waitingConversations = waitingChanges(in: area, models: false)
+            area.waitingModels = waitingChanges(in: area, models: true)
+            return area
         }
 
         private func children(of id: MappedItemID, area: ResolvedDataArea) throws -> [MappedFileProviderEntry] {
@@ -1062,7 +1087,7 @@
         /// Working-set enumeration (metadata-only). Never throws: what cannot be listed now
         /// is in `unlisted`.
         func workingSet() -> MappedWorkingSet {
-            let area = resolveActiveArea(forceRefresh: true)
+            let area = areaForListing()
             var result = MappedWorkingSet()
 
             // 1. Existing shared folder entries
@@ -1079,7 +1104,7 @@
             while !pending.isEmpty {
                 let folder = pending.removeFirst()
                 do {
-                    let kids = try children(of: folder, area: area)
+                    let kids = try autoreleasepool { try children(of: folder, area: area) }
                     result.entries.append(contentsOf: kids)
                     pending.append(contentsOf: kids.filter(\.isDirectory).compactMap { MappedItemID.parse(raw: $0.identifier) })
                 } catch MappedFileProviderError.unavailable {
@@ -1325,6 +1350,22 @@
         }
 
         func startProvidingItem(at url: URL) throws {
+            try inSlot(of: url) { try provideItem(at: url) }
+        }
+
+        /// One at a time for each file handed out: a file opened again while it is being saved must not take the place of the
+        /// newer one.
+        private func inSlot<Value>(of url: URL, _ work: () throws -> Value) rethrows -> Value {
+            guard let slot = parseMirrorSlot(for: url) else { return try work() }
+            let lock = cache.withLock { state in
+                let lock = state.slotLocks["\(slot.category)/\(slot.hash)"] ?? NSLock()
+                state.slotLocks["\(slot.category)/\(slot.hash)"] = lock
+                return lock
+            }
+            return try lock.withLock(work)
+        }
+
+        private func provideItem(at url: URL) throws {
             // Local shared files are already on disk directly.
             if sharedFolder.identifier(for: url) != nil {
                 guard FileManager.default.fileExists(atPath: url.path) else {
@@ -1373,6 +1414,54 @@
         }
 
         // MARK: In-Place Edit Write-Back (itemChanged)
+
+        /// `itemChanged(at:)` for Files, which takes no error: a change that is not saved is logged, marked on the item and
+        /// kept aside, and the item's real contents are what is opened next. Returns what Files has to look at again.
+        func saveChange(at url: URL) -> [NSFileProviderItemIdentifier] {
+            let id = persistentIdentifierForItem(at: url).flatMap(MappedItemID.parse)
+            return inSlot(of: url) {
+                do {
+                    let changed = try itemChanged(at: url)
+                    if id == nil, changed.isEmpty { Self.logger.error("[FPMap] a change to an unknown item was not saved") }
+                    if let id { try unsaved.set(nil, for: id.rawIdentifier) }
+                    return changed
+                } catch {
+                    let atMs = ConversationTimestamp.milliseconds(of: config.now())
+                    let reason = Self.unsavedReason(error, atMs: atMs)
+                    Self.logger.error("[FPMap] a change was not saved: \(reason.kind.rawValue, privacy: .public) \(reason.domain, privacy: .public) \(reason.code)")
+                    guard let id else { return [] }
+                    do {
+                        try unsaved.keep(url, containsKey: reason.kind == .containsKey, atMs: atMs)
+                    } catch { Self.logger.error("[FPMap] what was not saved cannot be kept: \(FilesErrorCause(error).text, privacy: .public)") }
+                    do { try unsaved.set(reason, for: id.rawIdentifier) } catch {
+                        Self.logger.error("[FPMap] cannot mark an item as not saved: \(FilesErrorCause(error).text, privacy: .public)")
+                    }
+                    try? FileManager.default.removeItem(at: url.deletingLastPathComponent().appendingPathComponent(Self.mirrorStampSidecarName, isDirectory: false))
+                    return [id.parent.itemIdentifier, id.itemIdentifier]
+                }
+            }
+        }
+
+        private static func unsavedReason(_ error: Error, atMs: Int64) -> FilesUnsavedReason {
+            let cause = FilesErrorCause(error)
+            let kind: FilesUnsavedReason.Kind = switch error {
+            case MappedFileProviderError.plaintextSecretsRejected: .containsKey
+            case MappedFileProviderError.invalidDocument, is ConversationMerge.MergeError: .damaged
+            default: .failed
+            }
+            return FilesUnsavedReason(kind: kind, domain: cause.domain, code: cause.code, atMs: atMs)
+        }
+
+        private func withUnsavedReasons(_ entries: [MappedFileProviderEntry]) -> [MappedFileProviderEntry] {
+            let reasons = unsaved.all(nowMs: ConversationTimestamp.milliseconds(of: config.now()))
+            guard !reasons.isEmpty else { return entries }
+            let text = self.text()
+            return entries.map { entry in
+                var entry = entry
+                entry.unsavedReason = reasons[entry.identifier]?.sentence(text)
+                return entry
+            }
+        }
 
         @discardableResult
         func itemChanged(at url: URL) throws -> [NSFileProviderItemIdentifier] {
@@ -1619,8 +1708,19 @@
         // MARK: - Conversations Implementation
 
         private func readTitleBridge() -> TitleBridgeFile? {
+            guard let stamp = Self.stamp(config.titlesFileURL) else { return nil }
+            if let known = cache.withLock({ $0.titles }), known.stamp == stamp { return known.file }
             guard let data = try? Data(contentsOf: config.titlesFileURL) else { return nil }
-            return try? JSONDecoder().decode(TitleBridgeFile.self, from: data)
+            let file = try? JSONDecoder().decode(TitleBridgeFile.self, from: data)
+            cache.withLock { $0.titles = (stamp, file) }
+            return file
+        }
+
+        /// Changes whenever the file does. Nil when it is not there.
+        private static func stamp(_ url: URL) -> String? {
+            var info = stat()
+            guard stat(url.path, &info) == 0 else { return nil }
+            return "\(info.st_ino)|\(info.st_size)|\(info.st_mtimespec.tv_sec).\(info.st_mtimespec.tv_nsec)"
         }
 
         private func updateTitleBridge(_ mutate: (inout [String: TitleBridgeEntry]) -> Void) {
@@ -1646,6 +1746,15 @@
             } catch {
                 Self.logger.error("[FPMap] failed updating titles.json cache: \(error.localizedDescription, privacy: .public)")
             }
+        }
+
+        /// The day or month a folder in the copy is named after. The folder's own times are those of the copy.
+        private static func date(ofFolder path: String) -> Date? {
+            let parts = (path as NSString).lastPathComponent.split(separator: "-").compactMap { Int($0) }
+            guard parts.count == 2 || parts.count == 3 else { return nil }
+            return DateComponents(
+                calendar: Calendar(identifier: .gregorian), year: parts[0], month: parts[1], day: parts.count == 3 ? parts[2] : 1,
+            ).date
         }
 
         /// Nil when the folder cannot be listed.
@@ -1694,6 +1803,7 @@
                     let relPath: String
                     let url: URL
                     let isDownloaded: Bool
+                    let isUnreadable: Bool
                     let title: String
                     let fallbackStem: String
                     let shortId: String
@@ -1740,11 +1850,13 @@
                         let shortId = resolvedId.map { ConversationPackage.shortId($0) }
                             ?? String(Self.sha256Hex(childRel).prefix(8))
 
+                        // Without all its attachments a conversation is not whole, and is not handed out as if it were.
+                        var isWhole = true
                         let resourceSize: Int64
                         let jsonlMtime: Date?
                         let resourceCreation: Date?
                         if isLocallyDownloaded {
-                            resourceSize = packageDiskSizeWithoutMaterializing(packageURL: item.url)
+                            (resourceSize, isWhole) = packageDiskSizeWithoutMaterializing(packageURL: item.url)
                             let jVals = try? jsonlURL.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
                             jsonlMtime = jVals?.contentModificationDate
                             resourceCreation = jVals?.creationDate
@@ -1767,7 +1879,8 @@
                         pkgCandidates.append(PkgCandidate(
                             relPath: childRel,
                             url: item.url,
-                            isDownloaded: isLocallyDownloaded || isUnreadable,
+                            isDownloaded: isLocallyDownloaded && isWhole || isUnreadable,
+                            isUnreadable: isUnreadable,
                             title: waiting.names[childRel] ?? resolvedTitle ?? "",
                             fallbackStem: fallbackStem,
                             shortId: shortId,
@@ -1784,8 +1897,8 @@
                             isDirectory: true,
                             typeIdentifier: UTType.folder.identifier,
                             size: 0,
-                            creationDate: values?.creationDate,
-                            modificationDate: values?.contentModificationDate,
+                            creationDate: area.copy == nil ? values?.creationDate : Self.date(ofFolder: childRel),
+                            modificationDate: area.copy == nil ? values?.contentModificationDate : Self.date(ofFolder: childRel),
                             childCount: countConversationFolderChildren(at: item.url, relativeFolder: childRel, area: area),
                             isDownloaded: nil,
                             isDownloading: nil,
@@ -1815,15 +1928,17 @@
                         childCount: nil,
                         isDownloaded: isDownloadedFlag,
                         isDownloading: isDownloadingFlag,
-                        capabilities: [.allowsReading, .allowsWriting, .allowsRenaming, .allowsDeleting],
+                        capabilities: pkg.isUnreadable ? [.allowsReading, .allowsDeleting] : [.allowsReading, .allowsWriting, .allowsRenaming, .allowsDeleting],
                     )
                 }
 
-                return dirEntries + pkgEntries
+                return dirEntries + withUnsavedReasons(pkgEntries)
             }
         }
 
         private func lightweightScanConversationJSONL(at jsonlURL: URL) -> ConversationScanMeta {
+            let stamp = Self.stamp(jsonlURL)
+            if let stamp, let known = cache.withLock({ $0.scans[jsonlURL.path] }), known.stamp == stamp { return known.meta }
             guard DataAreaItems.status(of: jsonlURL) == .downloaded,
                   let data = try? Data(contentsOf: jsonlURL, options: .mappedIfSafe)
             else {
@@ -1832,27 +1947,39 @@
             let parsed = ConversationFileContents.parse(data)
             let info = ConversationInfo(contents: parsed)
             let latestLineMs = parsed.lines.compactMap(\.timestampMilliseconds).max()
-            return ConversationScanMeta(
+            let meta = ConversationScanMeta(
                 id: parsed.header?.id?.lowercased(),
                 title: info.title,
                 creationMs: parsed.header?.timestampMilliseconds,
                 modifiedMs: latestLineMs ?? parsed.header?.timestampMilliseconds,
             )
+            if let stamp {
+                cache.withLock { state in
+                    if state.scans.count >= 5000 { state.scans = [:] }
+                    state.scans[jsonlURL.path] = (stamp, meta)
+                }
+            }
+            return meta
         }
 
-        private func packageDiskSizeWithoutMaterializing(packageURL: URL) -> Int64 {
+        private func packageDiskSizeWithoutMaterializing(packageURL: URL) -> (size: Int64, isWhole: Bool) {
             var total: Int64 = 0
+            var isWhole = true
             let jsonlURL = ConversationPackage.jsonlURL(package: packageURL)
             if let v = try? jsonlURL.resourceValues(forKeys: [.fileSizeKey]), let sz = v.fileSize {
                 total += Int64(sz)
             }
             let attachmentsURL = packageURL.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
-            for item in DataAreaItems.list(in: attachmentsURL) where !item.isDirectory && item.status == .downloaded {
+            for item in DataAreaItems.list(in: attachmentsURL) where !item.isDirectory {
+                guard item.status == .downloaded else {
+                    isWhole = false
+                    continue
+                }
                 if let v = try? item.url.resourceValues(forKeys: [.fileSizeKey]), let sz = v.fileSize {
                     total += Int64(sz)
                 }
             }
-            return total
+            return (total, isWhole)
         }
 
         /// Throws when the conversation cannot be read here: it is gone, FlowDown could not copy it, or iCloud still has it.
@@ -1876,8 +2003,9 @@
         // MARK: Changes To The Copy
 
         /// The changes FlowDown has not carried out yet, as Files has to show them.
-        private func waitingChanges(in area: ResolvedDataArea, models: Bool) -> (deleted: Set<String>, names: [String: String]) {
-            var result: (deleted: Set<String>, names: [String: String]) = ([], [:])
+        private func waitingChanges(in area: ResolvedDataArea, models: Bool) -> WaitingChanges {
+            if let known = models ? area.waitingModels : area.waitingConversations { return known }
+            var result = WaitingChanges()
             guard let areaId = area.copy?.areaId else { return result }
             for request in config.requests.all() where request.areaId == areaId && request.action.isModel == models {
                 switch request.action {
@@ -1914,6 +2042,7 @@
         private func materializeConversation(relativePath rel: String, to mirrorURL: URL) throws {
             let area = resolveActiveArea()
             let realPackageURL = try requireConversation(rel, in: area)
+            if area.isUbiquitous, !packageDiskSizeWithoutMaterializing(packageURL: realPackageURL).isWhole { throw notDownloaded(realPackageURL) }
 
             let currentStamp = packageStamp(for: realPackageURL)
             let stampURL = mirrorURL.deletingLastPathComponent().appendingPathComponent(Self.mirrorStampSidecarName, isDirectory: false)
@@ -1924,7 +2053,7 @@
                 return
             }
 
-            try DataAreaFiles.reading(realPackageURL) { coordinatedSource in
+            func copy(_ coordinatedSource: URL) throws {
                 let fm = FileManager.default
                 let parentDir = mirrorURL.deletingLastPathComponent()
                 try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
@@ -1932,6 +2061,10 @@
                 defer { try? fm.removeItem(at: staging) }
                 try fm.copyItem(at: coordinatedSource, to: staging)
                 try Self.replaceDirectoryOrFileAtomically(at: mirrorURL, with: staging)
+            }
+            do { try DataAreaFiles.reading(realPackageURL, copy) } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+                // FlowDown put a newer one in its place just now.
+                try DataAreaFiles.reading(realPackageURL, copy)
             }
             try? Data(currentStamp.utf8).write(to: stampURL, options: .atomic)
         }
@@ -1951,7 +2084,7 @@
         private func writeBackConversationChange(relativePath rel: String, mirrorURL: URL) throws {
             let area = resolveActiveArea()
             let realPackageURL = try requireConversation(rel, in: area, orNotDownloaded: true)
-            let editedId = try Self.checked { try FilesConversationChange.contents(ofPackage: mirrorURL) }.id
+            let (editedData, _, editedId) = try Self.checked { try FilesConversationChange.contents(ofPackage: mirrorURL) }
             let nowMs = ConversationTimestamp.milliseconds(of: config.now())
             var merged: ConversationMerge.Result?
             func merge(_ edited: URL) throws {
@@ -1972,8 +2105,9 @@
             }
             guard let merged else { return }
 
-            // Keep mirror synced with merged output and refresh stamp.
-            try? merged.data.write(to: ConversationPackage.jsonlURL(package: mirrorURL), options: .atomic)
+            // Keep mirror synced with merged output and refresh stamp, unless the other app saved again meanwhile.
+            let mirrorJSONL = ConversationPackage.jsonlURL(package: mirrorURL)
+            if (try? Data(contentsOf: mirrorJSONL)) == editedData { try? merged.data.write(to: mirrorJSONL, options: .atomic) }
             let stamp = packageStamp(for: realPackageURL)
             let stampURL = mirrorURL.deletingLastPathComponent().appendingPathComponent(Self.mirrorStampSidecarName, isDirectory: false)
             try? Data(stamp.utf8).write(to: stampURL, options: .atomic)
@@ -2035,10 +2169,9 @@
                 }
             }
 
-            // Clear stale mirror files under this slot so next materialization uses the new filename.
-            removeMirrorSlot(category: "conv", key: rel)
-
-            return try entry(for: .conversationPackage(rel))
+            let entry = try self.entry(for: .conversationPackage(rel))
+            moveMirror(category: "conv", key: rel, toName: entry.name)
+            return entry
         }
 
         /// Nil when the conversation is not here as a whole.
@@ -2077,6 +2210,7 @@
             }
 
             removeMirrorSlot(category: "conv", key: rel)
+            try? unsaved.set(nil, for: MappedItemID.conversationPackage(rel).rawIdentifier)
             updateTitleBridge { entries in
                 entries.removeValue(forKey: rel)
             }
@@ -2277,7 +2411,9 @@
                     }
 
                     candidate.creationDate = payload?.creationDate ?? values?.creationDate
-                    candidate.modificationDate = [payload?.modificationDate, values?.contentModificationDate].compactMap(\.self).max()
+                    // The copy's file is as old as the copy.
+                    candidate.modificationDate = area.copy != nil && payload?.modificationDate != nil ? payload?.modificationDate
+                        : [payload?.modificationDate, values?.contentModificationDate].compactMap(\.self).max()
                     if let payload, !payload.objectId.isEmpty { candidate.objectId = payload.objectId }
                 }
                 for (fileName, refused) in area.copy?.refusedModels ?? [:] where !waiting.deleted.contains(fileName) {
@@ -2300,7 +2436,7 @@
                     fileExtension: SmallFileKind.model.fileExtension,
                 )
 
-                return candidates.map { model in
+                return withUnsavedReasons(candidates.map { model in
                     let displayFileName = names[model.fileName] ?? model.fileName
                     let isDownloadedFlag: Bool? = area.isUbiquitous ? model.isDownloaded : nil
                     let isDownloadingFlag: Bool? = area.isUbiquitous ? false : nil
@@ -2318,7 +2454,7 @@
                         isDownloading: isDownloadingFlag,
                         capabilities: model.capabilities,
                     )
-                }
+                })
             }
         }
 
@@ -2363,7 +2499,7 @@
             } else {
                 try DataAreaFiles.writeSmallFile(updatedData, to: realURL)
             }
-            try? updatedData.write(to: mirrorURL, options: .atomic)
+            if (try? Data(contentsOf: mirrorURL)) == editedData { try? updatedData.write(to: mirrorURL, options: .atomic) }
         }
 
         private func renameCloudModel(fileName: String, toName rawName: String) throws -> MappedFileProviderEntry {
@@ -2387,8 +2523,9 @@
                 try DataAreaFiles.writeSmallFile(existing.updating(name: newName, modifiedMs: time(ofChangeTo: existing)).encoded(), to: realURL)
             }
 
-            removeMirrorSlot(category: "cmodel", key: fileName)
-            return try entry(for: .cloudModel(fileName))
+            let entry = try self.entry(for: .cloudModel(fileName))
+            moveMirror(category: "cmodel", key: fileName, toName: entry.name)
+            return entry
         }
 
         private func deleteCloudModel(fileName: String) throws {
@@ -2414,6 +2551,7 @@
             }
 
             removeMirrorSlot(category: "cmodel", key: fileName)
+            try? unsaved.set(nil, for: MappedItemID.cloudModel(fileName).rawIdentifier)
         }
 
         private func importCloudModel(from sourceURL: URL) throws -> MappedFileProviderEntry {
@@ -2509,7 +2647,7 @@
             let capabilities: NSFileProviderItemCapabilities = isDirectory
                 ? [.allowsContentEnumerating, .allowsAddingSubItems, .allowsRenaming, .allowsReparenting, .allowsDeleting]
                 : [.allowsReading, .allowsWriting, .allowsRenaming, .allowsReparenting, .allowsDeleting]
-            return MappedFileProviderEntry(
+            return withUnsavedReasons([MappedFileProviderEntry(
                 identifier: id.rawIdentifier,
                 parentIdentifier: id.parent.rawIdentifier,
                 name: url.lastPathComponent,
@@ -2522,7 +2660,7 @@
                 isDownloaded: nil,
                 isDownloading: nil,
                 capabilities: capabilities,
-            )
+            )])[0]
         }
 
         private func materializeLocalModel(relativePath rel: String, to mirrorURL: URL) throws {
@@ -2662,6 +2800,34 @@
         private func removeSharedPlaceholder(for path: String) {
             guard let url = sharedFolder.url(for: path) else { return }
             try? FileManager.default.removeItem(at: NSFileProviderManager.placeholderURL(for: url))
+        }
+
+        /// Gives the file that was handed out the item's new name. Another app may have it open, so it is told of the move
+        /// rather than losing the file. Its stamp goes: the next one to open it gets it with the new title.
+        private func moveMirror(category: String, key: String, toName name: String) {
+            let slot = mirrorSlotDirectory(category: category, key: key)
+            let fm = FileManager.default
+            let target = slot.appendingPathComponent(name, isDirectory: false)
+            try? fm.removeItem(at: slot.appendingPathComponent(Self.mirrorStampSidecarName, isDirectory: false))
+            for old in (try? fm.contentsOfDirectory(atPath: slot.path)) ?? [] where !old.hasPrefix(".") && old != name {
+                let coordinator = NSFileCoordinator()
+                var coordinationError: NSError?
+                var moveError: Error?
+                coordinator.coordinate(
+                    writingItemAt: slot.appendingPathComponent(old, isDirectory: false), options: .forMoving,
+                    writingItemAt: target, options: .forReplacing, error: &coordinationError,
+                ) { from, to in
+                    do {
+                        coordinator.item(at: from, willMoveTo: to)
+                        if fm.fileExists(atPath: to.path) { try fm.removeItem(at: to) }
+                        try fm.moveItem(at: from, to: to)
+                        coordinator.item(at: from, didMoveTo: to)
+                    } catch { moveError = error }
+                }
+                if let error = coordinationError ?? moveError {
+                    Self.logger.error("[FPMap] a file that is open elsewhere keeps its old name: \(FilesErrorCause(error).text, privacy: .public)")
+                }
+            }
         }
 
         private func removeMirrorSlot(category: String, key: String) {

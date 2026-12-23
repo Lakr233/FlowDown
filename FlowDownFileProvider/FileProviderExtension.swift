@@ -88,12 +88,7 @@ final class FileProviderExtension: NSFileProviderExtension {
         let store = store
         let manager = manager
         operationQueue.async {
-            do {
-                let changed = try store.itemChanged(at: url)
-                Self.signalChanges(in: changed, manager: manager)
-            } catch {
-                // Corrupt or secret-bearing edits are refused without overwriting real source data.
-            }
+            Self.signalChanges(in: store.saveChange(at: url), manager: manager)
         }
     }
 
@@ -292,18 +287,8 @@ final class FileProviderExtension: NSFileProviderExtension {
             return NSFileProviderError(.cannotSynchronize)
         case MappedFileProviderError.invalidDocument:
             return CocoaError(.fileReadCorruptFile)
-        case MappedFileProviderError.plaintextSecretsRejected:
-            return NSError(
-                domain: NSFileProviderErrorDomain,
-                code: NSFileProviderError.cannotSynchronize.rawValue,
-                userInfo: [NSLocalizedDescriptionKey: MappedFileProviderError.plaintextSecretsRejected.description],
-            )
-        case MappedFileProviderError.serverUnreachable:
-            return NSFileProviderError(.serverUnreachable)
-        case let MappedFileProviderError.unavailable(reason):
-            return reason.error(store.text())
         default:
-            return error
+            return FileProviderEnumerator.fileProviderError(error, store: store)
         }
     }
 

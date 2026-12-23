@@ -7,6 +7,7 @@
         @preconcurrency @testable import FlowDown
     #endif
     import Foundation
+    import os
 
     /// Lists a container (shared folder, virtual root, conversation date folder, or local model directory), a single
     /// document, or the working set, and reports incremental changes since a sync anchor.
@@ -22,6 +23,9 @@
         private let snapshotStore: MappedFilesSnapshotStore
         private let watcherLock = NSLock()
         private var onChange: (() -> Void)?
+        /// What the pages after the first one are cut from: listing everything again for each would be slow, and could
+        /// give an item twice or leave one out.
+        private let listed = OSAllocatedUnfairLock<[MappedFileProviderEntry]?>(uncheckedState: nil)
         private var watcher: (url: URL, source: DispatchSourceFileSystemObject)?
 
         init(
@@ -49,7 +53,8 @@
         func enumerateItems(for observer: NSFileProviderEnumerationObserver, startingAt page: NSFileProviderPage) {
             let entries: [MappedFileProviderEntry]
             do {
-                entries = try currentEntries().entries
+                let isLater = SharedFilesPaging.decode(page.rawValue) != nil
+                entries = try (isLater ? listed.withLockUnchecked { $0 } : nil) ?? currentEntries().entries
             } catch {
                 observer.finishEnumeratingWithError(Self.fileProviderError(error, store: mappedStore))
                 return
@@ -64,6 +69,7 @@
             }
             let size = min(max(observer.suggestedPageSize ?? 200, 50), 1000)
             let result = MappedFilesPaging.page(entries, order: order, offset: offset, size: size)
+            listed.withLockUnchecked { $0 = result.next == nil ? nil : entries }
             observer.didEnumerate(makeItems(result.items))
             observer.finishEnumerating(upTo: result.next.map { NSFileProviderPage($0) })
         }
@@ -169,7 +175,9 @@
             case SharedFilesError.noSuchItem, SharedFilesError.notADirectory:
                 NSFileProviderError(.noSuchItem)
             case MappedFileProviderError.serverUnreachable:
-                NSFileProviderError(.serverUnreachable)
+                FilesReason.sentenceError(.serverUnreachable, store.text().notDownloaded)
+            case MappedFileProviderError.plaintextSecretsRejected:
+                FilesReason.sentenceError(.cannotSynchronize, store.text().modelContainsKey)
             case let MappedFileProviderError.unavailable(reason):
                 reason.error(store.text())
             default:
