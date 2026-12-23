@@ -214,6 +214,20 @@ struct KeptToolServerTests {
     }
 
     @Test @MainActor
+    func `Erase All Data removes unfinished model downloads`() async throws {
+        try await SyncedDevice.with("erase-downloads") { device in
+            try await device.open()
+            let downloads = DataMaintenance.localModelDownloadTempDirProvider()
+            try #require(downloads.path.hasPrefix(device.sandbox.folder.path))
+            let unfinished = downloads.appendingPathComponent("0a1b2c/partial", isDirectory: true)
+            try FileManager.default.createDirectory(at: unfinished, withIntermediateDirectories: true)
+            try Data("half-a-model".utf8).write(to: unfinished.appendingPathComponent("weights.bin"))
+            try await DataMaintenance.eraseAllData()
+            #expect(try FileManager.default.contentsOfDirectory(atPath: downloads.path).isEmpty)
+        }
+    }
+
+    @Test @MainActor
     func `deleting the iCloud data in use forgets the default model, tool servers and sign-ins`() async throws {
         try await SyncedDevice.with("forget-icloud-used") { device in
             try await device.open()

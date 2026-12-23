@@ -545,10 +545,6 @@ struct DataAreaSettingsMaintenanceTests {
             try FileManager.default.createDirectory(at: fakeLocalModelDir, withIntermediateDirectories: true)
             try Data("app-group-copy".utf8).write(to: fakeAppGroupDir.appendingPathComponent("m.plist"))
             try Data("local-weights".utf8).write(to: fakeLocalModelDir.appendingPathComponent("weights.bin"))
-            let fakeDownloadTempDir = sandbox.folder.appendingPathComponent("LocalModelsTemp", isDirectory: true)
-            let unfinishedDownload = fakeDownloadTempDir.appendingPathComponent("0a1b2c/partial", isDirectory: true)
-            try FileManager.default.createDirectory(at: unfinishedDownload, withIntermediateDirectories: true)
-            try Data("half-a-model".utf8).write(to: unfinishedDownload.appendingPathComponent("weights.bin"))
             let evalDeleted = OSAllocatedUnfairLock<Bool>(initialState: false)
 
             // Seed pre-6.0 read-only legacy DB overlay rows that must NOT be modified in `Objects.db` yet MUST be hidden via markers!
@@ -595,7 +591,6 @@ struct DataAreaSettingsMaintenanceTests {
             DataMaintenance.secretStore = secretStore
             DataMaintenance.appGroupCloudModelsURL = { fakeAppGroupDir }
             DataMaintenance.localModelDirProvider = { fakeLocalModelDir }
-            DataMaintenance.localModelDownloadTempDirProvider = { fakeDownloadTempDir }
             DataMaintenance.evaluationDeleteHandler = { evalDeleted.withLock { $0 = true } }
 
             do {
@@ -659,7 +654,6 @@ struct DataAreaSettingsMaintenanceTests {
                 #expect((try? FileManager.default.contentsOfDirectory(atPath: sandbox.directories.replyDrafts.path))?.isEmpty == true)
                 #expect((try? FileManager.default.contentsOfDirectory(atPath: fakeAppGroupDir.path))?.isEmpty == true)
                 #expect((try? FileManager.default.contentsOfDirectory(atPath: fakeLocalModelDir.path))?.isEmpty == true)
-                #expect((try? FileManager.default.contentsOfDirectory(atPath: fakeDownloadTempDir.path))?.isEmpty == true)
                 #expect(evalDeleted.withLock { $0 } == true)
 
                 // `Objects.db` was NEVER modified or erased!
