@@ -15,6 +15,8 @@
         case notOpenedYet
         /// The data area, or a folder in it, is there but cannot be read.
         case dataUnreadable(FilesErrorCause)
+        /// The folder is in iCloud, and what is in it is not known here yet.
+        case folderNotDownloaded(URL)
         /// The key in a model file cannot be taken out, so the file is not handed out.
         case modelKeepsKey
         case modelDamaged
@@ -26,6 +28,7 @@
             case .iCloudUnavailable: "FlowDown uses iCloud, but the extension gets no iCloud container"
             case .notOpenedYet: "no published state and no local data"
             case let .dataUnreadable(cause): "the data area cannot be read: \(cause.text)"
+            case .folderNotDownloaded: "a folder is not downloaded from iCloud"
             case .modelKeepsKey: "a model file keeps a key that cannot be taken out"
             case .modelDamaged: "a model file is damaged"
             case let .modelUnreadable(cause): "a model file cannot be read: \(cause.text)"
@@ -46,6 +49,9 @@
             case .dataUnreadable:
                 // "An unknown error."
                 NSFileProviderError(.cannotSynchronize) as NSError
+            case .folderNotDownloaded:
+                // "The connection to the server timed out."
+                NSFileProviderError(.serverUnreachable) as NSError
             case .modelKeepsKey:
                 Self.modelError(text.modelKeepsKey)
             case .modelDamaged:
@@ -88,7 +94,7 @@
             }
         }
 
-        /// The file is in iCloud and not downloaded, and the read was not allowed to download it
+        /// The file or folder is in iCloud and not downloaded, and the read was not allowed to download it
         /// (`DataAreaItems.withoutMaterializing`).
         var isNotDownloaded: Bool { domain == NSPOSIXErrorDomain && code == Int(EDEADLK) }
     }

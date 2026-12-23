@@ -47,7 +47,6 @@
         }
 
         func enumerateItems(for observer: NSFileProviderEnumerationObserver, startingAt page: NSFileProviderPage) {
-            updateWatcher()
             let entries: [MappedFileProviderEntry]
             do {
                 entries = try currentEntries().entries
@@ -70,7 +69,6 @@
         }
 
         func enumerateChanges(for observer: NSFileProviderChangeObserver, from syncAnchor: NSFileProviderSyncAnchor) {
-            updateWatcher()
             let listing: MappedWorkingSet
             do {
                 listing = try currentEntries()
@@ -90,8 +88,9 @@
                 if listing.unlisted.isEmpty {
                     observer.finishEnumeratingWithError(NSFileProviderError(.syncAnchorExpired))
                 } else {
-                    // Listing everything again now would drop what cannot be listed. The anchor stays, and expires once
-                    // everything can be listed.
+                    // Listing everything again now would drop what cannot be listed, so what can be is reported as
+                    // changed. The anchor stays, and expires once everything can be listed.
+                    observer.didUpdate(makeItems(listing.entries))
                     observer.finishEnumeratingChanges(upTo: syncAnchor, moreComing: false)
                 }
                 return
@@ -115,6 +114,9 @@
         }
 
         private func currentEntries() throws -> MappedWorkingSet {
+            updateWatcher()
+            // Listing looks for the data area again, and may find it at another place.
+            defer { updateWatcher() }
             switch scope {
             case let .container(identifier):
                 return try MappedWorkingSet(entries: mappedStore.children(of: identifier))

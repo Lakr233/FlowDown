@@ -34,6 +34,8 @@
             let downloadHook = OSAllocatedUnfairLock<(@Sendable (URL) throws -> Void)?>(initialState: nil)
             /// Makes reading a model file fail, by file name.
             let modelReadErrors = OSAllocatedUnfairLock<[String: NSError]>(initialState: [:])
+            /// Makes listing a folder fail, by folder name.
+            let folderListErrors = OSAllocatedUnfairLock<[String: NSError]>(initialState: [:])
 
             var store: MappedFileProviderStore!
 
@@ -66,6 +68,7 @@
                 let langBox = languageBox
                 let clockBox = nowBox
                 let readErrors = modelReadErrors
+                let listErrors = folderListErrors
 
                 var config = MappedFileProviderConfig(
                     sharedFolderURL: sharedFolderURL,
@@ -96,6 +99,10 @@
                 config.readModelFile = { url in
                     if let error = readErrors.withLock({ $0[url.lastPathComponent] }) { throw error }
                     return try Data(contentsOf: url)
+                }
+                config.listFolder = { url in
+                    if let error = listErrors.withLock({ $0[url.lastPathComponent] }) { throw error }
+                    return try DataAreaItems.contents(of: url)
                 }
                 return MappedFileProviderStore(config: config)
             }
@@ -177,6 +184,8 @@
                 token: String = "",
                 headers: [String: String] = [:],
                 bodyFields: String = "",
+                modelIdentifier: String = "gpt-test",
+                comment: String = "",
                 modifiedMs: Int64 = 1_700_000_000_000,
             ) throws -> URL {
                 let modelsDir = areaRoot.appendingPathComponent("Models", isDirectory: true)
@@ -184,7 +193,7 @@
                 let model = CloudModelFile(
                     objectId: objectId,
                     deviceId: "test-device",
-                    model_identifier: "gpt-test",
+                    model_identifier: modelIdentifier,
                     model_list_endpoint: modelListEndpoint,
                     creation: Date(timeIntervalSince1970: 1_700_000_000),
                     modified: Date(timeIntervalSince1970: TimeInterval(modifiedMs) / 1000.0),
@@ -197,7 +206,7 @@
                     context: .medium_64k,
                     temperature_preference: .inherit,
                     response_format: .chatCompletions,
-                    comment: "",
+                    comment: comment,
                     name: name,
                     modifiedMs: modifiedMs,
                     hasSecret: true,
@@ -1040,16 +1049,16 @@
         }
 
         enum Trouble: String, CaseIterable, CustomTestStringConvertible {
-            case noICloudContainer, noICloudFolder, neverOpened, noLocalFolder, damagedState
+            case noICloudContainer, noICloudFolder, neverOpened, onlyEmptyFolders, noLocalFolder, damagedState, damagedStateBesideOldData
 
             var testDescription: String { rawValue }
             var reason: FilesReason {
                 switch self {
                 case .noICloudContainer: .iCloudUnavailable
-                case .neverOpened: .notOpenedYet
+                case .neverOpened, .onlyEmptyFolders: .notOpenedYet
                 case .noICloudFolder, .noLocalFolder:
                     .dataUnreadable(FilesErrorCause(domain: NSCocoaErrorDomain, code: CocoaError.fileReadNoSuchFile.rawValue))
-                case .damagedState:
+                case .damagedState, .damagedStateBesideOldData:
                     .dataUnreadable(FilesErrorCause(domain: NSCocoaErrorDomain, code: CocoaError.coderReadCorrupt.rawValue))
                 }
             }
@@ -1064,11 +1073,22 @@
                 try f.writeActiveArea(kind: "icloud", language: "zh-Hans")
             case .neverOpened:
                 f.languageBox.withLock { $0 = "zh-Hans" }
+            case .onlyEmptyFolders:
+                // What stays in LocalData after a switch to iCloud.
+                f.languageBox.withLock { $0 = "zh-Hans" }
+                for folder in ["Conversations/2025-12", "Models", "Deleted"] {
+                    try FileManager.default.createDirectory(at: f.localDataURL.appendingPathComponent(folder), withIntermediateDirectories: true)
+                }
+                try Data("{}".utf8).write(to: f.localDataURL.appendingPathComponent("format.json"))
             case .noLocalFolder:
                 try FileManager.default.removeItem(at: f.localDataURL)
                 try f.writeActiveArea(kind: "local", language: "zh-Hans")
-            case .damagedState:
+            case .damagedState, .damagedStateBesideOldData:
                 f.languageBox.withLock { $0 = "zh-Hans" }
+                if trouble == .damagedStateBesideOldData {
+                    _ = try f.createConversationPackage(in: f.localDataURL, id: "11111111-1111-4111-8111-111111111111", creationMs: 1_766_400_000_000)
+                    _ = try f.writeCloudModelPlist(in: f.localDataURL, objectId: "old", name: "Old")
+                }
                 try Data("{".utf8).write(to: f.bridgeStateURL.appendingPathComponent("active-area.json"))
             }
             f.store.invalidateAreaCache()
@@ -1112,6 +1132,20 @@
                 #expect(try f.store.entry(for: kind.itemIdentifier).childCount == nil)
             }
             #expect(try f.store.children(of: MappedRootKind.localModels.itemIdentifier).isEmpty)
+            #expect(f.store.workingSet().unlisted == [.virtualRoot(.conversations), .virtualRoot(.cloudModels)])
+        }
+
+        @Test(arguments: [true, false])
+        func `without a published state one conversation or model in LocalData is enough to use it`(isModel: Bool) throws {
+            let f = try Fixture()
+            defer { f.cleanup() }
+            if isModel {
+                _ = try f.writeCloudModelPlist(in: f.localDataURL, objectId: "m1", name: "M1")
+            } else {
+                _ = try f.createConversationPackage(in: f.localDataURL, id: "11111111-1111-4111-8111-111111111111", creationMs: 1_766_400_000_000)
+            }
+            #expect(try f.store.children(of: MappedRootKind.cloudModels.itemIdentifier).map(\.name) == (isModel ? ["M1.fdmodel"] : []))
+            #expect(try f.store.children(of: MappedRootKind.conversations.itemIdentifier).map(\.name) == (isModel ? [] : ["2025-12"]))
         }
 
         @Test
@@ -1145,6 +1179,77 @@
 
             try setMode(0o755)
             #expect(try f.store.children(of: MappedRootKind.cloudModels.itemIdentifier).map(\.name) == ["M1.fdmodel"])
+
+            // Without the deletion markers, a deleted model would show up again.
+            f.folderListErrors.withLock { $0["Deleted"] = CocoaError(.fileReadNoPermission) as NSError }
+            try FileManager.default.createDirectory(at: f.localDataURL.appendingPathComponent("Deleted"), withIntermediateDirectories: true)
+            #expect(throws: MappedFileProviderError.unavailable(reason)) { try f.store.children(of: MappedRootKind.cloudModels.itemIdentifier) }
+        }
+
+        @Test
+        func `local models that cannot be listed are told and never reported as deleted`() throws {
+            let f = try Fixture()
+            let folder = f.localModelsURL.appendingPathComponent("Qwen", isDirectory: true)
+            func setMode(_ mode: Int) throws {
+                try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: f.localModelsURL.path)
+            }
+            defer {
+                try? setMode(0o755)
+                f.cleanup()
+            }
+            try f.writeActiveArea(kind: "local")
+            let root = MappedRootKind.localModels.itemIdentifier
+            #expect(try f.store.children(of: root).isEmpty)
+            #expect(try f.store.entry(for: root).childCount == 0)
+
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data("{}".utf8).write(to: folder.appendingPathComponent("config.json"))
+            let enumerator = FileProviderEnumerator(scope: .workingSet, store: f.store, snapshotStore: MappedFilesSnapshotStore())
+            #expect(Set(f.store.workingSet().entries.map(\.name)).isSuperset(of: ["Qwen", "config.json"]))
+            let start = try #require(Self.anchor(of: enumerator))
+
+            try setMode(0)
+            let reason = FilesReason.dataUnreadable(FilesErrorCause(domain: NSCocoaErrorDomain, code: CocoaError.fileReadNoPermission.rawValue))
+            #expect(throws: MappedFileProviderError.unavailable(reason)) { try f.store.children(of: root) }
+            #expect(try f.store.entry(for: root).childCount == nil)
+            #expect(f.store.workingSet().unlisted == [.virtualRoot(.localModels)])
+            #expect(Self.changes(of: enumerator, from: start).deleted.isEmpty)
+        }
+
+        @Test
+        func `opening a folder that is not downloaded asks iCloud for it and the working set does not`() throws {
+            let f = try Fixture()
+            defer { f.cleanup() }
+            let area = f.fakeICloudContainerURL.appendingPathComponent("FlowDown", isDirectory: true)
+            let (_, rel) = try f.createConversationPackage(in: area, id: "11111111-1111-4111-8111-111111111111", creationMs: 1_766_400_000_000, title: "Chat")
+            _ = try f.writeCloudModelPlist(in: area, objectId: "m1", name: "M1")
+            try f.writeActiveArea(kind: "icloud")
+            let workingSet = FileProviderEnumerator(scope: .workingSet, store: f.store, snapshotStore: MappedFilesSnapshotStore())
+            let start = try #require(Self.anchor(of: workingSet))
+
+            let dataless = NSError(domain: NSPOSIXErrorDomain, code: Int(EDEADLK))
+            f.folderListErrors.withLock {
+                $0["Models"] = NSError(domain: NSCocoaErrorDomain, code: CocoaError.fileReadUnknown.rawValue, userInfo: [NSUnderlyingErrorKey: dataless])
+                $0["2025-12-22"] = dataless
+            }
+            let folders = [MappedRootKind.cloudModels.itemIdentifier, NSFileProviderItemIdentifier("convdir:2025-12/2025-12-22")]
+            #expect(f.store.workingSet().unlisted.map(\.itemIdentifier) == folders)
+            #expect(Self.items(of: workingSet).error == nil)
+            #expect(Self.changes(of: workingSet, from: start).deleted.isEmpty)
+            for folder in folders { #expect(try f.store.entry(for: folder).childCount == nil) }
+            #expect(f.downloadRequests.withLock { $0 }.isEmpty)
+
+            for (folder, name) in zip(folders, ["Models", "2025-12-22"]) {
+                f.downloadRequests.withLock { $0 = [] }
+                let enumerator = FileProviderEnumerator(scope: .container(folder), store: f.store, snapshotStore: MappedFilesSnapshotStore())
+                let listing = Self.items(of: enumerator)
+                #expect(listing.items.isEmpty && listing.error == NSFileProviderError(.serverUnreachable) as NSError)
+                #expect(f.downloadRequests.withLock { $0 }.map(\.lastPathComponent) == [name])
+            }
+
+            f.folderListErrors.withLock { $0 = [:] }
+            #expect(try f.store.children(of: folders[0]).map(\.name) == ["M1.fdmodel"])
+            #expect(try f.store.children(of: folders[1]).map(\.identifier) == ["convpkg:\(rel)"])
         }
 
         @Test
@@ -1171,10 +1276,12 @@
             #expect(again.anchor == awayAnchor && again.updated.isEmpty && again.deleted.isEmpty && again.error == nil)
             #expect(Self.items(of: enumerator).error == nil)
 
-            // The extension was started again meanwhile and no longer knows the anchor.
+            // The extension was started again meanwhile and no longer knows the anchor. What can be listed arrives anyway.
+            try Data("new".utf8).write(to: f.sharedFolderURL.appendingPathComponent("new.txt"))
             let restarted = FileProviderEnumerator(scope: .workingSet, store: f.makeStore(), snapshotStore: MappedFilesSnapshotStore())
             let unknown = Self.changes(of: restarted, from: awayAnchor)
-            #expect(unknown.anchor == awayAnchor && unknown.updated.isEmpty && unknown.deleted.isEmpty && unknown.error == nil)
+            #expect(unknown.anchor == awayAnchor && unknown.deleted.isEmpty && unknown.error == nil)
+            #expect(unknown.updated.contains { $0.filename == "new.txt" })
 
             // Back, with the conversation deleted meanwhile.
             try FileManager.default.removeItem(at: package)
@@ -1213,6 +1320,29 @@
             _ = try f.writeCloudModelPlist(in: f.localDataURL, objectId: "m2", name: "M2")
             #expect(await ModelTest.eventually(deadline: .seconds(5)) { signals.withLock { $0 } > seen })
             #expect(Self.items(of: enumerator).items.map(\.filename) == ["M1.fdmodel", "M2.fdmodel"])
+        }
+
+        @Test
+        func `the folder of models is watched as soon as the iCloud container turns up`() async throws {
+            let f = try Fixture()
+            defer { f.cleanup() }
+            let area = f.fakeICloudContainerURL.appendingPathComponent("FlowDown", isDirectory: true)
+            _ = try f.writeCloudModelPlist(in: area, objectId: "m1", name: "M1")
+            f.iCloudAvailable.withLock { $0 = false }
+            try f.writeActiveArea(kind: "icloud")
+            let signals = OSAllocatedUnfairLock(initialState: 0)
+            let enumerator = FileProviderEnumerator(
+                scope: .container(MappedRootKind.cloudModels.itemIdentifier), store: f.store, snapshotStore: MappedFilesSnapshotStore(),
+                onChange: { signals.withLock { $0 += 1 } },
+            )
+            defer { enumerator.invalidate() }
+            #expect(Self.items(of: enumerator).error != nil)
+
+            // FlowDown's published state did not change.
+            f.iCloudAvailable.withLock { $0 = true }
+            #expect(Self.items(of: enumerator).items.map(\.filename) == ["M1.fdmodel"])
+            _ = try f.writeCloudModelPlist(in: area, objectId: "m2", name: "M2")
+            #expect(await ModelTest.eventually(deadline: .seconds(5)) { signals.withLock { $0 } > 0 })
         }
 
         // MARK: - 14. Model Files That Still Hold a Key, Are Damaged or Cannot Be Read
@@ -1290,6 +1420,64 @@
         }
 
         @Test
+        func `a key that is also somewhere else in a model file never gets out`() throws {
+            let f = try Fixture()
+            defer { f.cleanup() }
+            try f.writeActiveArea(kind: "local")
+            let key = "canary-0123456789"
+            let area = f.localDataURL
+            _ = try f.writeCloudModelPlist(in: area, objectId: "comment", name: "Comment", token: key, comment: "The key is \(key).")
+            _ = try f.writeCloudModelPlist(in: area, objectId: "name", name: "Model \(key)", token: key)
+            _ = try f.writeCloudModelPlist(in: area, objectId: "identifier", name: "", token: key, modelIdentifier: "gpt-\(key)")
+            _ = try f.writeCloudModelPlist(in: area, objectId: "path", name: "Path", endpoint: "https://api.example.com/\(key)/v1", token: key)
+            _ = try f.writeCloudModelPlist(in: area, objectId: "escaped", name: "Escaped", endpoint: "https://api.example.com/canary%2D0123456789/v1", token: key)
+            _ = try f.writeCloudModelPlist(in: area, objectId: "body", name: "Body", token: key, bodyFields: #"{"user":{"note":["use \#(key) here"]}}"#)
+            _ = try f.writeCloudModelPlist(in: area, objectId: "unicode", name: "Unicode", token: key, bodyFields: #"{"note":"use \u0063anary-0123456789"}"#)
+            _ = try f.writeCloudModelPlist(in: area, objectId: "bearer", name: "Bearer", headers: ["Authorization": "Bearer \(key)"], comment: key)
+            _ = try f.writeCloudModelPlist(in: area, objectId: "header", name: "Header", headers: ["X-Custom": key], comment: key)
+            _ = try f.writeCloudModelPlist(in: area, objectId: "userinfo", name: "Userinfo", endpoint: "https://user:canary%2D0123456789@api.example.com/v1", comment: key)
+            _ = try f.writeCloudModelPlist(in: area, objectId: "query", name: "Query", modelListEndpoint: "https://api.example.com/models?api_key=\(key)", comment: key)
+            _ = try f.writeCloudModelPlist(in: area, objectId: "nested", name: "Nested", bodyFields: #"{"a":{"secret":"\#(key)"}}"#, comment: key)
+            let models = area.appendingPathComponent("Models", isDirectory: true)
+            try Data(#"{"objectId":"stray","name":"\#(key)","extra":[{"api_key":"\#(key)"}]}"#.utf8).write(to: models.appendingPathComponent("stray.fdmodel"))
+            // The key and the name are both in a file FlowDown cannot clean.
+            _ = try f.writeCloudModelPlist(in: area, objectId: "broken", name: key, token: key, bodyFields: "{")
+
+            let listed = try f.store.children(of: MappedRootKind.cloudModels.itemIdentifier)
+            #expect(Set(listed.map(\.name)) == Set([
+                "Comment", "name", "identifier", "Path", "Escaped", "Body", "Unicode", "Bearer", "Header", "Userinfo", "Query", "Nested", "stray", "broken",
+            ].map { "\($0).fdmodel" }))
+            for item in listed {
+                #expect(item.capabilities == [.allowsReading, .allowsDeleting])
+                let mirror = try #require(f.store.urlForItem(withPersistentIdentifier: item.itemIdentifier))
+                #expect(throws: MappedFileProviderError.unavailable(.modelKeepsKey), "\(item.name)") { try f.store.startProvidingItem(at: mirror) }
+            }
+            #expect(try Self.mirroredBytes(f).allSatisfy { $0.range(of: Data("0123456789".utf8)) == nil })
+        }
+
+        @Test
+        func `a model file is clean when only a placeholder or the server's address comes up again`() throws {
+            let f = try Fixture()
+            defer { f.cleanup() }
+            try f.writeActiveArea(kind: "local")
+            let area = f.localDataURL
+            _ = try f.writeCloudModelPlist(in: area, objectId: "none", name: "None", token: "none", comment: "none needed")
+            _ = try f.writeCloudModelPlist(in: area, objectId: "referer", name: "Referer", token: "canary-0123456789", headers: ["Referer": "https://api.example.com/", "Host": "API.example.com"])
+            _ = try f.writeCloudModelPlist(in: area, objectId: "default", name: "FlowDown https://flowdown.ai/", headers: CloudModel.defaultHeaders)
+            let models = area.appendingPathComponent("Models", isDirectory: true)
+            try Data(#"{"objectId":"stray","name":"Stray","extra":{"deep":[{"api_key":"canary-0123456789"}]}}"#.utf8).write(to: models.appendingPathComponent("stray.fdmodel"))
+
+            let listed = try f.store.children(of: MappedRootKind.cloudModels.itemIdentifier)
+            #expect(listed.count == 4)
+            for item in listed {
+                let mirror = try #require(f.store.urlForItem(withPersistentIdentifier: item.itemIdentifier))
+                try f.store.startProvidingItem(at: mirror)
+                #expect(try CloudModelFile.decode(from: Data(contentsOf: mirror)).token.isEmpty)
+            }
+            try Self.expectNoCanary(f, "clean models")
+        }
+
+        @Test
         func `model files that cannot be handed out are listed and opening them tells why`() throws {
             let f = try Fixture()
             defer { f.cleanup() }
@@ -1334,6 +1522,16 @@
             try Self.expectNoCanary(f, "refused models")
             let error = FileProviderEnumerator.fileProviderError(MappedFileProviderError.unavailable(.modelKeepsKey), store: f.store)
             #expect(error.localizedDescription == "This model file still contains a key. Open the model in FlowDown and save it again.")
+
+            // A damaged file may hold the only copy of a key: nothing is imported over it.
+            let elsewhere = f.tempRoot.appendingPathComponent("Elsewhere", isDirectory: true)
+            let copy = try f.writeCloudModelPlist(in: elsewhere, objectId: "damaged", name: "Copy")
+            let damaged = models.appendingPathComponent("damaged.fdmodel")
+            let bytes = try Data(contentsOf: damaged)
+            #expect(throws: MappedFileProviderError.unavailable(.modelDamaged)) {
+                try f.store.importDocument(at: copy, toParentItemIdentifier: MappedRootKind.cloudModels.itemIdentifier)
+            }
+            #expect(try Data(contentsOf: damaged) == bytes)
 
             _ = try f.store.deleteItem(withIdentifier: NSFileProviderItemIdentifier("cmodel:damaged.fdmodel"))
             #expect(!FileManager.default.fileExists(atPath: models.appendingPathComponent("damaged.fdmodel").path))

@@ -597,6 +597,70 @@
             CloudModelSecretSanitizer.hasPlaintextSecrets(in: data)
         }
 
+        /// The secrets of a model file: what `CloudModelSecretSanitizer.sanitize` took out of it, and what its bytes have
+        /// under other credential keys. Without the ones under 8 characters: a word like "none" is in many texts.
+        static func secretValues(in data: Data, takenOut secret: ModelSecret?) -> Set<String> {
+            var values: Set<String> = []
+            func add(_ text: String) {
+                // The key of "Bearer <key>" alone too.
+                let words = text.split(whereSeparator: \.isWhitespace).map(String.init)
+                for value in [text.trimmingCharacters(in: .whitespacesAndNewlines)] + (words.count == 2 ? [words[1]] : []) {
+                    for value in [value, value.removingPercentEncoding ?? value]
+                        where value.count >= 8 && value != CloudModelSecretSanitizer.secretPlaceholder
+                    {
+                        values.insert(value)
+                    }
+                }
+            }
+            func addCredentials(in value: Any, underCredentialKey: Bool) {
+                if let text = value as? String, underCredentialKey { add(text) }
+                for (key, value) in value as? [String: Any] ?? [:] {
+                    addCredentials(in: value, underCredentialKey: underCredentialKey || CloudModelSecretSanitizer.isCredentialKey(key))
+                }
+                for value in value as? [Any] ?? [] { addCredentials(in: value, underCredentialKey: underCredentialKey) }
+            }
+
+            if let secret {
+                add(secret.token)
+                for (name, value) in secret.headers where CloudModel.defaultHeaders[name] != value {
+                    // The address of the server (`Host`, `Referer`) is no secret.
+                    let address = value.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                    if !CloudModelSecretSanitizer.isCredentialKey(name), secret.boundEndpointOrigin?.contains(address) == true { continue }
+                    add(value)
+                }
+                for userinfo in [secret.endpointUserinfo, secret.modelListEndpointUserinfo].compactMap(\.self) {
+                    add(userinfo)
+                    userinfo.split(separator: ":", maxSplits: 1).forEach { add(String($0)) }
+                }
+                for values in [secret.endpointQuerySecrets, secret.modelListEndpointQuerySecrets, secret.bodyFieldSecrets] {
+                    values?.values.forEach(add)
+                }
+            }
+            if let contents = contents(of: data) { addCredentials(in: contents, underCredentialKey: false) }
+            return values
+        }
+
+        /// Whether one of `values` is somewhere in a string of `value`, also when that string is percent-encoded or JSON.
+        static func contains(_ values: Set<String>, in value: Any) -> Bool {
+            if let data = value as? Data {
+                guard let contents = contents(of: data) else { return true }
+                return contains(values, in: contents)
+            }
+            if let text = value as? String {
+                for text in [text, text.removingPercentEncoding ?? text] where values.contains(where: { text.contains($0) }) { return true }
+                guard let nested = try? JSONSerialization.jsonObject(with: Data(text.utf8)) else { return false }
+                return contains(values, in: nested)
+            }
+            if let dict = value as? [String: Any] {
+                return dict.contains { contains(values, in: $0.key) || contains(values, in: $0.value) }
+            }
+            return (value as? [Any])?.contains { contains(values, in: $0) } ?? false
+        }
+
+        private static func contents(of data: Data) -> Any? {
+            (try? PropertyListSerialization.propertyList(from: data, format: nil)) ?? (try? JSONSerialization.jsonObject(with: data))
+        }
+
         static func hasPlaintextSecrets(in dict: [String: Any]) -> Bool {
             // 1. Non-empty `token`
             if let rawToken = dict["token"], !(rawToken is NSNull) {
@@ -945,6 +1009,7 @@
         /// Where the extension's strings are.
         var textBundle: Bundle = .main
         var readModelFile: @Sendable (URL) throws -> Data = { try Data(contentsOf: $0) }
+        var listFolder: @Sendable (URL) throws -> [DataAreaItem] = { try DataAreaItems.contents(of: $0) }
 
         var activeAreaFileURL: URL {
             bridgeStateURL.appendingPathComponent(MappedFileProviderContract.activeAreaFileName, isDirectory: false)
@@ -1056,10 +1121,11 @@
             var iCloudContainerCheckedAt: Date?
             var mirrorIdBySlotKey: [String: String] = [:]
             var registeredLocalStateRoots: Set<String> = []
-            var loggedReasons: Set<FilesReason> = []
         }
 
         private let cache = OSAllocatedUnfairLock(initialState: CacheState())
+        /// For the whole process, which can have several stores one after the other.
+        private static let loggedReasons = OSAllocatedUnfairLock<Set<String>>(initialState: [])
 
         init(config: MappedFileProviderConfig) {
             self.config = config
@@ -1119,19 +1185,18 @@
                 } else {
                     resolved = Self.area(at: config.localDataURL, isUbiquitous: false)
                 }
-            } catch {
-                // active-area.json absent or unreadable: prefer LocalData if it holds anything; otherwise check the iCloud
-                // container.
-                let hasLocalData = (try? FileManager.default.contentsOfDirectory(atPath: config.localDataURL.path))?.isEmpty == false
-                if hasLocalData {
+            } catch CocoaError.fileReadNoSuchFile {
+                // Nothing published yet: prefer LocalData if it holds anything; otherwise check the iCloud container.
+                if hasLocalContent() {
                     resolved = ResolvedDataArea(root: .folder(config.localDataURL), isUbiquitous: false)
                 } else if let existing = existingICloudArea(now: now, forceRefresh: forceRefresh) {
                     resolved = ResolvedDataArea(root: .folder(existing), isUbiquitous: true)
-                } else if (error as? CocoaError)?.code == .fileReadNoSuchFile {
-                    resolved = ResolvedDataArea(root: .unavailable(.notOpenedYet), isUbiquitous: false)
                 } else {
-                    resolved = ResolvedDataArea(root: .unavailable(.dataUnreadable(FilesErrorCause(error))), isUbiquitous: false)
+                    resolved = ResolvedDataArea(root: .unavailable(.notOpenedYet), isUbiquitous: false)
                 }
+            } catch {
+                // Published, but not readable. What is in LocalData may be left from before a switch to iCloud.
+                resolved = ResolvedDataArea(root: .unavailable(.dataUnreadable(FilesErrorCause(error))), isUbiquitous: false)
             }
 
             if case let .unavailable(reason) = resolved.root { logOnce(reason) }
@@ -1152,14 +1217,32 @@
             try JSONDecoder().decode(ActiveAreaBridgeRecord.self, from: Data(contentsOf: config.activeAreaFileURL))
         }
 
+        /// Whether LocalData holds a conversation or a model. Its folders alone say nothing: they also stay after a switch to
+        /// iCloud.
+        private func hasLocalContent() -> Bool {
+            let models = config.localDataURL.appendingPathComponent(DataAreaLayout.models, isDirectory: true)
+            if DataAreaItems.list(in: models).contains(where: { SmallFileKind.model.parseFileName($0.name) != nil }) { return true }
+            let conversations = config.localDataURL.appendingPathComponent(DataAreaLayout.conversations, isDirectory: true)
+            let items = FileManager.default.enumerator(at: conversations, includingPropertiesForKeys: nil)
+            while let item = items?.nextObject() as? URL {
+                if item.pathExtension.lowercased() == ConversationFileFormat.packageExtension { return true }
+            }
+            return false
+        }
+
         /// The data area in `folder`. Its root is always there once FlowDown opened it, so a missing one is not an empty one.
         private static func area(at folder: URL, isUbiquitous: Bool) -> ResolvedDataArea {
             do {
                 guard try isFolder(folder) else { throw CocoaError(.fileReadNoSuchFile) }
                 return ResolvedDataArea(root: .folder(folder), isUbiquitous: isUbiquitous)
             } catch {
-                return ResolvedDataArea(root: .unavailable(.dataUnreadable(FilesErrorCause(error))), isUbiquitous: isUbiquitous)
+                return ResolvedDataArea(root: .unavailable(reason(for: error, at: folder)), isUbiquitous: isUbiquitous)
             }
+        }
+
+        private static func reason(for error: Error, at folder: URL) -> FilesReason {
+            let cause = FilesErrorCause(error)
+            return cause.isNotDownloaded ? .folderNotDownloaded(folder) : .dataUnreadable(cause)
         }
 
         /// Whether a folder is at `url`. Throws when that cannot be told, where `FileManager.fileExists` answers no.
@@ -1178,9 +1261,9 @@
         private func items(in folder: URL) throws -> [DataAreaItem] {
             do {
                 guard try Self.isFolder(folder) else { return [] }
-                return try DataAreaItems.contents(of: folder)
+                return try config.listFolder(folder)
             } catch {
-                let reason = FilesReason.dataUnreadable(FilesErrorCause(error))
+                let reason = Self.reason(for: error, at: folder)
                 logOnce(reason)
                 throw MappedFileProviderError.unavailable(reason)
             }
@@ -1188,7 +1271,7 @@
 
         /// Logs a reason the first time it comes up, not on every look.
         private func logOnce(_ reason: FilesReason) {
-            guard cache.withLock({ $0.loggedReasons.insert(reason).inserted }) else { return }
+            guard Self.loggedReasons.withLock({ $0.insert(reason.logText).inserted }) else { return }
             Self.logger.error("[FPMap] \(reason.logText, privacy: .public)")
         }
 
@@ -1300,7 +1383,7 @@
             case .cloudModels:
                 try? listCloudModelEntries(area: area).count
             case .localModels:
-                listLocalModelChildren(relativePath: nil).count
+                try? listLocalModelChildren(relativePath: nil).count
             }
             return MappedFileProviderEntry(
                 identifier: kind.rawValue,
@@ -1402,12 +1485,16 @@
             }
         }
 
+        /// What is in a folder the user opened. Asks iCloud for it when it is not downloaded, which `workingSet()` never does.
         func children(of containerIdentifier: NSFileProviderItemIdentifier) throws -> [MappedFileProviderEntry] {
             guard let id = MappedItemID.parse(containerIdentifier) else {
                 throw SharedFilesError.noSuchItem(containerIdentifier.rawValue)
             }
             let area = resolveActiveArea(forceRefresh: true)
-            return try children(of: id, area: area)
+            do { return try children(of: id, area: area) } catch {
+                if case let MappedFileProviderError.unavailable(.folderNotDownloaded(folder)) = error { try? config.startDownloading(folder) }
+                throw error
+            }
         }
 
         private func children(of id: MappedItemID, area: ResolvedDataArea) throws -> [MappedFileProviderEntry] {
@@ -1426,7 +1513,7 @@
                 case .cloudModels:
                     return try listCloudModelEntries(area: area)
                 case .localModels:
-                    return listLocalModelChildren(relativePath: nil)
+                    return try listLocalModelChildren(relativePath: nil)
                 }
 
             case let .conversationDir(rel):
@@ -1448,7 +1535,7 @@
                 guard isDir.boolValue else {
                     throw SharedFilesError.notADirectory(id.rawIdentifier)
                 }
-                return listLocalModelChildren(relativePath: rel)
+                return try listLocalModelChildren(relativePath: rel)
             }
         }
 
@@ -1457,7 +1544,7 @@
             do {
                 guard try Self.isFolder(url) else { throw SharedFilesError.noSuchItem(id.rawIdentifier) }
             } catch let error as POSIXError {
-                let reason = FilesReason.dataUnreadable(FilesErrorCause(error))
+                let reason = Self.reason(for: error, at: url)
                 logOnce(reason)
                 throw MappedFileProviderError.unavailable(reason)
             }
@@ -1472,14 +1559,14 @@
             // 1. Existing shared folder entries
             result.entries.append(contentsOf: sharedFolder.allEntries().map(MappedFileProviderEntry.init(sharedEntry:)))
 
-            // 2. Virtual roots + their trees
+            // 2. Virtual roots
             let names = virtualRootDisplayNames()
             for kind in MappedRootKind.allCases {
                 result.entries.append(virtualRootEntry(for: kind, area: area, names: names))
             }
 
-            // Conversations (breadth-first), then Cloud Models, metadata-only
-            var pending: [MappedItemID] = [.virtualRoot(.conversations), .virtualRoot(.cloudModels)]
+            // Their trees, metadata-only
+            var pending = MappedRootKind.allCases.map(MappedItemID.virtualRoot)
             while !pending.isEmpty {
                 let folder = pending.removeFirst()
                 do {
@@ -1490,19 +1577,6 @@
                     result.unlisted.append(folder)
                 } catch {
                     // Gone since its parent was listed.
-                }
-            }
-
-            // Local Models subtree
-            var pendingLocal: [String?] = [nil]
-            while !pendingLocal.isEmpty {
-                let current = pendingLocal.removeFirst()
-                let kids = listLocalModelChildren(relativePath: current)
-                result.entries.append(contentsOf: kids)
-                for child in kids where child.isDirectory {
-                    if case let .localModel(rel)? = MappedItemID.parse(raw: child.identifier) {
-                        pendingLocal.append(rel)
-                    }
                 }
             }
 
@@ -2710,12 +2784,13 @@
         private enum CloudModelFileContents {
             /// `data` is what Files gets. `isCleaned`: a key was taken out of it, so it must never be written back.
             case usable(CloudModelPayloadCodec.Payload, data: Data, isCleaned: Bool)
-            case unusable(FilesReason, CloudModelPayloadCodec.Payload?)
+            /// `name`: the model's name, when it is known and does not contain the key.
+            case unusable(FilesReason, CloudModelPayloadCodec.Payload?, name: String?)
         }
 
         /// `.usable` only with bytes that hold no key.
         private static func contents(ofModelData data: Data) -> CloudModelFileContents {
-            guard let payload = try? CloudModelPayloadCodec.decode(data) else { return .unusable(.modelDamaged, nil) }
+            guard let payload = try? CloudModelPayloadCodec.decode(data) else { return .unusable(.modelDamaged, nil, name: nil) }
             guard MappedModelSecretGuard.hasPlaintextSecrets(in: data) else {
                 return .usable(payload, data: data, isCleaned: false)
             }
@@ -2723,10 +2798,17 @@
             case let .plist(file): file
             case .json: try? JSONDecoder().decode(CloudModelFile.self, from: data)
             }
-            guard let file,
-                  let cleaned = try? CloudModelSecretSanitizer.sanitize(file, isInAppEdit: true).file.encode(),
-                  !MappedModelSecretGuard.hasPlaintextSecrets(in: cleaned)
-            else { return .unusable(.modelKeepsKey, payload) }
+            guard let file else { return .unusable(.modelKeepsKey, payload, name: nil) }
+            let sanitized = CloudModelSecretSanitizer.sanitize(file, isInAppEdit: true)
+            // Taking the key out of its field leaves it in the name, the comment, a URL's path or the middle of a text.
+            let secrets = MappedModelSecretGuard.secretValues(in: data, takenOut: sanitized.secret)
+            guard let cleaned = try? sanitized.file.encode(),
+                  !MappedModelSecretGuard.hasPlaintextSecrets(in: cleaned),
+                  !MappedModelSecretGuard.contains(secrets, in: cleaned)
+            else {
+                let name = payload.displayName
+                return .unusable(.modelKeepsKey, payload, name: MappedModelSecretGuard.contains(secrets, in: name) ? nil : name)
+            }
             return .usable(payload, data: cleaned, isCleaned: true)
         }
 
@@ -2736,12 +2818,12 @@
             do {
                 contents = try Self.contents(ofModelData: DataAreaFiles.reading(url, config.readModelFile))
             } catch {
-                contents = .unusable(.modelUnreadable(FilesErrorCause(error)), nil)
+                contents = .unusable(.modelUnreadable(FilesErrorCause(error)), nil, name: nil)
             }
             switch contents {
             case let .usable(payload, data, isCleaned):
                 return (payload, data, isCleaned)
-            case let .unusable(reason, _):
+            case let .unusable(reason, _, _):
                 logOnce(reason)
                 throw MappedFileProviderError.unavailable(reason)
             }
@@ -2761,7 +2843,7 @@
             let deletedURL = try area.folder(DataAreaLayout.deleted)
             return try DataAreaItems.withoutMaterializing {
                 var deletedIds: Set<String> = []
-                for item in (try? items(in: deletedURL)) ?? [] where !item.isDirectory {
+                for item in try items(in: deletedURL) where !item.isDirectory {
                     if let parsed = SmallFileKind.parseMarkerName(item.name), parsed.kind == .model {
                         deletedIds.insert(parsed.id.lowercased())
                     }
@@ -2808,20 +2890,19 @@
                     switch Self.contents(ofModelData: data) {
                     case let .usable(usable, contents, isCleaned):
                         payload = usable
+                        candidate.displayName = usable.displayName
                         candidate.size = Int64(contents.count)
                         if !isCleaned { candidate.capabilities.formUnion([.allowsWriting, .allowsRenaming]) }
-                    case let .unusable(reason, known):
+                    case let .unusable(reason, known, name):
                         payload = known
+                        if let name { candidate.displayName = name }
                         candidate.size = Int64(data.count)
                         logOnce(reason)
                     }
 
                     candidate.creationDate = payload?.creationDate ?? values?.creationDate
                     candidate.modificationDate = [payload?.modificationDate, values?.contentModificationDate].compactMap(\.self).max()
-                    if let payload {
-                        if !payload.objectId.isEmpty { candidate.objectId = payload.objectId }
-                        candidate.displayName = payload.displayName
-                    }
+                    if let payload, !payload.objectId.isEmpty { candidate.objectId = payload.objectId }
                 }
 
                 let names = MappedFilenameSanitizer.assignDisplayNames(
@@ -2995,13 +3076,13 @@
 
             let fileName = SmallFileKind.model.fileName(for: targetObjectId)
             let targetURL = modelsURL.appendingPathComponent(fileName, isDirectory: false)
-            // Never over a model file that still holds its key, which would be lost: the copies Files has come without it.
+            // Never over a model file that still holds its key, or is damaged and may hold it, which would be lost: the copies
+            // Files has come without it.
             if let existing = try DataAreaFiles.readIfPresent(targetURL) {
                 switch Self.contents(ofModelData: existing) {
-                case .usable(_, _, isCleaned: true), .unusable(.modelKeepsKey, _):
-                    throw MappedFileProviderError.unavailable(.modelKeepsKey)
-                case .usable, .unusable:
-                    break
+                case .usable(_, _, isCleaned: false): break
+                case .usable: throw MappedFileProviderError.unavailable(.modelKeepsKey)
+                case let .unusable(reason, _, _): throw MappedFileProviderError.unavailable(reason)
                 }
             }
             try DataAreaFiles.writeSmallFile(finalData, to: targetURL)
@@ -3011,16 +3092,19 @@
 
         // MARK: - Local Models Implementation
 
-        private func listLocalModelChildren(relativePath rel: String?) -> [MappedFileProviderEntry] {
+        /// Empty when the folder is not there. Throws the reason when it is there but cannot be listed.
+        private func listLocalModelChildren(relativePath rel: String?) throws -> [MappedFileProviderEntry] {
             let dirURL = rel.map { config.localModelsURL.appendingPathComponent($0, isDirectory: true) } ?? config.localModelsURL
-            var isDir: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: dirURL.path, isDirectory: &isDir), isDir.boolValue else {
-                return []
+            let names: [String]
+            do {
+                guard try Self.isFolder(dirURL) else { return [] }
+                names = try FileManager.default.contentsOfDirectory(atPath: dirURL.path)
+            } catch {
+                let reason = Self.reason(for: error, at: dirURL)
+                logOnce(reason)
+                throw MappedFileProviderError.unavailable(reason)
             }
-            let names = ((try? FileManager.default.contentsOfDirectory(atPath: dirURL.path)) ?? [])
-                .filter { !$0.hasPrefix(".") }
-                .sorted()
-            return names.map { name in
+            return names.filter { !$0.hasPrefix(".") }.sorted().map { name in
                 let childRel = rel.map { "\($0)/\(name)" } ?? name
                 return makeLocalModelEntry(at: dirURL.appendingPathComponent(name), relativePath: childRel)
             }

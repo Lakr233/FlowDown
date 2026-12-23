@@ -321,7 +321,7 @@ extension ModelManager {
             if CloudModelSecretSanitizer.hasPlaintextSecrets(in: item) {
                 if isReadOnly || sanitized.hasUnsanitizableContent || !sanitized.didExtractSecrets {
                     // Read-only area or unsanitizable content: keep intact in memory and on disk.
-                    // Because `hasPlaintextSecrets` stays true, File Provider will not expose this file.
+                    // Because `hasPlaintextSecrets` stays true, File Provider never hands out its key.
                     if sanitized.endpointOriginChanged { mismatchIds.insert(key) }
                     adoptedItems.append(item)
                     continue

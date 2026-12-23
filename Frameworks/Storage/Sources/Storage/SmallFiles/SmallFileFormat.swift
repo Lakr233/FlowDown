@@ -704,9 +704,10 @@ public enum CloudModelSecretSanitizer {
             guard let dict = rawHeaders as? [String: Any] else { return true }
             if !dict.isEmpty { return true }
         }
-        // Reject stray top-level credential keys hand-added outside the schema.
-        for (key, value) in rawDictionary where !validModelCodingKeys.contains(key) {
-            if isCredentialKey(key), hasNonPlaceholderSecretValue(value) {
+        // Reject stray credential keys hand-added outside the schema, at any depth.
+        for (key, value) in rawDictionary {
+            let isStray = !validModelCodingKeys.contains(key)
+            if hasStrayCredential(in: value, underCredentialKey: isStray && isCredentialKey(key)) {
                 return true
             }
         }
@@ -840,6 +841,16 @@ public enum CloudModelSecretSanitizer {
             return arr.contains { hasNonPlaceholderSecretValue($0) }
         }
         return false
+    }
+
+    private static func hasStrayCredential(in value: Any, underCredentialKey: Bool) -> Bool {
+        if let dict = value as? [String: Any] {
+            return dict.contains { hasStrayCredential(in: $0.value, underCredentialKey: underCredentialKey || isCredentialKey($0.key)) }
+        }
+        if let array = value as? [Any] {
+            return array.contains { hasStrayCredential(in: $0, underCredentialKey: underCredentialKey) }
+        }
+        return underCredentialKey && hasNonPlaceholderSecretValue(value)
     }
 
     private static func fragmentHasCredentialParams(_ fragment: String) -> Bool {

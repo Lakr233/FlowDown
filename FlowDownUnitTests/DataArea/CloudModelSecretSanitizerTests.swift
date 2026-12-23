@@ -315,6 +315,22 @@ struct CloudModelSecretSanitizerTests {
         #expect(CloudModelSecretSanitizer.hasPlaintextSecrets(in: badJSON) == true)
         let strayKeyJSON = Data(#"{"objectId":"m-json","endpoint":"https://api.clean.invalid","api_key":"sk-stray"}"#.utf8)
         #expect(CloudModelSecretSanitizer.hasPlaintextSecrets(in: strayKeyJSON) == true)
+
+        // Stray credential keys count at any depth; placeholders and LLM parameters do not.
+        func json(_ field: String) -> Data { Data(#"{"objectId":"m-json","endpoint":"https://api.clean.invalid/v1",\#(field)}"#.utf8) }
+        for field in [
+            #""extra":{"api_key":"sk"}"#,
+            #""extra":{"list":[1,{"deep":{"clientSecret":"sk"}}]}"#,
+            #""credentials":[["sk"]]"#,
+        ] {
+            #expect(CloudModelSecretSanitizer.hasPlaintextSecrets(in: json(field)) == true, "\(field)")
+        }
+        for field in [
+            #""extra":{"api_key":"__FD_KEYCHAIN_SECRET__","max_tokens":"100","list":["sk"]}"#,
+            #""extra":{"api_key":""}"#,
+        ] {
+            #expect(CloudModelSecretSanitizer.hasPlaintextSecrets(in: json(field)) == false, "\(field)")
+        }
     }
 
     // MARK: 3. Keychain Write Failure Keeps Original Config Safe & Hides File From File Provider
