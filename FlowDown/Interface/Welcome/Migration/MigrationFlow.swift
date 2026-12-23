@@ -79,11 +79,13 @@ final class MigrationFlow {
             $0.navigationBar.tintColor = .accent
         }
         navigation = nav
+        // Taller than the welcome pages: everything of the finished page is in view.
+        let preferredSize = CGSize(width: WelcomeFlow.preferredSize.width, height: 720)
         #if targetEnvironment(macCatalyst)
             let container = AlertBaseController(
                 rootViewController: nav,
-                preferredWidth: WelcomeFlow.preferredSize.width,
-                preferredHeight: WelcomeFlow.preferredSize.height,
+                preferredWidth: preferredSize.width,
+                preferredHeight: preferredSize.height,
             ).with {
                 $0.shouldDismissWhenTappedAround = false
                 $0.shouldDismissWhenEscapeKeyPressed = false
@@ -93,8 +95,7 @@ final class MigrationFlow {
             let container: UIViewController = nav
             nav.modalTransitionStyle = .coverVertical
             nav.modalPresentationStyle = .formSheet
-            // Taller than the welcome pages: everything of the finished page is in view.
-            nav.pinnedPreferredContentSize = CGSize(width: WelcomeFlow.preferredSize.width, height: 720)
+            nav.pinnedPreferredContentSize = preferredSize
         #endif
         self.container = container
         Self.activeFlow = self
