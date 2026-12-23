@@ -236,7 +236,6 @@ struct ConversationWorkPaceTests {
         return count
     }
 
-    // Today: the next wakeup is 1 second in the past.
     @Test(arguments: Asked.allCases)
     func `a download that runs for more than half a minute is looked at again in a few seconds, not at once`(asked: Asked) throws {
         let (downloads, clock) = (LongDownload(), Requests.Clock())
@@ -258,7 +257,6 @@ struct ConversationWorkPaceTests {
         #expect(late >= requester.configuration.tickInterval, "after 31 s of downloading the next wakeup is \(late) s away (negative: in the past)")
     }
 
-    // Today: 5 looks in the first 29.9 seconds, 1799 in the 90 seconds after.
     @Test(arguments: Asked.allCases)
     func `a two minute download is looked at every few seconds, not twenty times a second`(asked: Asked) {
         let (downloads, clock) = (LongDownload(), Requests.Clock())
@@ -273,8 +271,34 @@ struct ConversationWorkPaceTests {
         #expect(rest <= 20, "in the next 90 s: \(rest) ticks, \(downloads.looks) looks at iCloud's state in all")
     }
 
+    /// Every package asked for is downloading from then on, and none arrives.
+    final class StuckDownloads: UbiquitousDownloading, @unchecked Sendable {
+        private let lock = NSLock()
+        private var asked: [URL] = []
+        func startDownloading(_ url: URL) throws { lock.withLock { asked.append(url) } }
+        func downloadStatus(of url: URL) -> UbiquitousDownloadStatus {
+            UbiquitousDownloadStatus(item: .notDownloaded, isDownloading: all.contains(url))
+        }
+
+        var all: [URL] { lock.withLock { asked } }
+    }
+
+    @Test
+    func `downloads that never end do not keep the other conversations waiting for ever`() throws {
+        let (downloads, clock) = (StuckDownloads(), Requests.Clock())
+        let requester = ConversationDownloadRequester(downloads: downloads, now: { clock.now }, autoTick: false, label: "stuck.\(UUID().uuidString)")
+        let places = requester.configuration.maxBackground
+        let packages = Requests.packages(places + 1)
+        requester.enqueueBackground(packages)
+        requester.waitUntilIdle()
+        #expect(Set(downloads.all) == Set(packages.prefix(places)), "control: every place is taken")
+        _ = Self.ticks(requester, clock, packages[0], .background, seconds: 300)
+        #expect(downloads.all.count == places, "control: a slow download keeps its place for five minutes")
+        _ = Self.ticks(requester, clock, packages[0], .background, seconds: 400)
+        #expect(downloads.all.contains(packages[places]), "after eleven minutes the last one was never asked for")
+    }
+
     /// The requester's own timer, in real time. Its clock runs as the real one does and is put 31 s forward once.
-    // Today: 57 looks in 3 seconds, after none in 3 seconds at the start of the download.
     @Test
     func `the requester's own timer stays quiet between two looks at a long download`() async throws {
         let downloads = LongDownload()
