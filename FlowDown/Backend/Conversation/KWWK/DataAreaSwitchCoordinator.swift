@@ -454,7 +454,11 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
         let hasListed = files.activeReconciler?.hasListed == true
         // What that listing changed is on its way to the main thread.
         await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
-        let notDownloaded = files.shortIdsNotDownloaded
+        let notDownloaded = files.shortIdsNotDownloaded, index = files.activeIndex
+        // Before iCloud has listed its packages, nothing that is not here counts as deleted.
+        let deleted = !hasListed ? [:] : await (try? DataAreaQueue.shared.perform {
+            DataAreaMigrationCoordinator.shared.conversationsDeletedSinceMoved(in: iCloudArea, notDownloaded: notDownloaded, index: index)
+        }) ?? [:]
         let previousSelection: Conversation.ID?
         do {
             previousSelection = try await stopBeforeSwitch()
@@ -465,10 +469,6 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
         }
 
         do {
-            // Before iCloud has listed its packages, nothing that is not here counts as deleted.
-            let deleted = !hasListed ? [:] : try await DataAreaQueue.shared.perform {
-                DataAreaMigrationCoordinator.shared.conversationsDeletedSinceMoved(in: iCloudArea, notDownloaded: notDownloaded)
-            }
             let report = try await DataAreaQueue.shared.perform {
                 try directories.prepare()
                 let versions = FDConvDataArea.versionProviderFactory()

@@ -1525,9 +1525,11 @@ public final class FDConvStore {
     }
 
     /// Those of `ids` without a package under `root`. One the app named counts by its name, downloaded or not. Nil when that
-    /// cannot be told: a folder cannot be looked into, or a package that is not downloaded has a name the user gave it. For
-    /// callers off the main thread.
-    public static func idsWithoutPackage(_ ids: Set<String>, root: URL) -> Set<String>? {
+    /// cannot be told: a folder cannot be looked into, or a package that is not downloaded has a name the user gave it, and
+    /// `idOfRenamed` does not know whose it is. For callers off the main thread.
+    public static func idsWithoutPackage(
+        _ ids: Set<String>, root: URL, idOfRenamed: (URL) -> String? = { _ in nil },
+    ) -> Set<String>? {
         func folders(in parents: [URL]) -> [URL]? {
             guard let items = try? parents.flatMap(DataAreaItems.contents(of:)), items.allSatisfy({ $0.status == .downloaded }) else { return nil }
             return items.filter(\.isDirectory).map(\.url)
@@ -1548,7 +1550,7 @@ public final class FDConvStore {
             if ConversationPackage.isAppGivenName(name) {
                 shortIds.insert(String(name.suffix(8)))
             } else {
-                guard item.status == .downloaded, let id = conversationId(ofPackage: item.url) else { return nil }
+                guard let id = item.status == .downloaded ? conversationId(ofPackage: item.url) : idOfRenamed(item.url) else { return nil }
                 renamedIds.insert(id)
             }
         }
