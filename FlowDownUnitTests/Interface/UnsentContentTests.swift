@@ -25,14 +25,14 @@ struct UnsentContentTests {
 
     // MARK: A Photo That Arrives Late
 
-    /// A dropped photo whose data is not there yet, as one still in iCloud.
-    final class LatePhoto: @unchecked Sendable {
+    /// Something dropped whose data is not there yet, as a photo still in iCloud.
+    final class LateItem: @unchecked Sendable {
         let provider = NSItemProvider()
         private let lock = NSLock()
         private var deliver: ((Data?, (any Error)?) -> Void)?
 
-        init() {
-            provider.registerDataRepresentation(forTypeIdentifier: UTType.png.identifier, visibility: .all) { [weak self] completion in
+        init(_ type: UTType = .png) {
+            provider.registerDataRepresentation(forTypeIdentifier: type.identifier, visibility: .all) { [weak self] completion in
                 self?.lock.withLock { self?.deliver = completion }
                 return nil
             }
@@ -75,10 +75,19 @@ struct UnsentContentTests {
 
     enum Way: String { case leaves, stays, comesBack }
 
-    /// The app's main screen: a photo is dropped in conversation A, and its data arrives after the person did `way`.
+    /// The app's main screen with two conversations, A and B, and the way to open them.
     @MainActor
-    static func dropLatePhoto(_ way: Way) async throws {
-        try await AppDataArea.withArea("photo") { area in
+    static func onMainScreen(
+        _ label: String, _ body: @MainActor (_ main: MainController, _ a: String, _ b: String, _ open: @MainActor (String) async throws -> Void) async throws -> Void,
+    ) async throws {
+        try await AppDataArea.withArea(label) { area in
+            // The app's own sidebar may still have a conversation of an earlier test selected, and would open B in its place.
+            ChatSelection.shared.select(.none)
+            let isCleared = ConvTest.Flag()
+            let clearing = ChatSelection.shared.selection.sink { if $0.identifier == nil { isCleared.value = true } }
+            try await ConvTest.waitUntil(timeout: .seconds(10)) { isCleared.value }
+            clearing.cancel()
+
             let manager = ConversationManager.shared
             let a = F.newId(), b = F.newId()
             for (id, title, ms) in [(a, "A", F.creationMs), (b, "B", F.creationMs + 60000)] {
@@ -96,37 +105,49 @@ struct UnsentContentTests {
             let main = MainController()
             main.hasScheduledWelcome = true
             try await withAsyncWindow(root: main) { _, _ in
-                let editor = main.chatView.editor
-                @MainActor func open(_ id: String) async throws {
+                try await body(main, a, b) { id in
                     ChatSelection.shared.select(id)
                     try await ConvTest.waitUntil(timeout: .seconds(10)) { main.chatView.conversationIdentifier == id }
                     await AppDataArea.mainTurns()
                 }
-                @MainActor func draft(_ id: String) -> Int { manager.getRichEditorObject(identifier: id)?.attachments.count ?? 0 }
-
-                try await open(a)
-                let photo = LatePhoto()
-                editor.dropInteraction(UIDropInteraction(delegate: editor), performDrop: DropSession(items: [UIDragItem(itemProvider: photo.provider)]))
-                try await ConvTest.waitUntil(timeout: .seconds(10)) { photo.isAskedFor }
-                if way != .stays { try await open(b) }
-                if way == .comesBack { try await open(a) }
-
-                let png = try #require(ModelManager.testImage.pngData())
-                photo.arrive(png)
-                try? await ConvTest.waitUntil(timeout: .seconds(5)) { editor.attachmentsBar.attachments.count + draft(a) + draft(b) > 0 }
-                await editor.importQueue.waitUntilIdle()
-                await AppDataArea.mainTurns()
-                let shown = editor.attachmentsBar.attachments.count
-                let drafts = (a: draft(a), b: draft(b))
-                FDConv.report("late photo, \(way.rawValue): photos in the open composer \(shown), in the draft of A \(drafts.a), of B \(drafts.b)")
-                if way == .leaves {
-                    #expect(shown == 0 && drafts.b == 0, "the photo dropped in A is in B: \(shown) in its composer, \(drafts.b) in its draft")
-                    try await open(a)
-                }
-                let inA = editor.attachmentsBar.attachments.count
-                FDConv.report("late photo, \(way.rawValue): photos in the composer of A, open again: \(inA)")
-                #expect(inA == 1, "photos in the composer of A: \(inA)")
             }
+        }
+    }
+
+    @MainActor
+    private static func drop(_ items: [LateItem], in editor: RichEditorView) async throws {
+        editor.dropInteraction(UIDropInteraction(delegate: editor), performDrop: DropSession(items: items.map { UIDragItem(itemProvider: $0.provider) }))
+        try await ConvTest.waitUntil(timeout: .seconds(10)) { items.allSatisfy(\.isAskedFor) }
+    }
+
+    /// A photo is dropped in conversation A, and its data arrives after the person did `way`.
+    @MainActor
+    static func dropLatePhoto(_ way: Way) async throws {
+        try await onMainScreen("photo") { main, a, b, open in
+            let editor = main.chatView.editor
+            @MainActor func draft(_ id: String) -> Int { ConversationManager.shared.getRichEditorObject(identifier: id)?.attachments.count ?? 0 }
+
+            try await open(a)
+            let photo = LateItem()
+            try await drop([photo], in: editor)
+            if way != .stays { try await open(b) }
+            if way == .comesBack { try await open(a) }
+
+            let png = try #require(ModelManager.testImage.pngData())
+            photo.arrive(png)
+            try? await ConvTest.waitUntil(timeout: .seconds(5)) { editor.attachmentsBar.attachments.count + draft(a) + draft(b) > 0 }
+            await editor.importQueue.waitUntilIdle()
+            await AppDataArea.mainTurns()
+            let shown = editor.attachmentsBar.attachments.count
+            let drafts = (a: draft(a), b: draft(b))
+            FDConv.report("late photo, \(way.rawValue): photos in the open composer \(shown), in the draft of A \(drafts.a), of B \(drafts.b)")
+            if way == .leaves {
+                #expect(shown == 0 && drafts.b == 0, "the photo dropped in A is in B: \(shown) in its composer, \(drafts.b) in its draft")
+                try await open(a)
+            }
+            let inA = editor.attachmentsBar.attachments.count
+            FDConv.report("late photo, \(way.rawValue): photos in the composer of A, open again: \(inA)")
+            #expect(inA == 1, "photos in the composer of A: \(inA)")
         }
     }
 
@@ -144,6 +165,36 @@ struct UnsentContentTests {
     @Test @MainActor
     func `control: a photo that arrives after leaving a conversation and coming back is in its composer`() async throws {
         try await Self.dropLatePhoto(.comesBack)
+    }
+
+    /// A text above 512 characters becomes an attachment.
+    @Test(arguments: [" after", String(repeating: "x", count: 600)]) @MainActor
+    func `a text dropped in one conversation that arrives after another was opened stays with the first`(_ dropped: String) async throws {
+        let isLarge = dropped.count > 512
+        let previousRule = EditorBehavior.pasteLargeTextContentAsFile
+        defer { EditorBehavior.pasteLargeTextContentAsFile = previousRule }
+        EditorBehavior.pasteLargeTextContentAsFile = true
+        try await Self.onMainScreen("text") { main, a, b, open in
+            let editor = main.chatView.editor
+            @MainActor func composer() -> [String] { [editor.inputEditor.textView.text ?? ""] + editor.attachmentsBar.attachments.values.map(\.textRepresentation) }
+            @MainActor func draft(_ id: String) -> [String] {
+                let draft = ConversationManager.shared.getRichEditorObject(identifier: id)
+                return [draft?.text ?? ""] + (draft?.attachments.map(\.textRepresentation) ?? [])
+            }
+
+            try await open(a)
+            editor.inputEditor.set(text: "Before")
+            editor.publishNewEditorStatus()
+            let text = LateItem(.utf8PlainText)
+            try await Self.drop([text], in: editor)
+            try await open(b)
+            text.arrive(Data(dropped.utf8))
+            try? await ConvTest.waitUntil(timeout: .seconds(5)) { composer() != [""] || draft(a) != ["Before"] }
+            await editor.importQueue.waitUntilIdle()
+            #expect(composer() == [""] && draft(b) == [""], "the text dropped in A is in B")
+            try await open(a)
+            #expect(composer() == (isLarge ? ["Before", dropped] : ["Before after"]))
+        }
     }
 
     @MainActor
@@ -170,11 +221,11 @@ struct UnsentContentTests {
 
     /// A composer on screen with a text in it and a dropped photo that is still loading.
     @MainActor
-    private static func withLoadingPhoto(_ body: @MainActor (RichEditorView, ComposerSpy, LatePhoto) async throws -> Void) async throws {
+    private static func withLoadingPhoto(_ body: @MainActor (RichEditorView, ComposerSpy, LateItem) async throws -> Void) async throws {
         let spy = ComposerSpy()
         let editor = RichEditorView()
         editor.delegate = spy
-        let photo = LatePhoto()
+        let photo = LateItem()
         try await withAsyncWindow { _, controller in
             controller.view.addSubview(editor)
             NSLayoutConstraint.activate([
@@ -186,8 +237,7 @@ struct UnsentContentTests {
             let folder = editor.storage.storageDir
             defer { try? FileManager.default.removeItem(at: folder) }
             editor.inputEditor.set(text: "Look at this")
-            editor.dropInteraction(UIDropInteraction(delegate: editor), performDrop: DropSession(items: [UIDragItem(itemProvider: photo.provider)]))
-            try await ConvTest.waitUntil(timeout: .seconds(10)) { photo.isAskedFor }
+            try await drop([photo], in: editor)
             await AppDataArea.mainTurns()
             try await body(editor, spy, photo)
         }
@@ -239,19 +289,33 @@ struct UnsentContentTests {
         }
     }
 
-    @Test @MainActor
-    func `a photo removed while it loads does not come back`() async throws {
+    /// `isThere`: the data has arrived and waits its turn, so that nothing can stop it any more.
+    @Test(arguments: [false, true]) @MainActor
+    func `a photo removed while it loads does not come back`(isThere: Bool) async throws {
         try await Self.withLoadingPhoto { editor, spy, photo in
             try? await ConvTest.waitUntil { Self.cells(editor).count == 1 }
             let cell = try #require(Self.cells(editor).first)
             let remove = try #require(Self.descendant(UIButton.self, of: cell))
             #expect(!remove.isHidden && remove.accessibilityLabel != nil)
+
+            // Holds the import queue, where what arrives can be seen before it is used or thrown away.
+            var hold: CheckedContinuation<Void, Never>?
+            editor.importQueue.enqueue { await withCheckedContinuation { hold = $0 } }
+            defer { hold?.resume() }
+            try await ConvTest.waitUntil { hold != nil }
+            let png = try #require(ModelManager.testImage.pngData())
+            if isThere {
+                photo.arrive(png)
+                try await ConvTest.waitUntil(timeout: .seconds(10)) { editor.importQueue.pendingCount == 1 }
+            }
             remove.sendActions(for: .touchUpInside)
             #expect(editor.attachmentsBar.heightPublisher.value == 0 && editor.inputEditor.sendButton.isEnabled)
-
-            photo.arrive(try #require(ModelManager.testImage.pngData()))
-            // What arrives late gets its turn on the main queue, then in the import queue.
-            await AppDataArea.mainTurns(10)
+            if !isThere {
+                photo.arrive(png)
+                try await ConvTest.waitUntil(timeout: .seconds(10)) { editor.importQueue.pendingCount == 1 }
+            }
+            hold?.resume()
+            hold = nil
             await editor.importQueue.waitUntilIdle()
             #expect(editor.attachmentsBar.attachments.isEmpty && spy.errors.isEmpty)
         }
@@ -270,6 +334,102 @@ struct UnsentContentTests {
             editor.use(identifier: own)
             #expect(editor.attachmentsBar.heightPublisher.value > 0 && !editor.inputEditor.sendButton.isEnabled)
         }
+    }
+
+    // MARK: A Send Asked for by a Shortcut
+
+    enum PhotoEnd: String { case arrives, fails, isRemoved }
+
+    /// A chat with a text and two loading photos in its composer.
+    @MainActor
+    private static func withLoadingPhotosInChat(_ body: @MainActor (S.Harness, ChatView, [LateItem]) async throws -> Void) async throws {
+        try await S.run(script: Script([.stream(Script.text("Nice."))])) { h in
+            let pending = ShortcutPendingSendCoordinator.shared
+            let model = ModelManager.ModelIdentifier.defaultModelForConversation
+            pending.reset()
+            ModelManager.ModelIdentifier.defaultModelForConversation = h.modelID
+            defer {
+                pending.reset()
+                ModelManager.ModelIdentifier.defaultModelForConversation = model
+                ConversationManager.shared.setRichEditorObject(identifier: h.conversation.id, nil)
+            }
+            try await withAsyncWindow { _, controller in
+                let chatView = ChatView()
+                chatView.frame = controller.view.bounds
+                controller.view.addSubview(chatView)
+                chatView.use(conversation: h.conversation.id)
+                await AppDataArea.mainTurns()
+                chatView.editor.inputEditor.set(text: "Look at this")
+                chatView.editor.publishNewEditorStatus()
+                let photos = [LateItem(), LateItem()]
+                try await drop(photos, in: chatView.editor)
+                try await body(h, chatView, photos)
+                try await ConvTest.waitUntil(timeout: .seconds(10)) { h.session.currentTask == nil }
+                try await h.settle()
+            }
+        }
+    }
+
+    @Test(arguments: [PhotoEnd.arrives, .fails, .isRemoved]) @MainActor
+    func `a send asked for by a Shortcut waits for the last photo that is loading`(_ end: PhotoEnd) async throws {
+        try await Self.withLoadingPhotosInChat { h, chatView, photos in
+            let editor = chatView.editor
+            let png = try #require(ModelManager.testImage.pngData())
+            ShortcutPendingSendCoordinator.shared.markPendingSend(for: h.conversation.id)
+            photos[0].arrive(png)
+            try await ConvTest.waitUntil(timeout: .seconds(10)) { editor.attachmentsBar.attachments.count == 1 }
+            await editor.importQueue.waitUntilIdle()
+            #expect(h.rows.isEmpty && ShortcutPendingSendCoordinator.shared.pendingConversationID == h.conversation.id, "\(h.rows)")
+
+            switch end {
+            case .arrives: photos[1].arrive(png)
+            case .fails: photos[1].fail()
+            case .isRemoved: editor.attachmentsBar.delete(itemIdentifier: editor.attachmentsBar.loadingIDs.first)
+            }
+            try? await ConvTest.waitUntil(timeout: .seconds(10)) { h.rows.count == 2 }
+            let sent = h.records.first ?? "nothing"
+            #expect(sent.hasPrefix("user Look at this") && sent.hasSuffix(end == .arrives ? "+2 image" : "+1 image"), "\(sent)")
+            #expect(ShortcutPendingSendCoordinator.shared.pendingConversationID == nil)
+        }
+    }
+
+    @Test @MainActor
+    func `a send that waits for photos is only done in its own conversation`() async throws {
+        try await Self.withLoadingPhotosInChat { h, chatView, photos in
+            let other = FlowDownTestContext.makeConversation(title: "Other")
+            defer {
+                ConversationManager.shared.setRichEditorObject(identifier: other.id, nil)
+                ConversationManager.shared.deleteConversation(identifier: other.id)
+            }
+            let editor = chatView.editor
+            let png = try #require(ModelManager.testImage.pngData())
+            @MainActor func draft(_ id: String) -> Int { ConversationManager.shared.getRichEditorObject(identifier: id)?.attachments.count ?? 0 }
+            ShortcutPendingSendCoordinator.shared.markPendingSend(for: h.conversation.id)
+            chatView.prepareForReuse()
+            chatView.use(conversation: other.id)
+            editor.inputEditor.set(text: "Not yet")
+            editor.publishNewEditorStatus()
+            for photo in photos { photo.arrive(png) }
+            try await ConvTest.waitUntil(timeout: .seconds(10)) { draft(h.conversation.id) == 2 }
+            await editor.importQueue.waitUntilIdle()
+            #expect(h.rows.isEmpty && editor.inputEditor.textView.text == "Not yet", "\(h.rows)")
+
+            chatView.prepareForReuse()
+            chatView.use(conversation: h.conversation.id)
+            try? await ConvTest.waitUntil(timeout: .seconds(10)) { h.rows.count == 2 }
+            #expect(h.records.first?.hasSuffix("+2 image") == true, "\(h.records)")
+        }
+    }
+
+    @Test @MainActor
+    func `a send that waits is not lost when another conversation is asked to send`() {
+        let pending = ShortcutPendingSendCoordinator.shared
+        pending.reset()
+        defer { pending.reset() }
+        pending.markPendingSend(for: "first")
+        pending.markPendingSend(for: "second")
+        #expect(pending.consumePendingSend(for: "second") && pending.consumePendingSend(for: "first"))
+        #expect(!pending.consumePendingSend(for: "first"))
     }
 
     // MARK: A Message Put Back
