@@ -922,8 +922,15 @@
         private func holding(_ item: Item, while work: @Sendable () async throws -> Void) async throws -> (wasHeldUp: Bool, isFree: Bool) {
             let file = ConversationPackage.jsonlURL(package: item.url)
             let isHeld = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+            let hasBegun = OSAllocatedUnfairLock(initialState: false)
             FilesRequestRunner.shared.setStepHookForTesting { step, _ in
                 guard step == .begun else { return }
+                // A check of the account starts the round again, and only one holder is let go.
+                let isFirst = hasBegun.withLock { begun in
+                    defer { begun = true }
+                    return !begun
+                }
+                guard isFirst else { return }
                 DataAreaFiles.accessProbe = { url in
                     guard url.lastPathComponent == file.lastPathComponent else { return }
                     DataAreaFiles.accessProbe = nil
