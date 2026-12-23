@@ -79,6 +79,15 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         #if DEBUG
             if isMigrationPreview { ConversationManager.listConversationFilesAtLaunch() }
         #endif
+        if !isRunningTests {
+            NotificationCenter.default.addObserver(
+                forName: ConversationDownloadRequester.networkDidRecoverNotification,
+                object: nil,
+                queue: nil,
+            ) { _ in
+                DataAreaMigrationCoordinator.shared.resumeSession()
+            }
+        }
         DataAreaSyncStatusMonitor.shared.start()
         #if os(iOS) && !targetEnvironment(macCatalyst)
             BackgroundSyncCoordinator.shared.registerTasksAtLaunch(isRunningTests: isRunningTests)
@@ -124,6 +133,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
                 object: nil,
                 queue: .main,
             ) { _ in
+                DataAreaMigrationCoordinator.shared.appDidEnterBackground()
                 let taskLock = OSAllocatedUnfairLock<UIBackgroundTaskIdentifier>(initialState: .invalid)
                 let finish: @Sendable () -> Void = {
                     let id = taskLock.withLock { current -> UIBackgroundTaskIdentifier in
@@ -150,6 +160,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
                 queue: .main,
             ) { _ in
                 DataAreaFilePresenterRegistry.resumeForForeground()
+                DataAreaMigrationCoordinator.shared.appWillEnterForeground()
             }
             filePresenterLifecycleObservers = [backgroundObserver, foregroundObserver]
         }

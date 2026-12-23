@@ -96,6 +96,9 @@ public struct MigrationState: Codable, Equatable, Sendable {
     public var completedSmallFiles: [String: Int64]
     /// `"<lowerId>" -> max source modifiedMs` across conversation + messages + attachments.
     public var completedConversations: [String: Int64]
+    /// The `completedConversations` of the iCloud data areas used before, by their identity: back in one, a conversation
+    /// moved into it then and without a package now was deleted there, and is not made again.
+    public var completedConversationsByArea: [String: [String: Int64]]?
     /// `"<kind>:<lowerId>" -> failure record` (auto-retried up to 3 launches; manual retry ignores cap).
     public var failedItems: [String: MigrationFailureRecord]
 
@@ -175,6 +178,11 @@ public struct MigrationState: Codable, Equatable, Sendable {
         targetAreaIdentity == areaIdentity
     }
 
+    /// The conversations moved into the data area `areaIdentity` so far, also while another one is in use.
+    public func completedConversations(inArea areaIdentity: String) -> [String: Int64] {
+        matchesAreaIdentity(areaIdentity) ? completedConversations : completedConversationsByArea?[areaIdentity] ?? [:]
+    }
+
     // MARK: Legacy Pull Completion
 
     private static let iCloudAreaPrefix = "icloud-"
@@ -229,6 +237,10 @@ public struct MigrationState: Codable, Equatable, Sendable {
     /// iCloud data area of another account has its own; the data area on this device names no account and changes nothing.
     public mutating func prepareForAreaIdentity(_ areaIdentity: String) {
         guard targetAreaIdentity != areaIdentity else { return }
+        let completedBefore = completedConversations(inArea: areaIdentity)
+        if let left = targetAreaIdentity, left.hasPrefix(Self.iCloudAreaPrefix), !completedConversations.isEmpty {
+            completedConversationsByArea = (completedConversationsByArea ?? [:]).merging([left: completedConversations]) { $1 }
+        }
         if areaIdentity.hasPrefix(Self.iCloudAreaPrefix) {
             // A completion from before accounts were recorded belongs to the data area used until now. When that one names no
             // account either, it goes on counting for the new one.
@@ -248,7 +260,7 @@ public struct MigrationState: Codable, Equatable, Sendable {
         smallFilesCompleted = false
         conversationsCompleted = false
         completedSmallFiles = [:]
-        completedConversations = [:]
+        completedConversations = completedBefore
         failedItems = [:]
     }
 }

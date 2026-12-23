@@ -37009,6 +37009,12 @@
             "state" : "translated",
             "value" : "替换"
           }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "取代"
+          }
         }
       }
     },
@@ -77094,6 +77100,110 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Actualiza también FlowDown en tus otros dispositivos. El contenido nuevo de los dispositivos con versiones anteriores aparecerá aquí cuando se actualicen."
+          }
+        }
+      }
+    },
+    "The old data still has 1 conversation that is not in this version. It can't be recovered after this." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The old data still has 1 conversation that is not in this version. It can't be recovered after this."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "旧数据里还有 1 个对话是当前版本里没有的，删除后无法找回。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "舊版資料裡還有 1 個對話是目前版本裡沒有的，刪除後無法復原。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "古いデータには、現在のバージョンにない会話がまだ 1 件あります。削除すると元に戻せません。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이전 데이터에는 현재 버전에 없는 대화가 아직 1개 있습니다. 삭제하면 복구할 수 없습니다."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "In den alten Daten gibt es noch 1 Unterhaltung, die in dieser Version nicht vorhanden ist. Sie lässt sich danach nicht wiederherstellen."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Los datos antiguos aún tienen 1 conversación que no está en esta versión. Después no se podrá recuperar."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Les anciennes données contiennent encore 1 conversation absente de cette version. Elle ne pourra plus être récupérée ensuite."
+          }
+        }
+      }
+    },
+    "The old data still has %lld conversations that are not in this version. They can't be recovered after this." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The old data still has %lld conversations that are not in this version. They can't be recovered after this."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "旧数据里还有 %lld 个对话是当前版本里没有的，删除后无法找回。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "舊版資料裡還有 %lld 個對話是目前版本裡沒有的，刪除後無法復原。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "古いデータには、現在のバージョンにない会話がまだ %lld 件あります。削除すると元に戻せません。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이전 데이터에는 현재 버전에 없는 대화가 아직 %lld개 있습니다. 삭제하면 복구할 수 없습니다."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "In den alten Daten gibt es noch %lld Unterhaltungen, die in dieser Version nicht vorhanden sind. Sie lassen sich danach nicht wiederherstellen."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Los datos antiguos aún tienen %lld conversaciones que no están en esta versión. Después no se podrán recuperar."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Les anciennes données contiennent encore %lld conversations absentes de cette version. Elles ne pourront plus être récupérées ensuite."
           }
         }
       }

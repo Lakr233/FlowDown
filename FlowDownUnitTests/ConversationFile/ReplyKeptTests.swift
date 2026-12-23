@@ -454,6 +454,60 @@ struct ReplyKeptTests {
         }
     }
 
+    /// The whole reply did not fit beside the file either, so all the disk has of it is what was kept as it streamed. What
+    /// arrives of the retry is small and would fit there. The disk at that moment is copied and opened again, as after a quit.
+    @Test @MainActor
+    func `what is kept of a finished reply stays while its retry streams, when the whole reply could not be kept either`() async throws {
+        let half = Script.Reply.held([Script.chunk(["role": "assistant", "content": "Half"])], then: [Script.chunk([:], finish: "stop"), Script.done])
+        try await Streaming.withDraftOnEveryUpdate {
+            try await S.run(script: Script([.held(Streaming.partial, then: Streaming.rest), half])) { h in
+                try await Self.withWriteFaults(h.conversation.id) { faults in
+                    let manager = FileManager.default
+                    let finished = h.send("Tell me.")
+                    try await Streaming.waitForPartial(h)
+                    try await h.settle()
+                    let draftURL = h.store.replyDraftURL
+                    let streamed = try #require(h.store.readReplyDraft())
+
+                    let folder = draftURL.deletingLastPathComponent().path
+                    let permissions = try #require(try manager.attributesOfItem(atPath: folder)[.posixPermissions])
+                    defer { try? manager.setAttributes([.posixPermissions: permissions], ofItemAtPath: folder) }
+                    faults.fail(next: .max)
+                    try manager.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder)
+                    h.script.release()
+                    try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
+                    try await Self.quiet(h.store)
+                    #expect(h.rows.contains("assistant Partial answer."), "\(h.rows)")
+                    #expect(h.store.readReplyDraft() == streamed, "the whole reply was not to fit beside the file")
+                    try manager.setAttributes([.posixPermissions: permissions], ofItemAtPath: folder)
+
+                    h.session.retry(byClearAfter: try #require(h.session.messages.last).objectId)
+                    try await ConvTest.waitUntil(timeout: .seconds(30)) { h.rows.last == "assistant Half" }
+                    let whileStreaming = try await Self.keptReply(h)
+                    #expect(whileStreaming == "Partial", "kept while the retry streams: \(whileStreaming ?? "nothing")")
+                    var left = try #require(h.store.readReplyDraft())
+                    left.launchId = "a process that is gone"
+                    let package = h.store.packageURL
+                    let copy = manager.temporaryDirectory.appendingPathComponent("quit-\(UUID().uuidString)", isDirectory: true)
+                    try manager.copyItem(at: package, to: copy)
+                    defer { try? manager.removeItem(at: copy) }
+
+                    h.script.release()
+                    try await ConvTest.waitUntil(timeout: .seconds(30)) { h.session.currentTask == nil }
+                    let afterRetry = try await Self.keptReply(h)
+                    #expect(afterRetry == "Half", "kept once the retry finished: \(afterRetry ?? "nothing")")
+
+                    faults.stop()
+                    try JSONEncoder().encode(left).write(to: draftURL)
+                    try manager.removeItem(at: package)
+                    try manager.copyItem(at: copy, to: package)
+                    await h.reopen()
+                    #expect(h.rows == ["user Tell me.", "assistant Partial"], "opened again: \(h.rows)")
+                }
+            }
+        }
+    }
+
     /// The model says something, looks something up, and is stopped in the middle of its answer.
     @Test @MainActor
     func `the half of an answer is kept, not what was said before the tool ran, while nothing can be written`() async throws {

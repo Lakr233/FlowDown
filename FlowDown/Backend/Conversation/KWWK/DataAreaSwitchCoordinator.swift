@@ -199,7 +199,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
             guard let current = FDConvDataArea.activeResult else { return }
             // Before anything else: what waits from Files is for the account that is left.
             FilesRequestRunner.shared.stop()
-            DataAreaMigrationCoordinator.shared.accountMayHaveChanged()
+            await DataAreaMigrationCoordinator.shared.accountMayHaveChanged()
             let directories: LocalDirectories
             let environment: DataAreaEnvironment
             do {
@@ -394,9 +394,18 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
         // What was changed in Files belongs into the data that is copied now. What still waits for a download is kept for
         // when sync is on again.
         await FilesRequestRunner.shared.run(whileSwitching: true, waitingAtMost: 10)
+        let files = ConversationManager.shared.files
+        let hasListed = files.activeReconciler?.hasListed == true
+        // What that listing changed is on its way to the main thread.
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        let notDownloaded = files.shortIdsNotDownloaded
         let previousSelection = await stopActiveSessionsAndWatchers()
 
         do {
+            // Before iCloud has listed its packages, nothing that is not here counts as deleted.
+            let deleted = !hasListed ? [:] : try await DataAreaQueue.shared.perform {
+                DataAreaMigrationCoordinator.shared.conversationsDeletedSinceMoved(in: iCloudArea, notDownloaded: notDownloaded)
+            }
             let report = try await DataAreaQueue.shared.perform {
                 try directories.prepare()
                 let versions = FDConvDataArea.versionProviderFactory()
@@ -418,6 +427,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
             let next = try await DataAreaQueue.shared.perform {
                 try FDConvDataArea.reopen(environment: environment, directories: directories, post: true)
             }
+            DataAreaMigrationCoordinator.shared.leaveOut(deleted, of: next.area)
             // What was waiting for iCloud is shown on this device again, and moved with everything else the next time.
             await forgetMove(to: iCloudArea.identity, token: iCloudToken, directories: directories)
             await activateArea(next.area, preferredSelection: previousSelection)

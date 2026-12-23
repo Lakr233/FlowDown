@@ -97,6 +97,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         var createdHere: [String: String] = [:]
         /// Whether a listing was already completed with what is on disk (the first one after the start is).
         var didListDisk = false
+        var hasListed = false
         var onInitialBatch: (@Sendable ([ConversationIndexEntry], Set<String>) -> Void)?
         var onChange: (@Sendable (ConversationIndexChangeSet) -> Void)?
         var onReload: (@Sendable ([ConversationIndexEntry], Set<String>) -> Void)?
@@ -154,6 +155,10 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
     /// The deletion markers the list was told about (reconciler queue only). Not what the index has: a delete here is
     /// recorded there before its marker is written.
     private nonisolated(unsafe) var publishedDeletedIds: Set<String> = []
+
+    /// Whether a whole listing of the scanner's is in the index, and what it changed was given to `onChange`. Until then a
+    /// package that is not on the disk may be one iCloud has not told of yet.
+    public var hasListed: Bool { state.withLock { $0.hasListed } }
 
     /// Relative package paths under `Conversations/` whose `conversation.jsonl` could not be parsed.
     public var unreadablePackagePaths: [String] {
@@ -304,6 +309,40 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                 discovery: disk, progressive: index.needsFullRebuild, allowCorruptionRetry: true, isScannerListing: false,
                 dropsAbsent: area.kind == .local,
             )
+        }
+    }
+
+    /// The rows of the index for the list of a launch, without those whose package was deleted while the app was closed: they
+    /// leave the index, and get no deletion marker. Off the main thread, one look per row; nothing is read while every
+    /// package is there. A row that is not downloaded stays: only iCloud may have its package.
+    public func entriesWithPackage() -> [ConversationIndexEntry] {
+        queue.sync {
+            let rows = (try? index.allEntries()) ?? []
+            let gone = DataAreaItems.withoutMaterializing {
+                rows.filter { row in
+                    guard row.isDownloaded else { return false }
+                    let package = area.conversationsURL.appendingPathComponent(row.packagePath, isDirectory: true)
+                    return (try? ConversationListingCheck.isPresent(package)) == false && presence(of: row.packagePath) == .absent
+                }
+            }
+            guard !gone.isEmpty else { return rows }
+            Logger.database.infoFile("[Index] \(gone.count) of \(rows.count) conversations have no package any more")
+            _ = performDelta(DataAreaDelta(packages: movedPackages(of: gone, known: rows), removedPaths: Set(gone.map(\.packagePath))))
+            return (try? index.allEntries()) ?? []
+        }
+    }
+
+    /// Where the packages of `gone` are now when they were only moved or renamed.
+    private func movedPackages(of gone: [ConversationIndexEntry], known rows: [ConversationIndexEntry]) -> [DataAreaPackageSnapshot] {
+        let paths = Set(rows.map(\.packagePath))
+        let ids = Set(gone.map(\.id))
+        let shortIds = Set(ids.map(ConversationPackage.shortId))
+        let disk = LocalDirectoryPackageScanner.scanDirectories(conversationsURL: area.conversationsURL, deletedURL: area.deletedURL)
+        return disk.packages.filter { package in
+            guard package.isDownloaded, !paths.contains(package.relativePath) else { return false }
+            let name = package.packageURL.deletingPathExtension().lastPathComponent
+            guard !ConversationPackage.isAppGivenName(name) || shortIds.contains(String(name.suffix(8))) else { return false }
+            return FDConvStore.conversationId(ofPackage: package.packageURL).map(ids.contains) ?? false
         }
     }
 
@@ -1711,6 +1750,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             // Request downloads of undownloaded deletion markers and all not-downloaded packages newest-to-oldest.
             requestMarkerDownloads(for: discovery.undownloadedDeletedIds)
             requestDownloadsNewestFirst(from: discovery.packages)
+            if isScannerListing { state.withLock { $0.hasListed = true } }
             return pass.stats
         } catch let error as ConversationIndex.IndexError where error.isCorruption && allowCorruptionRetry {
             return rebuildAfterCorruption(error, discovery: listed, isScannerListing: isScannerListing, dropsAbsent: dropsAbsent)

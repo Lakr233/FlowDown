@@ -1,0 +1,53 @@
+import Foundation
+import os
+
+/// `Local/migration-session.json`: the migration the person sees as one, from its start until it is ended by hand, with the
+/// account, with sync or with an erase. In a file of its own: build 706 drops what it does not know when it writes
+/// `migration.json`.
+public struct MigrationSessionRecord: Codable, Equatable, Sendable {
+    public var areaIdentity: String
+    /// The archived identity token of the iCloud account signed in then: the data area on this device names none.
+    public var accountToken: Data?
+    /// The person started it with "Migrate Data". Otherwise the app did, at a launch or for another data area.
+    public var isRequested: Bool
+    public var isFinished: Bool
+    /// How many conversations it updated, for the completed page after the app was closed.
+    public var updatedConversations: Int?
+
+    public init(areaIdentity: String, accountToken: Data?, isRequested: Bool) {
+        self.areaIdentity = areaIdentity
+        self.accountToken = accountToken
+        self.isRequested = isRequested
+        isFinished = false
+    }
+
+    /// Whether it may go on in this data area with this account.
+    public func belongs(toArea identity: String, accountToken: Data?) -> Bool {
+        areaIdentity == identity && DataAreaAccountIdentity.tokensEqual(self.accountToken, accountToken)
+    }
+}
+
+public enum MigrationSessionStore {
+    public static let fileName = "migration-session.json"
+
+    /// Beside `migration.json`, outside every data area.
+    public static func fileURL(for area: any DataArea) -> URL {
+        MigrationStateStore.fileURL(for: area).deletingLastPathComponent().appendingPathComponent(fileName, isDirectory: false)
+    }
+
+    /// Nil without a file, and for one that cannot be read: a migration that was not finished is due again without it.
+    public static func read(from url: URL) -> MigrationSessionRecord? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(MigrationSessionRecord.self, from: data)
+    }
+
+    /// Replaces the file, or removes it for nil.
+    public static func save(_ record: MigrationSessionRecord?, to url: URL) throws {
+        if let record {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try LocalStateFiles.encoded(record).write(to: url, options: .atomic)
+        } else if FileManager.default.fileExists(atPath: url.path) {
+            try FileManager.default.removeItem(at: url)
+        }
+    }
+}
