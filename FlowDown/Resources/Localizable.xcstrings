@@ -21021,6 +21021,58 @@
         }
       }
     },
+    "Previous iCloud history has not been fully read. To continue, choose Migrate Data in Maintenance." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der frühere iCloud-Verlauf wurde noch nicht vollständig gelesen. Wähle unter „Wartung“ die Option „Daten migrieren“, um fortzufahren."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Previous iCloud history has not been fully read. To continue, choose Migrate Data in Maintenance."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El historial anterior de iCloud aún no se ha leído por completo. Para continuar, elige “Migrar datos” en Mantenimiento."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L’historique iCloud précédent n’a pas encore été entièrement lu. Pour continuer, choisissez « Migrer les données » dans Maintenance."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "以前の iCloud 履歴の読み込みが完了していません。続けるには、「メンテナンス」で「データを移行」を選択してください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이전 iCloud 기록을 아직 모두 읽지 못했습니다. 계속하려면 ‘유지 관리’에서 ‘데이터 이전’을 선택하세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "旧版 iCloud 历史记录还没读完，在“维护选项”里点“迁移数据”可以继续。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "舊版 iCloud 歷史記錄還沒讀完，在「維護選項」裡點「遷移資料」可以繼續。"
+          }
+        }
+      }
+    },
     "Private Cloud Compute" : {
       "localizations" : {
         "en" : {
@@ -26561,6 +26613,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "维护选项"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "維護選項"
           }
         }
       }

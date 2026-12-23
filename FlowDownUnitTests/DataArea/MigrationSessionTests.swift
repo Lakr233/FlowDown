@@ -1,4 +1,5 @@
 import Combine
+import ConfigurableKit
 @preconcurrency @testable import FlowDown
 import Foundation
 import os
@@ -507,6 +508,98 @@ struct MigrationSessionTests {
             #expect(moving[..<asked].allSatisfy { [.pending, nil].contains($0.historyStatus) })
             #expect(!moving.contains { $0.historyStatus == .skippedOffline })
             #expect(MigrationProgressViewState.make(from: Self.coordinator.uiSnapshot.value).title == String(localized: "All Moved"))
+        }
+    }
+
+    /// Settings > Data. The status is given: there is no real iCloud here.
+    @MainActor
+    private struct DataPage {
+        static let unread = String(localized: "Previous iCloud history has not been fully read. To continue, choose Migrate Data in Maintenance.")
+        static let synced = String(localized: "Up to date with iCloud.")
+        private let monitor = DataAreaSyncStatusMonitor.shared
+        private let page = SettingController.SettingContent.DataControlController()
+
+        init() async {
+            page.loadViewIfNeeded()
+            _ = await monitor.refreshNow()
+        }
+
+        var text: String { page.syncFooterView?.titleLabel.text ?? "" }
+
+        func text(with status: DataAreaSyncStatus, _ transfer: DataAreaSyncTransfer = .idle) async -> String {
+            monitor.status.send(status)
+            monitor.transfer.send(transfer)
+            await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+            return text
+        }
+    }
+
+    @Test @MainActor
+    func `the data page says that the old history was not read to its end, until it was`() async throws {
+        try await SyncedDevice.with("session-data-page", puller: History.first, oldDatabase: OldAppData.seed) { device in
+            let history = try History.reset(chats: Self.chats)
+            history.setOffline(true)
+            _ = try await device.launch()
+            try await Self.waitUntilOver(device)
+            let page = await DataPage()
+            #expect(await page.text(with: .synced).hasPrefix(DataPage.unread))
+
+            // Everything else is more important.
+            let uploading = DataAreaSyncTransfer(uploadingConversations: 3, downloadingConversations: 0)
+            let others: [(DataAreaSyncStatus, DataAreaSyncTransfer)] = [
+                (.syncOff, .idle), (.notSignedIn, .idle), (.iCloudDriveDisabled, .idle), (.storageFull, .idle), (.downloading(count: 2), .idle),
+                (.uploading(count: 2), .idle), (.synced, uploading),
+            ]
+            for (status, transfer) in others {
+                let text = DataSyncFooterModel.footerText(migration: Self.coordinator.progress.value, status: status, transfer: transfer)
+                #expect(await page.text(with: status, transfer) == text)
+                #expect(!text.contains(DataPage.unread))
+            }
+            #expect(await page.text(with: .synced).hasPrefix(DataPage.unread))
+
+            history.setOffline(false)
+            history.hold("nil")
+            Self.coordinator.resumeSession()
+            try await history.waitUntilHeld("nil")
+            #expect(await !page.text(with: .synced).contains(DataPage.unread), "it is being read")
+            history.answer("nil")
+            try await Self.waitUntilOver(device)
+            #expect(page.text.hasPrefix(DataPage.synced))
+        }
+    }
+
+    @Test @MainActor
+    func `without old data the data page says nothing of the old history`() async throws {
+        try await SyncedDevice.with("session-new-install", puller: History.first) { device in
+            let history = try History.reset(chats: 0)
+            history.setOffline(true)
+            _ = try await device.launch()
+            await device.settle()
+            try #require(Self.coordinator.uiSnapshot.value.legacyCloudPullDeferred)
+            #expect(await DataPage().text(with: .synced).hasPrefix(DataPage.synced))
+        }
+    }
+
+    @Test
+    func `what the data page says of the old history names the rows it means, in every language`() throws {
+        let expected: [(language: String, text: String)] = [
+            ("en", "Previous iCloud history has not been fully read. To continue, choose Migrate Data in Maintenance."),
+            ("zh-Hans", "旧版 iCloud 历史记录还没读完，在“维护选项”里点“迁移数据”可以继续。"),
+            ("zh-Hant", "舊版 iCloud 歷史記錄還沒讀完，在「維護選項」裡點「遷移資料」可以繼續。"),
+            ("ja", "以前の iCloud 履歴の読み込みが完了していません。続けるには、「メンテナンス」で「データを移行」を選択してください。"),
+            ("ko", "이전 iCloud 기록을 아직 모두 읽지 못했습니다. 계속하려면 ‘유지 관리’에서 ‘데이터 이전’을 선택하세요."),
+            ("de", "Der frühere iCloud-Verlauf wurde noch nicht vollständig gelesen. Wähle unter „Wartung“ die Option „Daten migrieren“, um fortzufahren."),
+            ("fr", "L’historique iCloud précédent n’a pas encore été entièrement lu. Pour continuer, choisissez « Migrer les données » dans Maintenance."),
+            ("es", "El historial anterior de iCloud aún no se ha leído por completo. Para continuar, elige “Migrar datos” en Mantenimiento."),
+        ]
+        for (language, text) in expected {
+            let path = try #require(Bundle(for: MainController.self).path(forResource: language, ofType: "lproj"))
+            let bundle = try #require(Bundle(path: path))
+            let key = "Previous iCloud history has not been fully read. To continue, choose Migrate Data in Maintenance."
+            #expect(bundle.localizedString(forKey: key, value: nil, table: nil) == text)
+            for row in ["Maintenance", "Migrate Data"] {
+                #expect(text.contains(bundle.localizedString(forKey: row, value: nil, table: nil)), "\(language): \(row)")
+            }
         }
     }
 
@@ -1056,6 +1149,7 @@ struct MigrationSessionTests {
             #expect(page.title == String(localized: "All Moved"))
             #expect(page.steps.map(\.status) == [.completed, .completed, .completed])
             #expect(page.actionBar.primaryAction == .getStarted)
+            #expect(await DataPage().text(with: .synced).hasPrefix(DataPage.synced))
             try await Self.expectNoDeletion(device)
             _ = history.takeRequests()
             await Self.coordinator.appWillEnterForeground().value

@@ -10,6 +10,7 @@ enum DataSyncFooterModel {
         migration: MigrationProgress,
         status: DataAreaSyncStatus,
         transfer: DataAreaSyncTransfer,
+        isHistoryUnread: Bool = false,
     ) -> String {
         if migration.phase == .pullingLegacyCloud, migration.completed > 0 {
             return migration.completed == 1
@@ -25,7 +26,16 @@ enum DataSyncFooterModel {
         if let display = SidebarSyncStatusModel.display(for: input) {
             return String(localized: "\(display.text).")
         }
+        if status == .synced, isHistoryUnread {
+            return String(localized: "Previous iCloud history has not been fully read. To continue, choose Migrate Data in Maintenance.")
+        }
         return status.localizedDescription
+    }
+
+    /// Whether a part of the previous iCloud history is still missing, and nothing reads it now. Also a new install asks for that
+    /// history when sync is on: without old data nobody is told.
+    static func isHistoryUnread(_ snapshot: MigrationFlowSnapshot, hasOldData: @autoclosure () -> Bool) -> Bool {
+        snapshot.legacyCloudPullDeferred && !snapshot.progress.isMigrating && hasOldData()
     }
 
     static func footerText(statusSentence: String) -> String {
@@ -36,8 +46,9 @@ enum DataSyncFooterModel {
         migration: MigrationProgress,
         status: DataAreaSyncStatus,
         transfer: DataAreaSyncTransfer,
+        isHistoryUnread: Bool = false,
     ) -> String {
-        footerText(statusSentence: statusSentence(migration: migration, status: status, transfer: transfer))
+        footerText(statusSentence: statusSentence(migration: migration, status: status, transfer: transfer, isHistoryUnread: isHistoryUnread))
     }
 }
 

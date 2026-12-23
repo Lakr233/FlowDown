@@ -135,15 +135,17 @@ extension SettingController.SettingContent {
 
             let monitor = DataAreaSyncStatusMonitor.shared
             let migration = DataAreaMigrationCoordinator.shared
-            applySyncStatus(monitor.status.value, transfer: monitor.transfer.value, migration: migration.progress.value)
+            applySyncStatus(
+                monitor.status.value, transfer: monitor.transfer.value, migration: migration.progress.value, snapshot: migration.uiSnapshot.value,
+            )
             applyUnreadableSummary(monitor.unreadableSummary.value)
             applyUpgradeIssues(migration.failedItems.value)
             applyUpdateOtherDevices(migration.uiSnapshot.value)
 
-            Publishers.CombineLatest3(monitor.status, monitor.transfer, migration.progress)
+            Publishers.CombineLatest4(monitor.status, monitor.transfer, migration.progress, migration.uiSnapshot)
                 .receive(on: DispatchQueue.main)
-                .sink { [weak self] status, transfer, progress in
-                    self?.applySyncStatus(status, transfer: transfer, migration: progress)
+                .sink { [weak self] status, transfer, progress, snapshot in
+                    self?.applySyncStatus(status, transfer: transfer, migration: progress, snapshot: snapshot)
                 }
                 .store(in: &cancellables)
 
@@ -163,15 +165,22 @@ extension SettingController.SettingContent {
                 .store(in: &cancellables)
         }
 
-        private func applySyncStatus(_ status: DataAreaSyncStatus, transfer: DataAreaSyncTransfer, migration: MigrationProgress) {
+        private func applySyncStatus(
+            _ status: DataAreaSyncStatus, transfer: DataAreaSyncTransfer, migration: MigrationProgress, snapshot: MigrationFlowSnapshot,
+        ) {
             var footerState = (migration: migration, status: status, transfer: transfer)
+            var isHistoryUnread = DataSyncFooterModel.isHistoryUnread(snapshot, hasOldData: LegacyDataCleanup.hasLegacyData(
+                hasLegacyDatabase: AppEnvironment.current.legacyDatabase.hasLegacyDatabase,
+                state: DataAreaMigrationCoordinator.shared.currentState,
+            ))
             #if DEBUG
-                if let preview = DataControlPreview.syncFooter { footerState = preview }
+                if let preview = DataControlPreview.syncFooter { (footerState, isHistoryUnread) = (preview, false) }
             #endif
             let text = DataSyncFooterModel.footerText(
                 migration: footerState.migration,
                 status: footerState.status,
                 transfer: footerState.transfer,
+                isHistoryUnread: isHistoryUnread,
             )
             if syncFooterView?.titleLabel.text != text {
                 syncFooterView?.with(rawFooter: text)
