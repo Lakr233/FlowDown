@@ -373,6 +373,8 @@ enum OldAppData {
             _ = try seeder.conversationMake {
                 $0.update(\.objectId, to: id)
                 $0.update(\.title, to: chatTitles[index])
+                // Named already: otherwise the app names it after its first message when it is opened.
+                $0.update(\.shouldAutoRename, to: false)
                 $0.update(\.creation, to: date.addingTimeInterval(Double(index) * 100))
             }
             _ = try seeder.makeMessage(with: id) {

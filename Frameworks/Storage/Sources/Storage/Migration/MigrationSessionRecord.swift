@@ -11,17 +11,32 @@ public struct MigrationSessionRecord: Codable, Equatable, Sendable {
     /// The person started it with "Migrate Data". Otherwise the app did, at a launch or for another data area.
     public var isRequested: Bool
     public var isFinished: Bool
+    /// The lowercased ids of the conversations it updated, each once however often it was written.
+    public var updatedIds: Set<String>?
+    /// `MigrationState.legacyPullCompletedAtMs` when it began, 0 for none. Nil when that is not known.
+    public var legacyPullBefore: Int64?
+    /// Every conversation was looked at. What was gone was made again, or counts as not moved until the old iCloud history is
+    /// read. What is gone after that was deleted since.
+    public var lookedForLostConversations: Bool?
+
     /// How many conversations it updated, for the completed page after the app was closed.
-    public var updatedConversations: Int?
-    /// Of one the person asked for: everything of this device was gone through, and what was gone is back. What is deleted
-    /// after that stays deleted, and only the old iCloud history is left.
-    public var hasMovedDevice: Bool?
+    public var updatedConversations: Int? { updatedIds?.count }
 
     public init(areaIdentity: String, accountToken: Data?, isRequested: Bool) {
         self.areaIdentity = areaIdentity
         self.accountToken = accountToken
         self.isRequested = isRequested
         isFinished = false
+    }
+
+    /// Whether it did everything and was only closed before that was noted: the old iCloud history is merged since it began.
+    /// Known from the same write that says so in `migration.json`, and by another value, not a later one: the clock may have
+    /// been set back.
+    public func isOver(with state: MigrationState) -> Bool {
+        guard !isRequested || lookedForLostConversations == true, let legacyPullBefore, state.matchesAreaIdentity(areaIdentity), state.legacyPullCompletedOnce, !state.pendingLegacyCloudPull,
+              let completedAt = state.legacyPullCompletedAtMs
+        else { return false }
+        return completedAt != legacyPullBefore
     }
 
     /// Whether it may go on in this data area with this account.

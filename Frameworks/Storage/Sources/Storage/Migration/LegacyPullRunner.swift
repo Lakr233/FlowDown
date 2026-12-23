@@ -27,7 +27,8 @@ enum LegacyZoneFetchOutcome: Sendable {
 /// Runs one legacy pull over its stage: continues from the saved checkpoint, stages every batch before moving its token,
 /// and returns the complete history once every zone was read to its end.
 struct LegacyPullRunner {
-    /// Launches that may stop at a batch with undeliverable records before the pull goes on without them.
+    /// Launches, and taps of the person, that may stop at a batch with undeliverable records before the pull goes on without
+    /// them.
     static let maxIncompleteAttempts = 3
 
     let zoneNames: [String]
@@ -39,6 +40,8 @@ struct LegacyPullRunner {
     /// CloudKit users whose history was merged before.
     var completedAccounts: Set<String> = []
     var onFetching: @Sendable (Bool) -> Void = { _ in }
+    /// False when the app goes on by itself: coming back to it a few times would use up every attempt.
+    var countsIncompleteAttempt = true
     var clock = LegacyPullClock.shared
     var counter = LegacyPullCounter()
 
@@ -127,7 +130,7 @@ struct LegacyPullRunner {
             switch outcome {
             case let .batch(batch, nextToken, moreComing, undelivered):
                 if !undelivered.isEmpty {
-                    let attempt = try stage.countIncompleteAttempt(zone: name)
+                    let attempt = try countsIncompleteAttempt ? stage.countIncompleteAttempt(zone: name) : stage.zone(name).incompleteAttempts
                     Logger.syncEngine.errorFile(
                         "[MigrationPull] zone \(name): iCloud could not deliver \(undelivered.count) record(s), attempt \(attempt) of \(Self.maxIncompleteAttempts): \(undelivered.prefix(20).joined(separator: ", "))",
                     )

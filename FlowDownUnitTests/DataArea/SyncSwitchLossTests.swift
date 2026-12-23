@@ -721,9 +721,9 @@ struct SyncSwitchLossTests {
     }
 
     /// Sync was turned on while the iCloud copy of a chat with two messages more on this device is not downloaded.
-    /// `arrivesDuringMove`: it arrives when the chats had their turn and the models have not.
+    /// `arrivesDuringMove`: it arrives when the chats had their turn and the models have not. `whileOff`: before sync is turned on.
     @MainActor
-    private static func withWaitingChat(_ label: String, arrivesDuringMove: Bool = false, _ body: @MainActor (Phone, WaitingChat) async throws -> Void) async throws {
+    private static func withWaitingChat(_ label: String, arrivesDuringMove: Bool = false, whileOff: @MainActor (Conversation.ID) async throws -> Void = { _ in }, _ body: @MainActor (Phone, WaitingChat) async throws -> Void) async throws {
         try await withPhone(label) { phone in
             let sandbox = phone.sandbox
             let id = F.newId()
@@ -755,6 +755,7 @@ struct SyncSwitchLossTests {
                     hasArrived.withLock { $0 = (try? chat.arrive()) != nil }
                 }
             }
+            try await whileOff(id)
             guard case let .switched(area, report) = try await DataAreaSwitchCoordinator.shared.setSyncEnabled(true), area.kind == .iCloud else {
                 Issue.record("sync was not turned on")
                 return
@@ -767,6 +768,169 @@ struct SyncSwitchLossTests {
             if !arrivesDuringMove { try #require(FileManager.default.fileExists(atPath: chat.record.path)) }
             try await body(phone, chat)
         }
+    }
+
+    // MARK: The Open Chat
+
+    @Test(arguments: 0 ..< 3) @MainActor
+    func `the open chat shows its messages and goes on after sync is turned on and off, whichever is moved last`(index: Int) async throws {
+        try await Self.withPhone("open-\(index)") { phone in
+            phone.signedIn.withLock { $0 = true }
+            SyncSettings.setSyncEnabled(false)
+            phone.install(on: phone.sandbox)
+            await phone.launch()
+            var ids: [Conversation.ID] = []
+            for number in 0 ..< 3 { await ids.append(phone.makeChat("Chat \(number)", saying: ["Question \(number)", "Answer \(number)"])) }
+            var written = ["Question \(index)", "Answer \(index)"]
+            try await withAsyncWindow { _, controller in
+                let screen = Screen(in: controller)
+                ChatSelection.shared.select(ids[index])
+                try await ConvTest.waitUntil { screen.texts == written }
+                for turnsOn in [true, false, true] {
+                    let timesShown = screen.timesShown
+                    let outcome = try await DataAreaSwitchCoordinator.shared.setSyncEnabled(turnsOn)
+                    guard case let .switched(area, _) = outcome, area.kind == (turnsOn ? .iCloud : .local) else {
+                        Issue.record("sync was not switched: \(outcome)")
+                        return
+                    }
+                    phone.sandbox.track(area)
+                    try await ConvTest.waitUntil { screen.timesShown > timesShown }
+                    try await Self.goOn(ids[index], on: screen, after: &written, with: "Sync is \(turnsOn ? "on" : "off")", phone: phone)
+                }
+            }
+        }
+    }
+
+    @Test @MainActor
+    func `the open chat shows its messages and goes on once its iCloud copy is downloaded`() async throws {
+        try await withAsyncWindow { _, controller in
+            var screen: Screen?
+            try await Self.withWaitingChat("open-waits", whileOff: { id in
+                screen = Screen(in: controller)
+                ChatSelection.shared.select(id)
+                try await ConvTest.waitUntil { screen?.texts.count == 4 }
+            }) { phone, chat in
+                let screen = try #require(screen)
+                defer { screen.close() }
+                try chat.arrive()
+                let reconciler = try #require(ConversationManager.shared.files.activeReconciler)
+                _ = try await ConvTest.runOffMain { reconciler.reconcileNow() }
+                try await ConvTest.waitUntil(timeout: .seconds(15)) { !FileManager.default.fileExists(atPath: chat.record.path) }
+                var written = chat.written
+                try await Self.goOn(chat.id, on: screen, after: &written, with: "It is here", phone: phone)
+            }
+        }
+    }
+
+    @Test @MainActor
+    func `a chat opened while sync is being turned on shows its messages and goes on`() async throws {
+        try await Self.withPhone("opened-meanwhile") { phone in
+            phone.signedIn.withLock { $0 = true }
+            SyncSettings.setSyncEnabled(false)
+            phone.install(on: phone.sandbox)
+            await phone.launch()
+            let open = await phone.makeChat("Open", saying: ["Question", "Answer"])
+            let other = await phone.makeChat("Other", saying: ["How much water?", "350 g."])
+            var written = ["How much water?", "350 g."]
+            try await withAsyncWindow { _, controller in
+                let screen = Screen(in: controller)
+                ChatSelection.shared.select(open)
+                try await ConvTest.waitUntil { screen.texts == ["Question", "Answer"] }
+
+                // Held before the first chat is moved.
+                let record = ICloudMoveStore.fileURL(in: phone.sandbox.directories.local)
+                let isMoving = OSAllocatedUnfairLock(initialState: false)
+                let moveOn = DispatchSemaphore(value: 0)
+                defer { moveOn.signal() }
+                DataAreaFiles.accessProbe = { url in
+                    guard url.path.contains("/LocalData/Conversations/"), FileManager.default.fileExists(atPath: record.path) else { return }
+                    let isFirst = isMoving.withLock { moving in
+                        defer { moving = true }
+                        return !moving
+                    }
+                    if isFirst { _ = moveOn.wait(timeout: .now() + 30) }
+                }
+                let turningOn = Task { try await DataAreaSwitchCoordinator.shared.setSyncEnabled(true) }
+                try await ConvTest.waitUntil(timeout: .seconds(15)) { isMoving.withLock { $0 } }
+                ChatSelection.shared.select(other)
+                try await ConvTest.waitUntil { screen.chatView.conversationIdentifier == other && screen.texts == written }
+                moveOn.signal()
+                guard case let .switched(area, _) = try await turningOn.value, area.kind == .iCloud else {
+                    Issue.record("sync was not turned on")
+                    return
+                }
+                DataAreaFiles.accessProbe = nil
+                phone.sandbox.track(area)
+                try await ConvTest.waitUntil { screen.chatView.conversationIdentifier == open }
+
+                ChatSelection.shared.select(other)
+                try await ConvTest.waitUntil { screen.chatView.conversationIdentifier == other }
+                try await Self.goOn(other, on: screen, after: &written, with: "And salt?", phone: phone)
+            }
+        }
+    }
+
+    /// The selected chat, shown by the calls `MainController` makes. That nothing is selected during the switch comes with
+    /// what is selected after it: in the app it may be late, too, and everything else arrives while the chat is still shown.
+    @MainActor
+    private final class Screen {
+        let chatView = ChatView()
+        private(set) var timesShown = 0
+        private var selection: AnyCancellable?
+
+        init(in controller: UIViewController) {
+            chatView.frame = controller.view.bounds
+            controller.view.addSubview(chatView)
+            selection = ChatSelection.shared.selection.receive(on: DispatchQueue.main).sink { [weak self] selection in
+                guard let self, let id = selection.identifier else { return }
+                chatView.prepareForReuse()
+                chatView.use(conversation: id)
+                ConversationSessionManager.shared.session(for: id).updateModels()
+                timesShown += 1
+            }
+        }
+
+        func close() {
+            selection = nil
+            chatView.prepareForReuse()
+            chatView.removeFromSuperview()
+        }
+
+        var texts: [String] {
+            (chatView.currentMessageListView?.entries ?? []).compactMap { entry in
+                switch entry {
+                case let .userContent(_, message, _), let .aiContent(_, message, _): message.content
+                default: nil
+                }
+            }
+        }
+    }
+
+    /// `written` is on the screen, `text` is said after it, and all of it is in one file in the data area in use.
+    @MainActor
+    private static func goOn(_ id: Conversation.ID, on screen: Screen, after written: inout [String], with text: String, phone: Phone) async throws {
+        let before = written
+        try? await ConvTest.waitUntil { screen.chatView.conversationIdentifier == id && screen.texts == before }
+        let session = try #require(screen.chatView.currentMessageListView?.session)
+        let area = try #require(FDConvDataArea.activeArea)
+        print("\(text): on the screen \(screen.texts), \(session.loadState.value), file \(session.engine?.store.packageURL.path ?? "none")")
+        #expect(screen.texts == before, "on the screen before \"\(text)\": \(screen.texts), \(session.loadState.value)")
+        #expect(session.engine?.store.packageURL.path.hasPrefix(area.conversationsURL.path) == true, "in the data area in use")
+
+        session.appendNewMessage(role: .user) { $0.update(\.document, to: text) }
+        session.save()
+        session.notifyMessagesDidChange()
+        written.append(text)
+        let after = written
+        try? await ConvTest.waitUntil { screen.texts == after }
+        #expect(screen.texts == after, "on the screen after \"\(text)\": \(screen.texts)")
+        await phone.settle()
+        let files = FDConvStore.packageItems(root: area.conversationsURL).compactMap { item -> [String]? in
+            guard let data = try? Data(contentsOf: ConversationPackage.jsonlURL(package: item.url)),
+                  ConversationFileContents.parse(data).header?.id?.lowercased() == id.lowercased() else { return nil }
+            return messages(in: data)
+        }
+        #expect(files == [after], "its files after \"\(text)\": \(files)")
     }
 
     // MARK: Reading A Data Area

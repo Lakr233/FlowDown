@@ -143,6 +143,63 @@ struct ArrivingConversationTests {
         }
     }
 
+    /// The list beside the chat, with the row it has selected.
+    @MainActor
+    static func withSidebar(_ body: @MainActor (_ sidebar: ConversationSelectionView, _ selected: @escaping @MainActor () -> String?) async throws -> Void) async throws {
+        let sidebar = ConversationSelectionView()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 900))
+        window.addSubview(sidebar)
+        sidebar.frame = window.bounds
+        window.isHidden = false
+        defer { window.isHidden = true }
+        sidebar.layoutIfNeeded()
+        try await body(sidebar) { sidebar.tableView.indexPathForSelectedRow.flatMap { sidebar.dataSource.itemIdentifier(for: $0) } }
+    }
+
+    @Test(arguments: [true, false]) @MainActor
+    func `the open conversation stays open when the whole list is made again as it arrives`(hasArrived: Bool) async throws {
+        try await Self.withPending("sidebar") { pending in
+            let manager = ConversationManager.shared
+            let path = try #require(ConversationIndex.packagePath(fromPlaceholderId: pending.id))
+            let arrived = ConversationIndexEntry(id: pending.realId, packagePath: path, createdMs: F.creationMs, title: "Arrived", isDownloaded: true)
+            let others = try #require(manager.files.activeReconciler).entriesWithPackage().filter { $0.id == pending.hereId }
+            #expect(others.count == 1)
+            try await Self.withSidebar { sidebar, selected in
+                ChatSelection.shared.select(pending.id)
+                try await ConvTest.waitUntil(timeout: .seconds(60)) { selected() == pending.id }
+                manager.applyIndexUpdate(entries: (hasArrived ? [arrived] : []) + others, pendingEdits: [])
+                try await ConvTest.waitUntil(timeout: .seconds(60)) {
+                    sidebar.dataSource.indexPath(for: pending.id) == nil && selected() == ChatSelection.shared.latestSelection.identifier
+                }
+                #expect(selected() == (hasArrived ? pending.realId : pending.hereId), "one that is gone gives way to the first")
+            }
+        }
+    }
+
+    @Test @MainActor
+    func `a conversation opened just after the open one disappeared stays open`() async throws {
+        try await Self.withPending("newer choice") { pending in
+            try await Self.withSidebar { _, selected in
+                ChatSelection.shared.select(pending.hereId)
+                try await ConvTest.waitUntil(timeout: .seconds(60)) { selected() == pending.hereId }
+                let gone = F.newId()
+                let isOpened = DataAreaNotes<Bool>()
+                let watching = ChatSelection.shared.selection.filter { $0.identifier == gone }.first().sink { _ in
+                    DispatchQueue.main.async {
+                        // The main thread is busy until the sidebar's wait is over, so its turn comes before the news of this choice.
+                        Thread.sleep(forTimeInterval: 0.1)
+                        ChatSelection.shared.select(pending.id)
+                        isOpened.add(true)
+                    }
+                }
+                defer { watching.cancel() }
+                ChatSelection.shared.select(gone)
+                try await ConvTest.waitUntil(timeout: .seconds(60)) { !isOpened.all.isEmpty && selected() == ChatSelection.shared.latestSelection.identifier }
+                #expect(ChatSelection.shared.latestSelection.identifier == pending.id)
+            }
+        }
+    }
+
     @Test @MainActor
     func `a draft written while a conversation downloads waits while the conversation has one of its own`() async throws {
         try await Self.withPending("two drafts") { pending in

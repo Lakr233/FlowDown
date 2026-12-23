@@ -153,10 +153,11 @@ enum DataMaintenance {
             await FilesRequestRunner.shared.wipe()
             defer { FilesCopyKeeper.shared.resume() }
             let erased = await ConversationManager.shared.endAllRepliesBeforeErase()
-            let legacyConversationIds = legacyDB.conversationList().map(\.id)
-            let legacyCloudModelIds = legacyDB.cloudModelList().map(\.objectId)
-            let legacyMCPServerIds = legacyDB.modelContextServerList().map(\.objectId)
-            let legacyTemplateIds = legacyDB.templateList().map(\.objectId)
+            let oldDatabase = DataAreaMigrationCoordinator.shared.oldDatabaseToErase(for: activeArea)
+            let legacyConversationIds = oldDatabase.conversationList().map(\.id)
+            let legacyCloudModelIds = oldDatabase.cloudModelList().map(\.objectId)
+            let legacyMCPServerIds = oldDatabase.modelContextServerList().map(\.objectId)
+            let legacyTemplateIds = oldDatabase.templateList().map(\.objectId)
 
             await MainActor.run {
                 ChatSelection.shared.select(.none)
@@ -183,18 +184,29 @@ enum DataMaintenance {
                 if let area = activeArea {
                     try await DataAreaQueue.shared.perform {
                         try DataAreaMigrationCoordinator.shared.endLegacyPullBeforeEraseOnQueue(for: area)
-                        // What waits to go into iCloud goes first: when the app is closed halfway, the next launch would put it
-                        // there. On this device it goes with the rest, and what is left is known to wait until then.
-                        if area.kind == .iCloud { try DataAreaSwitchCoordinator.shared.eraseWaitingMoveOnQueue(for: area) }
-                        try eraseDataAreaOnQueue(
-                            area,
-                            knownConversationIds: erased + legacyConversationIds,
-                            knownModelIds: legacyCloudModelIds,
-                            knownMCPIds: legacyMCPServerIds,
-                            knownTemplateIds: legacyTemplateIds,
-                        )
-                        if area.kind == .local { try DataAreaSwitchCoordinator.shared.eraseWaitingMoveOnQueue(for: area) }
-                        try DataAreaMigrationCoordinator.shared.markOldDatabaseErasedOnQueue(for: area)
+                        // Before the first file goes: when the app is closed halfway, or the rest cannot be erased, what is gone
+                        // would come back from the old database once sync is on.
+                        let takeBackErasedMark = try DataAreaMigrationCoordinator.shared.markOldDatabaseErasedOnQueue(for: area)
+                        var isAnythingErased = false
+                        do {
+                            // What waits to go into iCloud goes first: when the app is closed halfway, the next launch would put
+                            // it there. On this device it goes with the rest, and what is left is known to wait until then.
+                            if area.kind == .iCloud {
+                                try DataAreaSwitchCoordinator.shared.eraseWaitingMoveOnQueue(for: area) { isAnythingErased = true }
+                            }
+                            try eraseDataAreaOnQueue(
+                                area,
+                                knownConversationIds: erased + legacyConversationIds,
+                                knownModelIds: legacyCloudModelIds,
+                                knownMCPIds: legacyMCPServerIds,
+                                knownTemplateIds: legacyTemplateIds,
+                            ) { isAnythingErased = true }
+                            if area.kind == .local { try DataAreaSwitchCoordinator.shared.eraseWaitingMoveOnQueue(for: area) }
+                        } catch {
+                            // Everything is still there, and so is what only the old database has.
+                            if !isAnythingErased { takeBackErasedMark() }
+                            throw error
+                        }
                         DataAreaMigrationCoordinator.shared.markMigrationCompletedAfterEraseOnQueue(for: area)
                     }
                 }
@@ -351,7 +363,11 @@ enum DataMaintenance {
                 throw error
             }
 
-            if willReset { deletedICloudArea.withLock { $0 = iCloudIdentity } }
+            if willReset {
+                deletedICloudArea.withLock { $0 = iCloudIdentity }
+                // One that goes on before `reset()` would make the deleted folder again.
+                DataAreaMigrationCoordinator.shared.endSession()
+            }
             if wasUsingICloud, !willReset {
                 // Keep the iCloud folder deleted: disable sync and switch cleanly to LocalDataArea so the app stays
                 // operational without immediately recreating `<container>/FlowDown/`.
@@ -438,8 +454,10 @@ enum DataMaintenance {
             if let appGroupModelsURL = appGroupCloudModelsURL() {
                 removeContents(of: appGroupModelsURL)
             }
+            // The old database first: when the app is closed halfway, the next launch would move all of it again.
             if let targets {
                 AppEnvironment.current.legacyDatabase.close()
+                targets.legacyDatabaseReset()
                 resetSettings(defaults: targets.defaults, domain: targets.domain)
                 removeAppFiles(
                     documents: targets.documents,
@@ -448,14 +466,13 @@ enum DataMaintenance {
                     keeping: [targets.databaseDir],
                 )
                 keepPulledHistories()
-                targets.legacyDatabaseReset()
             } else {
                 let legacyDatabaseDir = AppEnvironment.current.legacyDatabase.databaseDir
                 AppEnvironment.current.legacyDatabase.close()
+                try? FileManager.default.removeItem(at: legacyDatabaseDir)
                 resetSettings(defaults: .standard, domain: Bundle.main.bundleIdentifier!)
                 removeAppFiles(keeping: [legacyDatabaseDir])
                 keepPulledHistories()
-                try? FileManager.default.removeItem(at: legacyDatabaseDir)
                 #if !targetEnvironment(macCatalyst)
                     if let containerURL = FileProviderBridgeContract.appGroupContainerURL() {
                         removeContents(of: FileProviderBridgeContract.sharedLocalDataURL(containerURL: containerURL))
@@ -517,6 +534,7 @@ enum DataMaintenance {
         knownModelIds: [String],
         knownMCPIds: [String],
         knownTemplateIds: [String],
+        didErase: () -> Void,
     ) throws {
         let nowMs = ConversationTimestamp.milliseconds(of: Date())
 
@@ -544,17 +562,19 @@ enum DataMaintenance {
         for id in conversationIds.sorted() where writesMarkers {
             let markerURL = ConversationDeletion.markerURL(root: area.conversationsURL, conversationId: id)
             try ConversationDeletion.writeMarker(at: markerURL, deletedAt: nowMs)
+            didErase()
         }
         for item in packageItems where item.status == .downloaded {
             try DataAreaFiles.remove(item.url)
+            didErase()
         }
         removeEmptyDateFolders(in: area.conversationsURL)
 
         // 2. Small files (`Models/`, `MCP/`, `Templates/`): write deletion markers (including overlaid pre-6.0 DB IDs)
         //    and remove downloaded files (never removing `.icloud` placeholders).
-        try eraseSmallFiles(kind: .model, in: area, extraIds: knownModelIds)
-        try eraseSmallFiles(kind: .mcp, in: area, extraIds: knownMCPIds)
-        try eraseSmallFiles(kind: .template, in: area, extraIds: knownTemplateIds)
+        try eraseSmallFiles(kind: .model, in: area, extraIds: knownModelIds, didErase: didErase)
+        try eraseSmallFiles(kind: .mcp, in: area, extraIds: knownMCPIds, didErase: didErase)
+        try eraseSmallFiles(kind: .template, in: area, extraIds: knownTemplateIds, didErase: didErase)
 
         // 3. Clear per-device local state files (`pending-deletions`, `pending-info-edits`, `ReplyDrafts`,
         //    `secret-failures`) without touching `state.json` or `Objects.db`.
@@ -601,7 +621,7 @@ enum DataMaintenance {
         }
     }
 
-    private static func eraseSmallFiles(kind: SmallFileKind, in area: any DataArea, extraIds: [String]) throws {
+    private static func eraseSmallFiles(kind: SmallFileKind, in area: any DataArea, extraIds: [String], didErase: () -> Void) throws {
         var idsByLower: [String: String] = [:]
         for id in extraIds where SmallFileKind.isValidObjectId(id) {
             let lower = id.lowercased()
@@ -617,11 +637,13 @@ enum DataMaintenance {
         for lower in idsByLower.keys.sorted() where area.kind == .iCloud {
             if let id = idsByLower[lower] {
                 try DataAreaFiles.writeSmallFile(Data(), to: kind.markerURL(in: area, id: id))
+                didErase()
             }
         }
         for item in items where !item.isDirectory && item.status == .downloaded {
             guard kind.parseFileName(item.name) != nil else { continue }
             try DataAreaFiles.remove(item.url)
+            didErase()
         }
     }
 

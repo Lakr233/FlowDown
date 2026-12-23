@@ -98,6 +98,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         /// Whether a listing was already completed with what is on disk (the first one after the start is).
         var didListDisk = false
         var hasListed = false
+        var waitingForListing: [UUID: CheckedContinuation<Void, Never>] = [:]
         var onInitialBatch: (@Sendable ([ConversationIndexEntry], Set<String>) -> Void)?
         var onChange: (@Sendable (ConversationIndexChangeSet) -> Void)?
         var onReload: (@Sendable ([ConversationIndexEntry], Set<String>) -> Void)?
@@ -159,6 +160,33 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
     /// Whether a whole listing of the scanner's is in the index, and what it changed was given to `onChange`. Until then a
     /// package that is not on the disk may be one iCloud has not told of yet.
     public var hasListed: Bool { state.withLock { $0.hasListed } }
+
+    /// Waits until `hasListed`, at most `timeout` seconds, and not once this was stopped or the task was cancelled.
+    public func waitForListing(timeout: TimeInterval) async {
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let waits = state.withLock { s -> Bool in
+                    guard !s.hasListed, !s.stopped, !Task.isCancelled else { return false }
+                    s.waitingForListing[id] = continuation
+                    return true
+                }
+                guard waits else { return continuation.resume() }
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) { [weak self] in self?.endWaitingForListing(id) }
+            }
+        } onCancel: {
+            endWaitingForListing(id)
+        }
+    }
+
+    private func endWaitingForListing(_ id: UUID? = nil) {
+        let waiting = state.withLock { s -> [CheckedContinuation<Void, Never>] in
+            if let id { return s.waitingForListing.removeValue(forKey: id).map { [$0] } ?? [] }
+            defer { s.waitingForListing = [:] }
+            return Array(s.waitingForListing.values)
+        }
+        waiting.forEach { $0.resume() }
+    }
 
     /// Relative package paths under `Conversations/` whose `conversation.jsonl` could not be parsed.
     public var unreadablePackagePaths: [String] {
@@ -250,6 +278,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             s.ownWrites.removeAll()
             return (fallback, wasRunning, unfinished)
         }
+        endWaitingForListing()
         if !unfinished.isEmpty { queue.async { for completion in unfinished { completion() } } }
         scanner.stop()
         // Only the stop of a running index: a later `deinit` of a stopped one must not stop the next one's downloads.
@@ -1632,10 +1661,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             }
             return pass.stats
         } catch let error as ConversationIndex.IndexError where error.isCorruption {
-            let stats = rebuildAfterCorruption(error, discovery: scanner.scan())
-            // The disk alone does not have what only iCloud lists.
-            if area.kind == .iCloud { scanner.triggerScan() }
-            return stats
+            return rebuildAfterCorruption(error, discovery: scanner.scan(), isScannerListing: area.kind == .local)
         } catch {
             Logger.database.errorFile("[Index] reconcile failed: \(error)")
             return ReconcileStats()
@@ -1750,7 +1776,10 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             // Request downloads of undownloaded deletion markers and all not-downloaded packages newest-to-oldest.
             requestMarkerDownloads(for: discovery.undownloadedDeletedIds)
             requestDownloadsNewestFirst(from: discovery.packages)
-            if isScannerListing { state.withLock { $0.hasListed = true } }
+            if isScannerListing {
+                state.withLock { $0.hasListed = true }
+                endWaitingForListing()
+            }
             return pass.stats
         } catch let error as ConversationIndex.IndexError where error.isCorruption && allowCorruptionRetry {
             return rebuildAfterCorruption(error, discovery: listed, isScannerListing: isScannerListing, dropsAbsent: dropsAbsent)
@@ -1773,6 +1802,9 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             deliverInitialBatchIfNeeded()
             return ReconcileStats()
         }
+        // The disk alone does not have what only iCloud lists.
+        let needsListing = area.kind == .iCloud && !isScannerListing
+        if needsListing { state.withLock { $0.hasListed = false } }
         let onReload = state.withLock { s -> (@Sendable ([ConversationIndexEntry], Set<String>) -> Void)? in
             guard !s.stopped, s.initialDelivered else { return nil }
             s.isReloading = true
@@ -1786,6 +1818,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             publishedDeletedIds = (try? index.allDeletedIds()) ?? []
             onReload((try? index.allEntries()) ?? [], publishedDeletedIds)
         }
+        if needsListing { scanner.triggerScan() }
         return stats
     }
 

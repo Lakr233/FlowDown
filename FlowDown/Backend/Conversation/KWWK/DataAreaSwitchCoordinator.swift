@@ -544,7 +544,8 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
                 "[DataAreaSwitch] went on moving into iCloud: \(report.waitingForDownload.count) waiting, \(report.failedItems.count) failed",
             )
             if let reconciler = ConversationManager.shared.files.activeReconciler, reconciler.area === area {
-                await Task.detached(priority: .utility) { _ = reconciler.reconcileNow() }.value
+                // Not as a listing: iCloud may still have to tell of chats that are not on this device.
+                await Task.detached(priority: .utility) { reconciler.reconcileDisk() }.value
                 await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
             }
             await SmallFilesCoordinator.shared.reloadNow()
@@ -632,12 +633,12 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
 
     /// For `DataMaintenance.eraseAllData()`, on `DataAreaQueue`: what waits to go into the erased iCloud would come back there.
     /// When the data on this device was erased, nothing is left that could wait.
-    func eraseWaitingMoveOnQueue(for area: any DataArea) throws {
+    func eraseWaitingMoveOnQueue(for area: any DataArea, didErase: () -> Void = {}) throws {
         let directories = try FDConvDataArea.directoriesProvider()
         let recordURL = ICloudMoveStore.fileURL(in: directories.local)
         if area.kind == .iCloud {
             let token = FDConvDataArea.activeResult?.state.ubiquityIdentityToken
-            try withLocalArea(in: directories) { try ICloudMoveStore.erase(area.identity, token: token, from: $0, at: recordURL) }
+            try withLocalArea(in: directories) { try ICloudMoveStore.erase(area.identity, token: token, from: $0, at: recordURL, didErase: didErase) }
         } else {
             try ICloudMoveStore.restore(nil, at: recordURL)
         }
@@ -664,6 +665,10 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
     }
 
     func activateArea(_ area: any DataArea, preferredSelection: Conversation.ID? = nil) async {
+        await MainActor.run {
+            // A chat opened during the switch still has its file in the data area that is left: moved away, or written to unseen.
+            ConversationSessionManager.shared.closeAndInvalidateAllSessions()
+        }
         await ConversationManager.switchDataArea(to: area)
         await SmallFilesCoordinator.shared.activate(area: area)
         DataAreaMigrationCoordinator.shared.handleActiveAreaChanged(to: area)
@@ -678,7 +683,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
             } else if let selected = ChatSelection.shared.latestSelection.identifier,
                       ConversationManager.shared.conversationExists(selected)
             {
-                return
+                ChatSelection.shared.select(selected)
             } else if let first = ConversationManager.shared.usableConversations.first?.id {
                 ChatSelection.shared.select(first)
             } else {

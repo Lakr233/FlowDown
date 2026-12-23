@@ -131,7 +131,8 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
         Publishers.CombineLatest(ConversationManager.shared.conversations, ChatSelection.shared.selection)
             .debounce(for: .milliseconds(16), scheduler: DispatchQueue.main)
             .ensureMainThread()
-            .sink { [weak self] _, selection in self?.reconcileSelection(selection.identifier) }
+            // What arrives here is a moment old: another conversation may have been opened since.
+            .sink { [weak self] _ in self?.reconcileSelection(ChatSelection.shared.latestSelection.identifier) }
             .store(in: &cancellables)
         // A download iCloud refused (or that recovered) turns its row's dot red (or back): the visible rows are
         // reconfigured with it.
@@ -203,7 +204,10 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
         // Rows held during a listing or transition keep their selection; it is restored once the list is whole.
         guard !menuHost.isShowingContextMenu, !isHoldingRows else { return }
         Logger.ui.debugFile("ConversationSelectionView received global selection: \(identifier ?? "nil")")
-        restoreSingleSelection(identifier)
+        // The temporary id of a conversation that has arrived has no row any more, the conversation has.
+        let arrived = identifier.flatMap { ConversationManager.shared.files.arrivedConversationId(for: $0) }
+        if let arrived { ChatSelection.shared.select(arrived) }
+        restoreSingleSelection(arrived ?? identifier)
     }
 
     private func restoreSingleSelection(_ identifier: Conversation.ID?) {
