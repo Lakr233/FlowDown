@@ -174,6 +174,11 @@ struct DataControlLegacyDataTests {
         stopped.progress = MigrationProgress(phase: .stopped)
         #expect(!Self.fullyCompleted(stopped))
 
+        // "Migrate Data" is not over, whatever an earlier migration did.
+        var unfinished = Self.completedSnapshot
+        unfinished.isUnfinished = true
+        #expect(!Self.fullyCompleted(unfinished))
+
         #expect(LegacyDataCleanup.hasLegacyData(hasLegacyDatabase: true, state: nil))
         #expect(!LegacyDataCleanup.hasLegacyData(hasLegacyDatabase: false, state: MigrationState()))
         #expect(LegacyDataCleanup.hasLegacyData(hasLegacyDatabase: false, state: MigrationState(completedConversations: ["a": 1])))
@@ -241,6 +246,11 @@ struct DataControlLegacyDataTests {
         // Blocked items left over from a pull also keep deletion unavailable.
         persisted = Self.completedPersisted
         persisted.state?.legacyPullBlockedItems = ["conversation:a"]
+        #expect(!Self.fullyCompleted(Self.completedSnapshot, persisted))
+
+        // So does what is still to be downloaded from iCloud before it can be moved.
+        persisted = Self.completedPersisted
+        persisted.state?.itemsNotDownloaded = ["conversation:a"]
         #expect(!Self.fullyCompleted(Self.completedSnapshot, persisted))
 
         // Once the catch-up pulled and merged the history, deletion is offered.

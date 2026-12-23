@@ -101,6 +101,9 @@ public struct MigrationState: Codable, Equatable, Sendable {
     public var completedConversationsByArea: [String: [String: Int64]]?
     /// `"<kind>:<lowerId>" -> failure record` (auto-retried up to 3 launches; manual retry ignores cap).
     public var failedItems: [String: MigrationFailureRecord]
+    /// The failure keys of what can only be moved once a file of this version is downloaded from iCloud. As long as there is one,
+    /// the old data stays: `conversationsCompleted` may be from before. 706 and 707 drop this.
+    public var itemsNotDownloaded: Set<String>?
     /// For the migration page, as of the last run that went through them, and nil before one did: the conversations of the old
     /// database that are in this version, those of them that were deleted, and those only the old iCloud history had.
     public var deviceConversationCount: Int?
@@ -229,6 +232,28 @@ public struct MigrationState: Codable, Equatable, Sendable {
         }
     }
 
+    /// Whether something of the old database on this device waits for a download. What the old iCloud history has new is due with
+    /// that, by `legacyPullBlockedItems`.
+    public var hasDeviceItemsNotDownloaded: Bool {
+        itemsNotDownloaded?.subtracting(legacyPullBlockedItems ?? []).isEmpty == false
+    }
+
+    /// Whether the item can only be moved once a file is downloaded; nil changes nothing.
+    mutating func note(isNotDownloaded: Bool?, for key: MigrationItemKey) {
+        guard let isNotDownloaded else { return }
+        var keys = itemsNotDownloaded ?? []
+        if isNotDownloaded { keys.insert(key.storageKey) } else { keys.remove(key.storageKey) }
+        itemsNotDownloaded = keys.isEmpty ? nil : keys
+    }
+
+    /// The old data was gone through, and has only `items` of these kinds: nothing waits for others any more.
+    mutating func forgetNotDownloaded(besides items: [MigrationItemKey], of kinds: Set<MigrationItemKind>) {
+        guard let keys = itemsNotDownloaded else { return }
+        let there = Set(items.map(\.storageKey))
+        let left = keys.filter { key in there.contains(key) || !kinds.contains { key.hasPrefix("\($0.rawValue):") } }
+        itemsNotDownloaded = left.isEmpty ? nil : left
+    }
+
     /// Whether the pull is only held up by items that used up their automatic retries. Launches then leave it alone;
     /// "Try Again" and "Migrate Data" continue it. Once one of those items is migrated or deleted, it is due again.
     public func isLegacyPullWaitingForPerson(
@@ -267,6 +292,7 @@ public struct MigrationState: Codable, Equatable, Sendable {
         completedSmallFiles = [:]
         completedConversations = completedBefore
         failedItems = [:]
+        itemsNotDownloaded = nil
         deviceConversationCount = nil
         deletedConversationCount = nil
         addedConversationCount = nil
@@ -338,6 +364,7 @@ public enum MigrationStateStore {
                 if let token = snapshot.legacyPullChangeToken {
                     current.legacyPullChangeToken = token
                 }
+                current.itemsNotDownloaded = snapshot.itemsNotDownloaded
                 current.deviceConversationCount = snapshot.deviceConversationCount ?? current.deviceConversationCount
                 current.deletedConversationCount = snapshot.deletedConversationCount ?? current.deletedConversationCount
                 current.addedConversationCount = snapshot.addedConversationCount ?? current.addedConversationCount

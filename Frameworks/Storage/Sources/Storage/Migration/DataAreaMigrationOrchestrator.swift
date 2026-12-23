@@ -924,7 +924,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         // The first query reads the whole database file, which is for nothing when nothing in it is new. Only a run that found
         // nothing in the old iCloud history either, and that the person did not ask for.
         let mayLeaveUnread = fingerprint != nil && pulledDelta.isEmpty && !configuration.forceLegacyCloudPull
-            && !configuration.includeExhaustedRetries
+            && !configuration.includeExhaustedRetries && !state.hasDeviceItemsNotDownloaded
         let leavesSmallFilesUnread = mayLeaveUnread && state.smallFilesCompleted && readBefore?.readSmallFiles == fingerprint
             && !state.hasRetriableSmallFileFailures(maxAutoRetryAttempts: configuration.maxAutoRetryAttempts)
             && LocalSecretFailures.all(in: LocalSecretFailures.fileURL(for: area)).isEmpty
@@ -969,6 +969,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     configuration: configuration,
                     startedAreaIdentity: startedAreaIdentity,
                 )
+                state.note(isNotDownloaded: outcome.isNotDownloaded, for: key)
                 switch outcome {
                 case .migrated: result.smallFilesMigrated += 1
                 case .skipped: result.smallFilesSkipped += 1
@@ -1010,6 +1011,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     configuration: configuration,
                     startedAreaIdentity: startedAreaIdentity,
                 )
+                state.note(isNotDownloaded: outcome.isNotDownloaded, for: key)
                 switch outcome {
                 case .migrated: result.smallFilesMigrated += 1
                 case .skipped: result.smallFilesSkipped += 1
@@ -1051,6 +1053,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     configuration: configuration,
                     startedAreaIdentity: startedAreaIdentity,
                 )
+                state.note(isNotDownloaded: outcome.isNotDownloaded, for: key)
                 switch outcome {
                 case .migrated: result.smallFilesMigrated += 1
                 case .skipped: result.smallFilesSkipped += 1
@@ -1067,6 +1070,11 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 onProgress?(MigrationProgress(phase: .smallFiles, completed: smallCompletedProgress, total: totalSmallFiles, failedCount: state.failedItems.count))
             }
 
+            state.forgetNotDownloaded(
+                besides: cloudModels.map { .init(kind: .model, id: $0.objectId) } + mcpServers.map { .init(kind: .mcp, id: $0.objectId) }
+                    + chatTemplates.map { .init(kind: .template, id: $0.objectId) },
+                of: [.model, .mcp, .template],
+            )
             if result.smallFilesDeferredNotDownloaded == 0 {
                 state.smallFilesCompleted = true
             }
@@ -1149,6 +1157,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     state.failedItems.removeValue(forKey: failKey)
                     try writer.markItemChanged(touchedFailureKey: failKey, state: state)
                 }
+                state.note(isNotDownloaded: false, for: key)
                 continue
             }
 
@@ -1165,6 +1174,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 wasWrittenFromPull: written.contains(lower),
                 unreadablePackage: &result.unreadablePackage,
             )
+            state.note(isNotDownloaded: outcome.isNotDownloaded, for: key)
             switch outcome {
             case .migrated:
                 written.insert(lower)
@@ -1198,6 +1208,9 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             ))
         }
 
+        if !leavesConversationsUnread, !onlyPulled {
+            state.forgetNotDownloaded(besides: everySummary.map { .init(kind: .conversation, id: $0.objectId) }, of: [.conversation])
+        }
         if !leavesConversationsUnread {
             countConversations(everySummary, onThisDevice: deviceIds, withHistory: cloudPullCompletedThisRun, in: &state)
         } else if cloudPullCompletedThisRun, state.addedConversationCount == nil {
@@ -1454,6 +1467,15 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         case deferredNotDownloaded
         case failed
         case stopped(MigrationStopReason)
+
+        /// Nil when it was not looked at.
+        var isNotDownloaded: Bool? {
+            switch self {
+            case .deferredNotDownloaded: true
+            case .migrated, .skipped, .failed: false
+            case .stopped: nil
+            }
+        }
     }
 
     private func migrateCloudModel(

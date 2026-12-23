@@ -217,7 +217,7 @@ struct MigrationSessionTests {
     }
 
     @Test @MainActor
-    func `Delete Old Data before Migrate Data is over deletes nothing, and says what it waits for`() async throws {
+    func `Delete Old Data is not there before Migrate Data is over, and deletes nothing`() async throws {
         try await Self.with("deletion-too-early") { device, history in
             _ = try Evicted(OldAppData.chatIds[0], device)
             try history.add(title: "From the other device", id: OldAppData.chatIds[0])
@@ -225,22 +225,34 @@ struct MigrationSessionTests {
             try await Self.waitUntilOver(device)
             try #require(Self.coordinator.currentSession == .init(phase: .stopped, isRequested: true))
 
-            let (defaults, suite) = try StorageUnitTestSupport.makeDefaults("DeletionTooEarly")
-            defer { defaults.removePersistentDomain(forName: suite) }
-            let folder = device.sandbox.folder
-            let zoneDeletions = OSAllocatedUnfairLock(initialState: 0)
-            let dependencies = LegacyDataCleanup.Dependencies(
-                documentsDirectory: { folder },
-                fileManager: .default,
-                closeLegacyReader: { AppEnvironment.current.legacyDatabase.close() },
-                deleteCloudZone: { zoneDeletions.withLock { $0 += 1 } },
-                defaults: defaults,
-            )
-            await #expect(throws: LegacyDataCleanupError.migrationNotFinished) {
-                try await SettingController.SettingContent.MaintenanceController.deleteLegacyData(using: dependencies)
+            try await Self.expectNoDeletion(device)
+        }
+    }
+
+    /// FlowDown 5.x is used again on this device, for a chat that is not downloaded here.
+    @Test @MainActor
+    func `what 5.x wrote later for a chat that is not downloaded keeps the old data, also when everything was moved before`() async throws {
+        try await Self.with("later-not-here") { device, _ in
+            #expect(try Self.canDelete(device))
+            let id = OldAppData.chatIds[0]
+            let chat = try Evicted(id, device)
+            let text = "Added in 5.x later"
+            AppEnvironment.current.legacyDatabase.close()
+            let database = try SQLiteTestSeeder(databaseDir: AppEnvironment.current.legacyDatabase.databaseLocation.deletingLastPathComponent())
+            _ = try database.makeMessage(with: id) {
+                $0.update(\.role, to: .user)
+                $0.update(\.document, to: text)
             }
-            #expect(F.exists(AppEnvironment.current.legacyDatabase.databaseLocation))
-            #expect(zoneDeletions.withLock { $0 } == 0)
+            try database.checkpointAndClose()
+
+            await device.startAgain()
+            try #require(Self.coordinator.currentSession?.phase != .stopped)
+            try await Self.expectNoDeletion(device)
+
+            try chat.arrive()
+            await device.startAgain()
+            #expect(try String(contentsOf: ConversationPackage.jsonlURL(package: chat.package), encoding: .utf8).contains(text))
+            #expect(try Self.canDelete(device))
         }
     }
 
@@ -1121,7 +1133,7 @@ struct MigrationSessionTests {
         init(_ id: String, _ device: SyncedDevice) throws {
             let area = try #require(FDConvDataArea.activeArea)
             package = try #require(FDConvStore.existingPackage(conversationId: id, root: area.conversationsURL))
-            away = device.sandbox.folder.appendingPathComponent("away.fdconv", isDirectory: true)
+            away = device.sandbox.folder.appendingPathComponent("away-\(id).fdconv", isDirectory: true)
             try FileManager.default.moveItem(at: package, to: away)
             placeholder = try F.placeholder(for: package)
         }
@@ -1130,6 +1142,44 @@ struct MigrationSessionTests {
             try FileManager.default.removeItem(at: placeholder)
             try FileManager.default.moveItem(at: away, to: package)
         }
+    }
+
+    /// Whether "Delete Old Data" is offered, with settings of its own.
+    @MainActor
+    private static func canDelete(_: SyncedDevice) throws -> Bool {
+        let (defaults, suite) = try StorageUnitTestSupport.makeDefaults("CanDelete")
+        defer { defaults.removePersistentDomain(forName: suite) }
+        return LegacyDataCleanup.canDelete(coordinator.uiSnapshot.value, persisted: .live, hasLegacyDatabase: true, defaults: defaults)
+    }
+
+    /// "Delete Old Data" in Settings, on the migration page, and when it is tapped all the same.
+    @MainActor
+    private static func expectNoDeletion(_ device: SyncedDevice, sourceLocation: SourceLocation = #_sourceLocation) async throws {
+        let (defaults, suite) = try StorageUnitTestSupport.makeDefaults("NoDeletion")
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let folder = device.sandbox.folder
+        let zoneDeletions = OSAllocatedUnfairLock(initialState: 0)
+        let settings = SettingController.SettingContent.MaintenanceController()
+        settings.legacyCleanupDependencies = LegacyDataCleanup.Dependencies(
+            documentsDirectory: { folder },
+            fileManager: .default,
+            closeLegacyReader: { AppEnvironment.current.legacyDatabase.close() },
+            deleteCloudZone: { zoneDeletions.withLock { $0 += 1 } },
+            defaults: defaults,
+        )
+        settings.loadViewIfNeeded()
+        #expect(settings.deleteLegacyDataContainer?.isHidden == true, "in Settings", sourceLocation: sourceLocation)
+
+        let page = MigrationProgressPage(flow: MigrationFlow(entry: .progress))
+        page.canDeleteOldData = { LegacyDataCleanup.canDelete($0, persisted: .live, hasLegacyDatabase: true, defaults: defaults) }
+        page.loadViewIfNeeded()
+        #expect(page.currentViewState.deletion == .unavailable, "on the page", sourceLocation: sourceLocation)
+
+        await #expect(throws: LegacyDataCleanupError.migrationNotFinished, "at the tap", sourceLocation: sourceLocation) {
+            try await settings.performLegacyDataDeletion()
+        }
+        #expect(F.exists(AppEnvironment.current.legacyDatabase.databaseLocation), sourceLocation: sourceLocation)
+        #expect(zoneDeletions.withLock { $0 } == 0, sourceLocation: sourceLocation)
     }
 
     /// As a chat does that is opened before it was moved.

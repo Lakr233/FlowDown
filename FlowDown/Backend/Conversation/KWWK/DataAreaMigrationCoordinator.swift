@@ -1273,6 +1273,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             || !diskState.conversationsCompleted
             || hasRetriableConversations
             || hasRetriableSmallFiles
+            || diskState.hasDeviceItemsNotDownloaded
         let needsWork = isDeviceUnfinished || needsCatchUp
         if needsCatchUp {
             // Conversations were migrated earlier (for example on 6.0.0 builds 691/692) but the previous iCloud history

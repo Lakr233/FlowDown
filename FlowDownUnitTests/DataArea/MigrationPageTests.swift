@@ -157,6 +157,8 @@ struct MigrationPageTests {
         #expect(MigrationProgressViewState.make(from: Self.finished()).deletion == .unavailable)
         #expect(MigrationProgressViewState.make(from: Self.finished { $0.totalFailedCount = 1 }, deletion: .offered).deletion == .unavailable)
         #expect(MigrationProgressViewState.make(from: Self.snapshot(.pullingLegacyCloud), deletion: .offered).deletion == .unavailable)
+        // An earlier migration did everything, "Migrate Data" has not yet.
+        #expect(MigrationProgressViewState.make(from: Self.finished { $0.isUnfinished = true }, deletion: .offered).deletion == .unavailable)
 
         // The page cannot be left while it is being deleted: what goes wrong is said there.
         #expect(!MigrationProgressViewState.make(from: Self.finished(), deletion: .running).actionBar.isPrimaryEnabled)
