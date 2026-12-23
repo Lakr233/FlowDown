@@ -652,6 +652,8 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         public var restoresLostConversations: Bool
         /// Ends the run when the pull is deferred: an earlier one did everything else.
         public var endsWhenPullIsDeferred: Bool
+        /// `LegacyPullRequest.countsIncompleteAttempt`.
+        public var countsIncompletePullAttempt: Bool
 
         public init(
             legacyPullTimeout: TimeInterval = 60,
@@ -664,6 +666,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             skipSmallFilesWhenNoPullChanges: Bool = false,
             restoresLostConversations: Bool = false,
             endsWhenPullIsDeferred: Bool = false,
+            countsIncompletePullAttempt: Bool = true,
         ) {
             self.legacyPullTimeout = legacyPullTimeout
             self.flushItemThreshold = flushItemThreshold
@@ -675,6 +678,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             self.skipSmallFilesWhenNoPullChanges = skipSmallFilesWhenNoPullChanges
             self.restoresLostConversations = restoresLostConversations
             self.endsWhenPullIsDeferred = endsWhenPullIsDeferred
+            self.countsIncompletePullAttempt = countsIncompletePullAttempt
         }
     }
 
@@ -819,6 +823,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     stageFolder: stageFolder,
                     completedAccounts: retriesBlockedItems ? [] : state.completedLegacyPullAccounts,
                     onFetching: onFetching,
+                    countsIncompleteAttempt: configuration.countsIncompletePullAttempt,
                 ))
                 // Also when nothing was read: a rerun shows the pull as running from the moment it is tapped.
                 onFetching(false)

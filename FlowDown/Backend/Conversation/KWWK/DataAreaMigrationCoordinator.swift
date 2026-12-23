@@ -161,6 +161,8 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         var sessionSavedAt = Date.distantPast
         /// "Migrate Data" was tapped while something ran without a session.
         var wantsSession = false
+        /// Of a launch only one run counts towards going on without what iCloud cannot deliver.
+        var countsIncompletePull = false
         /// Something wanted the session to go on while it ran.
         var resumesAfterRun = false
         /// From a tap or an event until its run is there.
@@ -899,6 +901,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             s.launchTask = nil
             s.firstUpgradeConfirmationGate = nil
             s.launchingGeneration = s.generation
+            s.countsIncompletePull = true
             return (s.generation, oldBg, oldLaunch, oldConfirm)
         }
         previousConfirmGate?.resume()
@@ -1152,6 +1155,10 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         if session == nil {
             state.withLock { $0.session = MigrationSessionRecord(areaIdentity: area.identity, accountToken: token, isRequested: false) }
         }
+        let countsIncompletePull = byPerson || !isResumed && state.withLock { s -> Bool in
+            defer { s.countsIncompletePull = false }
+            return s.countsIncompletePull
+        }
         let run = beginRun()
         let task = Task.detached(priority: .utility) { [weak self] () -> MigrationRunResult? in
             guard let self else { return nil }
@@ -1176,6 +1183,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             if state.withLock({ $0.holdsLegacyPull }) { runConfig.skipLegacyCloudPull = true }
             if byPerson { runConfig.includeExhaustedRetries = true }
             if isRequested { runConfig.goThroughEverything() }
+            runConfig.countsIncompletePullAttempt = countsIncompletePull
             runConfig.endsWhenPullIsDeferred = isResumed && diskState.smallFilesCompleted && diskState.conversationsCompleted
                 && !changes.smallFiles && !changes.conversations
             state.withLock { s in
@@ -1312,6 +1320,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             runConfig.legacyPullTimeout = max(1, min(runConfig.legacyPullTimeout, timeout))
             runConfig.skipSmallFilesWhenNoPullChanges = true
             runConfig.skipLegacyCloudPull = false
+            runConfig.countsIncompletePullAttempt = false
             if isRequested {
                 runConfig.goThroughEverything()
                 publishStart(isReimport: true, readsHistory: true)

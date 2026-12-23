@@ -332,6 +332,38 @@ struct MigrationSessionTests {
         }
     }
 
+    @Test @MainActor
+    func `a record iCloud cannot deliver is left out after launches and taps, never because the app was opened again`() async throws {
+        try await Self.with("undelivered") { device, history in
+            history.failToDeliver(after: "t1")
+            Self.coordinator.openSession()
+            try await Self.waitUntilOver(device)
+            let area = try #require(FDConvDataArea.activeArea)
+            for _ in 1 ... 2 {
+                Self.coordinator.appDidEnterBackground()
+                _ = await Self.coordinator.advanceLegacyHistoryPullInBackground(for: area, timeout: 60)
+                Self.coordinator.appWillEnterForeground()
+                try await Self.waitUntilOver(device)
+                Self.coordinator.resumeSession()
+                try await Self.waitUntilOver(device)
+            }
+            #expect(history.takeRequests() == ["nil", "t1"] + Array(repeating: "t1", count: 6))
+            #expect(Self.coordinator.currentSession?.phase == .stopped)
+
+            await Self.coordinator.retryFromFlow(isReimport: true)
+            try await Self.waitUntilOver(device)
+            #expect(Self.coordinator.currentSession?.phase == .stopped)
+            #expect(Self.coordinator.currentState?.legacyPullSkippedRecords == nil)
+
+            // The tap, "Try Again" and this launch.
+            await device.startAgain()
+            try await Self.waitUntilOver(device)
+            #expect(history.takeRequests() == ["t1", "t1", "t2"])
+            #expect(Self.coordinator.currentSession?.phase == .finished)
+            #expect(Self.coordinator.currentState?.legacyPullSkippedRecords == 1)
+        }
+    }
+
     // MARK: In The Background
 
     @Test @MainActor
@@ -724,6 +756,7 @@ struct MigrationSessionTests {
             var isOffline = false
             var requests: [String] = []
             var held: Set<String> = []
+            var undelivered: Set<String> = []
             var waiting: [String: CheckedContinuation<Bool, Never>] = [:]
             var running = 0
             var mostAtOnce = 0
@@ -768,6 +801,8 @@ struct MigrationSessionTests {
         func pass(_ seconds: TimeInterval) { state.withLock { $0.time += seconds } }
         func setAccount(_ account: String) { state.withLock { $0.account = account } }
         func setOffline(_ isOffline: Bool) { state.withLock { $0.isOffline = isOffline } }
+        /// Of the batch after `token` iCloud only names its record.
+        func failToDeliver(after token: String) { state.withLock { _ = $0.undelivered.insert(token) } }
 
         func takeRequests() -> [String] {
             state.withLock { s -> [String] in
@@ -819,7 +854,11 @@ struct MigrationSessionTests {
                 guard done < s.batches.count else {
                     return .batch(LegacyFetchedBatch(), token: Data(name.utf8), moreComing: false, undelivered: [])
                 }
-                return .batch(s.batches[done], token: Data("t\(done + 1)".utf8), moreComing: done + 1 < s.batches.count, undelivered: [])
+                let isLost = s.undelivered.contains(name)
+                return .batch(
+                    isLost ? LegacyFetchedBatch() : s.batches[done], token: Data("t\(done + 1)".utf8), moreComing: done + 1 < s.batches.count,
+                    undelivered: isLost ? ["lost:\(Message.tableName)"] : [],
+                )
             }
         }
 
@@ -841,6 +880,7 @@ struct MigrationSessionTests {
                 force: request.force,
                 completedAccounts: request.completedAccounts,
                 onFetching: request.onFetching,
+                countsIncompleteAttempt: request.countsIncompleteAttempt,
                 clock: clock,
             ).run()
         }
