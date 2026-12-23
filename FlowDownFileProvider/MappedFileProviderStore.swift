@@ -694,6 +694,19 @@
             var titles: (stamp: String, file: TitleBridgeFile?)?
             var scans: [String: (stamp: String, meta: ConversationScanMeta)] = [:]
             var registeredLocalStateRoots: Set<String> = []
+            /// By the folder's identifier.
+            var listedNames: [String: ListedNames] = [:]
+        }
+
+        /// The names the files of a folder got when it was listed, and all they were made from.
+        private struct ListedNames {
+            let root: ResolvedDataArea.Root
+            let copy: FilesCopyState?
+            let waiting: WaitingChanges
+            /// The stamp of every folder and file that was looked at, by path. Empty for one that is not there.
+            let stamps: [String: String]
+            /// By path or file name.
+            let names: [String: String]
         }
 
         private let cache = OSAllocatedUnfairLock(initialState: CacheState())
@@ -1159,6 +1172,26 @@
 
         // MARK: URL <-> Persistent Identifier Mapping (inside documentStorageURL/.fp-mirror)
 
+        /// The name `entry(for:)` would find for `key`, without listing `folder` again: Files asks for the address of every
+        /// row it shows. Nil when the folder was not listed yet or something the names were made from is not as it was then.
+        private func listedName(of key: String, inside folder: MappedItemID, models: Bool) -> String? {
+            guard let listed = cache.withLock({ $0.listedNames[folder.rawIdentifier] }), let name = listed.names[key] else { return nil }
+            let area = resolveActiveArea()
+            guard listed.root == area.root, listed.copy == area.copy, listed.waiting == waitingChanges(in: area, models: models) else { return nil }
+            let isUnchanged = DataAreaItems.withoutMaterializing {
+                listed.stamps.allSatisfy { Self.stamp(URL(fileURLWithPath: $0.key, isDirectory: false)) ?? "" == $0.value }
+            }
+            return isUnchanged ? name : nil
+        }
+
+        /// Nil when the folder could not be listed or its names may change without a trace.
+        private func remember(_ names: ListedNames?, inside folder: String) {
+            cache.withLock { state in
+                if state.listedNames.count >= 1000 { state.listedNames = [:] }
+                state.listedNames[folder] = names
+            }
+        }
+
         func urlForItem(withPersistentIdentifier identifier: NSFileProviderItemIdentifier) -> URL? {
             guard let id = MappedItemID.parse(identifier) else { return nil }
             switch id {
@@ -1180,14 +1213,14 @@
             case let .conversationPackage(rel):
                 let hash = Self.sha256Hex(rel)
                 let slot = mirrorSlotDirectory(category: "conv", key: rel)
-                let fileName: String = (try? entry(for: id).name) ?? (rel as NSString).lastPathComponent
+                let fileName: String = listedName(of: rel, inside: id.parent, models: false) ?? (try? entry(for: id).name) ?? (rel as NSString).lastPathComponent
                 rememberMirrorSlot(category: "conv", hash: hash, identifier: id.rawIdentifier, slotDirectory: slot, persistSidecar: false)
                 return slot.appendingPathComponent(fileName, isDirectory: false)
 
             case let .cloudModel(fileName):
                 let hash = Self.sha256Hex(fileName)
                 let slot = mirrorSlotDirectory(category: "cmodel", key: fileName)
-                let displayName: String = (try? entry(for: id).name) ?? fileName
+                let displayName: String = listedName(of: fileName, inside: id.parent, models: true) ?? (try? entry(for: id).name) ?? fileName
                 rememberMirrorSlot(category: "cmodel", hash: hash, identifier: id.rawIdentifier, slotDirectory: slot, persistSidecar: false)
                 return slot.appendingPathComponent(displayName, isDirectory: false)
 
@@ -1805,13 +1838,20 @@
             area: ResolvedDataArea,
         ) throws -> [MappedFileProviderEntry] {
             try DataAreaItems.withoutMaterializing {
+                let parentId = relativeFolder.map { MappedItemID.conversationDir($0).rawIdentifier }
+                    ?? MappedRootKind.conversations.rawValue
+                var listed: ListedNames?
+                defer { remember(listed, inside: parentId) }
+                // Each before it is read, so that a change while it is read shows later.
+                var stamps = [dirURL.path: Self.stamp(dirURL) ?? "", config.titlesFileURL.path: Self.stamp(config.titlesFileURL) ?? ""]
                 let items = try items(in: dirURL)
                 guard !items.isEmpty else { return [] }
 
-                let titles = readTitleBridge()?.entries ?? [:]
+                let titlesFile = readTitleBridge()
+                let titles = titlesFile?.entries ?? [:]
+                // Whether the stamps tell of every change to the names.
+                var isTraceable = titlesFile != nil || stamps[config.titlesFileURL.path] == ""
                 let waiting = waitingChanges(in: area, models: false)
-                let parentId = relativeFolder.map { MappedItemID.conversationDir($0).rawIdentifier }
-                    ?? MappedRootKind.conversations.rawValue
 
                 var dirEntries: [MappedFileProviderEntry] = []
                 struct PkgCandidate {
@@ -1837,6 +1877,7 @@
                         } else {
                             DataAreaItems.status(of: jsonlURL)
                         }
+                        if effectiveStatus != .downloaded, !item.isPlaceholder { isTraceable = false }
                         if effectiveStatus == .missing {
                             continue
                         }
@@ -1855,7 +1896,10 @@
                         var modifiedMs = bridge?.modifiedMs
 
                         if isLocallyDownloaded, (resolvedTitle == nil || resolvedTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true || resolvedId == nil) {
+                            stamps[jsonlURL.path] = Self.stamp(jsonlURL) ?? ""
                             let scanned = lightweightScanConversationJSONL(at: jsonlURL)
+                            // It may only be unreadable for now.
+                            if scanned.id == nil { isTraceable = false }
                             if resolvedId == nil { resolvedId = scanned.id }
                             if resolvedTitle == nil || resolvedTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true {
                                 resolvedTitle = scanned.title
@@ -1929,6 +1973,7 @@
                     items: pkgCandidates.map { (key: $0.relPath, title: $0.title, fallbackStem: $0.fallbackStem, shortId: $0.shortId) },
                     fileExtension: ConversationFileFormat.packageExtension,
                 )
+                if isTraceable { listed = ListedNames(root: area.root, copy: area.copy, waiting: waiting, stamps: stamps, names: displayNames) }
 
                 let pkgEntries: [MappedFileProviderEntry] = pkgCandidates.map { pkg in
                     let name = displayNames[pkg.relPath] ?? "\(pkg.fallbackStem).\(ConversationFileFormat.packageExtension)"
@@ -2382,6 +2427,11 @@
             let modelsURL = try area.folder(DataAreaLayout.models)
             let deletedURL = try area.folder(DataAreaLayout.deleted)
             return try DataAreaItems.withoutMaterializing {
+                var listed: ListedNames?
+                defer { remember(listed, inside: MappedRootKind.cloudModels.rawValue) }
+                // As for conversations.
+                var stamps = [modelsURL.path: Self.stamp(modelsURL) ?? "", deletedURL.path: Self.stamp(deletedURL) ?? ""]
+                var isTraceable = true
                 var deletedIds: Set<String> = []
                 for item in try items(in: deletedURL) where !item.isDirectory {
                     if let parsed = SmallFileKind.parseMarkerName(item.name), parsed.kind == .model {
@@ -2416,8 +2466,10 @@
                     var data: Data?
                     var failure: FilesErrorCause?
                     if item.status == .downloaded, !item.isPlaceholder {
+                        stamps[item.url.path] = Self.stamp(item.url) ?? ""
                         do { data = try config.readModelFile(item.url) } catch { failure = FilesErrorCause(error) }
                     }
+                    if data == nil, !item.isPlaceholder { isTraceable = false }
                     let values = try? item.url.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey, .fileSizeKey])
                     guard let data else {
                         if let failure, !failure.isNotDownloaded {
@@ -2471,6 +2523,7 @@
                     },
                     fileExtension: SmallFileKind.model.fileExtension,
                 )
+                if isTraceable { listed = ListedNames(root: area.root, copy: area.copy, waiting: waiting, stamps: stamps, names: names) }
 
                 return withUnsavedReasons(candidates.map { model in
                     let displayFileName = names[model.fileName] ?? model.fileName
