@@ -122,6 +122,10 @@ class ModelManager: NSObject {
 
         try? FileManager.default.createDirectory(at: localModelDir, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: localModelDownloadTempDir, withIntermediateDirectories: true)
+        var downloadValues = URLResourceValues()
+        downloadValues.isExcludedFromBackup = true
+        var downloadDir = localModelDownloadTempDir
+        try? downloadDir.setResourceValues(downloadValues)
         localModels.send(scanLocalModels())
         cloudModels.send(scanCloudModels())
         startWatchingLocalModelDirectory()

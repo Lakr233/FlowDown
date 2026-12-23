@@ -43,6 +43,7 @@ enum DataMaintenance {
         var secretStore: SecretStore = .shared
         var appGroupCloudModelsURL: @Sendable () -> URL? = { AppGroup.sharedCloudModelsURL }
         var localModelDirProvider: @Sendable () -> URL = { ModelManager.shared.localModelDir }
+        var localModelDownloadTempDirProvider: @Sendable () -> URL = { ModelManager.shared.localModelDownloadTempDir }
         var evaluationDeleteHandler: @Sendable () throws -> Void = { try EvaluationSessionManager.shared.deleteAll() }
         var iCloudAreaRootProvider: (@Sendable () -> URL?)?
         var resetTargetsProvider: (@Sendable () -> ResetTargets)?
@@ -64,6 +65,11 @@ enum DataMaintenance {
     static var localModelDirProvider: @Sendable () -> URL {
         get { hooks.withLock { $0.localModelDirProvider } }
         set { hooks.withLock { $0.localModelDirProvider = newValue } }
+    }
+
+    static var localModelDownloadTempDirProvider: @Sendable () -> URL {
+        get { hooks.withLock { $0.localModelDownloadTempDirProvider } }
+        set { hooks.withLock { $0.localModelDownloadTempDirProvider = newValue } }
     }
 
     static var evaluationDeleteHandler: @Sendable () throws -> Void {
@@ -94,6 +100,7 @@ enum DataMaintenance {
     static func cleanUp() {
         cleanCaches()
         removeTemporaryContents(in: FileManager.default.temporaryDirectory)
+        HubModelDownloader.removeUnfinishedDownloads(in: localModelDownloadTempDirProvider())
         ConversationManager.shared.removeAllEditorObjects()
     }
 
@@ -166,6 +173,7 @@ enum DataMaintenance {
 
             let store = secretStore
             let localModelsURL = localModelDirProvider()
+            let localModelDownloadsURL = localModelDownloadTempDirProvider()
             let appGroupModelsURL = appGroupCloudModelsURL()
             let deleteEvaluations = evaluationDeleteHandler
 
@@ -193,6 +201,7 @@ enum DataMaintenance {
                     try store.clearLocalFallbackSecrets()
                 }
                 removeContents(of: localModelsURL)
+                HubModelDownloader.removeUnfinishedDownloads(in: localModelDownloadsURL)
                 if let appGroupModelsURL {
                     removeContents(of: appGroupModelsURL)
                 }
