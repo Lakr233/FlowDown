@@ -880,7 +880,8 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     /// One that was opened before its turn.
     private func noteMovedConversation(_ id: String, into area: any DataArea) {
         let hasSession = state.withLock { s -> Bool in
-            guard s.session == nil else { return true }
+            // One of the data area before may still be there.
+            if let session = s.session, session.areaIdentity.isEmpty || session.areaIdentity == area.identity { return true }
             let earlier = s.movedBeforeSession.flatMap { $0.area == area.identity ? $0.ids : nil } ?? []
             s.movedBeforeSession = (area.identity, earlier.union([id.lowercased()]))
             return false
@@ -932,6 +933,11 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         }
         noteSavedRecords(for: area)
         endSession(unlessIn: area)
+        state.withLock { s in
+            guard s.session?.areaIdentity == area.identity, let moved = s.movedBeforeSession, moved.area == area.identity else { return }
+            s.session?.updatedIds = (s.session?.updatedIds ?? []).union(moved.ids)
+            s.movedBeforeSession = nil
+        }
     }
 
     private func saveSession() async {

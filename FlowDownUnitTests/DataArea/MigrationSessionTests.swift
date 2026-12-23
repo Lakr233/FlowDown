@@ -1072,7 +1072,7 @@ struct MigrationSessionTests {
         static let first = History()
         private let state = OSAllocatedUnfairLock(initialState: State())
 
-        static func ids(_ count: Int) -> [String] { (1 ... count).map { "d0d0d0d\($0)-0000-4000-8000-000000000000" } }
+        static func ids(_ count: Int) -> [String] { (0 ..< count).map { "d0d0d0d\($0 + 1)-0000-4000-8000-000000000000" } }
 
         static func reset(chats: Int) throws -> History {
             let batches = try ids(chats).enumerated().map { try batch(title: "Old history \($0 + 1)", id: $1, seconds: $0) }
