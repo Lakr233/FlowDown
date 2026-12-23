@@ -42,6 +42,7 @@ final class ConversationSessionManager {
     }
 
     func cachedSession(for conversationID: Conversation.ID) -> Session? { sessions[conversationID] }
+    var cachedSessions: [Session] { Array(sessions.values) }
     /// Thread-safe snapshot of lowercased conversation IDs that currently have an open 6.0 file session in memory.
     func cachedConversationFileIDsSnapshot() -> Set<String> { cachedConversationFileIDsLock.withLock { $0 } }
     func isSessionExecuting(_ sessionID: Conversation.ID) -> Bool { executingSessionsPublisher.value.contains(sessionID) }

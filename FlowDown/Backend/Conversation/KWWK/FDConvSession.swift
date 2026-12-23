@@ -3002,6 +3002,15 @@ final class FDConvSession: @unchecked Sendable {
         }
     }
 
+    /// Before the file is closed for a switch of the data area: what the file did not take before. Throws when it still does
+    /// not take something the person would miss.
+    @MainActor
+    func storeBeforeClosing() async throws {
+        // What was added while the file opens is written once it is open.
+        if !afterOpening.isEmpty { await waitUntilOpen() }
+        try await store.writeUnwritten()
+    }
+
     /// The app went to the background mid-reply: what arrived so far, written now as one interrupted record (the app may
     /// not come back). Written again in its place if it goes to the background again; replaced when the reply ends.
     ///

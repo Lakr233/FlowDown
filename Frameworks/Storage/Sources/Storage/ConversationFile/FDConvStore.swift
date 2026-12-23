@@ -156,6 +156,29 @@ public final class FDConvStore {
         set { runtimeState.withLock { $0.onUnwrittenChanged = newValue } }
     }
 
+    /// Writes what is shown but not in the file once more, after every write handed to the queue before. Throws when the
+    /// file still refuses something the person would miss. Nothing while the package is gone.
+    @MainActor
+    public func writeUnwritten() async throws {
+        let id = conversationId
+        let location = location
+        let unwritten = unwritten
+        let storeRef = StoreBox(self)
+        try await queue.perform {
+            guard !unwritten.isEmpty, !location.isMissing else { return }
+            defer { storeRef.store?.tellUnwrittenChange() }
+            do {
+                try Self.asyncWriteRules.withLock { $0.beforeWrite }?(id, 1)
+                try location.withPackage {
+                    try unwritten.write(to: ConversationPackage.jsonlURL(package: $0), filePresenter: storeRef.store?.ownFilePresenter)
+                }
+            } catch {
+                Logger.database.errorFile("[KWWK] still cannot write \(unwritten.lines.count) records to the file of conversation \(id): \(error)")
+                if unwritten.error != nil, !location.isMissing { throw error }
+            }
+        }
+    }
+
     /// How many times a failing async file write (`appendWithoutWaiting`, `eraseInFile`) is retried before reloading
     /// from disk (at least 1 retry = 2 total attempts; Ato 5738 item 1).
     public static var asyncWriteRetryCount: Int {
