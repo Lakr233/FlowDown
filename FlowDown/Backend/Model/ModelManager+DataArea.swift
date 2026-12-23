@@ -674,7 +674,8 @@ extension ModelManager {
                 file = merged.file
                 secretPayload = mergedSecret
                 expectsSecret = merged.file.hasSecret == true || preservedHasSecret
-                shouldUpdateKeychain = true
+                // An unchanged secret is not written again: that could replace a newer one another device just saved.
+                shouldUpdateKeychain = mergedSecret != existingSecret
                 hasUnsanitizableContent = merged.hasUnsanitizableContent
             } else {
                 var preservedFile = sanitized.file

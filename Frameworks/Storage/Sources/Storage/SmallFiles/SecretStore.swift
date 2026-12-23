@@ -406,6 +406,12 @@ public final class SecretStore: @unchecked Sendable {
         try deleteRaw(service: Self.modelSecretService, account: modelId)
     }
 
+    /// Deletes only the entry of this device for `modelId`; the one in iCloud Keychain stays for the other devices.
+    public func deleteLocalFallbackModelSecret(for modelId: String) throws {
+        guard !modelId.isEmpty else { return }
+        try backend.delete(service: Self.modelSecretService, account: modelId, synchronizable: false).get()
+    }
+
     // MARK: MCP Servers
 
     /// Reads the MCP header string for `serverId` live from Keychain (synchronizable first, then local fallback).
@@ -438,6 +444,12 @@ public final class SecretStore: @unchecked Sendable {
     public func deleteMCPHeader(for serverId: String) throws {
         guard !serverId.isEmpty else { return }
         try deleteRaw(service: Self.mcpHeaderService, account: serverId)
+    }
+
+    /// Deletes only the entry of this device for `serverId`; the one in iCloud Keychain stays for the other devices.
+    public func deleteLocalFallbackMCPHeader(for serverId: String) throws {
+        guard !serverId.isEmpty else { return }
+        try backend.delete(service: Self.mcpHeaderService, account: serverId, synchronizable: false).get()
     }
 
     // MARK: Clear All FlowDown Secrets (Ato question 1 item 4)
@@ -659,5 +671,121 @@ public enum LocalSecretFailures {
         }
         try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try LocalStateFiles.encoded(list).write(to: file, options: .atomic)
+    }
+}
+
+// MARK: - Secrets Shared With Other Devices (Never Synced)
+
+/// Remembers in `Local/shared-secrets.json` which models and tool servers were in iCloud when sync was turned off here.
+/// iCloud Keychain has one entry for all devices, so deleting one of them in `LocalData/` must leave that entry alone
+/// until its deletion marker is in iCloud. Only ids are stored, never a secret.
+public enum SharedSecretRecord {
+    public static let fileName = "shared-secrets.json"
+    private static let lock = NSLock()
+
+    private struct Entry: Codable, Hashable {
+        var kind: LocalSecretFailure.Kind
+        /// As in the file name: Keychain accounts are case-sensitive.
+        var id: String
+    }
+
+    /// Adds every model and tool server of `icloud` that is not deleted, also those that are not downloaded.
+    public static func addItems(of icloud: any DataArea, to localFolder: URL) throws {
+        var entries: [Entry] = []
+        for (kind, smallFileKind) in kinds {
+            let deleted = deletedIds(of: smallFileKind, in: icloud)
+            for item in DataAreaItems.list(in: smallFileKind.folderURL(in: icloud)) where !item.isDirectory {
+                guard let id = smallFileKind.parseFileName(item.name), !deleted.contains(id.lowercased()) else { continue }
+                entries.append(Entry(kind: kind, id: id))
+            }
+        }
+        guard !entries.isEmpty else { return }
+        try lock.withLock {
+            let file = fileURL(in: localFolder)
+            var known: [Entry] = []
+            do { known = try read(file) } catch is DecodingError {
+                try FileManager.default.moveItem(at: file, to: LocalStateFiles.asideURL(for: file))
+            }
+            try write(Array(Set(known + entries)), to: file)
+        }
+    }
+
+    /// Whether the secret of `id` may be in use on other devices while `area` is not in iCloud. A record that cannot be
+    /// read counts as yes: a secret that stays is harmless, one that is gone is gone everywhere.
+    static func isShared(kind: LocalSecretFailure.Kind, id: String, in area: any DataArea) -> Bool {
+        guard area.kind == .local else { return false }
+        let localFolder = DataAreaRegistry.localFolder(for: area) ?? FDConvStore.localStateFolder(forRoot: area.conversationsURL)
+        let key = id.lowercased()
+        return lock.withLock {
+            do {
+                return try read(fileURL(in: localFolder)).contains { $0.kind == kind && $0.id.lowercased() == key }
+            } catch {
+                Logger.database.errorFile("[Keychain] cannot read which secrets are shared: \(error)")
+                return true
+            }
+        }
+    }
+
+    /// Deletes the secrets of recorded items whose deletion marker is in `icloud` now.
+    public static func deleteSecretsOfDeletedItems(in icloud: any DataArea, localFolder: URL, secretStore: SecretStore) {
+        guard icloud.kind == .iCloud, !icloud.access.isReadOnly else { return }
+        lock.withLock {
+            do {
+                let file = fileURL(in: localFolder)
+                let entries = try read(file)
+                guard !entries.isEmpty else { return }
+                let deletedModels = deletedIds(of: .model, in: icloud)
+                let deletedServers = deletedIds(of: .mcp, in: icloud)
+                let kept = entries.filter { entry in
+                    let key = entry.id.lowercased()
+                    do {
+                        switch entry.kind {
+                        case .model:
+                            guard deletedModels.contains(key) else { return true }
+                            try secretStore.deleteModelSecret(for: entry.id)
+                        case .mcp:
+                            guard deletedServers.contains(key) else { return true }
+                            try secretStore.deleteMCPHeader(for: entry.id)
+                        }
+                        return false
+                    } catch {
+                        return true
+                    }
+                }
+                if kept.count != entries.count { try write(kept, to: file) }
+            } catch {
+                Logger.database.errorFile("[Keychain] cannot clean up shared secrets: \(error)")
+            }
+        }
+    }
+
+    private static let kinds: [(LocalSecretFailure.Kind, SmallFileKind)] = [(.model, .model), (.mcp, .mcp)]
+
+    private static func fileURL(in localFolder: URL) -> URL {
+        localFolder.appendingPathComponent(fileName, isDirectory: false)
+    }
+
+    private static func deletedIds(of kind: SmallFileKind, in area: any DataArea) -> Set<String> {
+        var ids: Set<String> = []
+        for item in DataAreaItems.list(in: area.deletedURL) where !item.isDirectory {
+            guard let parsed = SmallFileKind.parseMarkerName(item.name), parsed.kind == kind else { continue }
+            ids.insert(parsed.id.lowercased())
+        }
+        return ids
+    }
+
+    private static func read(_ file: URL) throws -> [Entry] {
+        guard FileManager.default.fileExists(atPath: file.path) else { return [] }
+        return try JSONDecoder().decode([Entry].self, from: Data(contentsOf: file))
+    }
+
+    private static func write(_ entries: [Entry], to file: URL) throws {
+        guard !entries.isEmpty else {
+            try FileManager.default.removeItem(at: file)
+            return
+        }
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let sorted = entries.sorted { ($0.kind.rawValue, $0.id) < ($1.kind.rawValue, $1.id) }
+        try LocalStateFiles.encoded(sorted).write(to: file, options: .atomic)
     }
 }
