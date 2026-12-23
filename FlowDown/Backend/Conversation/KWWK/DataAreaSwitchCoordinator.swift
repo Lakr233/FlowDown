@@ -136,6 +136,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
                     DataAreaSyncStatusMonitor.shared.setSwitching(false, triggerRefresh: false)
                 }
                 _ = await DataAreaSyncStatusMonitor.shared.refreshNow()
+                continueMoveAfterDownloads()
                 return outcome
             } catch {
                 await MainActor.run {
@@ -252,6 +253,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
                 DataAreaSyncStatusMonitor.shared.setSwitching(false, triggerRefresh: false)
             }
             _ = await DataAreaSyncStatusMonitor.shared.refreshNow()
+            continueMoveAfterDownloads()
         }
     }
 
@@ -513,22 +515,33 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
     ) throws -> DataAreaMergeReport {
         let recordURL = ICloudMoveStore.fileURL(in: directories.local)
         let record = try ICloudMoveStore.read(from: recordURL)
+        let waitingBefore = waitingMove.withLock { $0?.areaIdentity == icloud.identity ? $0?.waiting ?? [] : [] }
+        let downloadedBefore = ICloudMoveStore.downloaded(waitingBefore, in: icloud)
         let report = try DataAreaMerger.mergeLocalIntoICloud(
             local: local, icloud: icloud,
             excluding: record?.itemsOfOthers(than: icloud.identity, token: token) ?? [],
             mergesMarkers: record?.account(of: icloud.identity, token: token)?.hasMergedMarkers != true,
             isStillCurrent: isStillCurrent,
         )
-        let left = try ICloudMoveStore.finish(report, from: local, to: icloud.identity, token: token, at: recordURL)
-        noteWaitingMove(left, for: icloud, waiting: report.waitingForDownload)
+        var left = record?.account(of: icloud.identity, token: token)
+        do {
+            left = try ICloudMoveStore.finish(report, from: local, to: icloud.identity, token: token, at: recordURL)
+        } catch {
+            // The chats are moved. The record names more than is left, until the next time.
+            Logger.app.errorFile("[DataAreaSwitch] cannot record what is left to move into iCloud: \(error)")
+        }
+        noteWaitingMove(left, for: icloud, waiting: report.waitingForDownload, downloadedBefore: downloadedBefore)
         return report
     }
 
-    private func noteWaitingMove(_ account: ICloudMoveRecord.Account?, for area: any DataArea, waiting: [String]? = nil) {
+    /// A download that arrived during the move, after its item had its turn, is not in `downloadedBefore`: it is tried again.
+    private func noteWaitingMove(
+        _ account: ICloudMoveRecord.Account?, for area: any DataArea, waiting: [String]? = nil, downloadedBefore: Set<String> = [],
+    ) {
         let move: WaitingMove? = account.map { account in
             WaitingMove(
                 areaIdentity: area.identity, count: max(account.items.count, 1), waiting: waiting ?? account.items.sorted(),
-                tried: waiting.map { ICloudMoveStore.downloaded($0, in: area) } ?? [],
+                tried: waiting.map { ICloudMoveStore.downloaded($0, in: area).intersection(downloadedBefore) } ?? [],
             )
         }
         waitingMove.withLock { $0 = move }

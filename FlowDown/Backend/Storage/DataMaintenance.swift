@@ -175,6 +175,9 @@ enum DataMaintenance {
                 if let area = activeArea {
                     try await DataAreaQueue.shared.perform {
                         try DataAreaMigrationCoordinator.shared.endLegacyPullBeforeEraseOnQueue(for: area)
+                        // What waits to go into iCloud goes first: when the app is closed halfway, the next launch would put it
+                        // there. On this device it goes with the rest, and what is left is known to wait until then.
+                        if area.kind == .iCloud { try DataAreaSwitchCoordinator.shared.eraseWaitingMoveOnQueue(for: area) }
                         try eraseDataAreaOnQueue(
                             area,
                             knownConversationIds: erased + legacyConversationIds,
@@ -182,7 +185,7 @@ enum DataMaintenance {
                             knownMCPIds: legacyMCPServerIds,
                             knownTemplateIds: legacyTemplateIds,
                         )
-                        try DataAreaSwitchCoordinator.shared.eraseWaitingMoveOnQueue(for: area)
+                        if area.kind == .local { try DataAreaSwitchCoordinator.shared.eraseWaitingMoveOnQueue(for: area) }
                         try DataAreaMigrationCoordinator.shared.markOldDatabaseErasedOnQueue(for: area)
                         DataAreaMigrationCoordinator.shared.markMigrationCompletedAfterEraseOnQueue(for: area)
                     }
