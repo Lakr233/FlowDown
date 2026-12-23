@@ -2,6 +2,7 @@ import Combine
 import Foundation
 import os
 import Storage
+import UIKit
 
 final class ConversationSessionManager {
     typealias Session = ConversationSession
@@ -13,6 +14,7 @@ final class ConversationSessionManager {
     private let logger = Logger(subsystem: "wiki.qaq.flowdown", category: "ConversationSessionManager")
     let executingSessionsPublisher = CurrentValueSubject<Set<Conversation.ID>, Never>([])
     private(set) var streamingSessionTextCount = 0
+    private var runningModelDownloads = 0
     private var cancellables: Set<AnyCancellable> = []
 
     private init() {
@@ -97,15 +99,36 @@ final class ConversationSessionManager {
 
     func markSessionExecuting(_ sessionID: Conversation.ID) {
         executingSessionsPublisher.value.insert(sessionID)
+        updateIdleTimer()
         Task { @MainActor in refreshLiveActivity() }
     }
 
     func markSessionCompleted(_ sessionID: Conversation.ID) {
         executingSessionsPublisher.value.remove(sessionID)
+        updateIdleTimer()
         Task { @MainActor in
             if executingSessionsPublisher.value.isEmpty { streamingSessionTextCount = 0 }
             refreshLiveActivity()
         }
+    }
+
+    @MainActor
+    func modelDownloadDidStart() {
+        runningModelDownloads += 1
+        updateIdleTimer()
+    }
+
+    @MainActor
+    func modelDownloadDidEnd() {
+        runningModelDownloads -= 1
+        updateIdleTimer()
+    }
+
+    /// The screen stays on while anything runs. The only place that sets it, so one reply that ends does not let the
+    /// screen lock on another.
+    private func updateIdleTimer() {
+        guard Thread.isMainThread else { return DispatchQueue.main.async { self.updateIdleTimer() } }
+        UIApplication.shared.isIdleTimerDisabled = hasExecutingSessions || runningModelDownloads > 0
     }
 
     @MainActor

@@ -51,7 +51,6 @@ struct ReplyEndTests {
         #expect(hints.isEmpty, "\(hints)")
     }
 
-    // Today: false once the first reply ended, so the screen locks while the second still runs.
     @Test @MainActor
     func `the screen stays on until the last of two running replies ended`() async throws {
         @MainActor func held() -> Script {
@@ -81,5 +80,47 @@ struct ReplyEndTests {
                 #expect(both && !none, "control: kept on with both running (\(both)), not with none (\(none))")
             }
         }
+    }
+
+    /// Answers nothing until `release()`, then fails.
+    final class HeldHubTransport: HubTransport, @unchecked Sendable {
+        private let (gate, opener) = AsyncStream.makeStream(of: Void.self)
+        func release() { opener.finish() }
+
+        func data(for _: URLRequest) async throws -> (Data, HTTPURLResponse) {
+            for await _ in gate {}
+            throw CancellationError()
+        }
+
+        func download(_: URLRequest, to _: URL, resumingFrom _: Int64, onLength _: @escaping (Int64) -> Void) async throws { throw CancellationError() }
+    }
+
+    /// The screen stays on while a model downloads, whether its page is still shown or not, and for the reply that still
+    /// runs when the download ends.
+    @Test @MainActor
+    func `the screen stays on while a model downloads and until the reply beside it ended`() async throws {
+        let original = UIApplication.shared.isIdleTimerDisabled
+        defer { UIApplication.shared.isIdleTimerDisabled = original }
+        let transport = HeldHubTransport()
+        defer { transport.release() }
+        let manager = ConversationSessionManager.shared
+        let reply = "reply-beside-a-download"
+        defer { manager.markSessionCompleted(reply) }
+        let model = HubModelSummary(source: .huggingFace, id: "mlx-community/idle-timer", author: "mlx-community", downloads: 1, task: "text-generation")
+        let page = HubModelDownloadProgressController(model: model, transport: transport)
+        try await withAsyncWindow(makeKey: true) { _, presenter in
+            await withCheckedContinuation { continuation in presenter.present(page, animated: false) { continuation.resume() } }
+            try await ConvTest.waitUntil { UIApplication.shared.isIdleTimerDisabled }
+            await withCheckedContinuation { continuation in page.dismiss(animated: false) { continuation.resume() } }
+        }
+        #expect(UIApplication.shared.isIdleTimerDisabled, "the download still runs, its page is closed")
+
+        manager.markSessionExecuting(reply)
+        transport.release()
+        try await ConvTest.waitUntil(timeout: .seconds(30)) { page.downloader.snapshot.error != nil }
+        for _ in 0 ..< 5 { await ReplyKeptTests.nextMainTurn() }
+        #expect(UIApplication.shared.isIdleTimerDisabled, "the reply still runs")
+        manager.markSessionCompleted(reply)
+        try await ConvTest.waitUntil { !UIApplication.shared.isIdleTimerDisabled }
     }
 }

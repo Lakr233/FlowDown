@@ -2214,7 +2214,6 @@ final class FDConvSession: @unchecked Sendable {
         resending = nil
         self.turn = turn
         show()
-        UIApplication.shared.isIdleTimerDisabled = true
         var ran = false
         var unsaved: UnsavedMessage?
         do {
@@ -2275,7 +2274,6 @@ final class FDConvSession: @unchecked Sendable {
         } else if !isDeleted, isPackageMissing, turn.written.isEmpty, retrying == nil {
             restoreComposer(with: object)
         }
-        UIApplication.shared.isIdleTimerDisabled = false
         Logger.app.infoFile("[KWWK] send done in \(conversationId)\(turn.cancelled ? " (stopped)" : "")\(turn.failed ? " (failed)" : "")")
         if ran, !turn.cancelled, !turn.failed, !Task.isCancelled, session.shouldAutoRename { await session.updateTitleAndIcon() }
         session.endActivity()
