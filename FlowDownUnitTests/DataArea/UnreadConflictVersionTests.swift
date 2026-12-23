@@ -39,7 +39,7 @@ struct UnreadConflictVersionTests {
     private static let deletedAt = F.creationMs + 1_000_000
 
     private struct Conversation {
-        let root: URL, id: String, package: URL, versions: SingleVersions
+        let area: any DataArea, root: URL, id: String, package: URL, versions: SingleVersions
         /// The message file of the version, and where it is while it cannot be read.
         let theirs: URL, away: URL
 
@@ -56,24 +56,26 @@ struct UnreadConflictVersionTests {
     }
 
     /// A conversation with "ours" here and "theirs" only in a conflict version, or no version when `theirsMs` is nil.
-    private static func withConversation(oursMs: Int64 = F.creationMs + 10, theirsMs: Int64?, _ body: (Conversation) throws -> Void) throws {
+    private static func withConversation(oursMs: Int64 = F.creationMs + 10, theirsMs: Int64?, isTheirsBelowOurs: Bool = false, _ body: (Conversation) throws -> Void) throws {
         try Sandbox.with("deleted-conflict") { sandbox in
             let versions = SingleVersions()
-            let root = try ConvArea.area(sandbox, versions: versions).conversationsURL
+            let area = try ConvArea.area(sandbox, versions: versions)
+            let root = area.conversationsURL
             let id = F.newId()
             let base = try F.jsonl(id: id, entries: ["m1"])
-            func with(_ message: String, _ ms: Int64) throws -> Data {
-                try ConversationFileWriter.appending(ConvArea.user(message, parent: "m1", ms: ms, text: message), to: base)
+            func with(_ message: String, _ ms: Int64, below parent: String = "m1", in file: Data? = nil) throws -> Data {
+                try ConversationFileWriter.appending(ConvArea.user(message, parent: parent, ms: ms, text: message), to: file ?? base)
             }
             let package = ConversationPackage.packageURL(root: root, conversationId: id, creationMilliseconds: F.creationMs)
             try ConversationPackage.write(jsonl: with("ours", oursMs), attachments: [:], to: package)
             let theirs = sandbox.folder.appendingPathComponent("versions/theirs.fdconv", isDirectory: true)
             if let theirsMs {
-                try ConversationPackage.write(jsonl: with("theirs", theirsMs), attachments: [:], to: theirs)
+                let file = try isTheirsBelowOurs ? with("theirs", theirsMs, below: "ours", in: with("ours", oursMs)) : with("theirs", theirsMs)
+                try ConversationPackage.write(jsonl: file, attachments: [:], to: theirs)
                 versions.add("theirs", at: theirs, of: package)
             }
             try body(Conversation(
-                root: root, id: id, package: package, versions: versions,
+                area: area, root: root, id: id, package: package, versions: versions,
                 theirs: ConversationPackage.jsonlURL(package: theirs), away: sandbox.folder.appendingPathComponent("away.jsonl"),
             ))
         }
@@ -124,6 +126,112 @@ struct UnreadConflictVersionTests {
     func `control, a delete wins over a conflict version with nothing newer`(oursMs: Int64, theirsMs: Int64?) throws {
         try Self.withConversation(oursMs: oursMs, theirsMs: theirsMs) { conversation in
             try conversation.delete()
+            #expect(!F.exists(conversation.package) && conversation.hasMarker && !conversation.isListed)
+        }
+    }
+
+    /// The list shows the conversation again while the app runs. The person then deletes the newer message, or another version
+    /// that cannot be read is there as the app is launched again.
+    @Test(arguments: [false, true])
+    func `a conversation that came back while the app ran stays at the next launch`(hasUnreadVersion: Bool) throws {
+        try Self.withConversation(theirsMs: Self.deletedAt + 5, isTheirsBelowOurs: true) { conversation in
+            #expect(throws: ConversationDeletion.DeletionError.wentOnElsewhere(conversation.id)) { try conversation.delete() }
+            let index = try ConversationIndex(fileURL: ConversationIndex.defaultFileURL(for: conversation.area), rootIdentity: conversation.area.identity)
+            defer { index.close() }
+            let reconciler = ConversationIndexReconciler(area: conversation.area, index: index)
+            reconciler.reconcileDisk()
+            #expect(try index.entry(id: conversation.id) != nil && !conversation.hasMarker, "control: it is in the list again")
+
+            if hasUnreadVersion {
+                try FileManager.default.moveItem(at: conversation.theirs, to: conversation.away)
+                conversation.versions.add("unread", at: conversation.theirs.deletingLastPathComponent(), of: conversation.package)
+            } else {
+                let store = try FDConvStore.open(conversationId: conversation.id, creation: ConvArea.creation(), root: conversation.root)
+                try store.erase(deleting: ["theirs"])
+                store.close()
+                let contents = try ConvArea.contents(conversation.package)
+                #expect(!ConversationDeletion.hasRecords(after: Self.deletedAt, in: contents), "control: nothing newer is left")
+            }
+            let result = ConversationDeletion.cleanUp(root: conversation.root)
+            #expect(F.exists(conversation.package) && result.removed.isEmpty, "removed though it was in the list")
+            #expect(!conversation.hasMarker && !conversation.isListed, "deleted again by the launch")
+            reconciler.reconcileDisk()
+            #expect(try index.entry(id: conversation.id) != nil)
+        }
+    }
+
+    /// Another device's marker is older than what is in the file, and the person deletes the conversation as it comes back.
+    @Test
+    func `control, a delete made after the marker is not taken back with it`() throws {
+        try Self.withConversation(oursMs: Self.deletedAt - 5, theirsMs: nil) { conversation in
+            try ConversationDeletion.writeMarker(at: ConversationDeletion.markerURL(root: conversation.root, conversationId: conversation.id), deletedAt: Self.deletedAt - 10)
+            let path = try #require(FDConvStore.relativePath(ofPackage: conversation.package, root: conversation.root))
+            try FDConvStore.addPendingDeletion(
+                .init(conversationId: conversation.id, package: path, marked: true, deletedAt: Self.deletedAt), in: FDConvStore.pendingDeletionsURL(root: conversation.root),
+            )
+            let index = try ConversationIndex(fileURL: ConversationIndex.defaultFileURL(for: conversation.area), rootIdentity: conversation.area.identity)
+            defer { index.close() }
+            ConversationIndexReconciler(area: conversation.area, index: index).reconcileDisk()
+            #expect(!conversation.hasMarker && conversation.isListed)
+            // The app was stopped before that delete ran.
+            #expect(ConversationDeletion.cleanUp(root: conversation.root).removed.count == 1)
+            #expect(!F.exists(conversation.package) && conversation.hasMarker && !conversation.isListed)
+        }
+    }
+
+    /// The other device has the newer message in its file and takes the marker away. The message reaches the file here before
+    /// that is noticed, or after. The person then deletes it.
+    @Test(arguments: [true, false])
+    func `a conversation that another device brought back stays at the next launch`(isMessageFirst: Bool) throws {
+        try Self.withConversation(theirsMs: Self.deletedAt + 5, isTheirsBelowOurs: true) { conversation in
+            try FileManager.default.moveItem(at: conversation.theirs, to: conversation.away)
+            #expect(throws: (any Error).self) { try conversation.delete() }
+            let index = try ConversationIndex(fileURL: ConversationIndex.defaultFileURL(for: conversation.area), rootIdentity: conversation.area.identity)
+            defer { index.close() }
+            let reconciler = ConversationIndexReconciler(area: conversation.area, index: index)
+            reconciler.reconcileDisk()
+            #expect(try index.entry(id: conversation.id) == nil && conversation.hasMarker && conversation.isListed, "control: it is hidden")
+
+            try DataAreaFiles.remove(ConversationDeletion.markerURL(root: conversation.root, conversationId: conversation.id))
+            if !isMessageFirst {
+                reconciler.reconcileDisk()
+                #expect(conversation.isListed, "nothing newer than the delete is here yet")
+            }
+            try FileManager.default.moveItem(at: conversation.away, to: conversation.theirs)
+            #expect(try ConversationConflicts.resolve(package: conversation.package))
+            reconciler.reconcileDisk()
+            #expect(try index.entry(id: conversation.id) != nil, "control: it is in the list again")
+            #expect(!conversation.isListed, "still to be deleted")
+
+            let store = try FDConvStore.open(conversationId: conversation.id, creation: ConvArea.creation(), root: conversation.root)
+            try store.erase(deleting: ["theirs"])
+            store.close()
+            #expect(ConversationDeletion.cleanUp(root: conversation.root).removed.isEmpty)
+            #expect(F.exists(conversation.package) && !conversation.hasMarker, "deleted again by the launch")
+        }
+    }
+
+    /// The file has a message dated later, by a device whose clock is ahead. An earlier delete of the conversation may have
+    /// run, and another device brought it back.
+    @Test(arguments: [false, true])
+    func `control, a delete that has not run yet stays on the list`(hadEarlierDelete: Bool) throws {
+        try Self.withConversation(oursMs: Self.deletedAt + 5, theirsMs: hadEarlierDelete ? Self.deletedAt - 5 : nil) { conversation in
+            if hadEarlierDelete {
+                try FileManager.default.moveItem(at: conversation.theirs, to: conversation.away)
+                #expect(throws: (any Error).self) { try conversation.delete() }
+                try DataAreaFiles.remove(ConversationDeletion.markerURL(root: conversation.root, conversationId: conversation.id))
+                try FileManager.default.moveItem(at: conversation.away, to: conversation.theirs)
+            }
+            let path = try #require(FDConvStore.relativePath(ofPackage: conversation.package, root: conversation.root))
+            try FDConvStore.addPendingDeletion(
+                .init(conversationId: conversation.id, package: path, marked: true, deletedAt: Self.deletedAt + 1), in: FDConvStore.pendingDeletionsURL(root: conversation.root),
+            )
+            let index = try ConversationIndex(fileURL: ConversationIndex.defaultFileURL(for: conversation.area), rootIdentity: conversation.area.identity)
+            defer { index.close() }
+            ConversationIndexReconciler(area: conversation.area, index: index).reconcileDisk()
+            #expect(conversation.isListed && !conversation.hasMarker)
+
+            try ConversationDeletion.delete(conversationId: conversation.id, package: conversation.package, root: conversation.root, deletedAt: Self.deletedAt + 1)
             #expect(!F.exists(conversation.package) && conversation.hasMarker && !conversation.isListed)
         }
     }

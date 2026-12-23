@@ -717,7 +717,10 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         case let .deletedAt(deletedAt):
             if ConversationDeletion.hasRecords(after: deletedAt, in: contents) {
                 do {
+                    let pendingDeletions = FDConvStore.pendingDeletionsURL(root: area.conversationsURL)
                     try DataAreaQueue.conversation(id).run("remove resurrected deletion marker for \(id)") {
+                        // Before the marker: the next launch writes it again for a delete still on the list (`cleanUp`).
+                        try FDConvStore.removePendingDeletion(conversationId: id, notAfter: deletedAt, in: pendingDeletions)
                         try DataAreaFiles.remove(markerURL)
                     }
                     Logger.database.infoFile("[Index] conversation \(id) has records written after its delete: removed marker and keeping conversation")
@@ -986,10 +989,23 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             case .missing: break
             }
         }
-        guard pass.deletedIds.contains(id) else { return false }
-        let deleted = resolveDeletionMarker(id: id, contents: contents, effectiveDeletedIds: &pass.deletedIds, resurrectedIds: &pass.resurrectedIds)
-        if deleted { pass.markersFound.insert(id) } else { pass.markersGone.insert(id) }
+        var deleted = false
+        if pass.deletedIds.contains(id) {
+            deleted = resolveDeletionMarker(id: id, contents: contents, effectiveDeletedIds: &pass.deletedIds, resurrectedIds: &pass.resurrectedIds)
+            if deleted { pass.markersFound.insert(id) } else { pass.markersGone.insert(id) }
+        }
+        if !deleted, pass.deletingIds.contains(id) { removeOvertakenPendingDeletion(id, contents: contents) }
         return deleted
+    }
+
+    private func removeOvertakenPendingDeletion(_ id: String, contents: ConversationFileContents) {
+        do {
+            try DataAreaQueue.conversation(id).run("take the delete of \(id) off the list") {
+                try ConversationDeletion.removeOvertakenPendingDeletion(conversationId: id, contents: contents, root: area.conversationsURL)
+            }
+        } catch {
+            Logger.database.errorFile("[Index] cannot take the delete of conversation \(id), which came back, off the list: \(error)")
+        }
     }
 
     /// Brings the row of one package up to date with its file.

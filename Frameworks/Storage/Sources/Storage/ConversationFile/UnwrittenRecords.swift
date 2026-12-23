@@ -238,6 +238,19 @@ final class UnwrittenRecords: @unchecked Sendable {
         if let reply { lock.withLock { earlierDrafts[reply] = url } }
     }
 
+    /// The next open would write a reply erased in the file again, or the whole of one whose half was erased, from a draft
+    /// that was there when the conversation was opened.
+    func removeEarlierDrafts(ofErased ids: Set<String>) {
+        let isKnown = lock.withLock { draftReply != nil }
+        for url in FDConvStore.earlierReplyDraftURLs(besides: draftURL) + (isKnown ? [] : [draftURL]) {
+            guard let data = try? Data(contentsOf: url), let draft = try? JSONDecoder().decode(FDConvStore.ReplyDraft.self, from: data),
+                  !ids.isDisjoint(with: [draft.id, draft.interruptedId, draft.previousInterruptedId].compactMap(\.self))
+            else { continue }
+            try? FileManager.default.removeItem(at: url)
+            lock.withLock { _ = earlierDrafts.removeValue(forKey: draft.id) }
+        }
+    }
+
     private func removeEarlierDrafts(of replies: Set<String>) {
         let urls = lock.withLock { replies.compactMap { earlierDrafts.removeValue(forKey: $0) } }
         for url in urls { try? FileManager.default.removeItem(at: url) }
