@@ -1077,10 +1077,11 @@ public final class FDConvStore {
     }
 
     /// The draft, nil when there is none or it cannot be read.
-    public func readReplyDraft() -> ReplyDraft? { readReplyDraft(at: replyDraftURL) }
+    public func readReplyDraft() -> ReplyDraft? { try? readReplyDraft(at: replyDraftURL) }
 
-    private func readReplyDraft(at url: URL) -> ReplyDraft? {
-        guard let data = try? queue.run("read the reply draft of conversation \(conversationId)", { try Data(contentsOf: url) }) else { return nil }
+    /// Nil when what was read is no draft; throws when it cannot be read.
+    private func readReplyDraft(at url: URL) throws -> ReplyDraft? {
+        let data = try queue.run("read the reply draft of conversation \(conversationId)") { try Data(contentsOf: url) }
         return try? JSONDecoder().decode(ReplyDraft.self, from: data)
     }
 
@@ -1121,9 +1122,10 @@ public final class FDConvStore {
     /// (`completeInterruptedReply`). Nothing is written when the reply is in the file already, when nothing had arrived, or
     /// when the record it goes under is gone; the draft is removed then too. The draft's holders (generated images) are
     /// written after the reply's record, or, when there is none (only images arrived), where it would have gone; those in
-    /// the file already are not written again. A draft that cannot be read is removed; one that cannot be written stays for
-    /// the next open, its reply shown and written before the next record. Returns the reply record written, or the last
-    /// holder written when only holders were. The drafts that made room for another one are written first.
+    /// the file already are not written again. A file that is no draft is removed. A draft that cannot be read stays for the
+    /// next open, and so does one that cannot be written, its reply shown and written before the next record. Returns the
+    /// reply record written, or the last holder written when only holders were. The drafts that made room for another one
+    /// are written first.
     ///
     /// Another device may have gone on meanwhile, and what it wrote may come before or after this. So nothing here is newer
     /// than when the reply was received, not even a select to keep pi's last line on the active branch: the conversation
@@ -1142,7 +1144,7 @@ public final class FDConvStore {
 
     private func recoverReplyDraft(at url: URL) throws -> ConversationEntry? {
         guard hasReplyDraft(at: url) else { return nil }
-        guard let draft = readReplyDraft(at: url) else {
+        guard let draft = try readReplyDraft(at: url) else {
             removeRecoveredDraft(at: url)
             return nil
         }

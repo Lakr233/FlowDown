@@ -358,4 +358,47 @@ struct EarlierReplyDraftTests {
             }
         }
     }
+
+    // MARK: A Draft That Cannot Be Read
+
+    private static func setDraftsReadable(_ isReadable: Bool, of id: String, root: URL) throws {
+        for url in drafts(of: id, root: root) {
+            try FileManager.default.setAttributes([.posixPermissions: isReadable ? 0o644 : 0o000], ofItemAtPath: url.path)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func `a draft that cannot be read stays for the next open`(isAside: Bool) async throws {
+        try await DataAreaSandbox.withAsync("unread-draft") { sandbox in
+            let root = try ConvArea.area(sandbox).conversationsURL
+            let id = F.newId()
+            let file = try ConversationPackage.jsonlURL(package: F.package(id: id, root: root))
+            try ConversationFileWriter.appending(ConvArea.user("u1", parent: nil, ms: F.creationMs + 1000, text: "Question"), to: Data(contentsOf: file)).write(to: file)
+            try await DataAreaQueue.conversation(id).perform {
+                let first = try FDConvStore.open(conversationId: id, creation: ConvArea.creation(), root: root)
+                let draft = FDConvStore.ReplyDraft(parentId: "u1", id: "whole", interruptedId: nil, reply: Self.reply("The answer", ms: F.creationMs + 2000), launchId: FDConvStore.orphanedLaunchId)
+                try first.writeReplyDraft(draft)
+                first.close()
+                if isAside { try FileManager.default.moveItem(at: first.replyDraftURL, to: FDConvStore.earlierReplyDraftURL(besides: first.replyDraftURL)) }
+
+                try Self.setDraftsReadable(false, of: id, root: root)
+                let store = try FDConvStore.open(conversationId: id, creation: ConvArea.creation(), root: root)
+                _ = try? store.recoverReplyDraft()
+                #expect(Self.drafts(of: id, root: root).count == 1, "removed without being read")
+                // The next reply is done with the draft.
+                try store.writeReplyDraft(.init(parentId: "u1", id: "next", interruptedId: nil, reply: Self.reply("Next", ms: F.creationMs + 9000)))
+                store.removeReplyDraft()
+                store.close()
+
+                try Self.setDraftsReadable(true, of: id, root: root)
+                let again = try FDConvStore.open(conversationId: id, creation: ConvArea.creation(), root: root)
+                try again.recoverReplyDraft()
+                #expect(Self.texts(again) == ["The answer"] && Self.drafts(of: id, root: root).isEmpty)
+                // What was read and is no draft goes.
+                try Data("{".utf8).write(to: isAside ? FDConvStore.earlierReplyDraftURL(besides: again.replyDraftURL) : again.replyDraftURL)
+                #expect(try again.recoverReplyDraft() == nil && Self.drafts(of: id, root: root).isEmpty)
+                again.close()
+            }
+        }
+    }
 }
