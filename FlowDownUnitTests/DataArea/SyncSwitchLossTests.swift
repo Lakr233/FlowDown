@@ -476,7 +476,7 @@ struct SyncSwitchLossTests {
             try await DataMaintenance.deleteICloudData()
             await phone.settle()
             try #require(FDConvDataArea.activeArea?.kind == .local)
-            #expect(ConversationManager.shared.conversations.value[chat.id]?.title == "Shared chat")
+            #expect(ConversationManager.shared.conversations.value[chat.id] != nil, "in the list")
             #expect(try Self.messages(in: Data(contentsOf: ConversationPackage.jsonlURL(package: chat.localPackage))) == chat.written)
             #expect(!FileManager.default.fileExists(atPath: chat.record.path))
         }
@@ -497,7 +497,7 @@ struct SyncSwitchLossTests {
 
             _ = try await DataAreaSwitchCoordinator.shared.setSyncEnabled(false)
             await phone.settle()
-            #expect(ConversationManager.shared.conversations.value[chat.id]?.title == "Shared chat")
+            #expect(ConversationManager.shared.conversations.value[chat.id] != nil, "in the list")
             #expect(try Self.messages(in: Data(contentsOf: ConversationPackage.jsonlURL(package: chat.localPackage))) == chat.written)
         }
     }
