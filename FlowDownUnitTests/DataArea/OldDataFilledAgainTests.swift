@@ -142,6 +142,24 @@ struct OldDataFilledAgainTests {
         }
     }
 
+    @Test @MainActor
+    func `a file that cannot be read and may be an old conversation is named when it keeps the old data`() async throws {
+        try await Self.withDevice("fill-named") { device, area in
+            let package = try Self.package(Self.chats[0], in: area)
+            let renamed = package.deletingLastPathComponent().appendingPathComponent("My trip.fdconv", isDirectory: true)
+            await device.startAgain {
+                try? FileManager.default.moveItem(at: package, to: renamed)
+                Self.replace(ConversationPackage.jsonlURL(package: renamed), with: Data("damaged".utf8))
+            }
+            await #expect(throws: UnreadableConversationFile(name: "My trip.fdconv")) {
+                try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
+                    _ = try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion()
+                }
+            }
+            await device.settle()
+        }
+    }
+
     // MARK: Cannot Be Filled
 
     @Test @MainActor

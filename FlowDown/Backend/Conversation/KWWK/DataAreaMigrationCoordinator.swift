@@ -19,6 +19,12 @@ struct DataAreaReimportOutcome: Equatable, Sendable {
     }
 }
 
+/// Keeps the old data: it may be a conversation of it that was moved, and nothing in the file says so any more.
+struct UnreadableConversationFile: Error, Equatable {
+    /// The name the person gave its package.
+    let name: String
+}
+
 /// Outcome of advancing an unfinished read-only legacy CloudKit catch-up pull during a background processing task.
 enum BackgroundLegacyPullOutcome: String, Equatable, Sendable {
     case notNeeded
@@ -1682,7 +1688,8 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     }
 
     /// For "Delete Old Data", inside `runSerializedOperation`: does what "Migrate Data" does once more, because 5.x may have
-    /// been used since, here or on another device. False when something may be left that exists only in the old data.
+    /// been used since, here or on another device. False when something may be left that exists only in the old data;
+    /// `UnreadableConversationFile` when that is for a file the person can do something about.
     func moveOldDataBeforeDeletion() async throws -> Bool {
         // What the person asked to bring back may be in the old data only.
         let isUnfinished = state.withLock { $0.session.map { $0.isRequested && !$0.isFinished } ?? false }
@@ -1711,6 +1718,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                 state.withLock { $0.legacyCloudPullDeferred = false }
                 applyStateSnapshot(restored, for: area)
             }
+            if let name = outcome.result.unreadablePackage { throw UnreadableConversationFile(name: name) }
             guard outcome.isEverythingMoved,
                   LocalSecretFailures.all(in: LocalSecretFailures.fileURL(for: area)).isEmpty
             else { return false }

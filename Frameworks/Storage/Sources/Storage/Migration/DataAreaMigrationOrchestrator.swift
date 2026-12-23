@@ -100,6 +100,8 @@ public struct MigrationRunResult: Equatable, Sendable {
     public var conversationsDeferredNotDownloaded = 0
     /// Whether this run completed a legacy CloudKit pull (its conversations and deletions are migrated in the same run).
     public var legacyPullCompleted = false
+    /// The name of a package that cannot be read and may be the one of an old conversation: nothing says whose it is.
+    public var unreadablePackage: String?
     public var state: MigrationState = .init()
 
     public init() {}
@@ -1161,6 +1163,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 packages: packages,
                 onlyInICloud: onlyInICloud,
                 wasWrittenFromPull: written.contains(lower),
+                unreadablePackage: &result.unreadablePackage,
             )
             switch outcome {
             case .migrated:
@@ -1880,6 +1883,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         packages: FDConvStore.PackageListing,
         onlyInICloud: Set<String>?,
         wasWrittenFromPull: Bool,
+        unreadablePackage: inout String?,
     ) async throws -> ItemOutcome {
         let lower = summary.objectId.lowercased()
         let failKey = MigrationState.failureKey(kind: .conversation, id: summary.objectId)
@@ -1919,8 +1923,9 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             switch damage(to: lower, packages: packages) {
             case .none: break
             case let .package(url): damagedPackage = url
-            case .unknownPackage:
+            case let .unknownPackage(url):
                 guard wasMovedWhole else { break }
+                unreadablePackage = url.lastPathComponent
                 Logger.database.errorFile("[Migration] a package that cannot be read may be the one of conversation \(lower)")
                 return .failed
             }
@@ -2087,7 +2092,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         case none
         case package(URL)
         /// There is a package that cannot be read, and it may be this conversation's.
-        case unknownPackage
+        case unknownPackage(URL)
     }
 
     /// Whether the package of a conversation is here and cannot be read. Not when it is gone, or only not downloaded.
@@ -2097,16 +2102,16 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         let renamed = packages.damagedRenamed()
         guard !renamed.isEmpty, shortIdsNotDownloaded()?.contains(ConversationPackage.shortId(lowerId)) != true else { return .none }
         // A name the user gave does not say whose package it is, but the index may know it from before.
-        var isUnknown = false
+        var unknown: URL?
         for package in renamed {
             let path = FDConvStore.relativePath(ofPackage: package, root: area.conversationsURL)
             guard let row = path.flatMap({ (try? reconciler?.index.entry(packagePath: $0)) ?? nil }), row.problem == nil, !row.isPlaceholderId else {
-                isUnknown = true
+                unknown = package
                 continue
             }
             if row.id == lowerId { return .package(package) }
         }
-        return isUnknown ? .unknownPackage : .none
+        return unknown.map(Damage.unknownPackage) ?? .none
     }
 
     /// Whether a conversation that was moved before has no package any more, as far as this device can tell: not when only
