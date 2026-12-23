@@ -283,10 +283,13 @@ struct DataAreaMainThreadTests {
         let formatURL = areaRoot.appendingPathComponent(DataAreaFormat.fileName, isDirectory: false)
         let formatPlaceholder = try F.placeholder(for: formatURL)
 
-        // Seed two row-less 6.0 conversations inside the data area.
+        // Seed two row-less 6.0 conversations inside the data area. The first listing after a launch without an index
+        // has the newest month only, so they are the newest ones: a chat the app made just before this test may still be
+        // on its way to a file, and on a slow machine it ends up in this folder, as the only one of a newer month.
+        let newest = ConversationTimestamp.milliseconds(of: Date())
         let conv1 = F.newId()
         let msg1 = F.newId()
-        let ms1 = F.creationMs + 10_000
+        let ms1 = newest + 10_000
         var file1 = try F.jsonl(id: conv1, entries: [], creationMs: ms1)
         file1 = try ConversationFileWriter.appending(ConvArea.user(msg1, parent: nil, ms: ms1 + 1, text: "Hello from iCloud"), to: file1)
         for (index, record) in ConversationInfo(title: "Launched From iCloud").records(parentId: msg1).enumerated() {
@@ -299,7 +302,7 @@ struct DataAreaMainThreadTests {
         try ConversationPackage.write(jsonl: file1, attachments: [:], to: ConversationPackage.packageURL(root: conversationsURL, conversationId: conv1, creationMilliseconds: ms1))
 
         let conv2 = F.newId()
-        let ms2 = F.creationMs + 11_000
+        let ms2 = newest + 11_000
         var file2 = try F.jsonl(id: conv2, entries: [], creationMs: ms2)
         for (index, record) in ConversationInfo(title: "Queued Intent Target").records(parentId: nil).enumerated() {
             let entry = ConversationEntry(

@@ -202,6 +202,24 @@ struct KeptToolServerTests {
     }
 
     @Test @MainActor
+    func `a model is selected also while no conversation is open yet`() async throws {
+        try await SyncedDevice.with("no-chat-yet") { device in
+            try await device.open()
+            let model = CloudModel(deviceId: "device-a", model_identifier: "test/only", endpoint: "https://only.example.invalid/v1/chat/completions")
+            ModelManager.shared.insertCloudModel(model)
+            await SmallFilesCoordinator.shared.waitForPendingWrites()
+            await device.settle()
+            ModelManager.ModelIdentifier.defaultModelForConversation = ""
+            let chatView = ChatView()
+            try #require(chatView.conversationIdentifier == nil)
+            let candidate = try #require(ModelManager.shared.automaticSelectionCandidate())
+
+            chatView.onRichEditorRequestAutomaticModelSelection()
+            #expect(ModelManager.ModelIdentifier.defaultModelForConversation == candidate)
+        }
+    }
+
+    @Test @MainActor
     func `Erase All Data forgets the default model, tool servers and sign-ins`() async throws {
         try await SyncedDevice.with("forget-erase") { device in
             try await device.open()
