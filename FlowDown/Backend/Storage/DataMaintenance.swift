@@ -153,10 +153,11 @@ enum DataMaintenance {
             await FilesRequestRunner.shared.wipe()
             defer { FilesCopyKeeper.shared.resume() }
             let erased = await ConversationManager.shared.endAllRepliesBeforeErase()
-            let legacyConversationIds = legacyDB.conversationList().map(\.id)
-            let legacyCloudModelIds = legacyDB.cloudModelList().map(\.objectId)
-            let legacyMCPServerIds = legacyDB.modelContextServerList().map(\.objectId)
-            let legacyTemplateIds = legacyDB.templateList().map(\.objectId)
+            let oldDatabase = DataAreaMigrationCoordinator.shared.oldDatabaseToErase(for: activeArea)
+            let legacyConversationIds = oldDatabase.conversationList().map(\.id)
+            let legacyCloudModelIds = oldDatabase.cloudModelList().map(\.objectId)
+            let legacyMCPServerIds = oldDatabase.modelContextServerList().map(\.objectId)
+            let legacyTemplateIds = oldDatabase.templateList().map(\.objectId)
 
             await MainActor.run {
                 ChatSelection.shared.select(.none)

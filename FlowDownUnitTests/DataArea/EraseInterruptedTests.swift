@@ -102,6 +102,36 @@ struct EraseInterruptedTests {
         }
     }
 
+    // MARK: Erase All Data With Sync On
+
+    @Test @MainActor
+    func `erasing again after an erase that was closed halfway marks what is only in the old database as deleted, too`() async throws {
+        try await SyncedDevice.with("erase-again", oldDatabase: OldAppData.seed) { device in
+            let notMoved = [OldAppData.chatIds[0], OldAppData.modelId, OldAppData.serverId]
+            DataAreaMigrationCoordinator.shared.itemFailureHook = { if notMoved.contains($0.id) { throw CocoaError(.fileReadUnknown) } }
+            let area = try await device.launch()
+            try #require(area.kind == .iCloud && device.conversationIds(in: area) == [OldAppData.chatIds[1]])
+            try #require(device.modelFiles(in: area).isEmpty)
+
+            // The app was closed right before the first marker.
+            try OldDatabaseRecordStore.update(at: OldDatabaseRecordStore.fileURL(for: area)) { record in
+                record.isErased = true
+                record.erasedArea = area.identity
+            }
+            await device.startAgain()
+            let again = try #require(FDConvDataArea.activeArea)
+            try #require(device.conversationIds(in: again) == [OldAppData.chatIds[1]])
+            try await DataMaintenance.eraseAllData()
+            await device.settle()
+            let unmarked = OldAppData.chatIds.filter {
+                ConversationDeletion.marker(at: ConversationDeletion.markerURL(root: again.conversationsURL, conversationId: $0)) == nil
+            }
+            #expect(unmarked.isEmpty)
+            #expect(SmallFileStore.hasDeletionMarker(id: OldAppData.modelId, kind: .model, in: again))
+            #expect(SmallFileStore.hasDeletionMarker(id: OldAppData.serverId, kind: .mcp, in: again))
+        }
+    }
+
     // MARK: Reset
 
     @Test @MainActor

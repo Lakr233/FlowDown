@@ -345,6 +345,16 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         oldDatabaseKnowledge.withLock { $0 = OldDatabaseKnowledge(url: url, record: record) }
     }
 
+    /// The old database whose items `DataMaintenance.eraseAllData()` marks as deleted in `area`. After an erase there that was
+    /// closed halfway it counts as finished, but not everything in it may have its deletion marker yet.
+    func oldDatabaseToErase(for area: (any DataArea)?) -> any LegacyDatabaseReading {
+        let database = AppEnvironment.current.legacyDatabase
+        guard let area, database.hasLegacyDatabase, let record = try? oldDatabaseRecord(for: area),
+              record.isErased == true, record.erasedArea == area.identity
+        else { return legacyDB }
+        return database
+    }
+
     /// `DataMaintenance.eraseAllData()` erased everything: what the old database still holds comes back nowhere, although
     /// only the deletion markers of an iCloud data area say what was deleted. Returns what takes that back.
     func markOldDatabaseErasedOnQueue(for area: any DataArea) throws -> () -> Void {
