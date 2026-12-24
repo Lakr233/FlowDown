@@ -110,7 +110,9 @@ struct DataControlLegacyDataTests {
             "Some conversations are still downloading from iCloud. The update continues automatically once they are here.",
             "%@ To keep your iCloud data end-to-end encrypted, turn on Advanced Data Protection for iCloud in system Settings. Turning off sync keeps your data on this device and does not delete iCloud data.",
             "Delete",
-            "Deleting...",
+            "Deleting…",
+            "Deleting Old Data",
+            "Old Data Deleted",
             "Old Data",
             "Clean Up and Reset",
         ]

@@ -5,12 +5,18 @@ import UIKit
 enum DeletionKind: Equatable {
     /// "Erase All Data".
     case everything
+    /// "Delete Old Data", without a migration page.
+    case oldData
 
     /// How far it is. Nil once there is nothing to tell any more. On the main thread.
     @MainActor
     var viewState: AnyPublisher<DeletionViewState?, Never> {
         switch self {
         case .everything: DataEraser.shared.progress.map { $0.map(DeletionViewState.make) }.eraseToAnyPublisher()
+        case .oldData:
+            OldDataDeletionRun.shared.phase
+                .combineLatest(OldDataDeletionRun.shared.isDeviceDone) { DeletionViewState.makeOldData($0, isDeviceDone: $1) }
+                .eraseToAnyPublisher()
         }
     }
 
@@ -21,6 +27,8 @@ enum DeletionKind: Equatable {
             Task {
                 do { try await DataEraser.shared.retry() } catch { Logger.app.errorFile("[Erase] not everything was erased: \(error.logCode)") }
             }
+        case .oldData:
+            OldDataDeletionRun.shared.startAgain()
         }
     }
 
@@ -29,6 +37,7 @@ enum DeletionKind: Equatable {
     func endFinished() {
         switch self {
         case .everything: DataEraser.shared.forgetFinished()
+        case .oldData: OldDataDeletionRun.shared.endFinished()
         }
     }
 }
@@ -90,6 +99,39 @@ struct DeletionViewState: Equatable {
             actionBar = .deletionFailed
         }
         return DeletionViewState(title: title, subtitle: subtitle, rows: [models, conversations], footer: footer, actionBar: actionBar)
+    }
+
+    static func makeOldData(_ phase: OldDataDeletionRun.Phase, isDeviceDone: Bool) -> DeletionViewState? {
+        let failure: (any Error)?
+        switch phase {
+        case .none:
+            return nil
+        case .done:
+            return DeletionViewState(
+                title: String(localized: "Old Data Deleted"), subtitle: String(localized: "Your data in this version is not affected."),
+                rows: steps(.device, .previousCloud, done: 2), actionBar: .deletionFinished,
+            )
+        case .running:
+            failure = nil
+        case let .failed(error):
+            failure = error
+        }
+        return DeletionViewState(
+            title: failure == nil ? String(localized: "Deleting Old Data") : String(localized: "Deletion Not Finished"),
+            subtitle: failure?.localizedDescription
+                ?? String(localized: "The data an earlier version of FlowDown kept on this device and in iCloud is being deleted. Your data in this version is not affected."),
+            rows: steps(.device, .previousCloud, done: isDeviceDone ? 1 : 0, isFailed: failure != nil),
+            actionBar: failure == nil ? .deletingInBackground : .deletionFailed,
+        )
+    }
+
+    /// One after the other, and nobody knows how long either takes.
+    private static func steps(_ kinds: MigrationStepKind..., done: Int, isFailed: Bool = false) -> [MigrationStepItem] {
+        kinds.enumerated().map { index, kind in
+            if index < done { return MigrationStepItem(kind: kind, status: .completed, result: String(localized: "Deleted")) }
+            guard index == done else { return MigrationStepItem(kind: kind, status: .pending) }
+            return MigrationStepItem(kind: kind, status: isFailed ? .warning(count: 0) : .running(detail: nil))
+        }
     }
 }
 
@@ -209,6 +251,9 @@ final class DeletionPage: StepsPage, UITableViewDelegate {
         case conversations
         case finished
         case failed
+        case oldData = "old-data"
+        case oldDataFinished = "old-data-finished"
+        case oldDataFailed = "old-data-failed"
 
         static var current: DeletionPreview? {
             ProcessInfo.processInfo.environment[environmentKey].flatMap(DeletionPreview.init)
@@ -220,6 +265,9 @@ final class DeletionPage: StepsPage, UITableViewDelegate {
             case .conversations: .make(.init(step: .conversations, erased: 137, total: 370, isSynced: true))
             case .finished: .make(.init(step: .finished, erased: 370, total: 370, isSynced: true))
             case .failed: .make(.init(step: .failed(left: 3), erased: 367, total: 370, isSynced: true))
+            case .oldData: .makeOldData(.running, isDeviceDone: true)
+            case .oldDataFinished: .makeOldData(.done, isDeviceDone: true)
+            case .oldDataFailed: .makeOldData(.failed(LegacyDataCleanupError.cloudDeleteFailed), isDeviceDone: true)
             }
         }
     }

@@ -164,7 +164,7 @@ enum LegacyDataCleanup {
 
     /// Deletes the local 5.x database folders, then the 5.x CloudKit zone, and records success.
     /// Throws without setting the flag when either step fails; calling it again retries both steps.
-    static func deleteLegacyData(using dependencies: Dependencies = .live) async throws {
+    static func deleteLegacyData(using dependencies: Dependencies = .live, didDeleteOnDevice: () async -> Void = {}) async throws {
         do {
             try deleteLocalDatabase(using: dependencies)
         } catch {
@@ -172,6 +172,7 @@ enum LegacyDataCleanup {
             throw LegacyDataCleanupError.localDeleteFailed
         }
         Logger.app.infoFile("[LegacyDataCleanup] legacy database folders removed")
+        await didDeleteOnDevice()
 
         do {
             try await dependencies.deleteCloudZone()

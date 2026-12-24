@@ -457,12 +457,8 @@ extension SettingController.SettingContent {
                 guard let self, !MigrationFlow.showsRunningDeletion(from: self) else { return }
                 Self.presentDeleteLegacyDataConfirmation(from: self) { [weak self] in
                     guard let self, !MigrationFlow.showsRunningDeletion(from: self) else { return }
-                    Indicator.progress(title: "Deleting...", controller: self) { completion in
-                        try await self.performLegacyDataDeletion()
-                        await completion { [weak self] in
-                            Indicator.present(title: "Deleted", referencingView: self?.view)
-                        }
-                    }
+                    OldDataDeletionRun.shared.start(onOwnPage: true) { try await self.performLegacyDataDeletion() }
+                    MigrationFlow.present(from: self, entry: .deletion(.oldData))
                 }
             }
             deleteLegacyDataRow = deleteRow
@@ -488,8 +484,8 @@ extension SettingController.SettingContent {
         }
 
         /// Shows "Migrate Data" until old data has been deleted, and "Delete Old Data" only once the upgrade has
-        /// fully finished with nothing failed. While the migration page deletes, and until it was ended after that, it is behind
-        /// "Migrate Data".
+        /// fully finished with nothing failed. While it is deleted, the row it began with opens the page about that: "Migrate Data"
+        /// for the migration page, also until that was ended.
         func applyLegacyDataRows(_ snapshot: MigrationFlowSnapshot) {
             let deleted = LegacyDataCleanup.isDeleted(defaults: currentCleanupDependencies.defaults)
             var showMigrate = !deleted || OldDataDeletionRun.shared.isOnPage
@@ -498,7 +494,7 @@ extension SettingController.SettingContent {
                 snapshot, persisted: persisted, hasLegacyDatabase: hasLegacyDatabaseProvider(),
                 defaults: currentCleanupDependencies.defaults,
             )
-            if OldDataDeletionRun.shared.isRunning { showDelete = false }
+            if OldDataDeletionRun.shared.isRunning { showDelete = OldDataDeletionRun.shared.hasOwnPage }
             #if DEBUG
                 if legacyCleanupDependencies == nil, let preview = DataControlPreview.legacyRows {
                     showMigrate = preview.showMigrate
@@ -511,9 +507,11 @@ extension SettingController.SettingContent {
             deleteLegacyDataSeparator?.isHidden = !showDelete
             legacyDataHeaderContainer?.isHidden = !(showMigrate || showDelete)
             legacyDataHeaderSeparator?.isHidden = !(showMigrate || showDelete)
-            deleteLegacyDataRow?.descriptionLabel.text = legacyDeletionFailed || OldDataDeletionRun.shared.hasFailed
-                ? String(localized: "Some old data could not be deleted. Tap to try again.")
-                : String(localized: "Remove the data an earlier version of FlowDown kept on this device and in iCloud.")
+            deleteLegacyDataRow?.configure(
+                description: OldDataDeletionRun.shared.isRunning ? "Deleting…"
+                    : legacyDeletionFailed || OldDataDeletionRun.shared.hasFailed ? "Some old data could not be deleted. Tap to try again."
+                    : "Remove the data an earlier version of FlowDown kept on this device and in iCloud.",
+            )
         }
 
         private var currentCleanupDependencies: LegacyDataCleanup.Dependencies {
@@ -596,7 +594,9 @@ extension SettingController.SettingContent {
                         throw LegacyDataCleanupError.localDeleteFailed
                     }
                 }
-                try await LegacyDataCleanup.deleteLegacyData(using: dependencies)
+                try await LegacyDataCleanup.deleteLegacyData(using: dependencies) {
+                    await MainActor.run { OldDataDeletionRun.shared.isDeviceDone.send(true) }
+                }
             }
         }
     }

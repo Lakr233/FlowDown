@@ -223,6 +223,7 @@ final class MigrationProgressPage: StepsPage, UITableViewDelegate {
     }
 
     private func show(_ phase: OldDataDeletionRun.Phase) {
+        guard !OldDataDeletionRun.shared.hasOwnPage else { return }
         switch phase {
         case .none: return
         case .running, .done:
@@ -238,7 +239,7 @@ final class MigrationProgressPage: StepsPage, UITableViewDelegate {
     /// What went wrong is said once, on a page the person sees.
     private func noteDeletionShown() {
         let phase = OldDataDeletionRun.shared.phase
-        guard viewIfLoaded?.window != nil, case let .failed(error) = phase.value else { return }
+        guard !OldDataDeletionRun.shared.hasOwnPage, viewIfLoaded?.window != nil, case let .failed(error) = phase.value else { return }
         phase.send(.none)
         Indicator.present(error, on: self)
     }

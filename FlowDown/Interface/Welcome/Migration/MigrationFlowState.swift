@@ -7,6 +7,9 @@ enum MigrationStepKind: Hashable, Sendable {
     case smallFiles
     case conversations
     case legacyCloud
+    /// Of `DeletionPage` only.
+    case device
+    case previousCloud
 
     var localizedTitle: String {
         switch self {
@@ -16,6 +19,10 @@ enum MigrationStepKind: Hashable, Sendable {
             String(localized: "Conversations (Migration Page)", defaultValue: "Conversations")
         case .legacyCloud:
             String(localized: "History")
+        case .device:
+            String(localized: "This Device")
+        case .previousCloud:
+            String(localized: "Previous iCloud")
         }
     }
 }

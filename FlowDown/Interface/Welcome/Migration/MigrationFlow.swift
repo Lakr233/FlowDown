@@ -59,7 +59,7 @@ final class MigrationFlow {
         if DataEraser.shared.isRunning {
             present(from: presenter, entry: .deletion(.everything))
         } else if OldDataDeletionRun.shared.isRunning {
-            present(from: presenter, entry: .reimport)
+            present(from: presenter, entry: OldDataDeletionRun.shared.hasOwnPage ? .deletion(.oldData) : .reimport)
         } else {
             return false
         }

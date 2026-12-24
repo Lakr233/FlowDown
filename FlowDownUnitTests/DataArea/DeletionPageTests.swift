@@ -210,6 +210,58 @@ struct DeletionPageTests {
         }
     }
 
+    // MARK: Delete Old Data
+
+    @Test
+    func `old data is deleted on this device, then in iCloud, and what failed is tried again`() async throws {
+        let run = OldDataDeletionRun.shared
+        defer { run.phase.send(.none) }
+        let presenter = UIViewController()
+        try await withAsyncWindow(size: CGSize(width: 390, height: 844), root: presenter) { _, _ in
+            var tries = 0
+            let (steps, next) = AsyncStream.makeStream(of: Void.self)
+            var iterator = steps.makeAsyncIterator()
+            run.start(onOwnPage: true) {
+                tries += 1
+                run.isDeviceDone.send(true)
+                await iterator.next()
+                if tries == 1 { throw LegacyDataCleanupError.cloudDeleteFailed }
+            }
+            #expect(run.isRunning && !run.isOnPage, "not on the migration page")
+            // What "Migrate Data" and all the others open meanwhile.
+            let page = try Self.page(over: presenter) { #expect(MigrationFlow.showsRunningDeletion(from: presenter)) }
+            #expect(page.viewState?.rows.map(\.kind) == [.device, .previousCloud])
+            #expect(page.viewState?.rows.map(\.status) == [.running(detail: nil), .pending])
+            #expect(page.viewState?.actionBar == .deletingInBackground)
+            try await ConvTest.waitUntil { page.viewState?.rows.map(\.status) == [.completed, .running(detail: nil)] }
+
+            next.yield()
+            try await ConvTest.waitUntil { page.viewState?.actionBar == .deletionFailed }
+            #expect(page.titleLabel.text == String(localized: "Deletion Not Finished"))
+            #expect(page.subtitleLabel.text == LegacyDataCleanupError.cloudDeleteFailed.errorDescription)
+            #expect(page.viewState?.rows.map(\.status) == [.completed, .warning(count: 0)])
+            #expect(run.hasFailed)
+
+            next.yield()
+            page.actionBar.primaryButton.sendActions(for: .touchUpInside)
+            try await ConvTest.waitUntil { page.viewState?.actionBar == .deletionFinished }
+            #expect(tries == 2 && !run.hasFailed)
+            #expect(page.titleLabel.text == String(localized: "Old Data Deleted"))
+            page.actionBar.primaryButton.sendActions(for: .touchUpInside)
+            try await ConvTest.waitUntil(timeout: .seconds(5)) { presenter.presentedViewController == nil }
+            if case .none = run.phase.value {} else { Issue.record("still told") }
+        }
+    }
+
+    @Test
+    func `one that a migration page began stays on that page`() async {
+        let run = OldDataDeletionRun.shared
+        defer { run.phase.send(.none) }
+        let deletion = run.start {}
+        #expect(run.isRunning && run.isOnPage && !run.hasOwnPage)
+        await deletion?.value
+    }
+
     private static func page(over presenter: UIViewController, _ present: () -> Void) throws -> DeletionPage {
         present()
         let navigation = try #require(presenter.presentedViewController as? UINavigationController)
