@@ -1099,9 +1099,10 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         // The earlier run for this device could not tell what is gone: this one cannot either, and what it reads is kept.
         let onlyInICloud = !configuration.restoresLostConversations ? [] : onlyPulled ? nil : shortIdsNotDownloaded()
         // Nor do those deleted in 5.x, which only leave a marker, nor in a run for what was pulled those it has nothing for: they
-        // are gone through again only while something waits for a download.
+        // are gone through again only while something waits for a download, or to retry what failed.
+        let countsOnlyPulled = configuration.onlyPulledConversations || cloudPullCompletedThisRun && state.hasGoneThroughDevice
         let uncounted = deleted.union(summaries.filter {
-            $0.removed || configuration.onlyPulledConversations && !source.isConversationTouchedByPull($0.objectId)
+            $0.removed || countsOnlyPulled && !source.isConversationTouchedByPull($0.objectId)
         }.map { $0.objectId.lowercased() })
         let totalConversations = summaries.count - uncounted.count
         var processedConversations = 0
@@ -1171,6 +1172,8 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 startedAreaIdentity: startedAreaIdentity,
                 packages: packages,
                 onlyInICloud: onlyInICloud,
+                // As in `countConversations`: one that should be deleted is on neither side.
+                isOnlyInHistory: deviceIds.contains(lower) ? false : summary.removed ? nil : true,
                 wasWrittenFromPull: written.contains(lower),
                 unreadablePackage: &result.unreadablePackage,
             )
@@ -1903,6 +1906,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         startedAreaIdentity: String,
         packages: FDConvStore.PackageListing,
         onlyInICloud: Set<String>?,
+        isOnlyInHistory: Bool?,
         wasWrittenFromPull: Bool,
         unreadablePackage: inout String?,
     ) async throws -> ItemOutcome {
@@ -1929,6 +1933,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 id: summary.objectId,
                 title: summary.title,
                 error: error,
+                isOnlyInHistory: isOnlyInHistory,
                 state: &state,
                 writer: writer,
                 configuration: configuration,
@@ -1990,6 +1995,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 id: summary.objectId,
                 title: snapshot.conversation.title,
                 error: error,
+                isOnlyInHistory: isOnlyInHistory,
                 state: &state,
                 writer: writer,
                 configuration: configuration,
@@ -2101,6 +2107,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 id: summary.objectId,
                 title: snapshot.conversation.title,
                 error: error,
+                isOnlyInHistory: isOnlyInHistory,
                 state: &state,
                 writer: writer,
                 configuration: configuration,
@@ -2606,6 +2613,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         id: String,
         title: String,
         error: Error,
+        isOnlyInHistory: Bool? = nil,
         state: inout MigrationState,
         writer: MigrationCheckpointWriter,
         configuration: Configuration,
@@ -2620,7 +2628,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             attempts: attempts,
             lastError: error.localizedDescription,
             lastAttemptMs: nowMs,
-            isOnlyInLegacyHistory: state.failedItems[failKey]?.isOnlyInLegacyHistory,
+            isOnlyInLegacyHistory: isOnlyInHistory ?? state.failedItems[failKey]?.isOnlyInLegacyHistory,
         )
         writer.recordFailureKey(failKey)
         Logger.database.errorFile("[Migration] failed \(kind.rawValue) \(id) (attempt \(attempts)): \(error)")

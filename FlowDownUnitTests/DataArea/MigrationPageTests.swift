@@ -240,6 +240,56 @@ struct MigrationPageTests {
         }
     }
 
+    /// Something of it is not downloaded, so nothing of it is saved as completed yet.
+    @Test
+    func `gone through, this device is done in every phase, also while something of it is not downloaded`() {
+        let state = MigrationState(
+            targetAreaIdentity: "area", smallFilesCompleted: true, conversationsCompleted: true, legacyPullCompletedOnce: true,
+            completedConversations: ["a": 1],
+        )
+        let persisted = LegacyDataCleanup.PersistedMigration(state: state, areaIdentity: "area", syncEnabled: true)
+        #expect(LegacyDataCleanup.isMigrationFullyCompleted(Self.finished(), persisted: persisted), "nothing else is in the way")
+
+        let buttons: [(phase: MigrationProgress.Phase, primary: MigrationBarAction, secondary: MigrationBarAction)] = [
+            // At a launch, before the conversation list is there.
+            (.idle, .none, .none),
+            (.pullingLegacyCloud, .continueInBackground, .none),
+            (.smallFiles, .continueInBackground, .none),
+            (.conversations, .continueInBackground, .none),
+            (.completed, .getStarted, .none),
+            (.stopped, .tryAgain, .dismissLater),
+        ]
+        func snapshot(_ phase: MigrationProgress.Phase, _ change: (inout MigrationFlowSnapshot) -> Void = { _ in }) -> MigrationFlowSnapshot {
+            Self.snapshot(phase, 12, of: 46) {
+                ($0.smallFilesCompleted, $0.conversationsCompleted, $0.isDeviceGoneThrough) = (false, false, true)
+                $0.isMovingPulledHistory = $0.progress.isMigrating
+                ($0.deviceConversationCount, $0.deviceConversationTotal) = (312, 312)
+                change(&$0)
+            }
+        }
+        for (phase, primary, secondary) in buttons {
+            let page = MigrationProgressViewState.make(from: snapshot(phase))
+            #expect(page.steps[..<2] == [
+                MigrationStepItem(kind: .smallFiles, status: .completed),
+                MigrationStepItem(kind: .conversations, status: .completed, result: Self.count(312)),
+            ], "\(phase)")
+            #expect(page.actionBar.primaryAction == primary && page.actionBar.secondaryAction == secondary, "\(phase)")
+            #expect(page.actionBar.isPrimaryEnabled == (primary != .none), "\(phase)")
+            #expect(page.groups[1].footer == (snapshot(phase).progress.isMigrating ? Self.explanation : nil), "\(phase)")
+            #expect(!LegacyDataCleanup.isMigrationFullyCompleted(snapshot(phase), persisted: persisted), "\(phase)")
+
+            let failed = MigrationProgressViewState.make(from: snapshot(phase) { ($0.smallFileFailedCount, $0.conversationFailedCount) = (1, 3) })
+            #expect(failed.steps[..<2] == [
+                MigrationStepItem(kind: .smallFiles, status: .warning(count: 1)),
+                MigrationStepItem(kind: .conversations, status: .warning(count: 3), result: "309 / 312"),
+            ], "\(phase)")
+        }
+        // Gone through again at the next launch, before the list is there.
+        let again = MigrationProgressViewState.make(from: snapshot(.smallFiles) { $0.isMovingPulledHistory = false })
+        #expect(again.steps[0].status == .running(detail: nil))
+        #expect(!again.actionBar.isPrimaryEnabled)
+    }
+
     // MARK: The Page
 
     @MainActor
