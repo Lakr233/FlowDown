@@ -92,6 +92,8 @@ class ChatTemplateListController: UIViewController {
             }
             return
         }
+        // This list is newer than the one that still waits.
+        pendingReload = nil
 
         var snapshot = NSDiffableDataSourceSnapshot<Section, ChatTemplate.ID>()
         snapshot.appendSections([.main])
