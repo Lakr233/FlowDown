@@ -2596,7 +2596,8 @@
             }
 
             for category in ["conv", "convfold", "convfile"] { removeMirrorSlot(category: category, key: rel) }
-            try? unsaved.set(nil, for: MappedItemID.conversationPackage(rel).rawIdentifier)
+            let items = [MappedItemID.conversationPackage(rel), .conversationFolder(rel)].map(\.rawIdentifier), files = MappedItemID.conversationFile(rel, name: "").rawIdentifier
+            try? unsaved.clear { items.contains($0) || $0.hasPrefix(files) }
             updateTitleBridge { entries in
                 entries.removeValue(forKey: rel)
             }
@@ -2616,7 +2617,7 @@
                 .appendingPathComponent("import-\(UUID().uuidString).\(ConversationFileFormat.packageExtension)", isDirectory: true)
             defer { try? FileManager.default.removeItem(at: staged) }
             try DataAreaFiles.reading(sourceURL) { try FileManager.default.copyItem(at: $0, to: staged) }
-            let (_, contents, id) = try Self.checked { try FilesConversationChange.contents(ofPackage: staged) }
+            let (_, contents, id) = try Self.checked { try FilesConversationChange.contents(ofConversationFromOutside: staged) }
             let creationMs = try Self.checked { try FilesConversationChange.creationMs(ofConversationFromOutside: contents) }
             let nowMs = ConversationTimestamp.milliseconds(of: config.now())
             var target = DataAreaItems.withoutMaterializing { FDConvStore.existingPackage(conversationId: id, root: convRoot) }

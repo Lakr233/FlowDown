@@ -95,6 +95,14 @@
                 return try Chat(path: #require(FDConvStore.relativePath(ofPackage: url, root: root)), url: url)
             }
 
+            /// With the title known, a list needs nothing of what is in the conversation. Reading it all the same is an error.
+            func makeUnreadable(_ chat: Chat, title: String) throws {
+                let ms = ConversationFolderTests.dayMs
+                let entry = TitleBridgeEntry(id: F.newId(), title: title, creationMs: ms, modifiedMs: ms)
+                try JSONEncoder().encode(TitleBridgeFile(updatedAtMs: ms, entries: [chat.path: entry])).write(to: config.titlesFileURL)
+                try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: chat.jsonl.path)
+            }
+
             func names(_ folder: NSFileProviderItemIdentifier) throws -> [String] { try store.children(of: folder).map(\.name) }
 
             /// What Files gets when the item is opened.
@@ -144,11 +152,7 @@
             let f = try Fixture(kind)
             defer { f.cleanup() }
             let chat = try f.add(title: "Fireworks")
-            // With a title known, nothing in the conversation is read for the list: it could not be.
-            let entry = TitleBridgeEntry(id: F.newId(), title: "Fireworks", creationMs: Self.dayMs, modifiedMs: Self.dayMs)
-            try JSONEncoder().encode(TitleBridgeFile(updatedAtMs: Self.dayMs, entries: [chat.path: entry])).write(to: f.config.titlesFileURL)
-            try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: chat.jsonl.path)
-            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: chat.jsonl.path) }
+            try f.makeUnreadable(chat, title: "Fireworks")
 
             let rows = try f.store.children(of: Self.dayId)
             #expect(Dictionary(uniqueKeysWithValues: rows.map { ($0.itemIdentifier, $0.name) }) == [chat.package: "Fireworks.fdconv", chat.folder: "Fireworks"])
@@ -185,8 +189,10 @@
             let f = try Fixture(kind)
             defer { f.cleanup() }
             let chat = try f.add(title: "Once", records: [Self.message("m", [Self.document("a.txt", "a.txt")])], attachments: ["a.txt": Data("a".utf8)])
-            let ids = f.store.workingSet().entries.map(\.identifier).filter { $0.contains(chat.path) }
-            #expect(ids == [chat.package.rawValue])
+            try f.makeUnreadable(chat, title: "Once")
+            let found = f.store.workingSet()
+            #expect(found.entries.map(\.identifier).filter { $0.contains(chat.path) } == [chat.package.rawValue])
+            #expect(found.unlisted.isEmpty)
         }
 
         // MARK: What Is In It
@@ -311,6 +317,39 @@
             #expect(after.jsonl == before.jsonl && after.attachments == before.attachments && f.config.requests.all().isEmpty)
         }
 
+        /// Its pictures and files have other names than in the `.fdconv`, and none of them would be found.
+        @Test(arguments: Kind.allCases)
+        func `a folder copied out is not taken for the conversation when it is put back`(kind: Kind) throws {
+            let f = try Fixture(kind)
+            defer { f.cleanup() }
+            let bytes = Data("a".utf8), name = ConversationAttachmentFile.fileName(for: bytes, type: ConversationAttachmentFile.text)
+            let chat = try f.add(title: "Trip", records: [Self.message("m", [Self.document(name, "a.md")])], attachments: [name: bytes])
+            let out = f.temporary.appendingPathComponent("Out", isDirectory: true)
+            func copy(_ id: NSFileProviderItemIdentifier, as name: String) throws -> URL {
+                try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+                let copy = out.appendingPathComponent(name, isDirectory: true)
+                try FileManager.default.copyItem(at: f.open(id), to: copy)
+                return copy
+            }
+            let folders = try [copy(chat.folder, as: "Trip"), copy(chat.folder, as: "Trip.fdconv")], package = try copy(chat.package, as: "Whole.fdconv")
+            _ = try f.store.deleteItem(withIdentifier: chat.package)
+            let requests = f.config.requests.all().count
+            for folder in folders {
+                for parent in [Self.conversations, Self.dayId] {
+                    let error = #expect(throws: MappedFileProviderError.self, "\(folder.lastPathComponent)") { try f.store.importDocument(at: folder, toParentItemIdentifier: parent) }
+                    guard case .invalidDocument? = error else {
+                        Issue.record("\(String(describing: error))")
+                        continue
+                    }
+                }
+                #expect(F.exists(folder.appendingPathComponent("a.md")))
+            }
+            #expect(f.config.requests.all().count == requests && f.store.workingSet().entries.allSatisfy { !$0.name.hasPrefix("Trip") })
+
+            let back = try f.store.importDocument(at: package, toParentItemIdentifier: Self.conversations).entry
+            #expect(try Data(contentsOf: ConversationPackage.attachmentURL(package: f.open(back.itemIdentifier), fileName: name)) == bytes)
+        }
+
         @Test(arguments: Kind.allCases)
         func `a rename and a delete of the file change both`(kind: Kind) throws {
             let f = try Fixture(kind)
@@ -325,8 +364,16 @@
             // What another app has open stays where it is.
             #expect(try f.open(chat.file("a.md")) == file)
 
+            // What could not be saved is told only as long as it is there.
+            let unsaved = FilesUnsavedStore(stateFolder: f.config.bridgeStateURL)
+            try Data("written by another app".utf8).write(to: file)
+            _ = f.store.saveChange(at: file)
+            try #require(Set(unsaved.all(nowMs: Self.dayMs).keys) == [chat.file("a.md").rawValue])
+            try unsaved.set(FilesUnsavedReason(kind: .failed, domain: "", code: 0, atMs: Self.dayMs), for: "convfile:\(chat.path)2/a.md")
+
             _ = try f.store.deleteItem(withIdentifier: chat.package)
             #expect(try f.names(Self.dayId).isEmpty)
+            #expect(Set(unsaved.all(nowMs: Self.dayMs).keys) == ["convfile:\(chat.path)2/a.md"])
             #expect(throws: SharedFilesError.self) { try f.store.children(of: chat.folder) }
             #expect(throws: SharedFilesError.self) { try f.store.entry(for: chat.file("a.md")) }
             #expect(!F.exists(new) && !F.exists(file))

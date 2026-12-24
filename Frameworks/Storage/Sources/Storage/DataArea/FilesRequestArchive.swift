@@ -43,9 +43,11 @@ public enum FilesRequestArchive {
             case .deleteConversation, .deleteModel:
                 return false
             case .editConversation, .importConversation:
-                let (data, contents, _) = try FilesConversationChange.contents(ofPackageFromOutside: payload)
+                let isImport = request.action == .importConversation
+                let (data, contents, _) = try isImport
+                    ? FilesConversationChange.contents(ofConversationFromOutside: payload) : FilesConversationChange.contents(ofPackageFromOutside: payload)
                 _ = try ConversationMerge.merge([data])
-                guard request.action == .importConversation else { return false }
+                guard isImport else { return false }
                 _ = try FilesConversationChange.creationMs(ofConversationFromOutside: contents)
                 return false
             case .editModel, .importModel:
