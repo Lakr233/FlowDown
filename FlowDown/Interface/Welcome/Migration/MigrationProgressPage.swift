@@ -214,6 +214,9 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
             previous?.groups.contains { $0.place == group.place && $0.footer != group.footer } ?? false
         }
         tableSnapshot.reloadSections(withNewFooter.map { .steps($0.place) })
+        if let previous, previous.deletion != .unavailable, nextState.deletion != .unavailable, previous.deletion != nextState.deletion {
+            tableSnapshot.reloadSections([.oldData])
+        }
         dataSource.apply(tableSnapshot, animatingDifferences: false)
 
         let bar = nextState.actionBar
@@ -286,9 +289,14 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
     }
 
     func tableView(_: UITableView, viewForFooterInSection section: Int) -> UIView? {
-        guard case let .steps(place)? = dataSource.sectionIdentifier(for: section),
-              let footer = currentViewState.groups.first(where: { $0.place == place })?.footer
-        else { return nil }
+        let footer: String? = switch dataSource.sectionIdentifier(for: section) {
+        case let .steps(place): currentViewState.groups.first { $0.place == place }?.footer
+        // About a choice that is there no more once it was made.
+        case .oldData where currentViewState.deletion == .offered:
+            String(localized: "Data the earlier version of FlowDown left on this device and in iCloud. Keeping it does no harm, and you can delete it later in Maintenance.")
+        case .oldData, nil: nil
+        }
+        guard let footer else { return nil }
         return makeText(footer, style: .groupedFooter(), font: .footnote, bottom: 16)
     }
 
@@ -324,7 +332,7 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
     }
 
     private func configureDeletion(_ cell: UITableViewCell) {
-        var content = UIListContentConfiguration.subtitleCell()
+        var content = UIListContentConfiguration.cell()
         content.directionalLayoutMargins = .init(top: 16, leading: MigrationStepCell.inset, bottom: 16, trailing: MigrationStepCell.inset)
         content.axesPreservingSuperviewLayoutMargins = []
         content.textProperties.font = .preferredFont(forTextStyle: .body)
@@ -334,10 +342,6 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
         case .unavailable, .offered:
             content.text = String(localized: "Delete Old Data…")
             content.textProperties.color = .systemRed
-            content.secondaryText = String(localized: "Data the earlier version of FlowDown left on this device and in iCloud. Keeping it does no harm, and you can delete it later in Maintenance.")
-            content.secondaryTextProperties.font = .preferredFont(forTextStyle: .footnote)
-            content.secondaryTextProperties.color = .secondaryLabel
-            content.textToSecondaryTextVerticalPadding = 6
             cell.accessibilityTraits = .button
         case .running:
             content.text = String(localized: "Deleting…")

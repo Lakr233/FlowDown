@@ -337,6 +337,31 @@ struct MigrationPageTests {
         #expect(page.currentViewState.actionBar.primaryAction == .getStarted)
     }
 
+    @Test @MainActor
+    func `what is said about the old data stands below its button, as long as it can be deleted`() async throws {
+        defer { OldDataDeletionRun.shared.phase.send(.none) }
+        let page = Self.makePage()
+        func shown() throws -> (row: [String], footer: [String]) {
+            page.view.layoutIfNeeded()
+            let section = page.tableView.numberOfSections - 1
+            let cell = try #require(page.tableView.cellForRow(at: IndexPath(row: 0, section: section)))
+            return (Self.texts(in: cell), page.tableView.footerView(forSection: section).map(Self.texts) ?? [])
+        }
+        try #require(page.currentViewState.deletion == .offered)
+        #expect(try shown().row == [String(localized: "Delete Old Data…")])
+        #expect(try shown().footer == [String(localized: "Data the earlier version of FlowDown left on this device and in iCloud. Keeping it does no harm, and you can delete it later in Maintenance.")])
+
+        let (goesOn, goOn) = AsyncStream.makeStream(of: Void.self)
+        page.deleteOldData = { for await _ in goesOn {} }
+        let deletion = try #require(page.performDeletion())
+        #expect(try shown().row == [String(localized: "Deleting…")])
+        #expect(try shown().footer.isEmpty)
+        goOn.finish()
+        await deletion.value
+        #expect(try shown().row == [String(localized: "Deleted")])
+        #expect(try shown().footer.isEmpty)
+    }
+
     enum Reopened: CaseIterable, Sendable { case whileItRuns, afterwards }
 
     @Test(arguments: [true, false], Reopened.allCases) @MainActor
