@@ -58375,7 +58375,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "清除缓存、临时文件和没发出的草稿。"
+            "value" : "清除缓存、临时文件和未发送的草稿。"
           }
         }
       }
@@ -71351,13 +71351,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "这台设备上还没有请求头"
+            "value" : "请求头尚未保存在这台设备上"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "這台裝置上還沒有標頭"
+            "value" : "標頭尚未儲存在這台裝置上"
           }
         }
       }
@@ -76897,13 +76897,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "没能保存你的选择，请再试一次。"
+            "value" : "未能保存你的选择，请重试。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "未能儲存你的選擇，請再試一次。"
+            "value" : "未能儲存你的選擇，請重試。"
           }
         }
       }
@@ -77075,13 +77075,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "替换还没发出的内容？"
+            "value" : "替换尚未发送的内容？"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "取代還沒送出的內容？"
+            "value" : "取代尚未傳送的內容？"
           }
         },
         "ja" : {
@@ -77231,13 +77231,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "对这个模板的修改还没保存。"
+            "value" : "此模板的修改尚未保存。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "對這個範本的修改還沒儲存。"
+            "value" : "此範本的修改尚未儲存。"
           }
         },
         "ja" : {
@@ -77387,13 +77387,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "这条回复还没保存：%@"
+            "value" : "此回复尚未保存：%@"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "這則回覆還沒儲存：%@"
+            "value" : "此回覆尚未儲存：%@"
           }
         },
         "ja" : {

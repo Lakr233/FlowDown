@@ -152,13 +152,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "浮望读不了这一项。请打开浮望，再试一次。"
+            "value" : "浮望无法读取此项目。请打开浮望后重试。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "浮望讀不了這一項。請打開浮望，再試一次。"
+            "value" : "浮望無法讀取此項目。請打開浮望後重試。"
           }
         }
       }
@@ -260,13 +260,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "这次改动没能保存。请打开浮望，再试一次。"
+            "value" : "未能保存此次更改。请打开浮望后重试。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "這次改動沒能儲存。請打開浮望，再試一次。"
+            "value" : "未能儲存此次更改。請打開浮望後重試。"
           }
         }
       }
@@ -314,13 +314,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "改过的文件已损坏，所以这次改动没有保存。"
+            "value" : "修改后的文件已损坏，因此未保存此次更改。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "改過的檔案已損壞，所以這次改動沒有儲存。"
+            "value" : "修改後的檔案已損毀，因此未儲存此次更改。"
           }
         }
       }
@@ -368,13 +368,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "这一项还没有从 iCloud 下载，请在浮望里打开它。"
+            "value" : "此项目尚未从 iCloud 下载，请在浮望中打开。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "這一項還沒有從 iCloud 下載，請在浮望裡打開它。"
+            "value" : "此項目尚未從 iCloud 下載，請在浮望中打開。"
           }
         }
       }
@@ -422,13 +422,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "读不了这个模型文件。"
+            "value" : "无法读取此模型文件。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "讀不了這個模型檔案。"
+            "value" : "無法讀取此模型檔案。"
           }
         }
       }
@@ -476,13 +476,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "这个模型文件里有密钥，所以没有保存。请去掉密钥，再到浮望里填写。"
+            "value" : "此模型文件包含密钥，因此未保存。请移除密钥，然后在浮望中填写。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "這個模型檔案裡有金鑰，所以沒有儲存。請去掉金鑰，再到浮望裡填寫。"
+            "value" : "此模型檔案包含金鑰，因此未儲存。請移除金鑰，然後在浮望中填寫。"
           }
         }
       }
@@ -584,13 +584,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "这个模型文件里还留着密钥，请在浮望里打开这个模型，重新保存一次。"
+            "value" : "此模型文件仍包含密钥。请在浮望中打开此模型并重新保存。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "這個模型檔案裡還留著金鑰，請在浮望裡打開這個模型，重新儲存一次。"
+            "value" : "此模型檔案仍包含金鑰。請在浮望中打開此模型並重新儲存。"
           }
         }
       }
