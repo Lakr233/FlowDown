@@ -1858,17 +1858,32 @@ final class FDConvSession: @unchecked Sendable {
         rebuild()
     }
 
-    /// What goes with the replies in `deleted` besides them: the files the model wrote for the user in their turn, with their
-    /// steps, when the turn's last reply is among them, since their cards show below that one. An error row is no reply: the
-    /// cards stay when only that goes.
+    /// What goes with the messages in `deleted` besides them: the files the model wrote for the user in their turn, with their
+    /// steps, when the turn's last answer is among them, since their cards show below that one. In a turn stopped or failed
+    /// before any answer, the user's message or the error row takes them: a card has no Delete of its own.
     private func fileSteps(deletedWith deleted: Set<Row.ID>) -> Set<String> {
         let rows = baseRows + tail
-        guard let first = rows.firstIndex(where: { deleted.contains($0.objectId) }), rows[first].role != .user else { return [] }
-        let turn = rows[first...].prefix { $0.role != .user }
-        guard let last = turn.last(where: { $0.role == .assistant && ReplyErrorDocument.description(in: $0.document) == nil }),
-              deleted.contains(last.objectId), store.tree.entry(id: last.objectId) != nil
-        else { return [] }
-        return store.fileSteps(inTurnOf: last.objectId)
+        guard let first = rows.firstIndex(where: { deleted.contains($0.objectId) }) else { return [] }
+        let start = rows[...first].lastIndex { $0.role == .user } ?? rows.startIndex
+        let turn = rows[start...].prefix { $0 === rows[start] || $0.role != .user }
+        let owner: Row? = if let answer = turn.last(where: { isAnswer($0) }) {
+            deleted.contains(answer.objectId) ? answer : nil
+        } else if turn.contains(where: { $0.role != .toolHint && deleted.contains($0.objectId) }) {
+            // By a result: from the user's message the turn would be looked for above it.
+            turn.last { $0.role == .toolHint && store.tree.entry(id: $0.objectId) != nil }
+        } else {
+            nil
+        }
+        guard let owner, store.tree.entry(id: owner.objectId) != nil else { return [] }
+        return store.fileSteps(inTurnOf: owner.objectId)
+    }
+
+    /// Whether the row shows as an answer, which has a Delete: not an error, nor thinking alone, which folds into the steps.
+    private func isAnswer(_ row: Row) -> Bool {
+        guard row.role == .assistant, ReplyErrorDocument.description(in: row.document) == nil else { return false }
+        if row.reasoningContent.isEmpty || session?.attachments(for: row.objectId).isEmpty == false { return true }
+        let text = row.document.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !text.isEmpty && session?.documentIsPlaceholder(row) != true && !MessageListView.emptyReplyPlaceholders.contains(text)
     }
 
     /// `discard` on this path: as today, the row goes at once, with nothing else; a row already written is erased.
