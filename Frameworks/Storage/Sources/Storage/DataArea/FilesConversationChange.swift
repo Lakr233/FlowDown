@@ -64,7 +64,7 @@ public enum FilesConversationChange {
         let source = edited.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
         let target = package.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
         try manager.createDirectory(at: package, withIntermediateDirectories: true)
-        let expired = AttachmentCleanup.expired(merging: files)
+        let expired = AttachmentCleanup.expired(merging: files, in: package)
         let names = ((try? manager.contentsOfDirectory(atPath: source.path)) ?? []).filter { !$0.hasPrefix(".") && !expired.contains($0) }
         if !names.isEmpty { try manager.createDirectory(at: target, withIntermediateDirectories: true) }
         for name in names {

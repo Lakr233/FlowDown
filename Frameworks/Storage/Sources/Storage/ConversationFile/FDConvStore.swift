@@ -1308,7 +1308,7 @@ public final class FDConvStore {
         let name = ConversationAttachmentFile.fileName(for: data, type: type)
         let location = location
         try DataAreaRegistry.checkWritable(location.url)
-        AttachmentCleanup.noteStored([name], of: conversationId, at: ConversationTimestamp.milliseconds(of: now()))
+        AttachmentCleanup.noteStored([name], of: conversationId, at: nextMilliseconds(after: latestMilliseconds))
         let storeRef = StoreBox(self)
         try fileWork("store an attachment of conversation \(conversationId)") {
             try location.withPackage { try Self.writeAttachment(data, named: name, in: $0, filePresenter: storeRef.store?.ownFilePresenter) }
@@ -1326,7 +1326,7 @@ public final class FDConvStore {
         let name = ConversationAttachmentFile.fileName(for: data, type: type)
         let location = location
         try DataAreaRegistry.checkWritable(location.url)
-        AttachmentCleanup.noteStored([name], of: conversationId, at: ConversationTimestamp.milliseconds(of: now()))
+        AttachmentCleanup.noteStored([name], of: conversationId, at: nextMilliseconds(after: latestMilliseconds))
         let storeRef = StoreBox(self)
         try await queue.perform {
             try location.withPackage { try Self.writeAttachment(data, named: name, in: $0, filePresenter: storeRef.store?.ownFilePresenter) }
@@ -2067,10 +2067,13 @@ public final class FDConvStore {
 
     /// `nextTimestamp(parentId:)` with `latest` as the latest time in the file.
     func nextTimestamp(parentId: String?, after latest: Int64?) -> String {
-        var ms = ConversationTimestamp.milliseconds(of: now())
-        if let latest { ms = max(ms, latest + 1) }
+        var ms = nextMilliseconds(after: latest)
         if let parentId, let parentMs = tree.line(id: parentId)?.timestampMilliseconds { ms = max(ms, parentMs + 1) }
         return ConversationTimestamp.string(milliseconds: ms)
+    }
+
+    private func nextMilliseconds(after latest: Int64?) -> Int64 {
+        max(ConversationTimestamp.milliseconds(of: now()), latest.map { $0 + 1 } ?? .min)
     }
 
     private func timestamp(of record: Record) -> String {

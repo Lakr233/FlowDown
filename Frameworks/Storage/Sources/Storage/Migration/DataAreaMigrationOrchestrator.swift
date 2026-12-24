@@ -2626,7 +2626,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         }
 
         // Their messages were deleted in 6.0 long ago.
-        let expired = AttachmentCleanup.expired(in: actualContents)
+        let expired = AttachmentCleanup.expired(in: actualContents, of: packageURL)
         for (name, expectedBytes) in expected.attachments where !(mergedWithExisting && expired.contains(name)) {
             guard let actualBytes = readBack.attachments[name] else {
                 throw MigrationVerificationError.conversationAttachmentMissing(id: convId, fileName: name)

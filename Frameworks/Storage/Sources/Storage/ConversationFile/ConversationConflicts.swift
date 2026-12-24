@@ -36,7 +36,7 @@ public enum ConversationConflicts {
             var mergedPackages: [DataAreaConflictVersion] = []
             var unread: (any Error)?
             let jsonls = fileVersions.map(\.url) + packageVersions.map { ConversationPackage.jsonlURL(package: $0.url) }
-            let expired = (try? jsonls.map { try Data(contentsOf: $0) }).map { AttachmentCleanup.expired(merging: files + $0) } ?? []
+            let expired = (try? jsonls.map { try Data(contentsOf: $0) }).map { AttachmentCleanup.expired(merging: files + $0, in: package) } ?? []
             for version in fileVersions {
                 do {
                     try files.append(Data(contentsOf: version.url))

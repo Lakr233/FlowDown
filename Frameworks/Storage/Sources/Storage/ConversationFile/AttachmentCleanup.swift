@@ -127,19 +127,20 @@ public enum AttachmentCleanup {
         return unused(files, in: merged.contents)
     }
 
-    /// The files whose time is over: a copy of the conversation that still has them must not bring them back.
-    static func expired(in contents: ConversationFileContents, now: Date = Date()) -> Set<String> {
+    /// The files whose time is over in `package`: a copy of the conversation that still has them must not bring them back.
+    static func expired(in contents: ConversationFileContents, of package: URL, now: Date = Date()) -> Set<String> {
         guard contents.header != nil, contents.skippedLineNumbers.isEmpty else { return [] }
-        let latest = ConversationTimestamp.milliseconds(of: now.addingTimeInterval(-waitInICloud))
+        let wait = DataAreaRegistry.area(containing: package)?.kind == .local ? 0 : waitInICloud
+        let latest = ConversationTimestamp.milliseconds(of: now.addingTimeInterval(-wait))
         let files = Set(erased(in: contents).filter { $0.value.erasedAt <= latest }.keys)
         return files.isEmpty ? [] : files.subtracting(used(files, in: contents))
     }
 
     /// `expired` once all of `files` are merged; none when one of them has a line that cannot be read.
-    static func expired(merging files: [Data]) -> Set<String> {
+    static func expired(merging files: [Data], in package: URL) -> Set<String> {
         let key = Data("\"\(ConversationErasure.attachmentsKey)\"".utf8)
         guard files.contains(where: { $0.range(of: key) != nil }), let merged = try? ConversationMerge.merge(files), merged.droppedLineCount == 0 else { return [] }
-        return expired(in: merged.contents)
+        return expired(in: merged.contents, of: package)
     }
 
     // MARK: Files Stored Before Their Record
@@ -237,12 +238,70 @@ public enum AttachmentCleanup {
         for entry in waiting(root: area.conversationsURL) { look(at: entry, in: area, now: now) }
     }
 
-    private static func look(at entry: Waiting, in area: any DataArea, now: Date) {
+    /// `lookAtDue` at launch. In iCloud it comes once there is a network, of which nothing is known yet, and once more when
+    /// that look can be confirmed: some people never come back within `confirmation`. Does nothing while nothing waits.
+    public static func lookAtLaunch(in area: any DataArea, now: @escaping @Sendable () -> Date = { Date() }) {
+        let list = waiting(root: area.conversationsURL), ms = ConversationTimestamp.milliseconds(of: now())
+        guard !list.isEmpty else { return }
+        let due = list.filter { $0.due <= ms }.count
+        guard area.kind == .iCloud, due > 0 else { return lookAndLog(in: area, now: now()) }
+        /// Not in a data area the app has left.
+        let current: @Sendable () -> (any DataArea)? = { [weak area] in
+            guard let area, DataAreaRegistry.area(containing: area.rootURL) === area else { return nil }
+            return area
+        }
+        network.whenOnline({
+            guard let area = current() else { return }
+            lookAndLog(in: area, now: now())
+            later(secondLook) { if let area = current() { lookAtDue(in: area, now: now()) } }
+        }, offline: { log(waiting: list.count, looks: Array(repeating: .offline, count: due)) })
+    }
+
+    private static func lookAndLog(in area: any DataArea, now: Date) {
+        let list = waiting(root: area.conversationsURL), ms = ConversationTimestamp.milliseconds(of: now)
+        let due = list.filter { $0.due <= ms }
+        guard !due.isEmpty else { return log(waiting: list.count, looks: []) }
+        let looks = OSAllocatedUnfairLock<[Look]>(initialState: [])
+        for entry in due {
+            look(at: entry, in: area, now: now) { result in
+                let all = looks.withLock { looks in
+                    looks.append(result)
+                    return looks
+                }
+                if all.count == due.count { log(waiting: list.count, looks: all) }
+            }
+        }
+    }
+
+    /// Why files stay cannot be seen otherwise. Only numbers: not which conversations.
+    private static func log(waiting: Int, looks: [Look]) {
+        let missed = looks.filter { $0 != .counted }
+        let reason = missed.isEmpty ? "none" : Set(missed.map(\.rawValue)).sorted().joined(separator: ",")
+        SyncLog.info("attachments waiting=\(waiting) due=\(looks.count) counted=\(looks.count - missed.count) reason=\(reason)")
+    }
+
+    /// What a look at a package was worth, and why it was not.
+    private enum Look: String {
+        case counted
+        case offline
+        case notUpToDate = "not-up-to-date"
+        /// Something of the package cannot be read, or is not here.
+        case notWhole = "not-whole"
+        case readOnly = "read-only"
+        /// Less than `confirmation` after the first one.
+        case tooSoon = "too-soon"
+        case failed
+    }
+
+    private static func look(at entry: Waiting, in area: any DataArea, now: Date, completion: @escaping @Sendable (Look) -> Void = { _ in }) {
         let ms = ConversationTimestamp.milliseconds(of: now)
-        guard entry.due <= ms, !area.access.isReadOnly, entry.seenDue.map({ !($0 ... $0 + confirmation.lowerBound).contains(ms) }) ?? true else { return }
+        guard entry.due <= ms else { return completion(.tooSoon) }
+        guard !area.access.isReadOnly else { return completion(.readOnly) }
+        guard entry.seenDue.map({ !($0 ... $0 + confirmation.lowerBound).contains(ms) }) ?? true else { return completion(.tooSoon) }
         DataAreaQueue.conversation(entry.conversationId).enqueue {
-            do { try clean(entry.package, of: entry.conversationId, in: area, now: now) } catch {
+            do { try completion(clean(entry.package, of: entry.conversationId, in: area, now: now)) } catch {
                 Logger.database.errorFile("[KWWK] cannot remove attachment files of conversation \(entry.conversationId), they stay for now: \(error)")
+                completion(.failed)
             }
         }
     }
@@ -252,6 +311,8 @@ public enum AttachmentCleanup {
     /// Between these two the second look must come. A device that was off for weeks has not heard of the others when it starts:
     /// it must have been in reach of iCloud for a while.
     private static let confirmation: ClosedRange<Int64> = 10 * 60 * 1000 ... 2 * 24 * 60 * 60 * 1000
+    /// From the look at launch to the one that confirms it.
+    private static let secondLook: TimeInterval = 11 * 60
 
     /// Whether iCloud has this package as it is here, and nothing newer that is known here. Tests replace it.
     public static var isUpToDate: @Sendable (URL) -> Bool {
@@ -265,8 +326,24 @@ public enum AttachmentCleanup {
         set { hooks.withLock { $0.didRemove = newValue } }
     }
 
+    /// Tests replace it.
+    static var network: DownloadNetworkMonitor {
+        get { hooks.withLock { $0.network } }
+        set { hooks.withLock { $0.network = newValue } }
+    }
+
+    /// Runs something once, so many seconds from now. Tests replace it.
+    static var later: @Sendable (TimeInterval, @escaping @Sendable () -> Void) -> Void {
+        get { hooks.withLock { $0.later } }
+        set { hooks.withLock { $0.later = newValue } }
+    }
+
     private struct Hooks {
         var isUpToDate: @Sendable (URL) -> Bool = AttachmentCleanup.isSynced
+        var network = DownloadNetworkMonitor.shared
+        var later: @Sendable (TimeInterval, @escaping @Sendable () -> Void) -> Void = {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + $0, execute: $1)
+        }
         var didRemove: (@Sendable (String) -> Void)?
     }
 
@@ -274,7 +351,6 @@ public enum AttachmentCleanup {
 
     /// Of the package and of its jsonl: which of them iCloud tells about is its own affair.
     @Sendable static func isSynced(_ package: URL) -> Bool {
-        guard ConversationDownloadRequester.isOnline else { return false }
         var isUploaded = false
         for url in [package, ConversationPackage.jsonlURL(package: package)] {
             var fresh = url
@@ -292,23 +368,29 @@ public enum AttachmentCleanup {
     }
 
     /// Removes the files that are due. On the conversation's queue, so nothing the app writes to it comes in between.
-    static func clean(_ path: String, of conversationId: String, in area: any DataArea, now: Date = Date()) throws {
+    private static func clean(_ path: String, of conversationId: String, in area: any DataArea, now: Date) throws -> Look {
         let root = area.conversationsURL
         let package = root.appendingPathComponent(path, isDirectory: true)
         let ms = ConversationTimestamp.milliseconds(of: now)
-        try DataAreaItems.withoutMaterializing {
-            guard !area.access.isReadOnly else { return }
+        return try DataAreaItems.withoutMaterializing {
+            guard !area.access.isReadOnly else { return .readOnly }
             switch FDConvStore.packageStatus(of: package) {
             case .downloaded: break
-            case .notDownloaded: return
+            case .notDownloaded: return .notWhole
             // The index notes it again where it finds it.
-            case .missing: return try update(path, root: root) { _ in nil }
+            case .missing:
+                try update(path, root: root) { _ in nil }
+                return .counted
             }
             try ConversationConflicts.resolve(package: package, versions: area.versions)
             let isICloud = area.kind == .iCloud
-            guard !isICloud || isUpToDate(package) else { return }
-            guard let files = try DataAreaFiles.reading(package, { try Files(in: $0, of: conversationId, area: area) }) else { return }
-            guard files.dueAt.contains(where: { $0.value <= ms }) else { return try update(path, root: root) { files.entry(from: $0) } }
+            guard !isICloud || network.isOnline else { return .offline }
+            guard !isICloud || isUpToDate(package) else { return .notUpToDate }
+            guard let files = try DataAreaFiles.reading(package, { try Files(in: $0, of: conversationId, area: area) }) else { return .notWhole }
+            guard files.dueAt.contains(where: { $0.value <= ms }) else {
+                try update(path, root: root) { files.entry(from: $0) }
+                return .counted
+            }
             if isICloud {
                 var isConfirmed = false
                 try update(path, root: root) { entry in
@@ -318,7 +400,7 @@ public enum AttachmentCleanup {
                     if !(0 ... confirmation.upperBound).contains(since) { entry.seenDue = ms }
                     return entry
                 }
-                guard isConfirmed else { return }
+                guard isConfirmed else { return .counted }
             }
 
             var removed: [String] = []
@@ -330,7 +412,7 @@ public enum AttachmentCleanup {
             }
             let left = try DataAreaFiles.writing(package, options: .forMerging) { actual -> Files? in
                 guard [actual, ConversationPackage.jsonlURL(package: actual)].allSatisfy({ area.versions.conflictVersions(of: $0).isEmpty }),
-                      !isICloud || isUpToDate(actual), var files = try Files(in: actual, of: conversationId, area: area)
+                      !isICloud || (network.isOnline && isUpToDate(actual)), var files = try Files(in: actual, of: conversationId, area: area)
                 else { return nil }
                 for name in files.dueAt.filter({ $0.value <= ms }).keys.sorted() {
                     try FileManager.default.removeItem(at: ConversationPackage.attachmentURL(package: actual, fileName: name))
@@ -339,13 +421,18 @@ public enum AttachmentCleanup {
                 }
                 return files
             }
-            if let left { try update(path, root: root) { left.entry(from: $0) } }
+            guard let left else { return .notUpToDate }
+            try update(path, root: root) { left.entry(from: $0) }
+            return .counted
         }
     }
 
     /// The files of a package that only erased records name, and when each is to go.
     private struct Files {
         var dueAt: [String: Int64] = [:]
+        /// A draft, or a record on its way, needs one of them. Neither changes the file when it comes to nothing, so nobody
+        /// would say to look here again.
+        var isHeldBack = false
 
         /// Nil when something here may name a file and cannot be read, or is not here.
         init?(in package: URL, of conversationId: String, area: any DataArea) throws {
@@ -368,17 +455,23 @@ public enum AttachmentCleanup {
                 var search = Search(files)
                 try search.look(in: ConversationJSON.parse(Data(contentsOf: draft)))
                 files.subtract(search.found)
+                isHeldBack = isHeldBack || !search.found.isEmpty
             }
             let stored = AttachmentCleanup.stored.withLock { $0[conversationId] ?? [:] }
             for name in files {
-                guard let file = erased[name], file.recordedAt >= stored[name] ?? .min else { continue }
+                guard let file = erased[name] else { continue }
+                guard file.recordedAt >= stored[name] ?? .min else {
+                    isHeldBack = true
+                    continue
+                }
                 dueAt[name] = AttachmentCleanup.due(erasedAt: file.erasedAt, in: area)
             }
         }
 
         func entry(from old: Waiting?) -> Waiting? {
-            guard let due = dueAt.values.min(), var entry = old else { return nil }
-            entry.due = due
+            guard var entry = old else { return nil }
+            guard let due = dueAt.values.min() else { return isHeldBack ? entry : nil }
+            entry.due = isHeldBack ? min(entry.due, due) : due
             return entry
         }
     }

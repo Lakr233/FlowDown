@@ -467,7 +467,7 @@ struct SyncLogTests {
     // MARK: The Log
 
     /// What the app logs from now on.
-    private struct Log {
+    struct Log {
         private let mark = "test \(UUID().uuidString)"
 
         init() { Logger.app.infoFile(mark) }

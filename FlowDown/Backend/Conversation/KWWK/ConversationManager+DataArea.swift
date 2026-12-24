@@ -1638,7 +1638,7 @@ extension ConversationManager {
     private static func cleanUpBeforeFirstScan(_ area: any DataArea) {
         FDConvSession.removeDeletedPackages()
         AttachmentCleanup.didRemove = { FilesCopyKeeper.shared.changed(conversations: [$0]) }
-        AttachmentCleanup.lookAtDue(in: area)
+        AttachmentCleanup.lookAtLaunch(in: area)
     }
 
     /// Applies the whole index on the main thread (after it was made again).

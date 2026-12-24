@@ -138,7 +138,7 @@ public enum ConversationPackage {
         let manager = FileManager.default
         let folder = package.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
         try manager.createDirectory(at: folder, withIntermediateDirectories: true)
-        let expired = AttachmentCleanup.expired(merging: jsonls)
+        let expired = AttachmentCleanup.expired(merging: jsonls, in: package)
         for (name, data) in attachments.sorted(by: { $0.key < $1.key }) where !expired.contains(name) {
             let fileURL = folder.appendingPathComponent(name, isDirectory: false)
             if !manager.fileExists(atPath: fileURL.path) { try data.write(to: fileURL, options: .atomic) }

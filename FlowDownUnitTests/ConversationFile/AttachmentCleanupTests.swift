@@ -1,3 +1,4 @@
+@testable import FlowDown
 import Foundation
 import os
 @testable import Storage
@@ -81,11 +82,15 @@ struct AttachmentCleanupTests {
         }
     }
 
-    /// `isUpToDate` answers for iCloud, which the tests do not have.
-    static func withICloud(_ label: String, isUpToDate: @escaping @Sendable () -> Bool = { true }, _ body: (Sandbox, Place) throws -> Void) throws {
-        let previous = AttachmentCleanup.isUpToDate
+    /// `isUpToDate` answers for iCloud, which the tests do not have, and `network` for the system.
+    static func withICloud(
+        _ label: String, isUpToDate: @escaping @Sendable () -> Bool = { true }, network: DownloadNetworkMonitor = network(isOnline: true),
+        _ body: (Sandbox, Place) throws -> Void,
+    ) throws {
+        let previous = (AttachmentCleanup.isUpToDate, AttachmentCleanup.network)
         AttachmentCleanup.isUpToDate = { _ in isUpToDate() }
-        defer { AttachmentCleanup.isUpToDate = previous }
+        AttachmentCleanup.network = network
+        defer { (AttachmentCleanup.isUpToDate, AttachmentCleanup.network) = previous }
         try Sandbox.with(label) { sandbox in
             let versions = FakeVersionProvider()
             let area = try ConvArea.iCloudArea(sandbox, versions: versions, downloads: DataAreaNotes<String>())
@@ -99,6 +104,27 @@ struct AttachmentCleanupTests {
     }
 
     static let one = picture("one"), two = picture("two"), three = picture("three")
+
+    /// Nil: the system has not answered yet.
+    static func network(isOnline: Bool?) -> DownloadNetworkMonitor {
+        let network = DownloadNetworkMonitor(isStarted: true)
+        if let isOnline { answer(isOnline, on: network) }
+        return network
+    }
+
+    static func answer(_ isOnline: Bool, on network: DownloadNetworkMonitor) {
+        network.take(DownloadNetworkMonitor.PathSnapshot(isSatisfied: isOnline, isExpensiveOrConstrained: false, hasUnmeteredInterface: true))
+    }
+
+    /// What is to run later, and in how many seconds.
+    typealias Later = DataAreaNotes<(seconds: TimeInterval, run: @Sendable () -> Void)>
+
+    static func withLater(_ body: (Later) throws -> Void) rethrows {
+        let later = Later(), previous = AttachmentCleanup.later
+        AttachmentCleanup.later = { later.add(($0, $1)) }
+        defer { AttachmentCleanup.later = previous }
+        try body(later)
+    }
 
     // MARK: Local Storage
 
@@ -183,6 +209,7 @@ struct AttachmentCleanupTests {
             try place.erase(["a"], at: Self.now())
             try place.index()
             #expect(place.files == [Self.name(Self.one), Self.name(Self.two)])
+            #expect(place.waiting.count == 1, "the draft may come to nothing")
 
             FDConvStore.removeReplyDrafts(conversationId: place.id, root: place.area.conversationsURL)
             try place.index()
@@ -200,6 +227,7 @@ struct AttachmentCleanupTests {
             try store.erase(["a"])
             try place.index()
             #expect(place.files == [Self.name(Self.one)], "its message is on the way")
+            #expect(place.waiting.count == 1, "it may never be written")
 
             clock.set(Self.now() + 1000)
             try store.append(FDConvStore.Record(id: "b", parentId: nil, body: Self.message("b", [Self.block(Self.one)]).body))
@@ -207,6 +235,42 @@ struct AttachmentCleanupTests {
             store.close()
             try place.index(at: Self.now() + 2000)
             #expect(place.files.isEmpty)
+        }
+    }
+
+    @Test
+    func `a picture that was just stored stays also when the conversation has messages from a clock that was ahead`() throws {
+        try Self.withLocal("cleanup-ahead") { place in
+            try place.write([Self.message("a", ms: Self.now() - F.creationMs + Self.day, [Self.block(Self.one)])], [Self.one])
+            let store = try FDConvStore.open(conversationId: place.id, creation: ConvArea.creation(), root: place.area.conversationsURL)
+            try store.erase(["a"])
+            _ = try store.storeAttachment(Self.one, type: ConversationAttachmentFile.detectType(Self.one))
+            try place.index()
+            #expect(place.files == [Self.name(Self.one)], "its message is on the way")
+
+            try store.append(FDConvStore.Record(id: "b", parentId: nil, body: Self.message("b", [Self.block(Self.one)]).body))
+            try store.erase(["b"])
+            store.close()
+            try place.index(at: Self.now() + 2 * Self.day)
+            #expect(place.files.isEmpty)
+        }
+    }
+
+    @Test
+    func `in local storage a copy from before does not bring the picture back`() throws {
+        try Self.withLocal("cleanup-old-copy") { place in
+            try place.write([Self.message("a", [Self.block(Self.one)]), Self.message("b", ms: 2, [Self.block(Self.two)])], [Self.one, Self.two])
+            let old = place.package.deletingLastPathComponent().appendingPathComponent("old", isDirectory: true)
+            try FileManager.default.copyItem(at: place.package, to: old)
+            try place.erase(["a"], at: Self.now())
+            try place.index()
+            #expect(place.files == [Self.name(Self.two)])
+
+            let read = try ConversationPackage.read(package: old)
+            try ConversationPackage.write(jsonl: read.jsonl, attachments: read.attachments, to: place.package)
+            #expect(place.files == [Self.name(Self.two)], "written again")
+            try FilesConversationChange.merge(old, into: place.package)
+            #expect(place.files == [Self.name(Self.two)], "edited in the Files app")
         }
     }
 
@@ -353,6 +417,123 @@ struct AttachmentCleanupTests {
         }
     }
 
+    // MARK: At Launch
+
+    @Test
+    func `at launch it looks once there is a network, and once more eleven minutes later`() throws {
+        let network = Self.network(isOnline: nil), clock = ConvArea.Clock(Self.now())
+        try Self.withLater { later in
+            try Self.withICloud("cleanup-launch", network: network) { _, place in
+                let start = Self.now()
+                try place.write([Self.message("a", [Self.block(Self.one)])], [Self.one])
+                try place.erase(["a"], at: start - 8 * Self.day)
+                try place.index(at: start)
+                AttachmentCleanup.lookAtLaunch(in: place.area, now: { clock.date })
+                try ConvArea.drain(place.id)
+                #expect(place.waiting.map(\.seenDue) == [nil], "nothing is known of iCloud yet")
+
+                Self.answer(false, on: network)
+                try ConvArea.drain(place.id)
+                #expect(place.waiting.map(\.seenDue) == [nil] && later.all.isEmpty)
+
+                Self.answer(true, on: network)
+                try ConvArea.drain(place.id)
+                #expect(place.waiting.map(\.seenDue) == [ConversationTimestamp.milliseconds(of: clock.date)])
+                #expect(place.files.count == 1 && later.all.map(\.seconds) == [11 * 60])
+
+                clock.set(start + 11 * 60 * 1000)
+                later.all.first?.run()
+                try ConvArea.drain(place.id)
+                #expect(place.files.isEmpty && place.waiting.isEmpty)
+                Self.answer(false, on: network)
+                Self.answer(true, on: network)
+                #expect(later.all.count == 1, "only at launch")
+            }
+        }
+    }
+
+    @Test
+    func `someone who comes every third day gets rid of them in one longer visit`() throws {
+        let clock = ConvArea.Clock(0)
+        try Self.withLater { later in
+            try Self.withICloud("cleanup-seldom") { _, place in
+                let start = Self.now()
+                try place.write([Self.message("a", [Self.block(Self.one)])], [Self.one])
+                try place.erase(["a"], at: start - 8 * Self.day)
+                try place.index(at: start)
+                for days in [Int64(3), 6] {
+                    clock.set(start + days * Self.day)
+                    AttachmentCleanup.lookAtLaunch(in: place.area, now: { clock.date })
+                    try ConvArea.drain(place.id)
+                }
+                #expect(place.files.count == 1)
+                clock.set(start + 6 * Self.day + 11 * 60 * 1000)
+                later.all.last?.run()
+                try ConvArea.drain(place.id)
+                #expect(place.files.isEmpty)
+            }
+        }
+    }
+
+    @Test
+    func `at launch nothing is to run later while nothing is due, nor for a data area the app has left`() throws {
+        let network = Self.network(isOnline: nil)
+        try Self.withLater { later in
+            try Self.withICloud("cleanup-idle", network: network) { _, place in
+                let start = Self.now()
+                try place.write([Self.message("a", [Self.block(Self.one)])], [Self.one])
+                AttachmentCleanup.lookAtLaunch(in: place.area)
+                try place.erase(["a"], at: start)
+                try place.index(at: start)
+                #expect(place.waiting.count == 1)
+                AttachmentCleanup.lookAtLaunch(in: place.area)
+
+                AttachmentCleanup.lookAtLaunch(in: place.area, now: { ConvArea.creation(start + 8 * Self.day) })
+                DataAreaRegistry.unregister(place.area)
+                Self.answer(true, on: network)
+                try ConvArea.drain(place.id)
+                #expect(later.all.isEmpty && place.waiting.map(\.seenDue) == [nil])
+            }
+        }
+    }
+
+    @Test
+    func `the log says at launch how many conversations wait, and why a look did not count`() throws {
+        let network = Self.network(isOnline: nil), isUpToDate = OSAllocatedUnfairLock(initialState: false)
+        try Self.withLater { _ in
+            try Self.withICloud("cleanup-log", isUpToDate: { isUpToDate.withLock { $0 } }, network: network) { _, place in
+                let start = Self.now(), log = SyncLogTests.Log()
+                AttachmentCleanup.lookAtLaunch(in: place.area)
+                let fresh = Self.place(in: place.area, versions: place.versions)
+                for (place, days) in [(place, Int64(8)), (fresh, 1)] {
+                    try place.write([Self.message("a", [Self.block(Self.one)])], [Self.one])
+                    try place.erase(["a"], at: start - days * Self.day)
+                    try place.index(at: start)
+                }
+                AttachmentCleanup.lookAtLaunch(in: place.area)
+                Self.answer(false, on: network)
+                Self.answer(true, on: network)
+                try ConvArea.drain(place.id)
+                isUpToDate.withLock { $0 = true }
+                AttachmentCleanup.lookAtLaunch(in: place.area)
+                try ConvArea.drain(place.id)
+                #expect(log.sync.filter { $0.hasPrefix("attachments ") } == [
+                    "attachments waiting=2 due=1 counted=0 reason=offline",
+                    "attachments waiting=2 due=1 counted=0 reason=not-up-to-date",
+                    "attachments waiting=2 due=1 counted=1 reason=none",
+                ])
+            }
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func `the system is asked for the network by the first that needs it`() async {
+        let network = DownloadNetworkMonitor()
+        let (answers, answer) = AsyncStream.makeStream(of: Void.self)
+        network.whenOnline({ answer.yield() }, offline: { answer.yield() })
+        for await _ in answers { break }
+    }
+
     // MARK: The Conversation File
 
     @Test
@@ -474,4 +655,28 @@ struct AttachmentCleanupTests {
             await reconciler.stopAndWaitAsync()
         }
     }
+
+    #if !targetEnvironment(macCatalyst)
+        @Test @MainActor
+        func `the app looks when it is launched, and once more`() async throws {
+            try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
+            let later = Later(), previous = (AttachmentCleanup.network, AttachmentCleanup.later)
+            AttachmentCleanup.network = Self.network(isOnline: true)
+            AttachmentCleanup.later = { later.add(($0, $1)) }
+            defer { (AttachmentCleanup.network, AttachmentCleanup.later) = previous }
+            let device = try FilesRequestTests.Device("cleanup-app")
+            do {
+                let list = device.sandbox.directories.local.appendingPathComponent(AttachmentCleanup.fileName)
+                try FileManager.default.createDirectory(at: list.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try JSONEncoder().encode([AttachmentCleanup.Waiting(package: "2026-01/2026-01-01/gone.fdconv", conversationId: F.newId(), due: 0)]).write(to: list)
+                try await device.launch()
+                #expect(later.all.count == 1)
+                #expect(!F.exists(list), "nothing is there any more")
+            } catch {
+                await device.finish()
+                throw error
+            }
+            await device.finish()
+        }
+    #endif
 }
