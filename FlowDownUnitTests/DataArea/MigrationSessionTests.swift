@@ -228,7 +228,10 @@ struct MigrationSessionTests {
                 await device.settle()
                 #expect(Self.coordinator.currentSession == nil)
                 #expect(history.takeRequests().isEmpty)
-                #expect(((settings.presentedViewController as? UINavigationController)?.topViewController as? MigrationProgressPage)?.currentViewState.deletion == .done)
+                let page = try #require((settings.presentedViewController as? UINavigationController)?.topViewController as? MigrationProgressPage)
+                // UIKit loads it when the presentation begins, which can be later than everything above.
+                try await ConvTest.waitUntil { page.isViewLoaded }
+                #expect(page.currentViewState.deletion == .done)
                 flow.finish()
             }
             #expect({ if case .none = deletion.phase.value { true } else { false } }())
