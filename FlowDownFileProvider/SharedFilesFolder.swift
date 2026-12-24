@@ -19,6 +19,8 @@
         static let domainIdentifier = "FlowDown"
         static let domainPath = "FlowDown"
         static let mirrorDirectoryName = ".fp-mirror"
+        /// Beside each item in the mirror: its identifier.
+        static let mirrorIdentifierFileName = ".fp-id"
 
         static func mirrorURL(folderURL: URL) -> URL {
             folderURL.appendingPathComponent(mirrorDirectoryName, isDirectory: true)

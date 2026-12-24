@@ -161,17 +161,6 @@ private extension SceneDelegate {
         }
     }
 
-    func importConversation(from url: URL) {
-        Task { @MainActor in
-            do {
-                let id = try await ConversationManager.shared.openConversationFile(at: url)
-                FlowDownLinkRouter.open(ConversationLink.Target(conversationID: id), referencingView: window)
-            } catch {
-                mainController.queueBootMessage(text: "Failed to import conversation: \(error.localizedDescription)")
-            }
-        }
-    }
-
     func handleFlowDownURL(_ url: URL, sourceApplication: String?) {
         // OAuth redirects belong to ASWebAuthenticationSession; never read or log stray callbacks.
         guard url.host()?.lowercased() != MCPOAuthManager.callbackHost else { return }
@@ -203,6 +192,18 @@ private extension SceneDelegate {
 }
 
 extension SceneDelegate {
+    @discardableResult
+    func importConversation(from url: URL) -> Task<Void, Never> {
+        Task { @MainActor in
+            do {
+                let id = try await ConversationManager.shared.openConversationFile(at: url)
+                FlowDownLinkRouter.open(ConversationLink.Target(conversationID: id), referencingView: window)
+            } catch {
+                mainController.queueBootMessage(text: "Failed to import conversation: \(error.localizedDescription)")
+            }
+        }
+    }
+
     /// Decodes the raw path of `flowdown://new/<message>` once so bare "%" and "/" survive intact.
     static func newConversationMessage(from url: URL) -> String? {
         guard url.pathComponents.count >= 2 else { return nil }

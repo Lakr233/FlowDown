@@ -394,6 +394,39 @@
             #expect(F.exists(chat.jsonl))
         }
 
+        /// Files looks at the address of a tapped conversation to find the app for it, before it asks for what is in it.
+        @Test(arguments: Kind.allCases)
+        func `a conversation has a place at its address before it is read, and is whole when it is`(kind: Kind) throws {
+            let f = try Fixture(kind)
+            defer { f.cleanup() }
+            let chat = try f.add(title: "Tapped")
+            let url = try #require(f.store.urlForItem(withPersistentIdentifier: chat.package))
+            func names() throws -> [String] { try FileManager.default.contentsOfDirectory(atPath: url.path) }
+            for _ in 0 ..< 2 {
+                f.store.holdPlace(of: chat.package, at: url)
+                #expect(try names().isEmpty)
+                #expect(f.freshStore().persistentIdentifierForItem(at: url) == chat.package)
+                _ = try f.open(chat.package)
+                #expect(try Data(contentsOf: ConversationPackage.jsonlURL(package: url)) == Data(contentsOf: chat.jsonl))
+                // What is there stays.
+                f.store.holdPlace(of: chat.package, at: url)
+                #expect(try !names().isEmpty)
+                f.store.stopProvidingItem(at: url)
+            }
+            // Also when something else took it away, which does not know what is written down beside it.
+            _ = try f.open(chat.package)
+            try FileManager.default.removeItem(at: url)
+            f.store.holdPlace(of: chat.package, at: url)
+            _ = try f.open(chat.package)
+            #expect(try Data(contentsOf: ConversationPackage.jsonlURL(package: url)) == Data(contentsOf: chat.jsonl))
+
+            for id in [chat.folder, chat.file("conversation.jsonl")] {
+                let other = try #require(f.store.urlForItem(withPersistentIdentifier: id))
+                f.store.holdPlace(of: id, at: other)
+                #expect(!F.exists(other))
+            }
+        }
+
         // MARK: Size
 
         @Test

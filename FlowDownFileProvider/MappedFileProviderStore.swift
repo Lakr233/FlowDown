@@ -110,7 +110,7 @@
         case localModel(String) // relativePath under Models.Local/
 
         static let convDirPrefix = FileProviderBridgeContract.conversationFolderPrefix
-        static let convPkgPrefix = "convpkg:"
+        static let convPkgPrefix = FileProviderBridgeContract.conversationPackagePrefix
         static let convFolderPrefix = FileProviderBridgeContract.conversationContentsPrefix
         static let convFilePrefix = "convfile:"
         static let cloudModelPrefix = "cmodel:"
@@ -1352,7 +1352,7 @@
             let slotDir = config.mirrorRootURL
                 .appendingPathComponent(category, isDirectory: true)
                 .appendingPathComponent(hash, isDirectory: true)
-            let sidecarURL = slotDir.appendingPathComponent(Self.mirrorIdSidecarName, isDirectory: false)
+            let sidecarURL = slotDir.appendingPathComponent(SharedFiles.mirrorIdentifierFileName, isDirectory: false)
             if let raw = try? String(contentsOf: sidecarURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
                let parsed = MappedItemID.parse(raw: raw)
             {
@@ -1374,7 +1374,6 @@
             return .conversationFile(rel, name: url.lastPathComponent.precomposedStringWithCanonicalMapping)
         }
 
-        private static let mirrorIdSidecarName = ".fp-id"
         private static let mirrorStampSidecarName = ".fp-stamp"
 
         private func mirrorSlotDirectory(category: String, key: String) -> URL {
@@ -1394,7 +1393,7 @@
             guard persistSidecar else { return }
             do {
                 try FileManager.default.createDirectory(at: slotDirectory, withIntermediateDirectories: true)
-                let sidecarURL = slotDirectory.appendingPathComponent(Self.mirrorIdSidecarName, isDirectory: false)
+                let sidecarURL = slotDirectory.appendingPathComponent(SharedFiles.mirrorIdentifierFileName, isDirectory: false)
                 try Data(identifier.utf8).write(to: sidecarURL, options: .atomic)
             } catch {
                 Self.logger.error("[FPMap] failed to write mirror id sidecar: \(error.localizedDescription, privacy: .public)")
@@ -1505,13 +1504,31 @@
         /// One at a time for each file handed out: a file opened again while it is being saved must not take the place of the
         /// newer one.
         private func inSlot<Value>(of url: URL, _ work: () throws -> Value) rethrows -> Value {
-            guard let slot = parseMirrorSlot(for: url) else { return try work() }
-            let lock = cache.withLock { state in
+            guard let lock = slotLock(of: url) else { return try work() }
+            return try lock.withLock(work)
+        }
+
+        private func slotLock(of url: URL) -> NSLock? {
+            guard let slot = parseMirrorSlot(for: url) else { return nil }
+            return cache.withLock { state in
                 let lock = state.slotLocks["\(slot.category)/\(slot.hash)"] ?? NSLock()
                 state.slotLocks["\(slot.category)/\(slot.hash)"] = lock
                 return lock
             }
-            return try lock.withLock(work)
+        }
+
+        /// Files finds the app for a tapped file by what is at its address, and shows an empty preview instead of the conversation
+        /// when nothing is there yet. An empty package is enough: what is in it comes once it is read (`startProvidingItem`).
+        func holdPlace(of identifier: NSFileProviderItemIdentifier, at url: URL) {
+            guard case .conversationPackage = MappedItemID.parse(identifier), !FileManager.default.fileExists(atPath: url.path),
+                  // Taken: the package itself is being put there.
+                  let lock = slotLock(of: url), lock.try()
+            else { return }
+            defer { lock.unlock() }
+            do {
+                try preparePlaceholderDirectory(at: url, identifier: identifier)
+                if !FileManager.default.fileExists(atPath: url.path) { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false) }
+            } catch { Self.logger.error("[FPMap] no place for a conversation: \(FilesErrorCause(error).text, privacy: .public)") }
         }
 
         private func provideItem(at url: URL) throws {
@@ -2395,7 +2412,7 @@
 
             let currentStamp = packageStamp(for: realPackageURL)
             let stampURL = mirrorURL.deletingLastPathComponent().appendingPathComponent(Self.mirrorStampSidecarName, isDirectory: false)
-            if FileManager.default.fileExists(atPath: mirrorURL.path),
+            if FileManager.default.fileExists(atPath: ConversationPackage.jsonlURL(package: mirrorURL).path),
                let existingStamp = try? String(contentsOf: stampURL, encoding: .utf8),
                existingStamp == currentStamp
             {

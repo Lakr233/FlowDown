@@ -38,7 +38,9 @@ final class FileProviderExtension: NSFileProviderExtension {
     }
 
     override func urlForItem(withPersistentIdentifier identifier: NSFileProviderItemIdentifier) -> URL? {
-        store.urlForItem(withPersistentIdentifier: identifier)
+        let url = store.urlForItem(withPersistentIdentifier: identifier)
+        if let url { store.holdPlace(of: identifier, at: url) }
+        return url
     }
 
     override func persistentIdentifierForItem(at url: URL) -> NSFileProviderItemIdentifier? {
