@@ -189,8 +189,9 @@ public enum FilesConversationChange {
 
     /// Imports a package into the conversations under `root`. A conversation deleted there comes back under a new id made
     /// from the old one and the time of its delete, the same on every device, also while "Erase All Data" is still to remove
-    /// it. One that is there takes what is new, and the files its messages still name. A file whose content is not what its
-    /// name says is left out: it would take the place of the right one. `coordinate` runs the writing with the target package.
+    /// it. One that is there loses nothing, and takes what is new and the files its messages still name. A file whose content is
+    /// not what its name says is left out: it would take the place of the right one. `coordinate` runs the writing with the
+    /// target package.
     public static func importPackage(
         _ source: URL, root: URL, coordinate: (URL, (URL) throws -> Void) throws -> Void,
     ) throws -> ImportStep {
@@ -221,10 +222,12 @@ public enum FilesConversationChange {
         }
         try coordinate(target) { package in
             let there = try? Data(contentsOf: ConversationPackage.jsonlURL(package: package))
+            let here = there.map(ConversationFileContents.parse)
             // A merge compares the ids as they are written.
-            let hereId = there.flatMap { ConversationFileContents.parse($0).header?.id }
+            let hereId = here?.header?.id
             let writtenId = hereId?.lowercased() == id ? hereId ?? id : id
-            let jsonl = contents.header?.id == writtenId ? data : withId(writtenId, imported).serialized()
+            let new = here.map { withoutDeletions(imported, ofWhatIsIn: $0) } ?? imported
+            let jsonl = here == nil && contents.header?.id == writtenId ? data : withId(writtenId, new).serialized()
             let names = attachmentNames(in: source)
             let unused = AttachmentCleanup.unused(names, merging: [there, jsonl].compactMap(\.self))
             try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
@@ -241,6 +244,15 @@ public enum FilesConversationChange {
             conversationId: id, creationMs: creationMs,
             title: ConversationInfo(contents: imported).title, package: target,
         ))
+    }
+
+    /// `contents` without the deletions of messages that are still in `here`. Between two devices a delete always wins, but a file
+    /// from outside may be someone else's.
+    private static func withoutDeletions(_ contents: ConversationFileContents, ofWhatIsIn here: ConversationFileContents) -> ConversationFileContents {
+        let kept = Set(here.lines.filter { !$0.isErased }.compactMap(\.id))
+        var contents = contents
+        contents.lines.removeAll { $0.isErased && $0.id.map(kept.contains) == true }
+        return contents
     }
 
     /// `SHA256("restore:" + old id + ":" + deletion time)` as a UUID (Ato 6238).

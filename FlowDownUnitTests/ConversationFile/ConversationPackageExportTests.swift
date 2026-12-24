@@ -177,6 +177,50 @@ struct ConversationPackageExportTests {
         }
     }
 
+    @Test(arguments: [DataAreaKind.local, .iCloud])
+    func `a file from someone else deletes nothing that is still here, and brings back nothing deleted here`(kind: DataAreaKind) throws {
+        func check(_ place: C.Place) throws {
+            let pictures = ["a", "b", "b before", "c", "d"].map(C.picture), root = place.area.conversationsURL
+            let friend = place.area.rootURL.appendingPathComponent("friend.fdconv", isDirectory: true)
+            func shown(_ package: URL) throws -> [String] { try ConvArea.contents(package).lines.filter { !$0.isErased }.compactMap(\.id).sorted() }
+            try place.write([
+                C.message("a", [C.block(pictures[0])]), C.message("b", parent: "a", ms: 2, [C.block(pictures[1])]),
+                C.message("b before", parent: "a", ms: 2, [C.block(pictures[2])], versionOf: "b"), C.message("c", parent: "b", ms: 3, [C.block(pictures[3])]),
+            ], pictures.dropLast())
+
+            // The friend deletes two, one of them with its earlier version, and writes one below them.
+            try FileManager.default.copyItem(at: place.package, to: friend)
+            let jsonl = ConversationPackage.jsonlURL(package: friend)
+            let deleted = try ConversationMerge.normalize(ConversationErasure.erase(ids: ["a", "b"], rev: C.now(), in: Data(contentsOf: jsonl)))
+            try ConversationFileWriter.appending(C.message("d", parent: "c", ms: 4, [C.block(pictures[4])]), to: deleted).write(to: jsonl)
+            try pictures[4].write(to: ConversationPackage.attachmentURL(package: friend, fileName: C.name(pictures[4])))
+            try #require(shown(friend) == ["c", "d"])
+
+            try place.erase(["c"], at: C.now())
+            for time in ["once", "again"] {
+                _ = try Self.open(friend, in: place.area)
+                #expect(try shown(place.package) == ["a", "b", "b before", "d"], "\(time)")
+                try place.index()
+                // In iCloud a file goes days later, at the second look.
+                for ms in [0, C.hour] { try place.look(at: C.now() + 8 * C.day + ms) }
+                #expect(place.files == Set([0, 1, 2, 4].map { C.name(pictures[$0]) }), "\(time)")
+            }
+
+            // One that came back under another id is as safe.
+            let whole = place.area.rootURL.appendingPathComponent("whole.fdconv", isDirectory: true)
+            try FileManager.default.copyItem(at: place.package, to: whole)
+            try ConversationDeletion.delete(conversationId: place.id, package: place.package, root: root, deletedAt: C.now())
+            let back = try Self.open(whole, in: place.area)
+            let before = try shown(back.package)
+            #expect(try Self.open(friend, in: place.area).package == back.package)
+            #expect(try before.count == 4 && shown(back.package) == before)
+        }
+        switch kind {
+        case .iCloud: try C.withICloud("import-friend") { _, place in try check(place) }
+        default: try C.withLocal("import-friend", check)
+        }
+    }
+
     @Test
     func `a conversation that was deleted comes back as a new one, each time it is deleted again`() throws {
         try Self.withPlace("import-deleted") { sandbox, place in
