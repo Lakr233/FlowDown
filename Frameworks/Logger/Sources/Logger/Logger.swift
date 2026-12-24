@@ -64,10 +64,19 @@ public final class LogStore: @unchecked Sendable {
         self.maxFiles = maxFiles
         logDirectory = Self.logDirectory(baseDirectory: directory ?? Self.defaultBaseDirectory())
         try? fileManager.createDirectory(at: logDirectory, withIntermediateDirectories: true)
+        queue.async { [self] in removeLogsWithContent() }
     }
 
     var logFileURL: URL { rotatedFileURL(index: 0) }
-    func rotatedFileURL(index: Int) -> URL { logDirectory.appendingPathComponent(index == 0 ? "FlowDown.log" : "FlowDown.log.\(index)") }
+    func rotatedFileURL(index: Int) -> URL { logDirectory.appendingPathComponent(index == 0 ? "Events.log" : "Events.log.\(index)") }
+
+    /// `FlowDown.log` and what rotated away from it are of versions that logged messages, replies and headers with keys. Looked for at
+    /// every start: such a version may have been used once more, and nothing can be removed while the device is locked.
+    private func removeLogsWithContent() {
+        for name in ["FlowDown.log"] + (1 ... 5).map({ "FlowDown.log.\($0)" }) {
+            try? fileManager.removeItem(at: logDirectory.appendingPathComponent(name))
+        }
+    }
 
     public func append(level: LogLevel, category: String, message: String) {
         let now = Date()
@@ -123,7 +132,13 @@ public final class LogStore: @unchecked Sendable {
         }
     }
 
-    public func clear() { queue.sync { for index in 0 ... maxFiles { try? fileManager.removeItem(at: rotatedFileURL(index: index)) } } }
+    public func clear() {
+        queue.sync {
+            removeLogsWithContent()
+            for index in 0 ... maxFiles { try? fileManager.removeItem(at: rotatedFileURL(index: index)) }
+        }
+    }
+
     public func flush() { queue.sync {} }
 
     public func clearLegacyCacheDirectory() {
