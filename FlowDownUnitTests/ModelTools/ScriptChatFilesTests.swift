@@ -28,15 +28,29 @@ struct ScriptChatFilesTests {
     @Test
     func `names that are no file name are refused`() throws {
         let chat = ScriptChatFiles()
-        for name in ["", "  ", "a/b.html", "/a.html", "a\\b.html", ".html", " .env", "..", "a\nb.txt", "a\u{0}.txt", "a\u{2028}b", String(repeating: "x", count: 256)] {
+        for name in ["", "  ", "a/b.html", "/a.html", "a\\b.html", ".html", " .env", "..", "a\nb.txt", "a\u{0}.txt", "a\u{2028}b", "a\u{202E}lmth.exe", "\u{2066}a.txt", String(repeating: "x", count: 201)] {
             #expect(F.message { try chat.addFile([name, "x"]) } == ScriptChatFiles.nameMessage, "\(name)")
         }
         #expect(F.message { try chat.addFile([]) } == ScriptChatFiles.nameMessage && F.message { try chat.addFile([5, "x"]) } == ScriptChatFiles.nameMessage)
         #expect(chat.files.isEmpty)
-        for name in ["Makefile", "v1.2 notes.md", "\u{70DF}\u{82B1}.html", "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}.txt", String(repeating: "x", count: 255)] {
+        for name in ["Makefile", "v1.2 notes.md", "\u{70DF}\u{82B1}.html", "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}.txt", String(repeating: "x", count: 200)] {
             #expect(try chat.addFile([name, "x"])["name"] as? String == name)
         }
         #expect(chat.files.count == 5)
+    }
+
+    @Test
+    func `text under the name of a file that is not text is refused, and TypeScript is no video`() throws {
+        let chat = ScriptChatFiles()
+        for (name, kind) in [("report.pdf", "pdf"), ("Letter.DOCX", "docx"), ("a.tar.gz", "gz"), ("photo.jpeg", "jpeg"), ("song.mp3", "mp3"), ("clip.mov", "mov")] {
+            #expect(F.message { try chat.addFile([name, "x"]) } == ScriptChatFiles.kindMessage(kind), "\(name)")
+        }
+        #expect(chat.files.isEmpty)
+        for name in ["app.ts", "logo.svg", "data.json", "feed.xml", "report.pdf.html", "pdf", "main.py", "notes.rtf"] {
+            #expect(try chat.addFile([name, "x"])["name"] as? String == name)
+        }
+        let message = ScriptChatFiles.kindMessage("pdf")
+        #expect(!F.scriptWords.contains { message.localizedCaseInsensitiveContains($0) } && !F.containsCJK(message))
     }
 
     @Test

@@ -264,7 +264,7 @@ private extension KWWKProjectionBridge {
                     continue
                 }
                 let files = await KWWKProjectionBridge.toolResultFiles(
-                    KWWKProjectionBridge.editorAttachments(of: message, data: bridge.attachmentData), capabilities: bridge.capabilities,
+                    KWWKProjectionBridge.editorAttachments(of: message, data: bridge.attachmentData, withTextFiles: false), capabilities: bridge.capabilities,
                 )
                 replies[target].result.content = KWWKProjectionBridge.addingFiles(files, to: replies[target].result.content)
             }
@@ -356,7 +356,7 @@ private extension KWWKProjectionBridge {
 
         func toolResult(_ message: ConversationJSON, callId: String, toolName: String) async -> KWWKAI.ToolResultMessage {
             var content: [KWWKAI.ToolResultBlock] = [.text(KWWKAI.TextContent(text: KWWKProjectionBridge.text(of: message)))]
-            let attachments = KWWKProjectionBridge.editorAttachments(of: message, data: bridge.attachmentData)
+            let attachments = KWWKProjectionBridge.editorAttachments(of: message, data: bridge.attachmentData, withTextFiles: false)
             if !attachments.isEmpty {
                 let files = await KWWKProjectionBridge.toolResultFiles(attachments, capabilities: bridge.capabilities)
                 content = KWWKProjectionBridge.addingFiles(files, to: content)
@@ -498,8 +498,10 @@ extension KWWKProjectionBridge {
     }
 
     /// The attachment blocks of a record (images, and text blocks of kind audio or document) as editor attachments, the
-    /// form today's rows hold them in. An image without `fd` that carries its bytes inline is taken as well.
-    static func editorAttachments(of message: ConversationJSON, data: (String) -> Data?) -> [RichEditorView.Object.Attachment] {
+    /// form today's rows hold them in. An image without `fd` that carries its bytes inline is taken as well. Without
+    /// `withTextFiles` the text files are left out and not read: the model does not get back the ones it wrote
+    /// (`toolResultFiles`).
+    static func editorAttachments(of message: ConversationJSON, data: (String) -> Data?, withTextFiles: Bool = true) -> [RichEditorView.Object.Attachment] {
         (message["content"]?.arrayValue ?? []).compactMap { block -> RichEditorView.Object.Attachment? in
             guard let fd = block["fd"], !fd.isNull else {
                 guard block["type"]?.stringValue == "image", let inline = block["data"]?.stringValue.flatMap({ Data(base64Encoded: $0) }), !inline.isEmpty else { return nil }
@@ -509,7 +511,7 @@ extension KWWKProjectionBridge {
             switch (block["type"]?.stringValue, fd["kind"]?.stringValue) {
             case ("image", _): type = .image
             case ("text", "audio"): type = .audio
-            case ("text", "document"): type = .text
+            case ("text", "document") where withTextFiles: type = .text
             default: return nil
             }
             let file = fd["file"]?.stringValue.flatMap(data) ?? Data()

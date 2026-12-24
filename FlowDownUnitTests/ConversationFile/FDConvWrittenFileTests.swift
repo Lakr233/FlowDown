@@ -2,8 +2,10 @@
 import Foundation
 import KWWKAgent
 import KWWKAI
+import os
 @testable import Storage
 import Testing
+import UIKit
 
 /// Text files the model writes for the user (`Chat.addFile`): stored on the call's result, shown below the answer, never
 /// sent back to the model, and deleted with the answer.
@@ -150,6 +152,147 @@ struct FDConvWrittenFileTests {
         #expect(outcome.kind == .cancelled && outcome.message == ConversationSession.cancelledToolCallMessage)
         #expect(outcome.attachments.map(\.name) == ["a.md"] && outcome.attachments.map(\.textRepresentation) == ["A"])
         #expect(result.content == [.text(KWWKAI.TextContent(text: "Cancelled by user.\n\(Self.note)a.md."))])
+    }
+
+    /// Stop while the script still runs, its file written: `FlowDown.sharedFolder()` tells the test that it is.
+    @Test @MainActor
+    func `after Stop during the script the file it wrote is in the conversation, live, opened again and in the next requests`() async throws {
+        let wrote = OSAllocatedUnfairLock(initialState: false)
+        let tool = MTFlowDownScriptTool(sharedFolder: {
+            wrote.withLock { $0 = true }
+            return nil
+        })
+        let endless = try Self.adding("fireworks.html", Self.page) + "\nFlowDown.sharedFolder();\nwhile (true) {}"
+        let script = try Script([.stream(Self.running(endless)), .stream(Script.text("It is there.")), .stream(Script.text("Still."))])
+        try await S.run(tools: [tool], script: script) { h in
+            let finished = h.send("Make fireworks.", tools: true)
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { wrote.withLock { $0 } }
+            h.session.cancelCurrentTask {}
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
+            try await FDConvActionsTests.waitIdle(h)
+
+            #expect(h.script.bodies.count == 1, "no request after Stop")
+            #expect(h.records.contains("toolResult call_1 Cancelled by user.\n\(Self.note)fireworks.html."), "\(h.records)")
+            let block = try #require(Self.documents(h.store.tree).first)
+            #expect(block.name == "fireworks.html" && Self.files(h) == [Self.fileName(Self.page)])
+            let list = Self.list(h)
+            #expect(Self.shown(h) == ["fireworks.html: \(Self.page)"] && list.contains("files fireworks.html"), "\(list)")
+
+            await h.reopen()
+            #expect(Self.shown(h) == ["fireworks.html: \(Self.page)"] && Self.list(h) == list, "\(Self.list(h))")
+            #expect(h.store.attachmentData(Self.fileName(Self.page)) == Data(Self.page.utf8), "byte for byte")
+
+            // The next request is the first one and what became of the call; read from the file again, the same.
+            try await h.sendAndWait("Is it there?", tools: true)
+            await h.reopen()
+            try await h.sendAndWait("Sure?", tools: true)
+            let bodies = h.script.bodies
+            try #require(bodies.count == 3)
+            #expect(try WireJSON.continues(bodies[0], into: bodies[1]) && WireJSON.continues(bodies[1], into: bodies[2]))
+            #expect(bodies.map { Self.occurrences(of: Self.marker, in: $0) } == [0, 1, 1], "only in the call the model made")
+            #expect(bodies.map { Self.occurrences(of: "\(Self.note)fireworks.html.", in: $0) } == [0, 1, 1])
+        }
+    }
+
+    /// Nothing can be stored: a file stands where the folder of the attachments goes.
+    @Test @MainActor
+    func `a file that cannot be stored shows no card, and the model is told that it is not in the chat`() async throws {
+        let script = try Script([
+            .stream(Script.text("Hi.")), .stream(Self.running(Self.adding("a.md", "A") + Self.adding("b.md", "B"))), .stream(Script.text("It did not work.")),
+            .stream(Script.text("No.")),
+        ])
+        try await S.run(tools: [Self.tool], script: script) { h in
+            try await h.sendAndWait("Hello.", tools: true)
+            let folder = h.store.packageURL.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName)
+            try Data("x".utf8).write(to: folder)
+            try await h.sendAndWait("Write.", tools: true)
+            let result = try #require(h.records.first { $0.hasPrefix("toolResult call_1 ") })
+            #expect(result.contains("Not in this chat, because the device could not store it: a.md, b.md.") && !result.contains("Now in this chat"), "\(result)")
+            #expect(Self.shown(h).isEmpty && Self.documents(h.store.tree).isEmpty && !Self.list(h).contains { $0.hasPrefix("files") }, "\(Self.list(h))")
+            let rows = h.rows
+            await h.reopen()
+            #expect(h.rows == rows && Self.shown(h).isEmpty)
+            try await h.sendAndWait("Sure?", tools: true)
+            let bodies = h.script.bodies
+            try #require(bodies.count == 4)
+            #expect(try WireJSON.continues(bodies[2], into: bodies[3]))
+        }
+    }
+
+    @Test @MainActor
+    func `a request does not read the files the model wrote`() async throws {
+        let png = FDSeedScriptedServer.makePNG(width: 4, height: 4, seed: 1)
+        let result = PIToolResultMessage(
+            toolCallId: "call_1", toolName: "flowdown_script",
+            content: [
+                .text(PITextContent(text: "Result: 1")),
+                .image(PIImageContent(data: "", mimeType: "image/png", fd: BlockFD(file: "photo.png", name: "photo", id: UUID().uuidString))),
+                .text(PITextContent(text: "", fd: BlockFD(kind: "document", file: "page.txt", name: "page.html", id: UUID().uuidString))),
+            ],
+            isError: false, timestamp: F.creationMs,
+        )
+        let entry = ConversationEntry(id: "result", parentId: nil, timestamp: ConversationTimestamp.string(milliseconds: F.creationMs), body: .message(.toolResult(result)))
+        let message = try #require(ConversationLine(encoding: entry).json["message"])
+        var read: [String] = []
+        func data(_ name: String) -> Data? {
+            read.append(name)
+            return png
+        }
+        let sent = KWWKProjectionBridge.editorAttachments(of: message, data: data, withTextFiles: false)
+        #expect(sent.map(\.name) == ["photo"] && read == ["photo.png"])
+        read = []
+        let shown = KWWKProjectionBridge.editorAttachments(of: message, data: data)
+        #expect(shown.map(\.name) == ["photo", "page.html"] && read == ["photo.png", "page.txt"])
+    }
+
+    // MARK: Files Still in iCloud
+
+    @Test @MainActor
+    func `a file still in iCloud is asked for by a tap, which opens nothing, and opens once it is here`() async throws {
+        let script = try Script([.stream(Self.running(Self.adding("notes.md", "# Notes"))), .stream(Script.text("Here."))])
+        try await S.run(tools: [Self.tool], script: script) { h in
+            try await h.sendAndWait("Write notes.", tools: true)
+            try await h.settle()
+            let file = ConversationPackage.attachmentURL(package: h.store.packageURL, fileName: Self.fileName("# Notes"))
+            let placeholder = file.deletingLastPathComponent().appendingPathComponent(DataAreaItems.placeholderName(for: file.lastPathComponent))
+            try FileManager.default.moveItem(at: file, to: placeholder)
+            let local = try #require(DataAreaRegistry.area(containing: file))
+            let asked = DataAreaNotes<String>()
+            let iCloud = ICloudDataArea(rootURL: local.rootURL, identity: "icloud-test", versions: FakeVersionProvider(), download: { asked.add($0.lastPathComponent) })
+            DataAreaRegistry.register(iCloud)
+            defer { DataAreaRegistry.register(local) }
+            await h.reopen()
+
+            let row = try #require(h.session.messages.first { $0.role == .toolHint })
+            @MainActor func card() throws -> AttachmentsBar.Item { try #require(h.session.attachments(for: row.objectId).first?.editorAttachment) }
+            let empty = try card()
+            #expect(empty.name == "notes.md" && empty.textRepresentation.isEmpty)
+            @MainActor func tap(in controller: UIViewController) async throws -> [String] {
+                let context = MessageAttachmentMenuContext(
+                    messageID: row.objectId, conversationID: h.conversation.id, isFailedMigrationReadOnly: false,
+                    findFile: { [engine = h.engine] in await engine.lookAgain(for: $0, of: row.objectId) },
+                    viewControllerProvider: { controller },
+                )
+                var opened: [String] = []
+                let item = try card()
+                context.withFile(of: item) { opened.append($0.textRepresentation) }
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { !opened.isEmpty || controller.presentedViewController != nil }
+                return opened
+            }
+            try await withAsyncWindow { _, controller in
+                let opened = try await tap(in: controller)
+                #expect(opened.isEmpty && asked.all.contains(file.lastPathComponent), "\(asked.all)")
+                controller.dismiss(animated: false)
+            }
+            // Here now: the card has it, and the tap opens it.
+            try FileManager.default.moveItem(at: placeholder, to: file)
+            try await withAsyncWindow { _, controller in
+                let opened = try await tap(in: controller)
+                #expect(opened == ["# Notes"] && controller.presentedViewController == nil)
+            }
+            let filled = try card()
+            #expect(filled.textRepresentation == "# Notes")
+        }
     }
 
     // MARK: Deleting

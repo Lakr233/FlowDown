@@ -28,6 +28,8 @@ class AttachmentsBar: EditorSectionView {
         didSet { refreshVisibleAccessibilityActions() }
     }
     var previewForContextMenuProvider: ((UICollectionView, UIContextMenuConfiguration) -> UITargetedPreview?)?
+    /// Opens an item tapped; without it the bar shows the item itself.
+    var onOpen: ((Item) -> Void)?
     private var previewItemDataSource: Any?
 
     private lazy var dataSource = DataSource(collectionView: collectionView) { [weak self] cv, indexPath, id in
@@ -191,15 +193,17 @@ extension AttachmentsBar: UICollectionViewDelegate, UICollectionViewDelegateFlow
             parentViewController?.present(controller, animated: true)
             return
         }
+        if let onOpen { return onOpen(item) }
         previewItemDataSource = Self.presentReadOnlyPreview(for: item, storage: storage, from: self)
     }
 
+    /// - Parameter runsPage: whether a web page opens as the page (`textPreview`).
     @discardableResult
-    static func presentReadOnlyPreview(for item: Item, storage: TemporaryStorage? = nil, from view: UIView) -> Any? {
+    static func presentReadOnlyPreview(for item: Item, storage: TemporaryStorage? = nil, from view: UIView, runsPage: Bool = false) -> Any? {
         assert(Thread.isMainThread)
         let presenter = view.parentViewController
         if item.type == .text {
-            presenter?.present(textPreview(for: item), animated: true)
+            presenter?.present(textPreview(for: item, runsPage: runsPage), animated: true)
             return nil
         }
         if let previewDataSource = makeQuickLookDataSource(for: item, storage: storage) {
@@ -215,10 +219,11 @@ extension AttachmentsBar: UICollectionViewDelegate, UICollectionViewDelegateFlow
         return nil
     }
 
-    /// A web page opens as the page, its scripts running, with a button to share the file; Quick Look may leave them out,
-    /// and a page can be nothing without them. Any other text opens as text, under the file's name.
-    static func textPreview(for item: Item) -> UIViewController {
-        if ["html", "htm"].contains(URL(fileURLWithPath: item.name).pathExtension.lowercased()) {
+    /// With `runsPage` (a page the model wrote for the user) a web page opens as the page, its scripts running, with a
+    /// button to share the file; Quick Look may leave them out, and a page can be nothing without them. Any other text, a
+    /// page from elsewhere too, opens as text under the file's name.
+    static func textPreview(for item: Item, runsPage: Bool = false) -> UIViewController {
+        if runsPage, ["html", "htm"].contains(URL(fileURLWithPath: item.name).pathExtension.lowercased()) {
             let page = HTMLPreviewController(content: item.textRepresentation, file: MessageMenuExecutor.exportFile(for: item))
             return MessageListView.modalHolder(for: page, fixedSize: true)
         }

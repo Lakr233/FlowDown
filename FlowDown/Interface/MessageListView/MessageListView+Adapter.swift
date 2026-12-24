@@ -283,6 +283,7 @@ extension MessageListView {
                     Indicator.present(title: "Added", preset: .done, referencingView: self)
                 }
             },
+            findFile: { [weak self] in await self?.session?.engine?.lookAgain(for: $0, of: messageID) ?? .here(nil) },
             viewControllerProvider: { [weak self] in self?.parentViewController },
         )
     }

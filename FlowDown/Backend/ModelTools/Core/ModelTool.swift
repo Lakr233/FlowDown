@@ -11,6 +11,9 @@ enum ModelToolGroup: Sendable, Equatable { case calendar, reminders }
 struct ModelToolContext: @unchecked Sendable {
     let session: ConversationSession?
     let row: Message?
+    /// Stores a file the tool wrote for the user in the conversation, and throws when it cannot, so that the tool can tell
+    /// the model. The conversation names the file in the call's result. Nil when the tool runs outside a conversation.
+    var storeFile: (@Sendable (ModelToolOutput.TextFile) async throws -> Void)?
     static let headless = ModelToolContext(session: nil, row: nil)
 }
 

@@ -32,7 +32,7 @@ struct WrittenFileCardTests {
     // MARK: Place
 
     @Test
-    func `the cards show below the answer of their turn, through every step of it; pictures a tool read stay above`() async throws {
+    func `the cards show below the answer of their turn, through every step of it, and pictures a tool read stay above`() async throws {
         try await withTemporarySession { session in
             session.addUser("A page.")
             let picture = session.addTool("flowdown_script")
@@ -67,10 +67,10 @@ struct WrittenFileCardTests {
     // MARK: Opening
 
     @Test
-    func `a page opens as the page, its scripts run, and it can be shared; other text opens as text under its name`() async throws {
+    func `a page opens as the page, its scripts run, and it can be shared, while other text opens as text under its name`() async throws {
         let html = "<p id='p'>still</p><script>document.getElementById('p').textContent = 'alive'</script>"
         for name in ["page.html", "Page.HTM"] {
-            let holder = AttachmentsBar.textPreview(for: Self.file(name, html))
+            let holder = AttachmentsBar.textPreview(for: Self.file(name, html), runsPage: true)
             let preview = try #require(Self.descendant(of: holder, HTMLPreviewController.self))
             #expect(preview.title == name)
             preview.loadViewIfNeeded()
@@ -93,9 +93,53 @@ struct WrittenFileCardTests {
         #expect(code.navigationItem.leftBarButtonItem == nil && code.title == String(localized: "Preview"))
 
         for name in ["notes.md", "html", "page.html.txt"] {
-            let viewer = try #require(AttachmentsBar.textPreview(for: Self.file(name, "# Notes")) as? TextEditorController)
+            let viewer = try #require(AttachmentsBar.textPreview(for: Self.file(name, "# Notes"), runsPage: true) as? TextEditorController)
             #expect(viewer.rootController.title == name && viewer.rootController.text == "# Notes" && !viewer.rootController.textView.isEditable)
         }
+    }
+
+    @Test
+    func `a tap runs a page the model wrote, and shows one the user attached as text`() async throws {
+        let page = Self.file("page.html", "<p>page</p>")
+        let written = ToolAttachmentsView(frame: CGRect(x: 0, y: 0, width: 400, height: 200))
+        written.show(.init(items: [page]), for: "written")
+        let attached = UserMessageView(frame: written.frame)
+        try await withTemporarySession { attached.show(.init(from: $0.addUser("Look.")), attachments: .init(items: [page])) }
+        for (row, runs) in [(written as UIView, true), (attached, false)] {
+            try await withAsyncWindow { _, controller in
+                controller.view.addSubview(row)
+                row.layoutIfNeeded()
+                let bar = try #require(Self.subview(of: row, AttachmentsBar.self) { !$0.isHidden })
+                bar.presentPreview(for: page)
+                let shown = try #require(controller.presentedViewController)
+                #expect((Self.descendant(of: shown, HTMLPreviewController.self) != nil) == runs)
+                #expect((shown as? TextEditorController)?.rootController.text == (runs ? nil : "<p>page</p>"))
+                controller.dismiss(animated: false)
+            }
+        }
+    }
+
+    /// Games keep their score there, and stop at an error without it.
+    @Test
+    func `a page can keep things while it is open, and nothing after`() async throws {
+        let html = "<p id='p'></p><script>let n; try { n = Number(localStorage.getItem('n')) + 1; localStorage.setItem('n', n) } catch (e) { n = e.name }"
+            + "; document.getElementById('p').textContent = n + ' ' + isSecureContext</script>"
+        for _ in 0 ..< 2 {
+            let preview = HTMLPreviewController(content: html)
+            preview.loadViewIfNeeded()
+            let webView = try #require(preview.webView)
+            var shown = ""
+            try await ConvTest.waitUntil(timeout: .seconds(30)) {
+                webView.evaluateJavaScript("document.getElementById('p').textContent") { value, _ in shown = value as? String ?? "" }
+                return !shown.isEmpty
+            }
+            #expect(shown == "1 false")
+        }
+    }
+
+    private static func subview<T: UIView>(of view: UIView, _: T.Type, where matches: (T) -> Bool) -> T? {
+        if let found = view as? T, matches(found) { return found }
+        return view.subviews.compactMap { subview(of: $0, T.self, where: matches) }.first
     }
 
     private static func descendant<T: UIViewController>(of controller: UIViewController, _: T.Type) -> T? {

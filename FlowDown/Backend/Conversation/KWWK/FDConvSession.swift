@@ -1577,6 +1577,35 @@ final class FDConvSession: @unchecked Sendable {
         }
     }
 
+    enum LateAttachment {
+        case inICloud
+        case here(AttachmentsBar.Item?)
+    }
+
+    /// Looks again for the file of an attachment the rows show without one: it may have come since they were built, or still
+    /// be in iCloud, which is then asked for it. Not on the conversation's queue, which may be waiting for that download.
+    @MainActor
+    func lookAgain(for item: AttachmentsBar.Item, of messageID: Row.ID) async -> LateAttachment {
+        let blocks = store.tree.shownMessage(of: messageID)?["content"]?.arrayValue ?? []
+        guard let fd = blocks.lazy.compactMap({ $0["fd"] }).first(where: { $0["id"]?.stringValue.flatMap(UUID.init(uuidString:)) == item.id }),
+              let name = fd["file"]?.stringValue
+        else { return .here(nil) }
+        let file = ConversationPackage.attachmentURL(package: store.packageURL, fileName: name)
+        let (isInICloud, data) = await Task.detached { () -> (Bool, Data?) in
+            guard DataAreaItems.withoutMaterializing({ DataAreaItems.status(of: file) }) == .notDownloaded else {
+                return (false, try? DataAreaFiles.readIfPresent(file))
+            }
+            try? DataAreaRegistry.area(containing: file)?.startDownloading(file)
+            return (true, nil)
+        }.value
+        guard !isInICloud else { return .inICloud }
+        guard let data, !isDeleted else { return .here(nil) }
+        attachmentCache[name] = data
+        missingAttachments.remove(name)
+        rebuild()
+        return .here(session?.attachments(for: messageID).lazy.compactMap(\.editorAttachment).first { $0.id == item.id })
+    }
+
     private func noteMissingAttachments(_ names: Set<String>, asked: Int) {
         let listed = names.count <= SyncLog.namedLimit ? names.map(SyncLog.attachment).sorted().map { " " + $0 }.joined() : ""
         SyncLog.info("\(conversationId) attachments asked=\(asked) found=\(asked - names.count) missing=\(names.count)\(listed)")
@@ -2186,6 +2215,13 @@ final class FDConvSession: @unchecked Sendable {
         return Self.block(of: attachment)
     }
 
+    /// Stores a file a tool wrote for the user while the tool waits, so that the model is not told it is in the chat when it
+    /// could not be stored. The call's result, written later, names it (`endToolResult`) and finds it stored.
+    @MainActor
+    private func storeWrittenFile(_ file: ModelToolOutput.TextFile) async throws {
+        for attachment in ConversationSession.fileAttachments([file]) { _ = try await storedAttachmentBlockWaitingForFile(attachment) }
+    }
+
     /// The bytes just stored, in the cache the rows read: they show without being read back.
     private func cache(_ data: Data, type: ConversationAttachmentFile.FileType) {
         guard !data.isEmpty else { return }
@@ -2615,7 +2651,8 @@ final class FDConvSession: @unchecked Sendable {
 
         let toolSet: ModelToolSet = modelWillExecuteTools ? await ModelToolsManager.shared.makeToolSet() : .empty
         let bridge = KWWKToolBridge(
-            toolSet: toolSet, context: ModelToolContext(session: session, row: nil), capabilities: capabilities, gate: session.toolApprovalGate,
+            toolSet: toolSet, context: ModelToolContext(session: session, row: nil, storeFile: { [weak self] in try await self?.storeWrittenFile($0) }),
+            capabilities: capabilities, gate: session.toolApprovalGate,
             progress: { [weak session] in session?.showActivity($0) },
         )
         turn.bridge = bridge
