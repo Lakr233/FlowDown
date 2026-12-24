@@ -241,14 +241,27 @@ extension ModelManager {
         if let model = cloudModel(identifier: identifier) {
             try ensureCloudModelSecretAvailable(for: model.id)
             let endpoint = Self.resolveEndpointComponents(from: model.endpoint)
+            let headers = Self.headersWithAttribution(model.headers, endpoint: model.endpoint)
             let deps = Self.remoteChatClientDependencies
             return switch model.response_format {
-            case .chatCompletions: RemoteCompletionsChatClient(model: model.model_identifier, baseURL: endpoint.baseURL, path: endpoint.path, apiKey: model.token, additionalHeaders: model.headers, additionalBodyField: additionalBodyField, dependencies: deps)
-            case .responses: RemoteResponsesChatClient(model: model.model_identifier, baseURL: endpoint.baseURL, path: endpoint.path, apiKey: model.token, additionalHeaders: model.headers, additionalBodyField: additionalBodyField, dependencies: deps)
+            case .chatCompletions: RemoteCompletionsChatClient(model: model.model_identifier, baseURL: endpoint.baseURL, path: endpoint.path, apiKey: model.token, additionalHeaders: headers, additionalBodyField: additionalBodyField, dependencies: deps)
+            case .responses: RemoteResponsesChatClient(model: model.model_identifier, baseURL: endpoint.baseURL, path: endpoint.path, apiKey: model.token, additionalHeaders: headers, additionalBodyField: additionalBodyField, dependencies: deps)
             }
         }
         if let model = localModel(identifier: identifier), let content = modelContent(for: model) { return MLXChatClient(url: content, preferredKind: model.capabilities.contains(.visual) ? .vlm : .llm) }
         throw NSError.localized(String(localized: "Model not found."))
+    }
+
+    static func headersWithAttribution(_ headers: [String: String], endpoint: String) -> [String: String] {
+        guard let host = URLComponents(string: endpoint)?.host?.lowercased(), host == "api.perplexity.ai" else {
+            return headers
+        }
+        guard !headers.keys.contains(where: { $0.caseInsensitiveCompare("X-Pplx-Integration") == .orderedSame }) else {
+            return headers
+        }
+        var result = headers
+        result["X-Pplx-Integration"] = "flowdown"
+        return result
     }
 
     /// The endpoint split the way `RemoteRequestBuilder` joins it again: the URL a cloud model's request goes to.
