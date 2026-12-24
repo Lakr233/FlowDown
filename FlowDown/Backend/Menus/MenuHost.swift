@@ -154,12 +154,18 @@ final class MenuHost {
     func closeSwipe() {
         openSwipeID = nil
         rowTable?.setEditing(false, animated: true)
+        catchUpSoon()
     }
 
-    /// A swipe or a drag is over. UIKit still works on the row when it says so, and the next one may be opening already.
-    func rowWasLetGo() {
-        openSwipeID = nil
+    /// A swipe or a drag is over: of the row `identifier`, or nobody can say which. The next row may be open already.
+    func rowWasLetGo(identifier: MenuItemID? = nil) {
+        if isSwipeDone || identifier == nil || identifier == openSwipeID { openSwipeID = nil }
         isSwipeDone = false
+        catchUpSoon()
+    }
+
+    /// UIKit still works on the row when it says that it was let go.
+    private func catchUpSoon() {
         DispatchQueue.main.async { [weak self] in self?.runWaitingWork() }
     }
 

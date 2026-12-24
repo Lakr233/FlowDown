@@ -108,6 +108,12 @@ extension SettingController.SettingContent {
             attachSearchController(placeholder: "Search Model", delegate: self)
         }
 
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            // What was just added has to be in the list on the way back.
+            menuHost.closeSwipe()
+        }
+
         func menuSubject(for item: ModelViewModel) -> MenuSubject? {
             switch item.type {
             case .local:
@@ -250,8 +256,8 @@ extension SettingController.SettingContent.ModelController: UITableViewDelegate,
         menuHost.swipeWillOpen(identifier: dataSource.itemIdentifier(for: indexPath).map { .model($0.identifier) })
     }
 
-    func tableView(_: UITableView, didEndEditingRowAt _: IndexPath?) {
-        menuHost.rowWasLetGo()
+    func tableView(_: UITableView, didEndEditingRowAt indexPath: IndexPath?) {
+        menuHost.rowWasLetGo(identifier: indexPath.flatMap { dataSource.itemIdentifier(for: $0) }.map { .model($0.identifier) })
     }
 
     func tableView(_: UITableView, dragSessionDidEnd _: UIDragSession) {

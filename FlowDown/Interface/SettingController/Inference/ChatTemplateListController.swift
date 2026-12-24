@@ -69,6 +69,12 @@ class ChatTemplateListController: UIViewController {
         reload(items: Array(ChatTemplateManager.shared.templates.keys), animated: false)
     }
 
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        // What was just added has to be in the list on the way back.
+        menuHost.closeSwipe()
+    }
+
     func reload(items: [ChatTemplate.ID], animated: Bool) {
         if menuHost.isHoldingRow {
             let validIDs = Set(items.map(\.uuidString))
@@ -188,8 +194,8 @@ extension ChatTemplateListController: UITableViewDelegate, UIDocumentPickerDeleg
         menuHost.swipeWillOpen(identifier: dataSource.itemIdentifier(for: indexPath).map(MenuItemID.chatTemplate))
     }
 
-    func tableView(_: UITableView, didEndEditingRowAt _: IndexPath?) {
-        menuHost.rowWasLetGo()
+    func tableView(_: UITableView, didEndEditingRowAt indexPath: IndexPath?) {
+        menuHost.rowWasLetGo(identifier: indexPath.flatMap { dataSource.itemIdentifier(for: $0) }.map(MenuItemID.chatTemplate))
     }
 
     func tableView(_: UITableView, dragSessionDidEnd _: UIDragSession) {
