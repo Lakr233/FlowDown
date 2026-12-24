@@ -225,10 +225,14 @@ struct MigrationSessionTests {
             await deletion.start({})?.value
             try await withAsyncWindow { _, settings in
                 let flow = try #require(MigrationFlow.present(from: settings, entry: .reimport))
+                let page = try #require((settings.presentedViewController as? UINavigationController)?.topViewController as? MigrationProgressPage)
+                // Presenting it only loads it a moment later, and it says nothing of the deletion before.
+                page.loadViewIfNeeded()
+                #expect(page.currentViewState.deletion == .done)
                 await device.settle()
                 #expect(Self.coordinator.currentSession == nil)
                 #expect(history.takeRequests().isEmpty)
-                #expect(((settings.presentedViewController as? UINavigationController)?.topViewController as? MigrationProgressPage)?.currentViewState.deletion == .done)
+                #expect(page.currentViewState.deletion == .done)
                 flow.finish()
             }
             #expect({ if case .none = deletion.phase.value { true } else { false } }())
@@ -630,8 +634,8 @@ struct MigrationSessionTests {
     func `what the data page says of the old history names the rows it means, in every language`() throws {
         let expected: [(language: String, text: String)] = [
             ("en", "Previous iCloud history has not been fully read. To continue, choose Migrate Data in Maintenance."),
-            ("zh-Hans", "旧版 iCloud 历史记录还没读完，在“维护选项”里点“迁移数据”可以继续。"),
-            ("zh-Hant", "舊版 iCloud 歷史記錄還沒讀完，在「維護選項」裡點「遷移資料」可以繼續。"),
+            ("zh-Hans", "旧版 iCloud 历史记录尚未读取完毕。如需继续，请在“维护选项”中选择“迁移数据”。"),
+            ("zh-Hant", "舊版 iCloud 歷史記錄尚未讀取完畢。如需繼續，請在「維護選項」中選擇「遷移資料」。"),
             ("ja", "以前の iCloud 履歴の読み込みが完了していません。続けるには、「メンテナンス」で「データを移行」を選択してください。"),
             ("ko", "이전 iCloud 기록을 아직 모두 읽지 못했습니다. 계속하려면 ‘유지 관리’에서 ‘데이터 이전’을 선택하세요."),
             ("de", "Der frühere iCloud-Verlauf wurde noch nicht vollständig gelesen. Wähle unter „Wartung“ die Option „Daten migrieren“, um fortzufahren."),
