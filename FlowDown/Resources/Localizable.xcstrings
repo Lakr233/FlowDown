@@ -57690,48 +57690,48 @@
         }
       }
     },
-    "Apple Intelligence models are built into your system. No API key or setup needed. Models you turn on here appear in the model menu." : {
+    "Apple Intelligence models are built into your system. No setup needed. Models you turn on here appear in the model menu." : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Apple Intelligence models are built into your system. No API key or setup needed. Models you turn on here appear in the model menu."
+            "value" : "Apple Intelligence models are built into your system. No setup needed. Models you turn on here appear in the model menu."
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Apple Intelligence Modelle sind in dein System integriert. Kein API-Schlüssel und keine Einrichtung nötig. Hier aktivierte Modelle erscheinen im Modellmenü."
+            "value" : "Apple Intelligence Modelle sind in dein System integriert. Keine Einrichtung nötig. Hier aktivierte Modelle erscheinen im Modellmenü."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Los modelos de Apple Intelligence vienen integrados en tu sistema. No necesitas clave API ni configuración. Los modelos que actives aquí aparecen en el menú de modelos."
+            "value" : "Los modelos de Apple Intelligence vienen integrados en tu sistema. No necesitas configurar nada. Los modelos que actives aquí aparecen en el menú de modelos."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Les modèles Apple Intelligence sont intégrés à votre système. Aucune clé API ni configuration requise. Les modèles activés ici apparaissent dans le menu des modèles."
+            "value" : "Les modèles Apple Intelligence sont intégrés à votre système. Aucune configuration requise. Les modèles activés ici apparaissent dans le menu des modèles."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Apple Intelligence のモデルはシステムに組み込まれています。API キーや設定は不要です。ここでオンにしたモデルがモデルメニューに表示されます。"
+            "value" : "Apple Intelligence のモデルはシステムに組み込まれています。設定は不要です。ここでオンにしたモデルがモデルメニューに表示されます。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Apple Intelligence 모델은 시스템에 내장되어 있습니다. API 키나 설정이 필요 없습니다. 여기서 켠 모델이 모델 메뉴에 나타납니다."
+            "value" : "Apple Intelligence 모델은 시스템에 내장되어 있습니다. 설정이 필요 없습니다. 여기서 켠 모델이 모델 메뉴에 나타납니다."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Apple 智能模型由系统自带，不用填 API 密钥，也不用另外设置。在这里打开的模型会出现在模型菜单里。"
+            "value" : "Apple 智能模型由系统提供，无需另行设置。在此处启用的模型会显示在模型菜单中。"
           }
         }
       }
@@ -71206,106 +71206,106 @@
         }
       }
     },
-    "API key is not on this device yet." : {
+    "The authorization token is not on this device yet." : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "API key is not on this device yet."
+            "value" : "The authorization token is not on this device yet."
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Der API-Schlüssel ist auf diesem Gerät noch nicht vorhanden."
+            "value" : "Das Autorisierungs-Token ist auf diesem Gerät noch nicht vorhanden."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "La clave API aún no está en este dispositivo."
+            "value" : "El token de autorización aún no está en este dispositivo."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "La clé API n’est pas encore sur cet appareil."
+            "value" : "Le jeton d’autorisation n’est pas encore sur cet appareil."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "このデバイスにはまだ API キーがありません。"
+            "value" : "このデバイスにはまだ Authorization トークンがありません。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "이 기기에 아직 API 키가 없습니다."
+            "value" : "이 기기에 아직 Authorization 토큰이 없습니다."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "这台设备上还没有 API 密钥"
+            "value" : "授权令牌尚未保存在这台设备上"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "這台裝置上還沒有 API 金鑰"
+            "value" : "授權權杖尚未儲存在這台裝置上"
           }
         }
       }
     },
-    "Please re-enter the API key." : {
+    "Please re-enter the authorization token." : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Please re-enter the API key."
+            "value" : "Please re-enter the authorization token."
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Bitte geben Sie den API-Schlüssel erneut ein."
+            "value" : "Bitte geben Sie das Autorisierungs-Token erneut ein."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Vuelve a introducir la clave API."
+            "value" : "Vuelve a introducir el token de autorización."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Veuillez saisir à nouveau la clé API."
+            "value" : "Veuillez saisir à nouveau le jeton d’autorisation."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "API キーをもう一度入力してください。"
+            "value" : "Authorization トークンをもう一度入力してください。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "API 키를 다시 입력해 주세요."
+            "value" : "Authorization 토큰을 다시 입력해 주세요."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "需要重新填 API 密钥"
+            "value" : "请重新填写授权令牌"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "需要重新填寫 API 金鑰"
+            "value" : "請重新填寫授權權杖"
           }
         }
       }
@@ -76700,158 +76700,158 @@
         }
       }
     },
-    "Model endpoint changed outside FlowDown. Confirm the new endpoint before sending your API key." : {
+    "Model endpoint changed outside FlowDown. Confirm the new endpoint before sending your authorization token." : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Der Endpunkt wurde außerhalb von FlowDown geändert. Bestätigen Sie ihn, bevor Ihr API-Schlüssel gesendet wird."
+            "value" : "Der Endpunkt wurde außerhalb von FlowDown geändert. Bestätigen Sie ihn, bevor Ihr Autorisierungs-Token gesendet wird."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Model endpoint changed outside FlowDown. Confirm the new endpoint before sending your API key."
+            "value" : "Model endpoint changed outside FlowDown. Confirm the new endpoint before sending your authorization token."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "El endpoint del modelo se cambió fuera de FlowDown. Confírmalo antes de enviar tu clave API."
+            "value" : "El endpoint del modelo se cambió fuera de FlowDown. Confírmalo antes de enviar tu token de autorización."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Le point d’accès du modèle a été modifié hors de FlowDown. Confirmez-le avant d’envoyer votre clé API."
+            "value" : "Le point d’accès du modèle a été modifié hors de FlowDown. Confirmez-le avant d’envoyer votre jeton d’autorisation."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "モデルのエンドポイントが FlowDown の外で変更されました。API キーを送る前に確認してください。"
+            "value" : "モデルのエンドポイントが FlowDown の外で変更されました。Authorization トークンを送る前に確認してください。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "모델 엔드포인트가 FlowDown 밖에서 변경되었습니다. API 키를 보내기 전에 확인해 주세요."
+            "value" : "모델 엔드포인트가 FlowDown 밖에서 변경되었습니다. Authorization 토큰을 보내기 전에 확인해 주세요."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "这个模型的推理端点在浮望以外被改过，请先确认，再发送 API 密钥。"
+            "value" : "此模型的推理端点已在浮望以外被修改。请确认新的端点后再发送授权令牌。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "這個模型的推理端點在浮望以外被改過，請先確認，再傳送 API 金鑰。"
+            "value" : "此模型的推理端點已在浮望以外被修改。請確認新的端點後再傳送授權權杖。"
           }
         }
       }
     },
-    "Model list address changed outside FlowDown. Confirm the new address before sending your API key." : {
+    "Model list address changed outside FlowDown. Confirm the new address before sending your authorization token." : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Die Adresse der Modellliste wurde außerhalb von FlowDown geändert. Bestätigen Sie sie, bevor Ihr API-Schlüssel gesendet wird."
+            "value" : "Die Adresse der Modellliste wurde außerhalb von FlowDown geändert. Bestätigen Sie sie, bevor Ihr Autorisierungs-Token gesendet wird."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Model list address changed outside FlowDown. Confirm the new address before sending your API key."
+            "value" : "Model list address changed outside FlowDown. Confirm the new address before sending your authorization token."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "La dirección de la lista de modelos se cambió fuera de FlowDown. Confírmala antes de enviar tu clave API."
+            "value" : "La dirección de la lista de modelos se cambió fuera de FlowDown. Confírmala antes de enviar tu token de autorización."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "L’adresse de la liste des modèles a été modifiée hors de FlowDown. Confirmez-la avant d’envoyer votre clé API."
+            "value" : "L’adresse de la liste des modèles a été modifiée hors de FlowDown. Confirmez-la avant d’envoyer votre jeton d’autorisation."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "モデル一覧のアドレスが FlowDown の外で変更されました。API キーを送る前に確認してください。"
+            "value" : "モデル一覧のアドレスが FlowDown の外で変更されました。Authorization トークンを送る前に確認してください。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "모델 목록 주소가 FlowDown 밖에서 변경되었습니다. API 키를 보내기 전에 확인해 주세요."
+            "value" : "모델 목록 주소가 FlowDown 밖에서 변경되었습니다. Authorization 토큰을 보내기 전에 확인해 주세요."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "这个模型的模型列表地址在浮望以外被改过，请先确认，再发送 API 密钥。"
+            "value" : "此模型的模型列表地址已在浮望以外被修改。请确认新的地址后再发送授权令牌。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "這個模型的模型列表位址在浮望以外被改過，請先確認，再傳送 API 金鑰。"
+            "value" : "此模型的模型列表位址已在浮望以外被修改。請確認新的位址後再傳送授權權杖。"
           }
         }
       }
     },
-    "Send API Key to the New Address?" : {
+    "Send the Token to the New Address?" : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "API-Schlüssel an die neue Adresse senden?"
+            "value" : "Token an die neue Adresse senden?"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Send API Key to the New Address?"
+            "value" : "Send the Token to the New Address?"
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "¿Enviar la clave API a la nueva dirección?"
+            "value" : "¿Enviar el token a la nueva dirección?"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Envoyer la clé API à la nouvelle adresse ?"
+            "value" : "Envoyer le jeton à la nouvelle adresse ?"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "新しいアドレスに API キーを送りますか？"
+            "value" : "新しいアドレスにトークンを送信しますか？"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "새 주소로 API 키를 보낼까요?"
+            "value" : "새 주소로 토큰을 보낼까요?"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "把 API 密钥发到新地址？"
+            "value" : "将授权令牌发送到新地址？"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "將 API 金鑰傳送到新位址？"
+            "value" : "將授權權杖傳送到新位址？"
           }
         }
       }
@@ -76908,106 +76908,106 @@
         }
       }
     },
-    "The inference endpoint of this model was changed outside FlowDown.\n\nBefore: %@\nNow: %@\n\nYour API key is sent there only if you allow it." : {
+    "The inference endpoint of this model was changed outside FlowDown.\n\nBefore: %@\nNow: %@\n\nYour authorization token is sent there only if you allow it." : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Der Inferenz-Endpunkt dieses Modells wurde außerhalb von FlowDown geändert.\n\nVorher: %@\nJetzt: %@\n\nIhr API-Schlüssel wird nur dorthin gesendet, wenn Sie es erlauben."
+            "value" : "Der Inferenz-Endpunkt dieses Modells wurde außerhalb von FlowDown geändert.\n\nVorher: %@\nJetzt: %@\n\nIhr Autorisierungs-Token wird nur dorthin gesendet, wenn Sie es erlauben."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The inference endpoint of this model was changed outside FlowDown.\n\nBefore: %@\nNow: %@\n\nYour API key is sent there only if you allow it."
+            "value" : "The inference endpoint of this model was changed outside FlowDown.\n\nBefore: %@\nNow: %@\n\nYour authorization token is sent there only if you allow it."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "El endpoint de inferencia de este modelo se cambió fuera de FlowDown.\n\nAntes: %@\nAhora: %@\n\nTu clave API solo se enviará allí si lo permites."
+            "value" : "El endpoint de inferencia de este modelo se cambió fuera de FlowDown.\n\nAntes: %@\nAhora: %@\n\nTu token de autorización solo se enviará allí si lo permites."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Le point d’accès d’inférence de ce modèle a été modifié hors de FlowDown.\n\nAvant : %@\nMaintenant : %@\n\nVotre clé API n’y est envoyée que si vous l’autorisez."
+            "value" : "Le point d’accès d’inférence de ce modèle a été modifié hors de FlowDown.\n\nAvant : %@\nMaintenant : %@\n\nVotre jeton d’autorisation n’y est envoyé que si vous l’autorisez."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "このモデルの推論エンドポイントが FlowDown の外で変更されました。\n\n変更前：%@\n変更後：%@\n\n許可した場合にのみ、API キーがそこに送られます。"
+            "value" : "このモデルの推論エンドポイントが FlowDown の外で変更されました。\n\n変更前：%@\n変更後：%@\n\n許可した場合にのみ、Authorization トークンがそこに送られます。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "이 모델의 추론 엔드포인트가 FlowDown 밖에서 변경되었습니다.\n\n이전: %@\n현재: %@\n\n허용한 경우에만 API 키를 그곳으로 보냅니다."
+            "value" : "이 모델의 추론 엔드포인트가 FlowDown 밖에서 변경되었습니다.\n\n이전: %@\n현재: %@\n\n허용한 경우에만 Authorization 토큰을 그곳으로 보냅니다."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "这个模型的推理端点在浮望以外被改过。\n\n原来：%@\n现在：%@\n\n只有你允许，浮望才会把 API 密钥发过去。"
+            "value" : "此模型的推理端点已在浮望以外被修改。\n\n原端点：%@\n现端点：%@\n\n经你允许后，浮望才会将授权令牌发送到新的端点。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "這個模型的推理端點在浮望以外被改過。\n\n原來：%@\n現在：%@\n\n只有你允許，浮望才會把 API 金鑰傳過去。"
+            "value" : "此模型的推理端點已在浮望以外被修改。\n\n原端點：%@\n現端點：%@\n\n經你允許後，浮望才會將授權權杖傳送到新的端點。"
           }
         }
       }
     },
-    "The address this model gets its model list from was changed outside FlowDown.\n\nBefore: %@\nNow: %@\n\nYour API key is sent there only if you allow it." : {
+    "The address this model gets its model list from was changed outside FlowDown.\n\nBefore: %@\nNow: %@\n\nYour authorization token is sent there only if you allow it." : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Die Adresse, von der dieses Modell seine Modellliste lädt, wurde außerhalb von FlowDown geändert.\n\nVorher: %@\nJetzt: %@\n\nIhr API-Schlüssel wird nur dorthin gesendet, wenn Sie es erlauben."
+            "value" : "Die Adresse, von der dieses Modell seine Modellliste lädt, wurde außerhalb von FlowDown geändert.\n\nVorher: %@\nJetzt: %@\n\nIhr Autorisierungs-Token wird nur dorthin gesendet, wenn Sie es erlauben."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The address this model gets its model list from was changed outside FlowDown.\n\nBefore: %@\nNow: %@\n\nYour API key is sent there only if you allow it."
+            "value" : "The address this model gets its model list from was changed outside FlowDown.\n\nBefore: %@\nNow: %@\n\nYour authorization token is sent there only if you allow it."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "La dirección de la que este modelo obtiene su lista de modelos se cambió fuera de FlowDown.\n\nAntes: %@\nAhora: %@\n\nTu clave API solo se enviará allí si lo permites."
+            "value" : "La dirección de la que este modelo obtiene su lista de modelos se cambió fuera de FlowDown.\n\nAntes: %@\nAhora: %@\n\nTu token de autorización solo se enviará allí si lo permites."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "L’adresse d’où ce modèle obtient sa liste de modèles a été modifiée hors de FlowDown.\n\nAvant : %@\nMaintenant : %@\n\nVotre clé API n’y est envoyée que si vous l’autorisez."
+            "value" : "L’adresse d’où ce modèle obtient sa liste de modèles a été modifiée hors de FlowDown.\n\nAvant : %@\nMaintenant : %@\n\nVotre jeton d’autorisation n’y est envoyé que si vous l’autorisez."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "このモデルがモデル一覧を取得するアドレスが FlowDown の外で変更されました。\n\n変更前：%@\n変更後：%@\n\n許可した場合にのみ、API キーがそこに送られます。"
+            "value" : "このモデルがモデル一覧を取得するアドレスが FlowDown の外で変更されました。\n\n変更前：%@\n変更後：%@\n\n許可した場合にのみ、Authorization トークンがそこに送られます。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "이 모델이 모델 목록을 가져오는 주소가 FlowDown 밖에서 변경되었습니다.\n\n이전: %@\n현재: %@\n\n허용한 경우에만 API 키를 그곳으로 보냅니다."
+            "value" : "이 모델이 모델 목록을 가져오는 주소가 FlowDown 밖에서 변경되었습니다.\n\n이전: %@\n현재: %@\n\n허용한 경우에만 Authorization 토큰을 그곳으로 보냅니다."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "这个模型的模型列表地址在浮望以外被改过。\n\n原来：%@\n现在：%@\n\n只有你允许，浮望才会把 API 密钥发过去。"
+            "value" : "此模型的模型列表地址已在浮望以外被修改。\n\n原地址：%@\n现地址：%@\n\n经你允许后，浮望才会将授权令牌发送到新的地址。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "這個模型的模型列表位址在浮望以外被改過。\n\n原來：%@\n現在：%@\n\n只有你允許，浮望才會把 API 金鑰傳過去。"
+            "value" : "此模型的模型列表位址已在浮望以外被修改。\n\n原位址：%@\n現位址：%@\n\n經你允許後，浮望才會將授權權杖傳送到新的位址。"
           }
         }
       }

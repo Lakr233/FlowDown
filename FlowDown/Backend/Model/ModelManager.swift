@@ -17,7 +17,7 @@ enum AppleIntelligenceModelNames {
 enum AppleIntelligenceModelDescriptions {
     static var local: String { String(localized: "Runs entirely on this device. Works offline, and your conversations never leave it.") }
     static var privateCloudCompute: String { String(localized: "A larger model running on Apple's private cloud. Apple doesn't store your requests. Needs an internet connection and has a daily limit.") }
-    static var sectionFooter: String { String(localized: "Apple Intelligence models are built into your system. No API key or setup needed. Models you turn on here appear in the model menu.") }
+    static var sectionFooter: String { String(localized: "Apple Intelligence models are built into your system. No setup needed. Models you turn on here appear in the model menu.") }
     static func sectionFooter(isEntitled: Bool) -> String { isEntitled ? sectionFooter : sectionFooter + "\n" + PrivateCloudComputePresentation.notEntitledText }
     static func text(description: String, unavailableReason: String?) -> String {
         guard let unavailableReason, !unavailableReason.isEmpty else { return description }

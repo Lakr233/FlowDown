@@ -470,9 +470,9 @@ extension ModelManager {
     static func originMismatchMessage(for address: CloudModelSecretSanitizer.OriginMismatch.Address) -> String {
         switch address {
         case .endpoint:
-            String(localized: "Model endpoint changed outside FlowDown. Confirm the new endpoint before sending your API key.")
+            String(localized: "Model endpoint changed outside FlowDown. Confirm the new endpoint before sending your authorization token.")
         case .modelList:
-            String(localized: "Model list address changed outside FlowDown. Confirm the new address before sending your API key.")
+            String(localized: "Model list address changed outside FlowDown. Confirm the new address before sending your authorization token.")
         }
     }
 
@@ -545,9 +545,9 @@ extension ModelManager {
         case .available:
             return nil
         case .missingOnDevice:
-            return String(localized: "API key is not on this device yet.")
+            return String(localized: "The authorization token is not on this device yet.")
         case .saveFailed:
-            return String(localized: "Please re-enter the API key.")
+            return String(localized: "Please re-enter the authorization token.")
         }
     }
 

@@ -783,7 +783,7 @@ struct SmallFilesReviewFixesTests {
                 #expect(MCPService.shared.mcpSecretStatus(for: failMCP.id) == .saveFailed)
                 let mcpSaveFailedMsg = try #require(MCPService.shared.missingSecretMessage(forServer: failMCP.id))
                 #expect(mcpSaveFailedMsg == String(localized: "Please re-enter the headers."))
-                #expect(mcpSaveFailedMsg != String(localized: "Please re-enter the API key."))
+                #expect(mcpSaveFailedMsg != String(localized: "Please re-enter the authorization token."))
                 #expect(!mcpSaveFailedMsg.contains(" · "))
 
                 // Low 1: Case-mismatched delete cleans Keychain for BOTH matched file case AND caller ID.
