@@ -26,6 +26,22 @@ struct OpenChatAfterSwitchTests {
         }
     }
 
+    @Test(arguments: [false, true]) @MainActor
+    func `the open conversation stays where it was read when iCloud Sync is switched`(turnsOn: Bool) async throws {
+        let messages = (1 ... 40).map { "Message \($0)." + String(repeating: " Flour, water and salt.", count: 12) }
+        try await Self.withScreen("reading", turnsOn: turnsOn, origin: .madeHere, messages: messages) { screen in
+            try screen.scroll(toMessage: 20)
+            await screen.nextFrames()
+            let before = try #require(screen.top)
+            try await screen.switchSync(on: turnsOn)
+            try? await ConvTest.waitUntil { screen.top?.text == before.text }
+            await screen.nextFrames()
+            let after = try #require(screen.top)
+            #expect(after.text.prefix(12) == before.text.prefix(12))
+            #expect(abs(after.y - before.y) < 1, "moved from \(before.y) to \(after.y)")
+        }
+    }
+
     // MARK: The Screen
 
     @MainActor
@@ -134,5 +150,27 @@ struct OpenChatAfterSwitchTests {
 
         var messages: [String] { rows.map(\.text) }
         var composer: String { main.chatView.editor.inputEditor.textView.text ?? "" }
+
+        /// The first message that is not above the screen, and where it is.
+        var top: (text: String, y: CGFloat)? {
+            for row in rows {
+                let frame = row.view.convert(row.view.bounds, to: main.view)
+                if frame.maxY > 0 { return (row.text, frame.minY) }
+            }
+            return nil
+        }
+
+        /// Dragged there: its middle is at the top of the screen.
+        func scroll(toMessage number: Int) throws {
+            let list = try #require(list)
+            let index = try #require(list.entries.firstIndex { Self.text(of: $0)?.hasPrefix("Message \(number).") == true })
+            list.scrollViewWillBeginDragging(list.listView)
+            list.listView.scrollToRow(at: index, at: .top, animated: false)
+            let offset = list.listView.contentOffset
+            list.listView.setContentOffset(CGPoint(x: offset.x, y: list.listView.rectForRow(at: index).midY), animated: false)
+            list.scrollViewDidEndDragging(list.listView, willDecelerate: false)
+        }
+
+        func nextFrames() async { try? await Task.sleep(for: .milliseconds(600)) }
     }
 }
