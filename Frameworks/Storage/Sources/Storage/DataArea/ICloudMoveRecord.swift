@@ -13,6 +13,9 @@ public struct ICloudMoveRecord: Codable, Equatable, Sendable {
         public var items: Set<String>
         /// The deletion markers of both sides were merged. Not done again: an item can have been made anew since.
         public var hasMergedMarkers: Bool?
+        /// Those of `items` that were copied from this iCloud (`beginCopy`): one that is no longer there was deleted or renamed
+        /// there, and is not made again.
+        public var copied: Set<String>?
     }
 
     public var version = currentVersion
@@ -71,6 +74,24 @@ public enum ICloudMoveStore {
         }
     }
 
+    /// Before `icloud` is copied to this device, to be used there instead: when the app is closed halfway, what is copied by then
+    /// goes back into this iCloud, and into no other one. The record is dropped once `local` is in use (`localIsInUse`).
+    public static func beginCopy(of icloud: any DataArea, to local: any DataArea, token: Data?, at url: URL) throws {
+        try lock.withLock {
+            var record = try readLocked(from: url) ?? ICloudMoveRecord()
+            let key = record.key(of: icloud.identity, token: token) ?? icloud.identity
+            // The deletion markers of a copy are the ones of `icloud`.
+            var account = record.accounts[key] ?? .init(token: token, items: [], hasMergedMarkers: true)
+            let items = itemPaths(in: icloud)
+            account.items.formUnion(items)
+            guard !account.items.isEmpty else { return }
+            // What waited on this device before the copy can hold more than iCloud does.
+            account.copied = (account.copied ?? []).union(items.subtracting(itemPaths(in: local)))
+            record.accounts[key] = account
+            try writeLocked(record, to: url)
+        }
+    }
+
     /// Takes what is moved out of the record after a merge, and the account once nothing is left. Returns its entry.
     @discardableResult
     public static func finish(
@@ -97,6 +118,21 @@ public enum ICloudMoveStore {
             guard var record = try readLocked(from: url), let key = record.key(of: identity, token: token) else { return }
             record.accounts[key] = nil
             try writeLocked(record, to: url)
+        }
+    }
+
+    /// Before the data on this device is opened, where every item can be changed: none counts as a mere copy any more, and none
+    /// waits for `left`, the iCloud data area that sync was turned off for. Returns the record as it was before, for `restore`;
+    /// nil when it stays as it is.
+    static func localIsInUse(after left: DataAreaState?, at url: URL) throws -> ICloudMoveRecord? {
+        try lock.withLock {
+            guard let before = try readLocked(from: url) else { return nil }
+            var record = before
+            if let left, let key = record.key(of: left.identity, token: left.ubiquityIdentityToken) { record.accounts[key] = nil }
+            for key in record.accounts.keys { record.accounts[key]?.copied = nil }
+            guard record != before else { return nil }
+            try writeLocked(record, to: url)
+            return before
         }
     }
 

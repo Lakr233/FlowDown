@@ -608,18 +608,18 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         MigrationStateStore.read(from: MigrationStateStore.fileURL(for: area)).completedConversations(inArea: area.identity)
     }
 
-    /// They count as moved into `area`, too, where the migration would make them again. An old iCloud history that was not
-    /// read to its end is still due there, as it is without them.
-    func leaveOut(_ deleted: [String: Int64], of area: any DataArea) {
+    /// They count as moved into the data area on this device, too, where the migration would make them again. Called before that
+    /// one is opened, and changes nothing for `area`: when the app is closed now, `area` stays in use.
+    func leaveOut(_ deleted: [String: Int64], whenLeaving area: any DataArea) {
         guard !deleted.isEmpty else { return }
         do {
-            let updated = try MigrationStateStore.update(at: MigrationStateStore.fileURL(for: area)) { state in
-                let isHistoryDue = state.pendingLegacyCloudPull && !state.legacyPullCompletedOnce
-                state.prepareForAreaIdentity(area.identity)
-                if isHistoryDue { state.pendingLegacyCloudPull = true }
-                state.completedConversations.merge(deleted, uniquingKeysWith: max)
+            try MigrationStateStore.update(at: MigrationStateStore.fileURL(for: area)) { state in
+                if state.matchesAreaIdentity(LocalDataArea.identity) {
+                    state.completedConversations.merge(deleted, uniquingKeysWith: max)
+                } else {
+                    state.completedConversationsByArea = (state.completedConversationsByArea ?? [:]).merging([LocalDataArea.identity: deleted]) { $1 }
+                }
             }
-            state.withLock { $0.openedMigrationState = updated }
         } catch {
             Logger.app.errorFile("[Migration] \(deleted.count) deleted conversations may be made again: \(error)")
         }

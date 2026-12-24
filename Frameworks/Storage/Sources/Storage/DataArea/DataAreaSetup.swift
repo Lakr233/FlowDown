@@ -363,6 +363,17 @@ public enum DataAreaSetup {
                 ubiquityIdentityToken: activeToken,
             )
             var isMoveRecorded = true
+            var recordBefore: ICloudMoveRecord?
+            if area.kind == .local {
+                // Once sync is turned off, what was waiting for iCloud is shown on this device again, and moved with everything else
+                // the next time. Done here because the app may have been closed right after the choice was stored.
+                let left = previous.flatMap { $0.kind == .iCloud && !environment.syncEnabled ? $0 : nil }
+                do {
+                    recordBefore = try ICloudMoveStore.localIsInUse(after: left, at: ICloudMoveStore.fileURL(in: directories.local))
+                } catch {
+                    Logger.database.errorFile("[DataArea] cannot remove what had to be moved into iCloud: \(error)")
+                }
+            }
             if recordsMove, previous?.kind == .local, area.kind == .iCloud {
                 do {
                     try ICloudMoveStore.begin(
@@ -375,7 +386,21 @@ public enum DataAreaSetup {
                     Logger.database.errorFile("[DataArea] cannot record what has to be moved into iCloud: \(error)")
                 }
             }
-            if previous != state, isMoveRecorded { try state.write(to: directories.state) }
+            if previous != state, isMoveRecorded {
+                do {
+                    try state.write(to: directories.state)
+                } catch {
+                    // The iCloud data area stays in use.
+                    if let recordBefore {
+                        do {
+                            try ICloudMoveStore.restore(recordBefore, at: ICloudMoveStore.fileURL(in: directories.local))
+                        } catch {
+                            Logger.database.errorFile("[DataArea] cannot restore what has to be moved into iCloud: \(error)")
+                        }
+                    }
+                    throw error
+                }
+            }
             let change = previous.flatMap { $0.sameAccount(as: state) ? nil : DataAreaRootChange(previous: $0, current: state) }
             SyncLog.started(area: area, environment: environment, was: change?.previous)
             if post {

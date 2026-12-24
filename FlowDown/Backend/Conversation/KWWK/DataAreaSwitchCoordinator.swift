@@ -141,7 +141,12 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
     private var holdsChats = false
     private var waitingChats: [() -> Void] = []
 
+    private let turnsSyncOff = OSAllocatedUnfairLock(initialState: false)
+
     private init() {}
+
+    /// What the iCloud Sync switch shows. While sync is turned off, the stored choice stays on until everything is copied.
+    var showsSyncOn: Bool { SyncSettings.isSyncEnabled && !turnsSyncOff.withLock { $0 } }
 
     /// True while a serialized data-area switch, live account change, erase, delete, or reset is running.
     var isTransitioning: Bool {
@@ -451,11 +456,13 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
         let (directories, environment) = try await DataAreaQueue.shared.perform {
             (try FDConvDataArea.directoriesProvider(), FDConvDataArea.currentEnvironment(syncEnabled: false))
         }
-        SyncSettings.setSyncEnabled(false)
+        turnsSyncOff.withLock { $0 = true }
+        defer { turnsSyncOff.withLock { $0 = false } }
         BackgroundSyncCoordinator.shared.handleSyncStateChanged(isEnabled: false, areaKind: .local)
 
         let currentArea = FDConvDataArea.activeArea ?? SmallFilesCoordinator.shared.activeArea
         guard let iCloudArea = currentArea, iCloudArea.kind == .iCloud else {
+            SyncSettings.setSyncEnabled(false)
             return .alreadyActive(area: currentArea)
         }
         let iCloudToken = FDConvDataArea.activeResult?.state.ubiquityIdentityToken
@@ -482,7 +489,6 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
         do {
             previousSelection = try await stopBeforeSwitch()
         } catch {
-            SyncSettings.setSyncEnabled(previousSyncEnabled)
             await goOn(in: iCloudArea)
             throw error
         }
@@ -499,6 +505,12 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
                     DataAreaRegistry.unregister(localArea)
                     if let previouslyRegistered { DataAreaRegistry.register(previouslyRegistered) }
                 }
+                do {
+                    let recordURL = ICloudMoveStore.fileURL(in: directories.local)
+                    try ICloudMoveStore.beginCopy(of: iCloudArea, to: localArea, token: iCloudToken, at: recordURL)
+                } catch {
+                    Logger.app.errorFile("[DataAreaSwitch] cannot record what is copied from iCloud: \(error)")
+                }
                 // Before anything can be deleted from the copy.
                 try SharedSecretRecord.addItems(of: iCloudArea, to: directories.local)
                 return try DataAreaMerger.copyICloudToLocal(icloud: iCloudArea, local: localArea)
@@ -506,17 +518,23 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
 
             DataAreaStorageQuotaTracker.shared.clear(forAreaRoot: iCloudArea.rootURL)
 
+            // In this order: the app can be closed after each step. Until the choice is stored the next launch opens iCloud, and from
+            // then on this device's data, which has to be complete and without what was deleted.
+            _ = try? await DataAreaQueue.shared.perform { DataAreaMigrationCoordinator.shared.leaveOut(deleted, whenLeaving: iCloudArea) }
+            SyncSettings.setSyncEnabled(false)
             let next = try await DataAreaQueue.shared.perform {
                 try FDConvDataArea.reopen(environment: environment, directories: directories, post: true)
             }
-            DataAreaMigrationCoordinator.shared.leaveOut(deleted, of: next.area)
-            // What was waiting for iCloud is shown on this device again, and moved with everything else the next time.
-            await forgetMove(to: iCloudArea.identity, token: iCloudToken, directories: directories)
             await activateArea(next.area, preferredSelection: previousSelection)
             return .switched(area: next.area, report: report)
         } catch {
             SyncSettings.setSyncEnabled(previousSyncEnabled)
             await activateArea(iCloudArea, preferredSelection: previousSelection)
+            // The copy would stay until the next launch, and be shown with what is deleted in iCloud until sync is turned off again.
+            if let opened = FDConvDataArea.activeResult {
+                _ = try? await DataAreaQueue.shared.perform { self.loadWaitingMove(for: opened, directories: directories) }
+                await continueMoveLocked()
+            }
             throw error
         }
     }
@@ -663,6 +681,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
         let report = try DataAreaMerger.mergeLocalIntoICloud(
             local: local, icloud: icloud,
             excluding: record?.itemsOfOthers(than: icloud.identity, token: token) ?? [],
+            copied: record?.account(of: icloud.identity, token: token)?.copied ?? [],
             mergesMarkers: record?.account(of: icloud.identity, token: token)?.hasMergedMarkers != true,
             isStillCurrent: isStillCurrent,
         )
