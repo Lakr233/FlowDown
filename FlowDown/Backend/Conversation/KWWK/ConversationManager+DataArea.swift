@@ -810,6 +810,29 @@ final class ConversationFileList: @unchecked Sendable {
         }
     }
 
+    /// "Erase All Data" is going to delete them: they are gone at once.
+    func hide(_ deletedAt: [Conversation.ID: Int64]) {
+        lock.withLock {
+            for (key, time) in deletedAt {
+                localPendingDeletes[key] = time
+                optimisticCreatedIds.remove(key)
+                reconciler?.forgetCreatedHere(id: key)
+                localInfoGeneration.removeValue(forKey: key)
+                entries[key] = nil
+            }
+        }
+    }
+
+    /// The next listing has them again: they were not erased.
+    func stopHiding(_ keys: Set<Conversation.ID>) {
+        lock.withLock {
+            for key in keys {
+                localPendingDeletes[key] = nil
+                if let path = ConversationIndex.packagePath(fromPlaceholderId: key) { localPendingDeletedPaths.remove(path) }
+            }
+        }
+    }
+
     /// Rolls back an optimistically created entry (such as a failed duplicate) without recording a deletion marker.
     func removeOptimistic(_ id: String) {
         lock.withLock {
@@ -1499,7 +1522,7 @@ extension ConversationManager {
 
         let readPendingDeletionState: @Sendable () -> (ids: [String: Int64], paths: Set<String>) = {
             let entries = FDConvStore.pendingDeletions(in: pendingDeletionsFile)
-            var ids: [String: Int64] = [:]
+            var ids = ConversationsBeingErased.deletionTimes(root: root)
             var paths: Set<String> = []
             for entry in entries where entry.marked {
                 ids[entry.conversationId] = entry.deletedAt ?? .max

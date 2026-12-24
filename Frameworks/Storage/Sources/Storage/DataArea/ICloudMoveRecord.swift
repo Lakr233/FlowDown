@@ -136,6 +136,19 @@ public enum ICloudMoveStore {
         }
     }
 
+    /// What waits for the account in `local`, for `EraseRecord`: when the app is closed now, the next launch puts it into iCloud.
+    public static func waiting(
+        for identity: String, token: Data?, in local: any DataArea, at url: URL,
+    ) throws -> (conversations: [EraseRecord.Conversation], smallFiles: [String]) {
+        guard let account = try read(from: url)?.account(of: identity, token: token) else { return ([], []) }
+        let paths = account.items.sorted()
+        let conversations = paths.filter { kind(of: $0) == nil }.map { path in
+            let id = FDConvStore.conversationId(ofPackage: self.url(of: path, in: local))
+            return EraseRecord.Conversation(id: id.flatMap { ConversationDeletion.isValidMarkerConversationId($0) ? $0 : nil }, package: path)
+        }
+        return (conversations, paths.filter { kind(of: $0) != nil }.map { ($0 as NSString).lastPathComponent })
+    }
+
     /// Erases what waits for the account with the rest of its data; it would be put into the erased iCloud later.
     public static func erase(_ identity: String, token: Data?, from local: any DataArea, at url: URL, didErase: () -> Void = {}) throws {
         guard let account = try read(from: url)?.account(of: identity, token: token) else { return }

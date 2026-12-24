@@ -152,6 +152,7 @@ final class SyncedDevice {
     }
 
     private func restore() async {
+        await DataEraser.shared.resetForTesting()
         await DataAreaMigrationCoordinator.shared.resetForTesting()
         ChatSelection.shared.select(.none)
         ConversationSessionManager.shared.closeAndInvalidateAllSessions()
@@ -317,6 +318,7 @@ final class SyncedDevice {
     }
 
     func settle() async {
+        await DataEraser.shared.waitUntilOverForTesting()
         await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
         await DataAreaQueue.drainAllQueues()
         await ConversationManager.shared.files.activeReconciler?.waitUntilIdle()

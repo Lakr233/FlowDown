@@ -289,7 +289,7 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
         let isListing = ConversationManager.shared.isListingConversationFiles
         // An empty list also waits for what is being moved into it.
         let isEmpty = ConversationManager.shared.conversations.value.isEmpty
-        let isTransitioning = isEmpty ? DataAreaSwitchCoordinator.shared.isTransitioning : DataAreaSwitchCoordinator.shared.isReplacingArea
+        let isTransitioning = isEmpty ? DataAreaSwitchCoordinator.shared.mayFillList : DataAreaSwitchCoordinator.shared.isReplacingArea
         if isListing || isTransitioning {
             switch Self.listRefresh(isBusy: true, displayedCount: dataSource.snapshot().numberOfItems) {
             case .holdRows:
@@ -315,7 +315,7 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
                     reconcileSelection(ChatSelection.shared.latestSelection.identifier)
                 }
                 if isEmpty {
-                    DataAreaSwitchCoordinator.shared.whenTransitionFinished(refresh)
+                    DataAreaSwitchCoordinator.shared.whenListIsFilled(refresh)
                 } else {
                     DataAreaSwitchCoordinator.shared.whenAreaReplaced(refresh)
                 }
