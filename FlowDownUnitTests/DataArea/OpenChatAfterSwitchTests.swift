@@ -42,6 +42,71 @@ struct OpenChatAfterSwitchTests {
         }
     }
 
+    /// While the file opens there are no rows, and the end of an empty list is where it stands.
+    @Test @MainActor
+    func `a list that is laid out while its rows are not back yet stays where it was read`() async throws {
+        try await withTemporarySession { session in
+            let manager = ConversationSessionManager.shared
+            for number in 1 ... 40 {
+                ConvTest.append(session, number.isMultiple(of: 2) ? .assistant : .user, "Message \(number)." + String(repeating: " Flour, water and salt.", count: 12))
+            }
+            session.save()
+            session.notifyMessagesDidChange()
+            await FlowDownTestContext.flushConversation(session.id)
+            try await withAsyncWindow { window, _ in
+                let list = MessageListView()
+                list.frame = window.bounds
+                window.addSubview(list)
+                list.session = session
+                try await ConvTest.waitUntil { list.alpha == 1 && list.entries.count >= 40 }
+                list.scrollViewWillBeginDragging(list.listView)
+                list.listView.scrollToRow(at: list.entries.count / 2, at: .top, animated: false)
+                list.scrollViewDidEndDragging(list.listView, willDecelerate: false)
+                let place = Place(list)
+                try #require(place.distanceToEnd > 1000)
+
+                // The same conversation is opened again, which takes a moment.
+                let opening = DispatchSemaphore(value: 0)
+                defer { opening.signal() }
+                session.engine?.close()
+                manager.invalidateSession(for: session.id)
+                DataAreaQueue.conversation(session.id).enqueue { _ = opening.wait(timeout: .now() + 30) }
+                list.session = manager.session(for: session.id)
+                try await ConvTest.waitUntil { list.entries.count < 3 }
+                list.setNeedsLayout()
+                list.layoutIfNeeded()
+                opening.signal()
+                try await ConvTest.waitUntil { list.alpha == 1 && list.entries.count >= 40 }
+                try await Task.sleep(for: .milliseconds(600))
+                #expect(Place(list).row == place.row)
+                #expect(abs(Place(list).y - place.y) < 1)
+
+                // The composer has a second line.
+                list.contentSafeAreaInsets.bottom += 40
+                list.layoutIfNeeded()
+                try await Task.sleep(for: .milliseconds(600))
+                #expect(Place(list).row == place.row)
+                #expect(abs(Place(list).y - place.y) < 1)
+            }
+        }
+    }
+
+    /// The row at the top of a list.
+    @MainActor
+    private struct Place {
+        let row: String?
+        let y: CGFloat
+        let distanceToEnd: CGFloat
+
+        init(_ list: MessageListView) {
+            let top = list.listView.contentOffset.y
+            let index = list.entries.indices.first { list.listView.rectForRow(at: $0).maxY > top + 1 }
+            row = index.map { list.entries[$0].id }
+            y = index.map { list.listView.rectForRow(at: $0).minY - top } ?? 0
+            distanceToEnd = list.listView.maximumContentOffset.y - top
+        }
+    }
+
     // MARK: The Screen
 
     @MainActor
@@ -77,7 +142,7 @@ struct OpenChatAfterSwitchTests {
     }
 
     @MainActor
-    private final class Screen {
+    final class Screen {
         let main: MainController
         let device: SyncedDevice
 
@@ -87,7 +152,7 @@ struct OpenChatAfterSwitchTests {
         }
 
         func open(_ origin: Origin, messages: [String]) async throws {
-            let id: Conversation.ID
+            var id: Conversation.ID?
             switch origin {
             case .madeHere:
                 _ = try await device.launch()
@@ -95,12 +160,19 @@ struct OpenChatAfterSwitchTests {
                 ChatSelection.shared.select(id)
             case .openSinceTheUpdate:
                 // The first screen opens it before anything is moved.
-                await device.startAgain { ChatSelection.shared.select(ConversationManager.shared.usableConversations.first?.id) }
-                id = OpenChatAfterSwitchTests.oldId
+                await device.startAgain {
+                    id = ConversationManager.shared.usableConversations.first?.id
+                    ChatSelection.shared.select(id)
+                }
             }
+            try #require(id != nil)
             try await ConvTest.waitUntil { self.main.chatView.conversationIdentifier == id && self.messages.last == messages.last }
+            type("Not sent yet")
+        }
+
+        func type(_ text: String) {
             let input = main.chatView.editor.inputEditor
-            input.textView.text = "Not sent yet"
+            input.textView.text = text
             input.textViewDidChange(input.textView)
         }
 

@@ -45,7 +45,7 @@ class ConversationManager: NSObject {
 
     override private init() {
         super.init()
-        temporaryEditorObjects = _temporaryEditorObjects
+        temporaryEditorObjects = Self.underLowercaseIds(_temporaryEditorObjects)
         Logger.app.infoFile("\(temporaryEditorObjects.count) temporary editor objects loaded.")
         scanAll()
         NotificationCenter.default.addObserver(
@@ -67,6 +67,22 @@ class ConversationManager: NSObject {
     }
 
     @objc private func applicationDidEnterBackground() { wasInBackground = true }
+
+    /// 5.x and the first 6.0 builds stored the draft of an old conversation under its id in capitals. One stored under the id in
+    /// lowercase is the newer one: it stays, after what only the older one has.
+    static func underLowercaseIds(_ stored: [Conversation.ID: RichEditorView.Object]) -> [Conversation.ID: RichEditorView.Object] {
+        var drafts = stored
+        for (id, old) in stored where id != id.lowercased() && !id.hasPrefix(ConversationIndex.placeholderIdPrefix) {
+            drafts[id] = nil
+            var older = old
+            if let newer = stored[id.lowercased()] {
+                if newer.text.contains(older.text) { older.text = "" }
+                older.options = newer.options
+            }
+            drafts[id.lowercased()] = object(older, before: stored[id.lowercased()])
+        }
+        return drafts
+    }
 
     func getRichEditorObject(identifier: Conversation.ID) -> RichEditorView.Object? { temporaryEditorObjects[identifier] }
     func setRichEditorObject(identifier: Conversation.ID, _ object: RichEditorView.Object?) { temporaryEditorObjects[identifier] = object }

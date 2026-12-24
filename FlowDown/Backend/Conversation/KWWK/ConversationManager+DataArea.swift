@@ -1296,8 +1296,9 @@ extension ConversationManager {
         return FDConvDataArea.activeArea
     }
 
-    private func normalizedLegacyOverlayRow(_ row: Conversation, normalizeId: Bool) -> Conversation {
-        guard normalizeId else { return row }
+    /// The row under the id the conversation has everywhere else, also before anything was moved: a chat opened from it goes on
+    /// under that id once it has a file. `legacyDatabaseConversationId(for:)` is the way back.
+    private func normalizedLegacyOverlayRow(_ row: Conversation) -> Conversation {
         let lower = row.id.lowercased()
         guard row.id != lower else { return row }
         let copy = row.copy()
@@ -1308,22 +1309,20 @@ extension ConversationManager {
     /// Read-only legacy database conversation rows to overlay into `ConversationFileList.merging(rows:)`.
     /// Retires normal legacy rows once Phase 2 migration completes (`conversationsCompleted == true`),
     /// keeping ONLY conversations in `failedItems` visible from read-only `Objects.db` (Ato 5817 item 2).
-    /// When migration is active, normalizes legacy overlay IDs to canonical lowercase so `UITableViewDiffableDataSource`
+    /// Normalizes legacy overlay IDs to canonical lowercase so `UITableViewDiffableDataSource`
     /// never flashes or loses selection as conversations move from read-only `Objects.db` to `.fdconv` packages.
     func legacyConversationRowsForOverlay() -> [Conversation] {
         guard let area = activeDataAreaForConversations() else {
-            return legacyDB.conversationList()
+            return legacyDB.conversationList().map(normalizedLegacyOverlayRow)
         }
-        let normalizeId = DataAreaMigrationCoordinator.shared.hasStarted
         if DataAreaMigrationCoordinator.shared.shouldOverlayLegacyConversations(for: area) {
-            return withoutDeletedSinceMoved(legacyDB.conversationList(), in: area)
-                .map { normalizedLegacyOverlayRow($0, normalizeId: normalizeId) }
+            return withoutDeletedSinceMoved(legacyDB.conversationList(), in: area).map(normalizedLegacyOverlayRow)
         }
         let failedIds = DataAreaMigrationCoordinator.shared.failedConversationIds(for: area)
         guard !failedIds.isEmpty else { return [] }
         return legacyDB.conversationList()
             .filter { failedIds.contains($0.id.lowercased()) }
-            .map { normalizedLegacyOverlayRow($0, normalizeId: normalizeId) }
+            .map(normalizedLegacyOverlayRow)
     }
 
     /// Leaves out the old rows that were moved into `area` before it was opened and have no package any more: they cannot be
@@ -1343,20 +1342,18 @@ extension ConversationManager {
 
     /// Read-only fallback lookup of one legacy conversation row (respecting Phase 2 overlay retirement).
     func legacyConversationOverlayRow(identifier: Conversation.ID) -> Conversation? {
-        var normalizeId = false
         let area = activeDataAreaForConversations()
         if let area {
             let allowsOverlay = DataAreaMigrationCoordinator.shared.shouldOverlayLegacyConversations(for: area)
                 || DataAreaMigrationCoordinator.shared.isFailedConversation(identifier, for: area)
             guard allowsOverlay else { return nil }
-            normalizeId = DataAreaMigrationCoordinator.shared.hasStarted
         }
         let lower = identifier.lowercased()
         guard let row = legacyDB.conversationWith(identifier: identifier) ?? legacyDB.conversationList().first(where: { $0.id.lowercased() == lower }) else {
             return nil
         }
         if let area, withoutDeletedSinceMoved([row], in: area).isEmpty { return nil }
-        return normalizedLegacyOverlayRow(row, normalizeId: normalizeId)
+        return normalizedLegacyOverlayRow(row)
     }
 
     /// Resolves the exact conversation ID stored in the legacy database when `identifier` is allowed to read legacy rows
