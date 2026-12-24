@@ -150,6 +150,14 @@
                 .init("__fd_conversations__"), .init("convdir:2026-12"), .init("convdir:2026-12/2026-12-23"),
             ])
         }
+
+        @Test
+        func `the folder that shows what is in a changed conversation is told unless many change at once`() {
+            #expect(SharedFilesDomain.conversationContents(of: ["2026-12/2026-12-23/a.fdconv", "b.fdconv"]) == [
+                .init("convfold:2026-12/2026-12-23/a.fdconv"), .init("convfold:b.fdconv"),
+            ])
+            #expect(SharedFilesDomain.conversationContents(of: (0 ... 50).map { "\($0).fdconv" }).isEmpty)
+        }
     }
 
 #endif

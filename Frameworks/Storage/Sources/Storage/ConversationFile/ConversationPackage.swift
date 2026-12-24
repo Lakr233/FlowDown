@@ -195,6 +195,17 @@ public enum ConversationAttachmentFile {
 
     public static func fileName(for data: Data, type: FileType) -> String { sha256Hex(data) + "." + type.fileExtension }
 
+    /// `2026-12-22 02-44-10.png`: what a picture without a name is called where the person sees its file, its date and time in
+    /// the current time zone.
+    public static func dateFileName(date: Date, pathExtension: String, timeZone: TimeZone = .current) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "yyyy-MM-dd HH-mm-ss"
+        return "\(formatter.string(from: date)).\(pathExtension)"
+    }
+
     /// Detects the type from magic bytes. `preferAudio` picks the audio reading of an ISO media (`ftyp`) file.
     public static func detectType(_ data: Data, preferAudio: Bool = false) -> FileType {
         let bytes = [UInt8](data.prefix(16))

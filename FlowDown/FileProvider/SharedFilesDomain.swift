@@ -69,10 +69,17 @@
             FilesSignals.shared.sendNow(mappedContainerIdentifiers)
         }
 
-        /// Asks Files to look again soon at the folders these conversations are in, given as paths of their packages, and
-        /// at the folders around those.
-        static func signalChanges(inConversations paths: some Sequence<String>) {
-            FilesSignals.shared.changed(conversationContainers(of: paths))
+        /// Asks Files to look again soon at the folders these conversations are in, given as paths of their packages, at
+        /// the folders around those, and at what is in the conversations.
+        static func signalChanges(inConversations paths: some Collection<String>) {
+            FilesSignals.shared.changed(conversationContainers(of: paths).union(conversationContents(of: paths)))
+        }
+
+        /// The folders that show what is in these conversations. None for many at once, as while the copy is made: Files has at
+        /// most a few of them open, and lists one anew when it is opened.
+        static func conversationContents(of paths: some Collection<String>) -> Set<NSFileProviderItemIdentifier> {
+            guard paths.count <= 50 else { return [] }
+            return Set(paths.map { NSFileProviderItemIdentifier(FileProviderBridgeContract.conversationContentsPrefix + $0) })
         }
 
         static func signalCloudModelChanges() {

@@ -100,6 +100,29 @@ extension ConversationManager {
         #endif
     }
 
+    /// The id to show for a `.fdconv` that was opened. FlowDown's own copy in Files only says which conversation it is: it can be
+    /// older than the conversation, or left from one deleted since, so nothing of it is taken in.
+    func openConversationFile(at url: URL) async throws -> Conversation.ID {
+        #if !targetEnvironment(macCatalyst)
+            let own = await Task.detached(priority: .userInitiated) { Self.ownCopy(at: url) }.value
+            if own.isOwn {
+                guard let id = own.id else { throw Self.explained(ConversationMerge.MergeError.missingHeader) }
+                await conversationFilesListed()
+                return id
+            }
+        #endif
+        return try await importConversationFile(at: url)
+    }
+
+    #if !targetEnvironment(macCatalyst)
+        private nonisolated static func ownCopy(at url: URL) -> (isOwn: Bool, id: Conversation.ID?) {
+            guard let containerURL = FDConvDataArea.fileProviderContainerURLProvider() else { return (false, nil) }
+            let copies = SharedFiles.mirrorURL(folderURL: SharedFiles.folderURL(containerURL: containerURL))
+            guard SharedFilesFolder.normalizedComponents(of: url).starts(with: SharedFilesFolder.normalizedComponents(of: copies)) else { return (false, nil) }
+            return (true, FDConvStore.conversationId(ofPackage: url))
+        }
+    #endif
+
     /// Takes the conversation of a `.fdconv` in, and gives its id: what is new of one that is here, one that was deleted here as
     /// a new one.
     func importConversationFile(at url: URL) async throws -> Conversation.ID {

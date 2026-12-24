@@ -164,7 +164,7 @@ private extension SceneDelegate {
     func importConversation(from url: URL) {
         Task { @MainActor in
             do {
-                let id = try await ConversationManager.shared.importConversationFile(at: url)
+                let id = try await ConversationManager.shared.openConversationFile(at: url)
                 FlowDownLinkRouter.open(ConversationLink.Target(conversationID: id), referencingView: window)
             } catch {
                 mainController.queueBootMessage(text: "Failed to import conversation: \(error.localizedDescription)")
