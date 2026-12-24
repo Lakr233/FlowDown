@@ -71311,13 +71311,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "需要重新填请求头"
+            "value" : "请重新填写请求头"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "需要重新填寫標頭"
+            "value" : "請重新填寫標頭"
           }
         }
       }
