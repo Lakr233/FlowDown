@@ -72,7 +72,7 @@ struct HubModelPagesTests {
             #expect(bar.accessibilityValue == 0.25.formatted(.percent) && !Self.moves(bar))
             page.view.layoutIfNeeded()
             let fill = try #require(bar.subviews.first)
-            #expect(abs(fill.frame.width - bar.bounds.width / 4) <= 1, "\(fill.frame) in \(bar.bounds)")
+            #expect(abs(fill.frame.intersection(bar.bounds).width - bar.bounds.width / 4) <= 1, "\(fill.frame) in \(bar.bounds)")
 
             let cancel = try #require(Self.views(UIButton.self, in: page.view).first { $0.title(for: .normal) == String(localized: "Cancel") })
             cancel.sendActions(for: .touchUpInside)

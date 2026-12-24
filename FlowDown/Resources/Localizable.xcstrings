@@ -74845,7 +74845,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Updating conversations %1$lld/%2$lld"
+            "value" : "Updating %1$lld/%2$lld conversations"
           }
         },
         "zh-Hans" : {
@@ -74875,19 +74875,19 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Unterhaltungen werden aktualisiert %1$lld/%2$lld"
+            "value" : "%1$lld/%2$lld Unterhaltungen aktualisiert"
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Actualizando conversaciones %1$lld/%2$lld"
+            "value" : "%1$lld/%2$lld conversaciones actualizadas"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Mise à jour des conversations %1$lld/%2$lld"
+            "value" : "%1$lld/%2$lld conversations mises à jour"
           }
         }
       }

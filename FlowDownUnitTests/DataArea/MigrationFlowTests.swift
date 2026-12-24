@@ -709,7 +709,7 @@ struct MigrationFlowTests {
         #expect((0 ..< progressPage.tableView.numberOfSections).map(progressPage.tableView.numberOfRows(inSection:)) == [2, 1])
         let conversations = try #require(progressPage.tableView.cellForRow(at: IndexPath(row: 1, section: 0)) as? MigrationStepCell)
         #expect(!conversations.bar.isHidden)
-        #expect(conversations.bar.progress == 0.3)
+        #expect(conversations.bar.fraction == 0.3)
         #expect(conversations.detailLabel.text == "15 / 50")
         #expect(progressPage.actionBar.primaryButton.isEnabled)
         #expect(progressPage.actionBar.primaryButton.configuration?.title == String(localized: "Continue in Background"))
