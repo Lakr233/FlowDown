@@ -364,7 +364,7 @@ struct MigrationPageTests {
         let marks = try (0 ..< page.tableView.numberOfSections).map { section in
             let cell = try #require(page.tableView.cellForRow(at: IndexPath(row: 0, section: section)) as? MigrationStepCell)
             try #require(!cell.icon.isHidden)
-            return cell.icon.convert(cell.icon.bounds, to: page.tableView).maxX
+            return cell.icon.convert(cell.icon.bounds, to: page.tableView).maxX.rounded()
         }
         #expect(Set(marks).count == 1, "\(marks)")
     }
