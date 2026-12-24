@@ -461,7 +461,9 @@ struct DataAreaMainThreadTests {
         let stats = monitor.stop()
         #expect(stats.count >= 5, "ping monitor ticked during delayed launch (\(stats.count))")
         #expect(stats.medianLatency < 0.10, "main queue median latency \(stats.medianLatency)s during delayed launch")
-        #expect(stats.trimmedMaxLatency < 0.25, "main queue stalled (p95 \(stats.trimmedMaxLatency)s, max \(stats.maxLatency)s) during delayed launch")
+        // GitHub's machines are shared and slower: `test.yml` sets this for them.
+        let limit = ProcessInfo.processInfo.environment["FLOWDOWN_ON_GITHUB"] == "1" ? 0.5 : 0.25
+        #expect(stats.trimmedMaxLatency < limit, "main queue stalled (p95 \(stats.trimmedMaxLatency)s, max \(stats.maxLatency)s) during delayed launch")
     }
 
     // MARK: 3. Slow-Wait Log

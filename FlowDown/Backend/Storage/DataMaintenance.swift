@@ -588,6 +588,7 @@ enum DataMaintenance {
         let localFolder = DataAreaRegistry.localFolder(for: area)
             ?? FDConvStore.localStateFolder(forRoot: area.conversationsURL)
         let fm = FileManager.default
+        PendingConversationEdits.forgetUnstored(in: PendingConversationEdits.fileURL(root: area.conversationsURL))
         if let localEntries = try? fm.contentsOfDirectory(at: localFolder, includingPropertiesForKeys: nil) {
             for entry in localEntries {
                 let name = entry.lastPathComponent

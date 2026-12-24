@@ -420,8 +420,7 @@ final class ConversationFileList: @unchecked Sendable {
 
     private static func matchingPendingEdit(_ pendingEdits: [PendingConversationEdit], id: String, packagePath: String?) -> PendingConversationEdit? {
         guard !pendingEdits.isEmpty else { return nil }
-        let found = pendingEdits.filter { $0.matches(conversationId: id, packagePath: packagePath) }
-        return found.first { $0.conversationId != nil && $0.conversationId == id.lowercased() } ?? found.first
+        return PendingConversationEdits.matching(conversationId: id, packagePath: packagePath, among: pendingEdits)
     }
 
     private static func applyingPendingEdit(
@@ -1812,6 +1811,14 @@ extension ConversationManager {
     /// Whether the conversation list is not whole yet: the launch is opening the data area / loading the initial index.
     var isListingConversationFiles: Bool { files.isListing }
 
+    /// Between two data areas the rows shown are the ones before the switch, and what is written to a file may stay behind.
+    var isMovingConversationFiles: Bool { files.isHoldingList && DataAreaSwitchCoordinator.shared.isHoldingChats }
+
+    /// Runs `work` on the main thread once the conversations are in the data area switched to.
+    func whenConversationFilesMoved(_ work: @escaping () -> Void) {
+        FDConvSession.onMain { DataAreaSwitchCoordinator.shared.whenChatsGoOn(work) }
+    }
+
     /// A new conversation in a data area: no row (step 3). What `block` sets beyond a new conversation's
     /// defaults (a template's title and avatar) is written to its file on the conversation's queue without the main
     /// thread waiting, and its metadata is recorded in the index asynchronously. `made`: the conversation is known already.
@@ -1893,7 +1900,11 @@ extension ConversationManager {
             Logger.app.infoFile("[Migration] refusing metadata edit on read-only failed conversation \(identifier)")
             return
         }
-        guard let current = conversation(identifier: identifier) else { return }
+        let listed = conversation(identifier: identifier)
+        guard let current = listed ?? conversationNotListed(identifier) else {
+            SyncLog.error("\(SyncLog.name(identifier)) is not in the list, what was changed is not kept")
+            return
+        }
         var edited = current.copy()
         block(&edited)
         if let chosenModelId { edited.update(\.modelId, to: chosenModelId) }
@@ -1908,8 +1919,16 @@ extension ConversationManager {
         }
         if edited.isFavorite != current.isFavorite { change.isFavorite = edited.isFavorite }
         if edited.shouldAutoRename != current.shouldAutoRename { change.autoRename = edited.shouldAutoRename }
-        guard !change.isEmpty else { return }
+        guard !change.isEmpty else {
+            if listed == nil { SyncLog.info("\(SyncLog.name(identifier)) is not in the list, nothing to keep of what was changed") }
+            return
+        }
         let conversation = edited
+        guard listed != nil else {
+            SyncLog.info("\(SyncLog.name(identifier)) is not in the list, what was changed is kept until it is")
+            keepEditOfConversationNotListed(change, iconPicture: picture, identifier: identifier, creation: conversation.creation, root: root)
+            return
+        }
         let packagePath = files.packagePath(for: identifier)
         let isNotDownloaded = files.isDownloading(identifier)
             || ConversationSessionManager.shared.cachedSession(for: identifier)?.engine?.isWaitingForDownload == true
@@ -1968,6 +1987,36 @@ extension ConversationManager {
         }
     }
 
+    /// A conversation the list lost sight of while a dialog about it was open (iCloud lists it again later), or that was not
+    /// downloaded and stayed behind when the data area was switched. Nil for a deleted one.
+    private func conversationNotListed(_ identifier: Conversation.ID) -> Conversation? {
+        let path = ConversationIndex.packagePath(fromPlaceholderId: identifier)
+        guard files.known(identifier) == .unknown, path != nil || ConversationDeletion.isValidMarkerConversationId(identifier) else { return nil }
+        // Its path or its id finds it. The time does not matter when it is not known.
+        let creation = path.flatMap(ConversationPackage.creationMilliseconds(fromRelativePath:)).map { Date(timeIntervalSince1970: TimeInterval($0) / 1000) }
+        return .inMemory(id: identifier, creation: creation ?? Date())
+    }
+
+    private func keepEditOfConversationNotListed(
+        _ change: ConversationInfo, iconPicture: Data?, identifier: Conversation.ID, creation: Date, root: URL?,
+    ) {
+        if let path = ConversationIndex.packagePath(fromPlaceholderId: identifier) {
+            return FDConvStore.describe(
+                change, iconPicture: iconPicture, conversationId: identifier, creation: creation,
+                packagePath: path, root: try root ?? FDConvSession.packageRoot(),
+            )
+        }
+        // Its file may not be in this data area at all: written once it is listed again, by its id.
+        let edit = PendingConversationEdit(
+            conversationId: identifier, packagePath: nil, creationMs: ConversationTimestamp.milliseconds(of: creation), info: change, iconPicture: iconPicture,
+        )
+        DataAreaQueue.conversation(identifier.lowercased()).enqueue {
+            do { try PendingConversationEdits.record(edit, in: PendingConversationEdits.fileURL(root: root ?? FDConvSession.packageRoot())) } catch {
+                SyncLog.error("\(SyncLog.name(identifier)) is not in the list, what was changed cannot be stored: \(error.logCode)")
+            }
+        }
+    }
+
     private func recordPendingEditForNotDownloaded(
         _ change: ConversationInfo,
         iconPicture: Data?,
@@ -2001,9 +2050,14 @@ extension ConversationManager {
             }
         } else {
             DataAreaQueue.conversation(lowerId).enqueue {
-                guard let resolvedRoot = try? FDConvSession.packageRoot() else { return }
-                let file = PendingConversationEdits.fileURL(root: resolvedRoot)
-                try? PendingConversationEdits.record(pendingEdit, in: file)
+                let resolvedRoot: URL
+                do {
+                    resolvedRoot = try FDConvSession.packageRoot()
+                    try PendingConversationEdits.record(pendingEdit, in: PendingConversationEdits.fileURL(root: resolvedRoot))
+                } catch {
+                    SyncLog.error("\(SyncLog.name(lowerId)) not downloaded, what was changed while the data area opens cannot be stored: \(error.logCode)")
+                    return
+                }
                 let package = FDConvStore.locatePackage(conversationId: lowerId, creation: edited.creation, indexedPath: resolvedPath, root: resolvedRoot)
                 try? DataAreaRegistry.area(containing: package)?.startDownloading(package)
             }

@@ -306,6 +306,7 @@ class ConversationManager: NSObject {
     }
 
     func editConversation(identifier: Conversation.ID, block: @escaping (inout Conversation) -> Void) {
+        if isMovingConversationFiles { return whenConversationFilesMoved { [self] in editConversation(identifier: identifier, block: block) } }
         // A dialog may have been opened on the temporary id of a conversation that arrived since.
         let identifier = files.arrivedConversationId(for: identifier) ?? identifier
         if let root = dataAreaConversationsRoot() { return editConversationInDataArea(identifier: identifier, root: root, block: block) }
@@ -316,6 +317,7 @@ class ConversationManager: NSObject {
     /// Keeps `modelId` in the conversation's file as the model chosen for it. A conversation without one follows the default
     /// model.
     func chooseModel(_ modelId: ModelManager.ModelIdentifier, for identifier: Conversation.ID) {
+        if isMovingConversationFiles { return whenConversationFilesMoved { [self] in chooseModel(modelId, for: identifier) } }
         let root = dataAreaConversationsRoot()
         guard !modelId.isEmpty, root != nil || isOpeningDataArea else { return }
         editConversationInDataArea(identifier: identifier, root: root, chosenModelId: modelId) { _ in }
