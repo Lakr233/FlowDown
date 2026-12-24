@@ -102,7 +102,8 @@ public struct MigrationState: Codable, Equatable, Sendable {
     /// `"<lowerId>" -> max source modifiedMs` across conversation + messages + attachments.
     public var completedConversations: [String: Int64]
     /// The `completedConversations` of the iCloud data areas used before, by their identity: back in one, a conversation
-    /// moved into it then and without a package now was deleted there, and is not made again.
+    /// moved into it then and without a package now was deleted there, and is not made again. By `local`, what is not to be made
+    /// again on this device once sync is turned off (`leaveOut`).
     public var completedConversationsByArea: [String: [String: Int64]]?
     /// `"<kind>:<lowerId>" -> failure record` (auto-retried up to 3 launches; manual retry ignores cap).
     public var failedItems: [String: MigrationFailureRecord]

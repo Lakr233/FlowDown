@@ -125,15 +125,20 @@ public enum ConversationPackage {
             }
         }
         try manager.createDirectory(at: package, withIntermediateDirectories: true)
-        if !attachments.isEmpty {
-            let folder = package.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
-            try manager.createDirectory(at: folder, withIntermediateDirectories: true)
-            for (name, data) in attachments.sorted(by: { $0.key < $1.key }) {
-                let fileURL = folder.appendingPathComponent(name, isDirectory: false)
-                if !manager.fileExists(atPath: fileURL.path) { try data.write(to: fileURL, options: .atomic) }
-            }
-        }
+        try writeAttachments(attachments, to: package)
         if output != existing { try output.write(to: url, options: .atomic) }
+    }
+
+    /// The ones that are not there yet.
+    static func writeAttachments(_ attachments: [String: Data], to package: URL) throws {
+        guard !attachments.isEmpty else { return }
+        let manager = FileManager.default
+        let folder = package.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
+        try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+        for (name, data) in attachments.sorted(by: { $0.key < $1.key }) {
+            let fileURL = folder.appendingPathComponent(name, isDirectory: false)
+            if !manager.fileExists(atPath: fileURL.path) { try data.write(to: fileURL, options: .atomic) }
+        }
     }
 
     /// Before `write` makes a package readable again whose jsonl has no header: keeps that jsonl, and the attachment files that

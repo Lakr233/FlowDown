@@ -46,7 +46,7 @@ extension SettingController.SettingContent {
 
         override func viewWillAppear(_ animated: Bool) {
             super.viewWillAppear(animated)
-            syncToggleRow?.boolValue = SyncSettings.isSyncEnabled
+            syncToggleRow?.boolValue = DataAreaSwitchCoordinator.shared.showsSyncOn
             DataAreaSyncStatusMonitor.shared.refresh()
             // The old data may have been deleted in Maintenance.
             applyUpdateOtherDevices(DataAreaMigrationCoordinator.shared.uiSnapshot.value)
@@ -86,7 +86,7 @@ extension SettingController.SettingContent {
                 icon: "icloud",
                 title: "Enable iCloud Sync",
                 description: "Keep your conversations, models, and templates up to date across your devices with iCloud.",
-                isOn: SyncSettings.isSyncEnabled,
+                isOn: DataAreaSwitchCoordinator.shared.showsSyncOn,
             )
             syncToggleRow = syncToggle
             syncToggle.actionBlock = { [weak self, weak syncToggle] value in
@@ -198,7 +198,7 @@ extension SettingController.SettingContent {
             footerOpensSystemSettings = footerState.status.opensSystemSettingsOnTap
             syncToggleRow?.switchView.isEnabled = (status != .switching)
             if status != .switching {
-                syncToggleRow?.boolValue = SyncSettings.isSyncEnabled
+                syncToggleRow?.boolValue = DataAreaSwitchCoordinator.shared.showsSyncOn
             }
         }
 
