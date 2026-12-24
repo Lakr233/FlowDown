@@ -183,7 +183,7 @@ final class ConversationFileList: @unchecked Sendable {
         }
 
         init(indexEntry entry: ConversationIndexEntry, existingConversation: Conversation? = nil) {
-            id = entry.problem == nil ? entry.originalId : entry.id
+            id = entry.id
             creation = entry.creationDate
             info = entry.info
             iconData = ConversationIcon.resolvedCachedData(for: entry.icon, cachedAttachmentData: entry.iconData)
