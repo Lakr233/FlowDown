@@ -1368,11 +1368,18 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
 
         do {
             try itemFailureHook?(MigrationItemKey(kind: .conversation, id: id))
+            let markerURL = ConversationDeletion.markerURL(root: area.conversationsURL, conversationId: lower)
             guard let snapshot = try source.conversationSnapshot(for: id) else {
+                // One that came from the old iCloud history: its package is gone since, and must not be made again empty.
+                if Self.hasLostPackage(lowerId: lower, maxModifiedMs: .min, state: MigrationStateStore.read(from: stateURL), area: area),
+                   ConversationDeletion.marker(at: markerURL) == nil,
+                   Self.existingPackageURL(conversationLowerId: lower, root: area.conversationsURL) == nil
+                {
+                    throw FDConvStore.StoreError.missingPackage(lower)
+                }
                 return .notFoundInLegacyDB
             }
             let maxModifiedMs = LegacyMigrationSource.maxModifiedMs(of: snapshot)
-            let markerURL = ConversationDeletion.markerURL(root: area.conversationsURL, conversationId: lower)
 
             switch ConversationDeletion.marker(at: markerURL) {
             case .notDownloaded:

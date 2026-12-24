@@ -1771,6 +1771,35 @@ struct MigrationSessionTests {
     }
 
     @Test @MainActor
+    func `one from the old history that was deleted by hand is not opened empty, and Migrate Data brings it back whole`() async throws {
+        try await Self.with("gone-opened") { device, _ in
+            let id = History.ids(1)[0]
+            func lines(in area: any DataArea) throws -> [ConversationLine] {
+                try ConvArea.contents(#require(FDConvStore.existingPackage(conversationId: id, root: area.conversationsURL))).lines
+            }
+            let before = try lines(in: #require(FDConvDataArea.activeArea))
+            try #require(!before.isEmpty)
+            try FileManager.default.removeItem(at: device.sandbox.container.appendingPathComponent("FlowDown", isDirectory: true))
+            await device.startAgain()
+            let area = try #require(FDConvDataArea.activeArea)
+            let error = try await DataAreaQueue.conversation(id).perform { () -> FDConvStore.StoreError? in
+                let opening = FDConvSession.openOnQueue(
+                    conversationId: id, creation: Date(), packageRelativePath: nil, storage: AppEnvironment.current.legacyDatabase, localModels: [:],
+                )
+                guard case let .unavailable(_, error) = opening else { return nil }
+                return error as? FDConvStore.StoreError
+            }
+            #expect(error == .missingPackage(id))
+            #expect(FDConvStore.existingPackage(conversationId: id, root: area.conversationsURL) == nil)
+
+            Self.coordinator.openSession()
+            try await Self.waitUntilOver(device)
+            let after = try lines(in: area)
+            #expect(after.map(\.id) == before.map(\.id))
+        }
+    }
+
+    @Test @MainActor
     func `closed while it brings them back, the session goes on with the rest`() async throws {
         struct Closed: Error {}
         try await Self.with("gone-killed") { device, _ in
