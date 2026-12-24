@@ -65,7 +65,7 @@ extension MessageListView {
             makeRow(
                 ErrorMessageView.self,
                 match: { if case let .error(_, _, description) = $0 { description } else { nil } },
-                height: { list, description, width in ErrorMessageView.height(for: description, font: list.theme.fonts.body, width: width) },
+                height: { list, _, _ in ErrorMessageView.height(font: list.theme.fonts.body) },
                 configure: { list, row, description in
                     row.show(description)
                     row.onOpenDetails = { [weak list] view, rect in list?.presentErrorDetails(description, from: view, at: rect) }
