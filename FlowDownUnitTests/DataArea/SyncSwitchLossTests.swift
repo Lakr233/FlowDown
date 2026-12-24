@@ -1087,7 +1087,7 @@ struct SyncSwitchLossTests {
             DataMaintenance.secretStore = secretStore
             DataMaintenance.appGroupCloudModelsURL = { appGroupModels }
             DataMaintenance.localModelDirProvider = { localModels }
-            DataMaintenance.evaluationDeleteHandler = {}
+            DataMaintenance.evaluationDeleteHandler = { _ in }
         }
 
         func launch() async {

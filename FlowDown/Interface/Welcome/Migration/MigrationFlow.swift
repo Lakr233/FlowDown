@@ -147,11 +147,20 @@ final class MigrationFlow {
         navigation.pushViewController(page, animated: animated)
     }
 
-    func dismiss() {
+    func dismiss(completion: (() -> Void)? = nil) {
         guard !finished else { return }
         finished = true
         if Self.activeFlow === self { Self.activeFlow = nil }
-        container?.dismiss(animated: !UIAccessibility.isReduceMotionEnabled)
+        container?.dismiss(animated: !UIAccessibility.isReduceMotionEnabled, completion: completion)
+    }
+
+    /// What is to be deleted has to be moved first: its page takes the place of this one.
+    func migrateInstead() {
+        guard let presenter = container?.presentingViewController else { return dismiss() }
+        dismiss {
+            DataAreaMigrationCoordinator.shared.endSessionOverBeforeCheck()
+            Self.present(from: presenter, entry: .reimport)
+        }
     }
 
     /// The finishing button of the completed page. Every other way out only closes the page, and so does this one while

@@ -15,8 +15,11 @@ public struct OldDatabaseRecord: Codable, Equatable, Sendable {
     public var ownerToken: Data?
     /// Everything was erased on this device: nothing of the database is moved or shown any more.
     public var isErased: Bool?
-    /// The data area in use then. Its old iCloud history was erased with it, and is not read again to be on the safe side.
+    /// The data area in use then.
     public var erasedArea: String?
+    /// The archived identity tokens of the accounts signed in whenever everything was erased, also on a device without a
+    /// database; an empty one for nobody. Their old iCloud history was erased with it, and is not read again to be on the safe side.
+    public var erasedHistories: [Data]?
     /// Left by a reset that deleted the iCloud data, too: the `MigrationState.legacyPullCompletions` the new `migration.json`
     /// starts with, so that the old iCloud history is not read into the emptied iCloud again. Nil once it is there.
     public var pulledHistories: [String: Int64]?
@@ -46,6 +49,20 @@ public struct OldDatabaseRecord: Codable, Equatable, Sendable {
     public init?(movedWithoutRecord state: MigrationState) {
         guard let owner = state.firstICloudAreaIdentity else { return nil }
         self.init(ownerIdentity: owner)
+    }
+
+    public mutating func noteErasedHistory(token: Data?) {
+        let token = token ?? Data()
+        guard erasedHistories?.contains(where: { DataAreaAccountIdentity.tokensEqual($0, token) }) != true else { return }
+        erasedHistories = (erasedHistories ?? []) + [token]
+    }
+
+    /// Whether the old iCloud history of the account signed in now was erased. `area` is the data area in use.
+    public func isHistoryErased(area: String, token: Data?) -> Bool {
+        if let erasedHistories { return erasedHistories.contains { DataAreaAccountIdentity.tokensEqual($0, token ?? Data()) } }
+        // Versions before 709 kept the data area only.
+        guard isErased == true, let erasedArea else { return false }
+        return erasedArea == area || erasedArea == token.map(DataAreaChooser.identity(token:))
     }
 
     /// Whether the database is this iCloud account's. The identity is a hash of the token, whose bytes can change with the

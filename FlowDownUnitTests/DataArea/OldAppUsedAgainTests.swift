@@ -52,7 +52,7 @@ struct OldAppUsedAgainTests {
             try await app.launch()
             DataAreaMigrationCoordinator.shared.cloudPullerFactory = { Offline() }
             let offline = await app.deleteOldData()
-            #expect(offline == Deletion(isOffered: true, error: .localDeleteFailed, isDatabaseGone: false, zoneDeletions: 0))
+            #expect(offline == Deletion(isOffered: true, error: .oldICloudNotRead, isDatabaseGone: false, zoneDeletions: 0))
 
             DataAreaMigrationCoordinator.shared.cloudPullerFactory = { NothingNewInOldCloud() }
             let online = await app.deleteOldData()
@@ -329,7 +329,7 @@ struct OldAppUsedAgainTests {
             DataMaintenance.secretStore = secretStore
             DataMaintenance.appGroupCloudModelsURL = { appGroupModels }
             DataMaintenance.localModelDirProvider = { localModels }
-            DataMaintenance.evaluationDeleteHandler = {}
+            DataMaintenance.evaluationDeleteHandler = { _ in }
         }
 
         func quit() async {
@@ -407,7 +407,7 @@ struct OldAppUsedAgainTests {
             page.loadViewIfNeeded()
             var result = Deletion(isOffered: page.deleteLegacyDataContainer?.isHidden == false, error: nil, isDatabaseGone: false, zoneDeletions: 0)
             do { try await page.performLegacyDataDeletion() } catch {
-                result.error = error as? LegacyDataCleanupError ?? .localDeleteFailed
+                result.error = error as? LegacyDataCleanupError ?? .notChecked
             }
             result.isDatabaseGone = !FileManager.default.fileExists(atPath: oldDatabase.path)
             result.zoneDeletions = zoneDeletions.withLock { $0 }

@@ -1285,7 +1285,7 @@ struct DataAreaMigrationAppTests {
                 let modelDir = sandbox.folder.appendingPathComponent("LocalModels", isDirectory: true)
                 DataMaintenance.localModelDirProvider = { modelDir }
                 DataMaintenance.appGroupCloudModelsURL = { nil }
-                DataMaintenance.evaluationDeleteHandler = {}
+                DataMaintenance.evaluationDeleteHandler = { _ in }
                 coordinator.startAtLaunch()
                 try await ConvTest.waitUntil(timeout: .seconds(10)) { puller.callCount == 1 }
                 let area = try #require(FDConvDataArea.activeArea)

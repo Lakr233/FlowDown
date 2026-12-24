@@ -158,7 +158,7 @@ final class MigrationProgressPage: StepsPage, UITableViewDelegate {
 
     override func handleAction(_ action: MigrationBarAction) {
         switch action {
-        case .none:
+        case .none, .migrateData:
             break
         case .continueInBackground, .dismissLater:
             flow.dismiss()

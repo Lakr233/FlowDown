@@ -111,7 +111,7 @@ final class SyncedDevice {
         let modelDownloads = sandbox.folder.appendingPathComponent("LocalModelsTemp", isDirectory: true)
         DataMaintenance.localModelDownloadTempDirProvider = { modelDownloads }
         DataMaintenance.appGroupCloudModelsURL = { sharedModels }
-        DataMaintenance.evaluationDeleteHandler = {}
+        DataMaintenance.evaluationDeleteHandler = { _ in }
 
         SyncSettings.setSyncEnabled(true)
         configureCoordinator()
@@ -149,6 +149,7 @@ final class SyncedDevice {
             return configuration
         }
         coordinator.cloudPullerFactory = { puller ?? NoHistory() }
+        coordinator.isCloudSyncSupported = { puller != nil }
     }
 
     private func restore() async {

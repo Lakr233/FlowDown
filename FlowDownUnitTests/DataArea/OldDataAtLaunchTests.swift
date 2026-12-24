@@ -191,9 +191,8 @@ struct OldDataAtLaunchTests {
             try #require(local.kind == .local)
             _ = puller.takeCount()
 
-            let mayDelete = try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion()
+            try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion()
             #expect(puller.takeCount() == 0)
-            #expect(mayDelete)
         }
     }
 
@@ -206,7 +205,7 @@ struct OldDataAtLaunchTests {
             try #require(local.kind == .local)
             _ = puller.takeCount()
 
-            _ = try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion()
+            try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion()
             #expect(puller.takeCount() > 0)
         }
     }

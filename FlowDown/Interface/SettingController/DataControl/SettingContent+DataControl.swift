@@ -509,7 +509,7 @@ extension SettingController.SettingContent {
             deleteLegacyDataRow?.configure(
                 description: OldDataDeletionRun.shared.isChecking ? "Checking…"
                     : OldDataDeletionRun.shared.isRunning ? "Deleting…"
-                    : legacyDeletionFailed || OldDataDeletionRun.shared.hasFailed ? "Some old data could not be deleted. Tap to try again."
+                    : legacyDeletionFailed || OldDataDeletionRun.shared.hasFailed ? "Not all old data has been deleted. Tap to try again."
                     : "Remove the data an earlier version of FlowDown kept on this device and in iCloud.",
             )
         }
@@ -566,7 +566,9 @@ extension SettingController.SettingContent {
             persisted persistedProvider: @escaping @Sendable () -> LegacyDataCleanup.PersistedMigration = { .live },
             skipsEligibilityCheck skipCheck: Bool = false,
         ) async throws {
-            try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
+            // The app is used meanwhile, and its list follows.
+            try await DataAreaSwitchCoordinator.shared.runSerializedOperation(keepsArea: true) {
+                DataAreaSwitchCoordinator.shared.leaveAreaInUse()
                 // Re-check under the data-area gate so a migration or re-import started meanwhile blocks deletion.
                 // A pending previous-iCloud-history catch-up also blocks it.
                 let (snapshot, persisted) = await MainActor.run {
@@ -575,28 +577,25 @@ extension SettingController.SettingContent {
                 guard skipCheck || LegacyDataCleanup.isMigrationFullyCompleted(snapshot, persisted: persisted) else {
                     throw LegacyDataCleanupError.migrationNotFinished
                 }
+                // Another one's old data was not checked.
+                let account = FDConvDataArea.accountToken
                 // Deletes the only copy of what 5.x wrote since, unless that is moved first.
                 if !skipCheck {
-                    let isMoved: Bool
                     do {
-                        isMoved = try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion { count in
+                        try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion { count in
                             DispatchQueue.main.async { OldDataDeletionRun.shared.progress.value.itemsRead = count }
                         }
-                    } catch let error as LegacyDataCleanupError {
-                        throw error
                     } catch {
-                        Logger.app.errorFile("[LegacyDataCleanup] the old data cannot be moved: \(error)")
+                        Logger.app.errorFile("[LegacyDataCleanup] the old data stays: \(error)")
                         if let file = error as? UnreadableConversationFile {
                             throw LegacyDataCleanupError.unreadableFile(name: (file.name as NSString).deletingPathExtension)
                         }
-                        isMoved = false
-                    }
-                    guard isMoved else {
-                        Logger.app.errorFile("[LegacyDataCleanup] not everything was moved, the old data stays")
-                        throw LegacyDataCleanupError.localDeleteFailed
+                        throw error as? LegacyDataCleanupError ?? .notChecked
                     }
                 }
-                try await LegacyDataCleanup.deleteLegacyData(using: dependencies) { step in
+                try await LegacyDataCleanup.deleteLegacyData(
+                    using: dependencies, isSameAccount: { DataAreaAccountIdentity.tokensEqual(account, FDConvDataArea.accountToken) },
+                ) { step in
                     await MainActor.run { OldDataDeletionRun.shared.progress.value.step = step }
                 }
             }

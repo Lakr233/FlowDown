@@ -45,7 +45,7 @@
                 DataMaintenance.secretStore = secrets
                 DataMaintenance.localModelDirProvider = { localModels }
                 DataMaintenance.appGroupCloudModelsURL = { nil }
-                DataMaintenance.evaluationDeleteHandler = {}
+                DataMaintenance.evaluationDeleteHandler = { _ in }
             }
 
             var requests: FilesRequestStore { FilesRequestStore(containerURL: group) }

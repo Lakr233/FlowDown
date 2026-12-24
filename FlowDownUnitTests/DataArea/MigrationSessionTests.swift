@@ -205,11 +205,10 @@ struct MigrationSessionTests {
             let page = Self.coordinator.uiSnapshot.value
 
             let seen = Self.progress()
-            let mayDelete = try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
+            try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
                 try await Self.coordinator.moveOldDataBeforeDeletion()
             }
             await device.settle()
-            #expect(mayDelete)
             #expect(history.takeRequests() == Self.wholeRead)
             #expect(seen.all.allSatisfy { $0.phase == .completed }, "shown: \(seen.all.map(\.phase))")
             #expect(Self.coordinator.uiSnapshot.value == page)
@@ -1747,11 +1746,10 @@ struct MigrationSessionTests {
             _ = await Self.coordinator.advanceLegacyHistoryPullInBackground(for: area, timeout: 60)
             await Self.coordinator.appWillEnterForeground().value
             await device.settle()
-            let mayDelete = try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
+            try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
                 try await Self.coordinator.moveOldDataBeforeDeletion()
             }
             await device.settle()
-            #expect(mayDelete)
             #expect(Self.old(in: area, device).isEmpty)
             #expect(area.deletionMarkers().isEmpty)
 
@@ -1988,11 +1986,10 @@ struct MigrationSessionTests {
             let local = try await device.setSync(false)
             try #require(local.kind == .local)
             #expect(Self.old(in: local, device) == all.filter { $0 != onlyInHistory })
-            let mayDelete = try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
+            try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
                 try await Self.coordinator.moveOldDataBeforeDeletion()
             }
             await device.settle()
-            #expect(mayDelete)
             #expect(Self.old(in: local, device) == all)
         }
     }
@@ -2048,11 +2045,10 @@ struct MigrationSessionTests {
             #expect(Self.coordinator.failedItems.value.isEmpty)
             #expect(Self.old(in: area, device) == left, "after Retry")
 
-            let mayDelete = try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
+            try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
                 try await Self.coordinator.moveOldDataBeforeDeletion()
             }
             await device.settle()
-            #expect(mayDelete)
             #expect(Self.old(in: area, device) == left, "before the old data is deleted")
             #expect(area.deletionMarkers().isEmpty)
         }
@@ -2249,10 +2245,10 @@ struct MigrationSessionTests {
                 for _ in 1 ... 2 {
                     try await ConvTest.waitUntil(timeout: .seconds(30)) { page.viewState?.actionBar == .deletionFailed }
                     #expect(Self.shown(on: page) == [
-                        String(localized: "Deletion Not Finished"), Self.row(.check, "warning"),
+                        String(localized: "Check Not Finished"), Self.row(.check, "warning"),
                         Self.row(.device, String(localized: "Waiting")), Self.row(.previousCloud, String(localized: "Waiting")),
                     ])
-                    #expect(page.subtitleLabel.text == LegacyDataCleanupError.localDeleteFailed.errorDescription)
+                    #expect(page.subtitleLabel.text == LegacyDataCleanupError.oldICloudNotRead.errorDescription)
                     #expect(deleted.all.isEmpty && F.exists(AppEnvironment.current.legacyDatabase.databaseLocation))
                     page.actionBar.primaryButton.sendActions(for: .touchUpInside)
                     #expect(run.isChecking && page.titleLabel.text == String(localized: "Checking Old Data"))
@@ -2266,16 +2262,268 @@ struct MigrationSessionTests {
         }
     }
 
-    @Test @MainActor
-    func `when the check finds something that is not moved nothing is deleted`() async throws {
-        try await Self.with("check-not-moved") { device, history in
-            try await Self.withDeletion(device) { settings, deleted in
-                history.failToDeliver(after: "t1")
-                let run = OldDataDeletionRun.shared
-                await run.start(onOwnPage: true) { try await settings.performLegacyDataDeletion() }?.value
-                #expect(run.hasFailed && run.progress.value.step == .checking)
-                #expect(deleted.all.isEmpty && F.exists(AppEnvironment.current.legacyDatabase.databaseLocation))
+    /// Why the check did not pass.
+    enum Obstacle: CaseIterable, Sendable {
+        case notDelivered, notMoved, keyNotStored
+
+        var error: LegacyDataCleanupError {
+            switch self {
+            case .notDelivered: .oldICloudNotRead
+            case .notMoved: .migrationNotFinished
+            case .keyNotStored: .notChecked
             }
+        }
+    }
+
+    @Test(arguments: Obstacle.allCases) @MainActor
+    func `when the check does not pass nothing is deleted, and the page says why and what can be done`(_ obstacle: Obstacle) async throws {
+        try await Self.with("check-\(obstacle)") { device, history in
+            try await Self.withDeletion(device) { settings, deleted in
+                let chat = OldAppData.chatIds[0]
+                switch obstacle {
+                case .notDelivered: history.failToDeliver(after: "t1")
+                case .notMoved: Self.coordinator.itemFailureHook = { if $0.id == chat { throw CocoaError(.fileWriteUnknown) } }
+                case .keyNotStored:
+                    let area = try #require(FDConvDataArea.activeArea)
+                    try LocalSecretFailures.recordFailure(kind: .model, id: "not-stored", in: LocalSecretFailures.fileURL(for: area))
+                }
+                defer { Self.coordinator.itemFailureHook = nil }
+                let run = OldDataDeletionRun.shared
+                run.start(onOwnPage: true) { try await settings.performLegacyDataDeletion() }
+                let page = try await Self.page(over: settings) { MigrationFlow.present(from: settings, entry: .deletion(.oldData)) }
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { run.hasFailed }
+                #expect(run.progress.value.step == .checking)
+                #expect(deleted.all.isEmpty && F.exists(AppEnvironment.current.legacyDatabase.databaseLocation))
+                #expect(Self.shown(on: page) == [
+                    String(localized: "Check Not Finished"), Self.row(.check, "warning"),
+                    Self.row(.device, String(localized: "Waiting")), Self.row(.previousCloud, String(localized: "Waiting")),
+                ])
+                #expect(page.subtitleLabel.text == obstacle.error.errorDescription)
+                #expect(page.viewState?.actionBar == (obstacle == .notMoved ? .migrationNeeded : .deletionFailed))
+                #expect(settings.deleteLegacyDataRow?.descriptionLabel.text == String(localized: "Not all old data has been deleted. Tap to try again."))
+                guard obstacle == .notMoved else { return }
+
+                // Trying again would find the same: the button opens the migration page, which moves it.
+                Self.coordinator.itemFailureHook = nil
+                page.actionBar.primaryButton.sendActions(for: .touchUpInside)
+                try await ConvTest.waitUntil(timeout: .seconds(20)) {
+                    (settings.presentedViewController as? UINavigationController)?.topViewController is MigrationProgressPage
+                }
+                try await Self.waitUntilOver(device)
+                #expect(Self.coordinator.currentSession == .init(phase: .finished, isRequested: true))
+                #expect(Self.coordinator.failedItems.value.isEmpty)
+                #expect(try Self.canDelete(device) && deleted.all.isEmpty)
+            }
+        }
+    }
+
+    enum LeftBehind: CaseIterable, Sendable { case notDownloaded, failed }
+
+    /// The page of an earlier migration was left with "Continue in Background" and never ended: that session is still there.
+    @Test(arguments: LeftBehind.allCases) @MainActor
+    func `after a check that did not pass, "Migrate Data" does not say that all is moved`(_ reason: LeftBehind) async throws {
+        try await Self.with("check-then-migrate-\(reason)") { device, history in
+            Self.coordinator.openSession()
+            try await Self.waitUntilOver(device)
+            try #require(Self.coordinator.currentSession == .init(phase: .finished, isRequested: true))
+            let id = OldAppData.chatIds[0]
+            try history.add(title: "From the other device", id: id)
+            let evicted = reason == .notDownloaded ? try Evicted(id, device) : nil
+            if reason == .failed { Self.coordinator.itemFailureHook = { if $0.id == id { throw CocoaError(.fileWriteUnknown) } } }
+            defer { Self.coordinator.itemFailureHook = nil }
+
+            try await Self.withDeletion(device) { settings, deleted in
+                let run = OldDataDeletionRun.shared
+                run.start(onOwnPage: true) { try await settings.performLegacyDataDeletion() }
+                let page = try await Self.page(over: settings) { MigrationFlow.present(from: settings, entry: .deletion(.oldData)) }
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { run.hasFailed }
+                try #require(page.viewState?.actionBar == .migrationNeeded)
+                try #require(Self.coordinator.currentSession == .init(phase: .finished, isRequested: true))
+                _ = history.takeRequests()
+
+                page.actionBar.primaryButton.sendActions(for: .touchUpInside)
+                try await ConvTest.waitUntil(timeout: .seconds(20)) {
+                    (settings.presentedViewController as? UINavigationController)?.topViewController is MigrationProgressPage
+                }
+                try await Self.waitUntilOver(device)
+                let shown = MigrationProgressViewState.make(from: Self.coordinator.uiSnapshot.value)
+                #expect(shown.title != String(localized: "All Moved"))
+                guard let evicted else {
+                    // It is as it was, and offers to try the failed one again.
+                    #expect(shown.actionBar.primaryAction == .retryFailedItems)
+                    #expect(Self.coordinator.currentSession == .init(phase: .finished, isRequested: true) && history.takeRequests().isEmpty)
+                    return
+                }
+                #expect(Self.coordinator.currentSession == .init(phase: .stopped, isRequested: true) && !history.takeRequests().isEmpty)
+
+                try evicted.arrive()
+                await Self.notice(evicted.package)
+                try await ConvTest.waitUntil(timeout: .seconds(20)) { Self.coordinator.currentSession?.phase == .finished }
+                await device.settle()
+                #expect(MigrationProgressViewState.make(from: Self.coordinator.uiSnapshot.value).title == String(localized: "All Moved"))
+                #expect(device.titlesInApp.contains("From the other device"))
+                #expect(try Self.canDelete(device) && deleted.all.isEmpty)
+            }
+        }
+    }
+
+    enum AccountChange: CaseIterable, Sendable { case whileItIsChecked, whileTheDeviceIsEmptied }
+
+    @Test(arguments: AccountChange.allCases) @MainActor
+    func `the old iCloud data of an account that was not checked is not deleted`(_ change: AccountChange) async throws {
+        try await Self.with("check-account-\(change)") { device, history in
+            // With sync on the check itself stops when the account changes.
+            _ = try await device.setSync(false)
+            try #require(FDConvDataArea.activeArea?.kind == .local)
+            try await Self.withDeletion(device) { settings, deleted in
+                try #require(try Self.canDelete(device))
+                let signIn = { @MainActor in device.account.withLock { $0 = .init(container: device.containerB, token: DataAreaSandbox.tokenB) } }
+                switch change {
+                case .whileItIsChecked: history.hold("t2")
+                case .whileTheDeviceIsEmptied:
+                    deleted.look = {
+                        signIn()
+                        return []
+                    }
+                }
+                let run = OldDataDeletionRun.shared
+                let deletion = run.start(onOwnPage: true) { try await settings.performLegacyDataDeletion() }
+                if change == .whileItIsChecked {
+                    try await history.waitUntilHeld("t2")
+                    signIn()
+                    history.answer("t2")
+                }
+                await deletion?.value
+                guard case let .failed(error) = run.phase.value else {
+                    Issue.record("not stopped")
+                    return
+                }
+                #expect(error as? LegacyDataCleanupError == (change == .whileItIsChecked ? .notChecked : .cloudDeleteFailed))
+                #expect(deleted.all.map(\.what) == (change == .whileItIsChecked ? [] : ["device"]))
+            }
+        }
+    }
+
+    @Test @MainActor
+    func `the chat list shows what is new, renamed and deleted while the old data is checked`() async throws {
+        try await Self.with("check-list") { device, history in
+            try await Self.withDeletion(device) { settings, deleted in
+                try await ArrivingConversationTests.withSidebar { view, _ in
+                    try await SidebarBench.settle()
+                    let there = SidebarBench.shown(in: view)
+                    try #require(Set(there) == Set(OldAppData.chatIds + History.ids(Self.chats)))
+                    history.hold("t2")
+                    let deletion = OldDataDeletionRun.shared.start(onOwnPage: true) { try await settings.performLegacyDataDeletion() }
+                    try await history.waitUntilHeld("t2")
+
+                    let manager = ConversationManager.shared
+                    let new = manager.createNewConversation { $0.update(\.title, to: "New") }.id
+                    manager.editConversation(identifier: there[0]) { $0.update(\.title, to: "Renamed") }
+                    manager.deleteConversation(identifier: there[1])
+                    try await SidebarBench.settle()
+                    #expect(Set(SidebarBench.shown(in: view)) == Set(there + [new]).subtracting([there[1]]))
+                    #expect(SidebarBench.title(of: there[0], in: view) == "Renamed")
+                    for id in SidebarBench.shown(in: view) { manager.deleteConversation(identifier: id) }
+                    try await SidebarBench.settle()
+                    #expect(SidebarBench.shown(in: view).isEmpty, "also the last one")
+                    #expect(OldDataDeletionRun.shared.isChecking && deleted.all.isEmpty)
+
+                    history.answer("t2")
+                    await deletion?.value
+                    try await SidebarBench.settle()
+                    #expect(deleted.all.map(\.what) == ["device", "iCloud"])
+                    #expect(SidebarBench.shown(in: view).isEmpty)
+                }
+            }
+        }
+    }
+
+    // MARK: Delete Old Data After Erase All Data
+
+    /// Whose old iCloud history it is with sync off, which leaves no deletion marker.
+    enum Erased: CaseIterable, Sendable {
+        /// This device never had 5.x.
+        case withoutDatabase
+        /// 5.x was used here by somebody else.
+        case withDatabaseOfAnother
+    }
+
+    @Test(arguments: Erased.allCases) @MainActor
+    func `what was erased with sync off does not come back when the old data is deleted`(_ erased: Erased) async throws {
+        try await Self.withModelFromHistory("erased-\(erased)", erased) { device, history, local in
+            try await DataMaintenance.eraseAllData()
+            await device.settle()
+            try #require(device.modelFiles(in: local).isEmpty && device.conversationIds(in: local).isEmpty)
+            _ = history.takeRequests()
+            // The ones in the iCloud Keychain are the other devices', too, and stay with sync off.
+            let keys = device.idsInKeychain
+
+            try await Self.withDeletion(device) { settings, deleted in
+                try await settings.performLegacyDataDeletion()
+                await device.settle()
+                #expect(device.modelFiles(in: local).isEmpty && ModelManager.shared.cloudModels.value.isEmpty)
+                #expect(device.conversationIds(in: local).isEmpty && device.titlesInApp.isEmpty)
+                #expect(device.idsInKeychain == keys)
+                #expect(history.takeRequests().isEmpty)
+                #expect(deleted.all.map(\.what) == (erased == .withDatabaseOfAnother ? ["device", "iCloud"] : ["iCloud"]))
+            }
+        }
+    }
+
+    /// Nothing of that one was erased, and its old data exists nowhere else.
+    @Test @MainActor
+    func `the old history of an account that signed in after everything was erased is read before it is deleted`() async throws {
+        try await Self.withModelFromHistory("erased-other", .withoutDatabase) { device, _, local in
+            try await DataMaintenance.eraseAllData()
+            await device.settle()
+            let theirs = try History.reset(chats: 0), chat = History.ids(2)[1]
+            Self.coordinator.clock = theirs.clock
+            theirs.setAccount("user-c")
+            try theirs.add(title: "Theirs", id: chat)
+            try theirs.addModel(named: "Theirs")
+            _ = try await device.changeAccount(container: device.containerB, token: DataAreaSandbox.tokenB)
+            try #require(FDConvDataArea.activeArea?.kind == .local)
+            try await Self.withDeletion(device) { settings, deleted in
+                try await settings.performLegacyDataDeletion()
+                await device.settle()
+                #expect(ModelManager.shared.cloudModels.value.map(\.name) == ["Theirs"] && device.modelFiles(in: local).count == 1)
+                #expect(Self.old(in: local, device) == [chat])
+                #expect(deleted.all.map(\.what) == ["iCloud"])
+            }
+        }
+    }
+
+    /// With sync off, a chat and a model with a key came out of the old iCloud history with "Migrate Data".
+    @MainActor
+    private static func withModelFromHistory(
+        _ label: String, _ erased: Erased, _ body: (SyncedDevice, History, any DataArea) async throws -> Void,
+    ) async throws {
+        let isOfAnother = erased == .withDatabaseOfAnother
+        let seed: ((SQLiteTestSeeder) throws -> Void)? = isOfAnother ? { try OldAppData.seed($0) } : nil
+        try await SyncedDevice.with("session-\(label)", puller: History.first, oldDatabase: seed) { device in
+            if isOfAnother {
+                let empty = try History.reset(chats: 0)
+                let first = try await device.launch()
+                try #require(first.kind == .iCloud)
+                empty.setAccount("user-b")
+                _ = try await device.changeAccount(container: device.containerB, token: DataAreaSandbox.tokenB)
+            }
+            let history = try History.reset(chats: 1)
+            history.setAccount(isOfAnother ? "user-b" : "user-a")
+            try history.addModel(named: "From the old history")
+            if isOfAnother { _ = try await device.setSync(false) } else {
+                SyncSettings.setSyncEnabled(false)
+                _ = try await device.launch()
+            }
+            let local = try #require(FDConvDataArea.activeArea)
+            try #require(local.kind == .local)
+            coordinator.clock = history.clock
+            coordinator.openSession()
+            try await waitUntilOver(device)
+            try #require(coordinator.currentSession == .init(phase: .finished, isRequested: true))
+            try #require(old(in: local, device) == History.ids(1) && device.modelFiles(in: local).count == 1)
+            coordinator.endSession()
+            try await body(device, history, local)
         }
     }
 

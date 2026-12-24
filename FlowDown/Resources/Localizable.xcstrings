@@ -6664,6 +6664,58 @@
         }
       }
     },
+    "Check Not Finished" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Check Not Finished"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "核对未完成"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "核對未完成"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "確認が完了していません"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "확인이 완료되지 않음"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Prüfung nicht abgeschlossen"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Comprobación sin terminar"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vérification inachevée"
+          }
+        }
+      }
+    },
     "Check the spelling or try a new search." : {
       "localizations" : {
         "de" : {
@@ -20641,6 +20693,58 @@
         }
       }
     },
+    "Not all old data has been deleted. Tap to try again." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Not all old data has been deleted. Tap to try again."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "旧版数据尚未全部删除，轻点以重试。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "舊版資料尚未全部刪除，點一下以再試一次。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "以前のデータがまだすべて削除されていません。タップして再試行してください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이전 데이터가 아직 모두 삭제되지 않았습니다. 탭하여 다시 시도하세요."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Noch nicht alle alten Daten wurden gelöscht. Tippe, um es erneut zu versuchen."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aún no se han eliminado todos los datos antiguos. Toca para intentarlo de nuevo."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Toutes les anciennes données n’ont pas encore été supprimées. Touchez pour réessayer."
+          }
+        }
+      }
+    },
     "Not available on this device." : {
       "localizations" : {
         "en" : {
@@ -21449,6 +21553,58 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Ignoré hors ligne"
+          }
+        }
+      }
+    },
+    "Some of the old data has not been moved yet, so nothing was deleted this time. Finish moving it, then delete the old data." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Some of the old data has not been moved yet, so nothing was deleted this time. Finish moving it, then delete the old data."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "旧版数据中仍有内容尚未迁移，本次未删除任何内容。请先完成迁移，再删除旧版数据。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "舊版資料中仍有內容尚未遷移，本次未刪除任何內容。請先完成遷移，再刪除舊版資料。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "以前のデータにまだ移行されていない項目があるため、今回は何も削除していません。移行を完了してから、以前のデータを削除してください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "아직 이전되지 않은 데이터가 있어 이번에는 아무것도 삭제하지 않았습니다. 이전을 완료한 후 이전 버전의 데이터를 삭제하세요."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Einige der alten Daten wurden noch nicht übertragen, daher wurde diesmal nichts gelöscht. Schließe zuerst die Übertragung ab und lösche dann die alten Daten."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Parte de los datos antiguos aún no se ha movido, así que esta vez no se ha eliminado nada. Termina de moverlos y después elimina los datos antiguos."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Certaines anciennes données n’ont pas encore été transférées, rien n’a donc été supprimé cette fois. Terminez le transfert, puis supprimez les anciennes données."
           }
         }
       }
@@ -75568,58 +75724,6 @@
         }
       }
     },
-    "Some old data could not be deleted. Tap to try again." : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Some old data could not be deleted. Tap to try again."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "部分旧版数据未能删除，轻点以重试。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "部分舊版資料未能刪除，點一下以重試。"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "一部の古いデータを削除できませんでした。タップしてもう一度お試しください。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "일부 이전 데이터를 삭제하지 못했습니다. 탭하여 다시 시도하세요."
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Einige alte Daten konnten nicht gelöscht werden. Tippe, um es erneut zu versuchen."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "No se pudieron eliminar algunos datos antiguos. Toca para volver a intentarlo."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Certaines anciennes données n’ont pas pu être supprimées. Touchez pour réessayer."
-          }
-        }
-      }
-    },
     "Delete Old Data?" : {
       "localizations" : {
         "en" : {
@@ -75932,54 +76036,106 @@
         }
       }
     },
-    "Old data can be deleted after everything from the earlier version has been moved to this version." : {
+    "The old data in iCloud could not be read, so nothing was deleted this time. Check your internet connection and iCloud settings, then try again." : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Old data can be deleted after everything from the earlier version has been moved to this version."
+            "value" : "The old data in iCloud could not be read, so nothing was deleted this time. Check your internet connection and iCloud settings, then try again."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "将旧版中的所有内容迁移到当前版本后，才能删除旧版数据。"
+            "value" : "未能读取 iCloud 中的旧版数据，本次未删除任何内容。请检查网络连接和 iCloud 设置，然后重试。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "將舊版中的所有內容遷移到目前版本後，才能刪除舊版資料。"
+            "value" : "無法讀取 iCloud 中的舊版資料，本次未刪除任何內容。請檢查網路連線與 iCloud 設定，然後再試一次。"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "以前のバージョンのすべての内容を現在のバージョンに移行した後に、古いデータを削除できます。"
+            "value" : "iCloud 上の以前のデータを読み込めなかったため、今回は何も削除していません。インターネット接続と iCloud 設定を確認してから、もう一度お試しください。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "이전 버전의 모든 항목을 현재 버전으로 이전한 후에 이전 데이터를 삭제할 수 있습니다."
+            "value" : "iCloud의 이전 데이터를 읽지 못해 이번에는 아무것도 삭제하지 않았습니다. 인터넷 연결과 iCloud 설정을 확인한 후 다시 시도하세요."
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Alte Daten können gelöscht werden, sobald alles aus der früheren Version in diese Version übertragen wurde."
+            "value" : "Die alten Daten in iCloud konnten nicht gelesen werden, daher wurde diesmal nichts gelöscht. Überprüfe deine Internetverbindung und die iCloud-Einstellungen und versuche es erneut."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Los datos antiguos se pueden eliminar cuando todo el contenido de la versión anterior se haya movido a esta versión."
+            "value" : "No se pudieron leer los datos antiguos de iCloud, así que esta vez no se ha eliminado nada. Comprueba tu conexión a internet y los ajustes de iCloud e inténtalo de nuevo."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Les anciennes données pourront être supprimées une fois que tout le contenu de la version antérieure aura été transféré vers cette version."
+            "value" : "Les anciennes données dans iCloud n’ont pas pu être lues, rien n’a donc été supprimé cette fois. Vérifiez votre connexion Internet et vos réglages iCloud, puis réessayez."
+          }
+        }
+      }
+    },
+    "The old data could not be checked, so nothing was deleted this time. Try again later." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The old data could not be checked, so nothing was deleted this time. Try again later."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未能核对旧版数据，本次未删除任何内容。请稍后重试。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法核對舊版資料，本次未刪除任何內容。請稍後再試一次。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "以前のデータを確認できなかったため、今回は何も削除していません。しばらくしてからもう一度お試しください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이전 데이터를 확인하지 못해 이번에는 아무것도 삭제하지 않았습니다. 나중에 다시 시도하세요."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die alten Daten konnten nicht geprüft werden, daher wurde diesmal nichts gelöscht. Versuche es später erneut."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se pudieron comprobar los datos antiguos, así que esta vez no se ha eliminado nada. Inténtalo de nuevo más tarde."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Les anciennes données n’ont pas pu être vérifiées, rien n’a donc été supprimé cette fois. Réessayez plus tard."
           }
         }
       }

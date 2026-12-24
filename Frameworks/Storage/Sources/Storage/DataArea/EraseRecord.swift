@@ -13,8 +13,8 @@ public struct EraseRecord: Codable, Equatable, Sendable {
         /// The date of its file, when that was later than `erasedAt` (the clock was changed): not something written since.
         public var fileDate: Int64?
 
-        /// Its id for the app: a temporary one when only its package is known.
-        public var listId: String { id ?? ConversationIndex.placeholderId(forPackagePath: package ?? "") }
+        /// Its id for the app, lowercased: a temporary one when only its package is known.
+        public var listId: String { id ?? ConversationIndex.placeholderId(forPackagePath: package ?? "").lowercased() }
 
         public init(id: String?, package: String?, fileDate: Int64? = nil) {
             self.id = id
@@ -63,6 +63,20 @@ public struct EraseRecord: Codable, Equatable, Sendable {
     /// By the ids for the app.
     public var deletionTimes: [String: Int64] {
         Dictionary(conversations.map { ($0.listId, erasedAt) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    /// What of it has a file, as in `ICloudMoveRecord`.
+    public var itemPaths: Set<String> {
+        let files = (rest?.smallFiles ?? []).compactMap { name in SmallFileKind.parseMarkerName(name).map { "\($0.kind.folderName)/\(name)" } }
+        return Set(conversations.compactMap(\.package) + files)
+    }
+
+    /// Whether a file or folder was made or written after `time`.
+    public static func isNewer(_ url: URL, than time: Int64) -> Bool {
+        let values = try? url.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
+        return [values?.creationDate, values?.contentModificationDate].contains { date in
+            date.map { ConversationTimestamp.milliseconds(of: $0) > time } ?? false
+        }
     }
 
     public func isOf(_ identity: String, token: Data?) -> Bool {
@@ -115,7 +129,7 @@ public struct EraseRecord: Codable, Equatable, Sendable {
 }
 
 /// `Local/erase.json`: the erases that are not finished, one per data area. The one of an iCloud account that is not in use
-/// waits until it is.
+/// waits until it is. The one of the data on this device goes on also when iCloud is in use, before anything is moved there.
 public enum EraseRecordStore {
     public static let fileName = "erase.json"
     private static let lock = NSLock()
@@ -138,17 +152,9 @@ public enum EraseRecordStore {
         try update(for: area, token: token) { _ in }
     }
 
-    /// For the data area just opened. What was left on this device while iCloud was not there goes into iCloud now, and stays.
-    public static func open(for area: any DataArea, token: Data?) throws -> EraseRecord? {
-        if area.kind == .iCloud {
-            try lock.withLock {
-                let url = fileURL(for: area)
-                let records = try readLocked(from: url)
-                let left = records.filter { $0.areaIdentity != LocalDataArea.identity }
-                if left != records { try writeLocked(left, to: url) }
-            }
-        }
-        return try record(for: area, token: token)
+    /// Whether the data on this device is in the file of `area`.
+    public static func hasRecordOfThisDevice(beside area: any DataArea) throws -> Bool {
+        try lock.withLock { try readLocked(from: fileURL(for: area)).contains { $0.areaIdentity == LocalDataArea.identity } }
     }
 
     private static func update(for area: any DataArea, token: Data?, _ change: (inout [EraseRecord]) -> Void) throws {

@@ -44,7 +44,7 @@ enum DataMaintenance {
         var appGroupCloudModelsURL: @Sendable () -> URL? = { AppGroup.sharedCloudModelsURL }
         var localModelDirProvider: @Sendable () -> URL = { ModelManager.shared.localModelDir }
         var localModelDownloadTempDirProvider: @Sendable () -> URL = { ModelManager.shared.localModelDownloadTempDir }
-        var evaluationDeleteHandler: @Sendable () throws -> Void = { try EvaluationSessionManager.shared.deleteAll() }
+        var evaluationDeleteHandler: @Sendable (_ notNewerThan: Int64?) throws -> Void = { try EvaluationSessionManager.shared.deleteAll(notNewerThan: $0) }
         var iCloudAreaRootProvider: (@Sendable () -> URL?)?
         var resetTargetsProvider: (@Sendable () -> ResetTargets)?
         var terminationHandler: (@MainActor () -> Void)?
@@ -74,7 +74,7 @@ enum DataMaintenance {
         set { hooks.withLock { $0.localModelDownloadTempDirProvider = newValue } }
     }
 
-    static var evaluationDeleteHandler: @Sendable () throws -> Void {
+    static var evaluationDeleteHandler: @Sendable (_ notNewerThan: Int64?) throws -> Void {
         get { hooks.withLock { $0.evaluationDeleteHandler } }
         set { hooks.withLock { $0.evaluationDeleteHandler = newValue } }
     }
@@ -126,15 +126,24 @@ enum DataMaintenance {
         LogStore.shared.clearLegacyCacheDirectory()
     }
 
-    static func removeContents(of directory: URL, keeping kept: [URL] = []) {
+    /// `notNewerThan`: only what was there at that time, and nothing in it was written since.
+    static func removeContents(of directory: URL, keeping kept: [URL] = [], notNewerThan time: Int64? = nil) {
         let fm = FileManager.default
         let keptPaths = Set(kept.map(\.standardizedFileURL.path))
         for item in (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isSymbolicLinkKey])) ?? []
             where !keptPaths.contains(item.standardizedFileURL.path)
         {
             if (try? item.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true { continue }
+            if let time, isNewer(item, than: time) { continue }
             try? fm.removeItem(at: item)
         }
+    }
+
+    /// Whether the file, or anything in the folder, was written after `time`.
+    private static func isNewer(_ item: URL, than time: Int64) -> Bool {
+        if EraseRecord.isNewer(item, than: time) { return true }
+        let inside = FileManager.default.enumerator(at: item, includingPropertiesForKeys: [.creationDateKey, .contentModificationDateKey])
+        return inside?.contains { ($0 as? URL).map { EraseRecord.isNewer($0, than: time) } ?? false } ?? false
     }
 
     static func eraseAllData() async throws {

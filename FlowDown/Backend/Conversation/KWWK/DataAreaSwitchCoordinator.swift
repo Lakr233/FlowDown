@@ -571,6 +571,8 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
                     DataAreaRegistry.unregister(localArea)
                     if let previouslyRegistered { DataAreaRegistry.register(previouslyRegistered) }
                 }
+                // It must not take what is copied now for what it has to erase.
+                _ = try self.eraseLeftOnQueue(in: localArea, directories: directories)
                 do {
                     let recordURL = ICloudMoveStore.fileURL(in: directories.local)
                     try ICloudMoveStore.beginCopy(of: iCloudArea, to: localArea, token: iCloudToken, at: recordURL)
@@ -735,18 +737,21 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
         return { try ICloudMoveStore.restore(before, at: recordURL) }
     }
 
-    /// Both data areas are registered. What waits for another account stays where it is.
+    /// Both data areas are registered. What waits for another account stays where it is. Of what was being erased on this device
+    /// nothing goes into iCloud: that ends first.
     private func moveOnQueue(
         from local: any DataArea, to icloud: any DataArea, token: Data?, directories: LocalDirectories, secretStore: SecretStore,
         isStillCurrent: () -> Bool,
     ) throws -> DataAreaMergeReport {
         let recordURL = ICloudMoveStore.fileURL(in: directories.local)
+        let toErase = try eraseLeftOnQueue(in: local, directories: directories)
+        let toEraseLater = try eraseWaitingLeftOnQueue(for: icloud, token: token, in: local, directories: directories)
         let record = try ICloudMoveStore.read(from: recordURL)
         let waitingBefore = waitingMove.withLock { $0?.areaIdentity == icloud.identity ? $0?.waiting ?? [] : [] }
         let downloadedBefore = ICloudMoveStore.downloaded(waitingBefore, in: icloud)
         let report = try DataAreaMerger.mergeLocalIntoICloud(
             local: local, icloud: icloud,
-            excluding: record?.itemsOfOthers(than: icloud.identity, token: token) ?? [],
+            excluding: toErase.union(toEraseLater).union(record?.itemsOfOthers(than: icloud.identity, token: token) ?? []),
             copied: record?.account(of: icloud.identity, token: token)?.copied ?? [],
             mergesMarkers: record?.account(of: icloud.identity, token: token)?.hasMergedMarkers != true,
             isStillCurrent: isStillCurrent,
@@ -756,7 +761,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
         }
         var left = record?.account(of: icloud.identity, token: token)
         do {
-            left = try ICloudMoveStore.finish(report, from: local, to: icloud.identity, token: token, at: recordURL)
+            left = try ICloudMoveStore.finish(report, from: local, staying: toErase, to: icloud.identity, token: token, at: recordURL)
         } catch {
             // The chats are moved. The record names more than is left, until the next time.
             Logger.app.errorFile("[DataAreaSwitch] cannot record what is left to move into iCloud: \(error)")
@@ -784,6 +789,39 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
         DataAreaRegistry.register(local)
         defer { DataAreaRegistry.unregister(local) }
         return try body(local)
+    }
+
+    /// With iCloud in use: ends an erase of the data on this device that the app was closed in, also when nothing is to be moved.
+    func eraseLeftOnThisDevice() async throws {
+        try await DataAreaQueue.shared.perform { [self] in
+            let directories = try FDConvDataArea.directoriesProvider()
+            _ = try withLocalArea(in: directories) { try eraseLeftOnQueue(in: $0, directories: directories) }
+        }
+    }
+
+    /// Returns what could not be erased yet.
+    private func eraseLeftOnQueue(in local: any DataArea, directories: LocalDirectories) throws -> Set<String> {
+        try withLocalState(of: local, in: directories) { try DataEraser.shared.eraseLeftOnQueue(in: local) }
+    }
+
+    /// The same for an erase of `icloud` that is still to go on: once it is moved there, an old item looks like a new one. What
+    /// could not be erased goes on waiting.
+    private func eraseWaitingLeftOnQueue(
+        for icloud: any DataArea, token: Data?, in local: any DataArea, directories: LocalDirectories,
+    ) throws -> Set<String> {
+        guard let record = try withLocalState(of: icloud, in: directories, { try EraseRecordStore.record(for: icloud, token: token) }) else { return [] }
+        let recordURL = ICloudMoveStore.fileURL(in: directories.local)
+        let failed = try withLocalState(of: local, in: directories) {
+            try ICloudMoveStore.erase(listedIn: record, of: icloud.identity, token: token, from: local, at: recordURL).failed
+        }
+        return Set(failed.keys)
+    }
+
+    private func withLocalState<T>(of area: any DataArea, in directories: LocalDirectories, _ body: () throws -> T) rethrows -> T {
+        let isKnown = DataAreaRegistry.localFolder(for: area) != nil
+        if !isKnown { DataAreaRegistry.registerLocalState(directories.local, forConversationsRoot: area.conversationsURL) }
+        defer { if !isKnown { DataAreaRegistry.unregisterLocalState(forConversationsRoot: area.conversationsURL) } }
+        return try body()
     }
 
     /// The data on this device is in use again, or iCloud was emptied.
@@ -820,6 +858,24 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
             try ICloudMoveStore.restore(nil, at: recordURL)
         }
         waitingMove.withLock { $0 = nil }
+    }
+
+    /// When the erase of `record` goes on in `area`, on `DataAreaQueue`: of what waits to go into its iCloud, only what is in
+    /// `record` and was not written since. Returns which of its models, servers and templates were, as lowercased names.
+    func eraseWaitingMoveOnQueue(for area: any DataArea, listedIn record: EraseRecord, didErase: () -> Void) throws -> Set<String> {
+        guard area.kind == .iCloud else { return [] }
+        let directories = try FDConvDataArea.directoriesProvider()
+        let token = FDConvDataArea.activeResult?.state.ubiquityIdentityToken
+        let (failed, newer) = try withLocalArea(in: directories) { local in
+            try withLocalState(of: local, in: directories) {
+                try ICloudMoveStore.erase(
+                    listedIn: record, of: area.identity, token: token, from: local, at: ICloudMoveStore.fileURL(in: directories.local),
+                    didErase: didErase,
+                )
+            }
+        }
+        if let error = failed.values.first { throw error }
+        return newer
     }
 
     /// Cancels active streaming replies, clears active chat selection so empty transitions never spuriously auto-create

@@ -138,11 +138,16 @@ struct DeletionViewState: Equatable {
         case .device: done = 0
         case .cloud: done = 1
         }
-        if let failure { (title, subtitle) = (String(localized: "Deletion Not Finished"), failure.localizedDescription) }
+        var actionBar = MigrationActionBarState.deletingInBackground
+        if let failure {
+            title = done == nil ? String(localized: "Check Not Finished") : String(localized: "Deletion Not Finished")
+            subtitle = failure.localizedDescription
+            // Trying again would find the same.
+            actionBar = failure as? LegacyDataCleanupError == .migrationNotFinished ? .migrationNeeded : .deletionFailed
+        }
         return DeletionViewState(
             title: title, subtitle: subtitle,
-            rows: [check] + steps(.device, .previousCloud, done: done, isFailed: failure != nil),
-            actionBar: failure == nil ? .deletingInBackground : .deletionFailed,
+            rows: [check] + steps(.device, .previousCloud, done: done, isFailed: failure != nil), actionBar: actionBar,
         )
     }
 
@@ -194,6 +199,13 @@ extension MigrationActionBarState {
     static var deletionFailed: Self {
         Self(
             primaryTitle: String(localized: "Try Again"), isPrimaryEnabled: true, primaryAction: .tryAgain,
+            secondaryTitle: String(localized: "Later"), secondaryAction: .dismissLater,
+        )
+    }
+
+    static var migrationNeeded: Self {
+        Self(
+            primaryTitle: String(localized: "Migrate Data"), isPrimaryEnabled: true, primaryAction: .migrateData,
             secondaryTitle: String(localized: "Later"), secondaryAction: .dismissLater,
         )
     }
@@ -269,6 +281,8 @@ final class DeletionPage: StepsPage, UITableViewDelegate {
             kind.endFinished()
         case .tryAgain:
             kind.tryAgain()
+        case .migrateData:
+            flow.migrateInstead()
         }
     }
 
@@ -292,6 +306,7 @@ final class DeletionPage: StepsPage, UITableViewDelegate {
         case failed
         case oldDataCheck = "old-data-check"
         case oldDataCheckFailed = "old-data-check-failed"
+        case oldDataNotMoved = "old-data-not-moved"
         case oldData = "old-data"
         case oldDataFinished = "old-data-finished"
         case oldDataFailed = "old-data-failed"
@@ -309,7 +324,8 @@ final class DeletionPage: StepsPage, UITableViewDelegate {
             case .finished: .make(.init(step: .finished, erased: 370, total: 370, isSynced: true))
             case .failed: .make(.init(step: .failed(left: 3), erased: 367, total: 370, isSynced: true))
             case .oldDataCheck: .makeOldData(.running, .init(itemsRead: 3335))
-            case .oldDataCheckFailed: .makeOldData(.failed(LegacyDataCleanupError.localDeleteFailed), .init(itemsRead: 3335))
+            case .oldDataCheckFailed: .makeOldData(.failed(LegacyDataCleanupError.oldICloudNotRead), .init(itemsRead: 3335))
+            case .oldDataNotMoved: .makeOldData(.failed(LegacyDataCleanupError.migrationNotFinished), .init(itemsRead: 4022))
             case .oldData: .makeOldData(.running, .init(step: .cloud, itemsRead: 4022))
             case .oldDataFinished: .makeOldData(.done, .init(step: .cloud, itemsRead: 4022))
             case .oldDataFailed: .makeOldData(.failed(LegacyDataCleanupError.cloudDeleteFailed), .init(step: .cloud, itemsRead: 4022))

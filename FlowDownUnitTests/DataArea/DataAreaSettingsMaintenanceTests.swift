@@ -591,7 +591,7 @@ struct DataAreaSettingsMaintenanceTests {
             DataMaintenance.secretStore = secretStore
             DataMaintenance.appGroupCloudModelsURL = { fakeAppGroupDir }
             DataMaintenance.localModelDirProvider = { fakeLocalModelDir }
-            DataMaintenance.evaluationDeleteHandler = { evalDeleted.withLock { $0 = true } }
+            DataMaintenance.evaluationDeleteHandler = { _ in evalDeleted.withLock { $0 = true } }
 
             do {
                 await ConversationManager.switchDataArea(to: area)

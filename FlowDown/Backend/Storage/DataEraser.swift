@@ -61,6 +61,9 @@ final class DataEraser: @unchecked Sendable {
         }
     }
 
+    /// The iCloud account is another one now, or none, and what is erased belongs to the one before.
+    private struct AccountChanged: Error {}
+
     private init() {}
 
     var isRunning: Bool { latest?.isRunning == true }
@@ -92,10 +95,14 @@ final class DataEraser: @unchecked Sendable {
         }
     }
 
-    /// What the last erase could not erase, and nothing that is new since.
+    /// What the last erase could not erase, and nothing that is new since. Everything when it failed before it had a list, which
+    /// is before anything was erased.
     func retry() async throws {
-        guard let left = state.withLock({ $0.left }), begin(Self.start(left)) else { return }
-        try await goOn(with: left)
+        let (isFailed, left) = state.withLock { s -> (Bool, EraseRecord?) in
+            if case .failed? = s.progress?.step { (true, s.left) } else { (false, nil) }
+        }
+        guard isFailed, begin(Self.start(left)) else { return }
+        if let left { try await goOn(with: left) } else { try await DataMaintenance.eraseAllData() }
     }
 
     /// The person has seen that everything is gone.
@@ -106,9 +113,10 @@ final class DataEraser: @unchecked Sendable {
 
     /// `area` is about to be opened. Whether there is something to go on with (`goOnAfterOpening`).
     func willOpen(_ area: any DataArea, token: Data?) -> Bool {
-        var record: EraseRecord?
+        var record: EraseRecord?, isLeftOnThisDevice = false
         do {
-            record = area.access.isReadOnly ? nil : try EraseRecordStore.open(for: area, token: Self.token(token, of: area))
+            record = area.access.isReadOnly ? nil : try EraseRecordStore.record(for: area, token: Self.token(token, of: area))
+            isLeftOnThisDevice = try area.kind == .iCloud && EraseRecordStore.hasRecordOfThisDevice(beside: area)
         } catch {
             // Nothing is erased now. The next launch may be able to read it.
             Logger.app.errorFile("[Erase] cannot read what is left to erase: \(error.logCode)")
@@ -121,7 +129,7 @@ final class DataEraser: @unchecked Sendable {
             s.progress = nil
         }
         publish()
-        return record != nil
+        return record != nil || isLeftOnThisDevice
     }
 
     /// The app was closed, or the account changed, before everything was erased.
@@ -136,6 +144,11 @@ final class DataEraser: @unchecked Sendable {
     private func goOn(with left: EraseRecord?) async throws {
         try await DataAreaSwitchCoordinator.shared.runSerializedOperation(keepsArea: true) { [self] in
             guard let area = DataMaintenance.resolveActiveDataArea(), isCurrent(area) else { return forget(left) }
+            if left == nil, area.kind == .iCloud {
+                do { try await DataAreaSwitchCoordinator.shared.eraseLeftOnThisDevice() } catch {
+                    Logger.app.errorFile("[Erase] cannot erase what is left on this device: \(error.logCode)")
+                }
+            }
             let token = Self.token(FDConvDataArea.activeResult?.state.ubiquityIdentityToken, of: area)
             guard let record = try left ?? EraseRecordStore.record(for: area, token: token), record.isOf(area.identity, token: token) else {
                 return forget(left)
@@ -147,9 +160,13 @@ final class DataEraser: @unchecked Sendable {
                     if left != nil { try await startAgain(run) }
                     await hide(run)
                     if record.rest != nil {
-                        try await DataAreaQueue.shared.perform { [self] in try eraseListedModelsOnQueue(run) }
+                        try await DataAreaQueue.shared.perform { [self] in try eraseListedModelsOnQueue(run, isRetry: left != nil) }
                         await reloadModels(erased: record.rest?.smallFiles ?? [])
                     }
+                } catch let error as AccountChanged {
+                    // It goes on when the account is back.
+                    forget(run.record)
+                    throw error
                 } catch {
                     await end(run, left: run.record.conversations, wentOn: [])
                     throw error
@@ -215,6 +232,12 @@ final class DataEraser: @unchecked Sendable {
                 update { $0.total = total }
                 try eraseModelsOnQueue(run)
             }
+        } catch let error as AccountChanged where run.takeBack != nil {
+            // The list is stored: it goes on when the account is back.
+            ConversationsBeingErased.set(run.record, root: area.conversationsURL)
+            await attach(area, listed: ids)
+            forget(run.record)
+            throw error
         } catch {
             await end(run, left: run.record.conversations, wentOn: [], isClosed: true, listed: ids)
             throw error
@@ -233,9 +256,16 @@ final class DataEraser: @unchecked Sendable {
 
     /// Everything but the conversations, with nothing in use. Whatever does not tell how old it is may be erased here only.
     private func eraseModelsOnQueue(_ run: Run) throws {
+        try checkAccount(run)
         try beginOnQueue(run)
         eraseWithoutListOnQueue()
+        if run.area.kind == .iCloud {
+            // The next launch would put it into iCloud.
+            try DataAreaSwitchCoordinator.shared.eraseWaitingMoveOnQueue(for: run.area) { run.isConversationErased = true }
+        }
         try eraseSmallFilesOnQueue(run, names: run.record.rest?.smallFiles ?? [])
+        // The keys in the iCloud Keychain are those of the account signed in now.
+        try checkAccount(run)
         if run.area.kind == .iCloud {
             // Both services, across the iCloud Keychain and the fallback on this device. Sign-ins of servers go by themselves.
             try DataMaintenance.secretStore.clearAllFlowDownSecrets()
@@ -250,14 +280,17 @@ final class DataEraser: @unchecked Sendable {
     }
 
     /// The same when something can be new since: only what is in the list, and was not written again.
-    private func eraseListedModelsOnQueue(_ run: Run) throws {
+    private func eraseListedModelsOnQueue(_ run: Run, isRetry: Bool = false) throws {
         guard let rest = run.record.rest else { return }
         let erasedAt = run.record.erasedAt
+        let newer = try DataAreaSwitchCoordinator.shared.eraseWaitingMoveOnQueue(for: run.area, listedIn: run.record) { run.isConversationErased = true }
         let names = rest.smallFiles.filter { name in
-            guard let file = SmallFileKind.parseMarkerName(name) else { return false }
-            return !Self.isNewer(file.kind.fileURL(in: run.area, id: file.id), than: erasedAt)
+            guard !newer.contains(name.lowercased()), let file = SmallFileKind.parseMarkerName(name) else { return false }
+            return !EraseRecord.isNewer(file.kind.fileURL(in: run.area, id: file.id), than: erasedAt)
         }
+        if isRetry { eraseWithoutListOnQueue(notNewerThan: erasedAt, models: Self.ids(.model, in: names)) }
         try eraseSmallFilesOnQueue(run, names: names)
+        try checkAccount(run)
         let store = DataMaintenance.secretStore, isSynced = run.area.kind == .iCloud
         for case let (kind, id)? in names.map(SmallFileKind.parseMarkerName) {
             switch kind {
@@ -269,7 +302,7 @@ final class DataEraser: @unchecked Sendable {
         let localModels = DataMaintenance.localModelDirProvider()
         for name in rest.localModels {
             let folder = localModels.appendingPathComponent(name)
-            if !Self.isNewer(folder, than: erasedAt) { try? FileManager.default.removeItem(at: folder) }
+            if !EraseRecord.isNewer(folder, than: erasedAt) { try? FileManager.default.removeItem(at: folder) }
         }
         try modelsAreErasedOnQueue(run)
     }
@@ -292,23 +325,26 @@ final class DataEraser: @unchecked Sendable {
         try checkAccess(of: run.area)
         try await DataAreaQueue.shared.perform { [self] in
             try beginOnQueue(run)
-            if run.record.rest != nil { eraseWithoutListOnQueue() }
             DataAreaMigrationCoordinator.shared.markMigrationCompletedAfterEraseOnQueue(for: run.area)
         }
     }
 
-    private func eraseWithoutListOnQueue() {
-        try? DataMaintenance.evaluationDeleteHandler()
-        HubModelDownloader.removeUnfinishedDownloads(in: DataMaintenance.localModelDownloadTempDirProvider())
-        if let appGroupModels = DataMaintenance.appGroupCloudModelsURL() { DataMaintenance.removeContents(of: appGroupModels) }
+    /// `time`: nothing that was made or went on since. `models` are erased, by their lowercased ids: what other apps get to know
+    /// of them is written again with every change of the list.
+    private func eraseWithoutListOnQueue(notNewerThan time: Int64? = nil, models: Set<String> = []) {
+        try? DataMaintenance.evaluationDeleteHandler(time)
+        HubModelDownloader.removeUnfinishedDownloads(in: DataMaintenance.localModelDownloadTempDirProvider(), notNewerThan: time)
+        guard let appGroupModels = DataMaintenance.appGroupCloudModelsURL() else { return }
+        DataMaintenance.removeContents(of: appGroupModels, notNewerThan: time)
+        for file in (try? FileManager.default.contentsOfDirectory(at: appGroupModels, includingPropertiesForKeys: nil)) ?? []
+            where models.contains(file.deletingPathExtension().lastPathComponent.lowercased())
+        {
+            try? FileManager.default.removeItem(at: file)
+        }
     }
 
     private func eraseSmallFilesOnQueue(_ run: Run, names: [String]) throws {
         let area = run.area
-        if area.kind == .iCloud {
-            // The next launch would put it into iCloud.
-            try DataAreaSwitchCoordinator.shared.eraseWaitingMoveOnQueue(for: area) { run.isConversationErased = true }
-        }
         let files = names.compactMap(SmallFileKind.parseMarkerName)
         // A marker deletes the item on every device as soon as sync is on: with sync off, it goes from this device only.
         for file in files where area.kind == .iCloud {
@@ -457,6 +493,44 @@ final class DataEraser: @unchecked Sendable {
         update { $0.step = isFailed ? .failed(left: isRestLeft ? nil : left.count) : .finished }
     }
 
+    // MARK: On This Device, With iCloud in Use
+
+    /// iCloud was not there when everything was erased, the app was closed before the end, and now iCloud is there. As if the erase
+    /// had ended before: the app does not show this data any more, and before anything of it goes into iCloud, the list is
+    /// gone through. Returns what could not be erased, which stays in the list and on this device. On `DataAreaQueue`.
+    func eraseLeftOnQueue(in local: any DataArea) throws -> Set<String> {
+        guard let record = try EraseRecordStore.record(for: local, token: nil) else { return [] }
+        guard !local.access.isReadOnly else { return record.itemPaths }
+        let run = Run(area: local, token: nil, record: record)
+        do { try eraseListedModelsOnQueue(run) } catch {
+            Logger.app.errorFile("[Erase] cannot erase the models left on this device: \(error.logCode)")
+        }
+        run.record.conversations = record.conversations.filter { conversation in
+            do {
+                _ = try ConversationDeletion.erase(conversation, erasedAt: record.erasedAt, root: local.conversationsURL, writesMarker: false)
+                return false
+            } catch {
+                Logger.app.errorFile("[Erase] cannot erase \(SyncLog.name(conversation.listId)): \(error.logCode)")
+                return true
+            }
+        }
+        Self.removeEmptyFolders(of: record, in: local.conversationsURL)
+        if run.record.conversations.isEmpty, run.record.rest == nil {
+            try EraseRecordStore.remove(for: local, token: nil)
+        } else {
+            try EraseRecordStore.save(run.record, for: local)
+        }
+        let gone = Set(record.conversations.map(\.listId)).subtracting(run.record.conversations.map(\.listId))
+        Task { [self] in
+            if let rest = record.rest { await reloadModels(erased: rest.smallFiles) }
+            await MainActor.run {
+                let manager = ConversationManager.shared
+                manager.forgetUnsent { gone.contains($0.lowercased()) && !manager.conversationExists($0) }
+            }
+        }
+        return run.record.itemPaths
+    }
+
     /// The conversations in the list are gone for the app at once, also one that is open.
     private func hide(_ run: Run) async {
         let times = run.record.deletionTimes
@@ -505,6 +579,11 @@ final class DataEraser: @unchecked Sendable {
         throw DataAreaError.readOnly(path: area.rootURL.path, formatVersion: version)
     }
 
+    private func checkAccount(_ run: Run) throws {
+        guard run.area.kind == .iCloud, let token = run.token else { return }
+        guard DataAreaAccountIdentity.tokensEqual(token, FDConvDataArea.accountToken) else { throw AccountChanged() }
+    }
+
     /// The account can change while it runs.
     private func isCurrent(_ area: any DataArea) -> Bool {
         FDConvDataArea.activeArea !== area || FDConvDataArea.isStillCurrent(area)
@@ -515,13 +594,6 @@ final class DataEraser: @unchecked Sendable {
 
     private static func namesOfLocalModels() -> [String] {
         (try? FileManager.default.contentsOfDirectory(atPath: DataMaintenance.localModelDirProvider().path))?.sorted() ?? []
-    }
-
-    private static func isNewer(_ url: URL, than time: Int64) -> Bool {
-        let values = try? url.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
-        return [values?.creationDate, values?.contentModificationDate].contains { date in
-            date.map { ConversationTimestamp.milliseconds(of: $0) > time } ?? false
-        }
     }
 
     private static func start(_ record: EraseRecord? = nil) -> Progress {

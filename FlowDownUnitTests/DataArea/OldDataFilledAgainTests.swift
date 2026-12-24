@@ -155,7 +155,7 @@ struct OldDataFilledAgainTests {
             }
             await #expect(throws: UnreadableConversationFile(name: "My trip.fdconv")) {
                 try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
-                    _ = try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion()
+                    try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion()
                 }
             }
             await device.settle()
@@ -179,7 +179,7 @@ struct OldDataFilledAgainTests {
             }
             await #expect(throws: UnreadableConversationFile(name: "\(OldAppData.chatTitles[0]).fdconv")) {
                 try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
-                    _ = try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion()
+                    try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion()
                 }
             }
             await device.settle()
@@ -199,7 +199,7 @@ struct OldDataFilledAgainTests {
             defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: package.path) }
 
             let settings = try SettingsPage(device)
-            await #expect(throws: LegacyDataCleanupError.localDeleteFailed) { try await settings.deleteOldData() }
+            await #expect(throws: LegacyDataCleanupError.migrationNotFinished) { try await settings.deleteOldData() }
             await device.settle()
             #expect(settings.isOldDataUntouched)
             #expect(try Data(contentsOf: file) == damaged)
@@ -239,7 +239,7 @@ struct OldDataFilledAgainTests {
             if isBackInTime {
                 try await settings.deleteOldData()
             } else {
-                await #expect(throws: LegacyDataCleanupError.localDeleteFailed) { try await settings.deleteOldData() }
+                await #expect(throws: LegacyDataCleanupError.migrationNotFinished) { try await settings.deleteOldData() }
                 #expect(settings.isOldDataUntouched)
                 ReadableAtTheWrite.makeReadable(package)
             }
@@ -367,7 +367,7 @@ struct OldDataFilledAgainTests {
             let settings = try SettingsPage(device)
             if isInOldCloud {
                 // What the old iCloud history has is merged into its file, which has to be here for that.
-                await #expect(throws: LegacyDataCleanupError.localDeleteFailed) { try await settings.deleteOldData() }
+                await #expect(throws: LegacyDataCleanupError.migrationNotFinished) { try await settings.deleteOldData() }
                 #expect(settings.isOldDataUntouched)
             } else {
                 try await settings.deleteOldData()
@@ -409,7 +409,7 @@ struct OldDataFilledAgainTests {
             }
 
             let start = ContinuousClock.now
-            #expect(try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion())
+            try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion()
             let elapsed = ConversationFixtureTests.seconds(start)
             #expect(onMain.withLock { $0 } == 0)
             #expect(elapsed < 5)

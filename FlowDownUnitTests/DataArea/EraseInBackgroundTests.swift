@@ -164,6 +164,45 @@ struct EraseInBackgroundTests {
         }
     }
 
+    enum Changed: CaseIterable, Sendable { case beforeAnythingIsErased, beforeTheKeys }
+
+    @Test(arguments: Changed.allCases) @MainActor
+    func `the keys of an account that signs in before the models are erased stay`(_ changed: Changed) async throws {
+        try await Self.withChats(4, "account-keys-\(changed)", isSynced: true) { device, area, old in
+            let accountA = device.account.withLock { $0 }
+            let theirs = ModelSecret(token: "their-key")
+            @MainActor func signIn() throws {
+                device.account.withLock { $0 = .init(container: device.containerB, token: DataAreaSandbox.tokenB) }
+                try device.secretStore.writeModelSecret(theirs, for: "their-model")
+            }
+            if changed == .beforeAnythingIsErased {
+                try signIn()
+                await #expect(throws: (any Error).self) { try await DataMaintenance.eraseAllData() }
+                #expect(old.left(in: area).count == old.count && !device.modelFiles(in: area).isEmpty)
+            } else {
+                let models = area.modelsURL.path
+                let hold = Hold { $0.path.hasPrefix(models) && DataEraser.shared.latest?.step == .models }
+                defer { hold.end() }
+                let erase = Task { try await DataMaintenance.eraseAllData() }
+                try await hold.reached()
+                try signIn()
+                hold.end()
+                await #expect(throws: (any Error).self) { try await erase.value }
+            }
+            #expect(device.secretStore.readModelSecret(for: "their-model") == theirs)
+            #expect(!DataEraser.shared.isRunning)
+
+            let other = try await device.changeAccount(container: device.containerB, token: DataAreaSandbox.tokenB)
+            try #require(other.kind == .iCloud && other.identity != area.identity)
+            #expect(DataEraser.shared.latest == nil, "nothing to try again there")
+            let back = try await device.changeAccount(container: accountA.container, token: accountA.token)
+            // What was begun goes on.
+            #expect(old.left(in: back).count == (changed == .beforeTheKeys ? 0 : old.count))
+            #expect(device.modelFiles(in: back).isEmpty == (changed == .beforeTheKeys))
+            #expect(device.secretStore.readModelSecret(for: "their-model") == theirs)
+        }
+    }
+
     @Test @MainActor
     func `while the list of what is left cannot be read nothing is erased`() async throws {
         try await Self.withChats(6, "unreadable", isSynced: false) { device, _, old in
@@ -240,10 +279,105 @@ struct EraseInBackgroundTests {
         }
     }
 
+    @Test @MainActor
+    func `trying again after the models could not be erased leaves evaluations, downloads and shared models made since`() async throws {
+        try await Self.withChats(3, "failed-made-since", isSynced: true) { device, area, _ in
+            let markers = area.deletedURL
+            try FileManager.default.createDirectory(at: markers, withIntermediateDirectories: true)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: markers.path) }
+            try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: markers.path)
+            await #expect(throws: (any Error).self) { try await DataMaintenance.eraseAllData() }
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: markers.path)
+            await device.settle()
+            #expect(DataEraser.shared.progress.value?.step == .failed(left: nil))
+
+            let evaluationsFolder = device.sandbox.folder.appendingPathComponent("Evaluations", isDirectory: true)
+            DataMaintenance.evaluationDeleteHandler = { try EvaluationSessionManager(directory: evaluationsFolder).deleteAll(notNewerThan: $0) }
+            let downloads = DataMaintenance.localModelDownloadTempDirProvider()
+            let shared = try #require(DataMaintenance.appGroupCloudModelsURL())
+            let there = Date(timeIntervalSinceNow: -3600), since = Date(timeIntervalSinceNow: 1)
+            func make(_ path: String, in folder: URL, at date: Date) throws -> URL {
+                let file = folder.appendingPathComponent(path), parent = file.deletingLastPathComponent()
+                try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+                try Data("x".utf8).write(to: file)
+                for url in parent == folder ? [file] : [parent, file] {
+                    try FileManager.default.setAttributes([.creationDate: date, .modificationDate: date], ofItemAtPath: url.path)
+                }
+                return file
+            }
+            let old = try [
+                make("session-\(UUID().uuidString).json", in: evaluationsFolder, at: there),
+                make("stopped/download.json", in: downloads, at: there),
+                make("gone.plist", in: shared, at: there),
+                // Its list is written again whenever a model changes, with what could not be erased.
+                make("\(OldAppData.modelId).plist", in: shared, at: since),
+            ]
+            let new = try [
+                make("session-\(UUID().uuidString).json", in: evaluationsFolder, at: since),
+                make("started/download.json", in: downloads, at: since),
+                make("made.plist", in: shared, at: since),
+            ]
+            // A download that was there and went on since.
+            let wentOn = try make("went-on/download.json", in: downloads, at: since)
+            try FileManager.default.setAttributes(
+                [.creationDate: there, .modificationDate: there], ofItemAtPath: wentOn.deletingLastPathComponent().path,
+            )
+
+            try await DataEraser.shared.retry()
+            #expect(DataEraser.shared.progress.value?.step == .finished)
+            #expect(old.filter(F.exists).map(\.lastPathComponent) == [], "there before")
+            #expect((new + [wentOn]).filter { !F.exists($0) }.map(\.path) == [], "made since")
+        }
+    }
+
+    @Test @MainActor
+    func `trying again begins anew when the data could not even be opened`() async throws {
+        try await Self.withChats(3, "not-opened", isSynced: false) { _, _, old in
+            let directories = FDConvDataArea.directoriesProvider
+            defer { FDConvDataArea.directoriesProvider = directories }
+            FDConvDataArea.clearActiveArea()
+            FDConvDataArea.directoriesProvider = { throw CocoaError(.fileReadUnknown) }
+            await #expect(throws: (any Error).self) { try await DataMaintenance.eraseAllData() }
+            #expect(DataEraser.shared.latest?.step == .failed(left: nil))
+            await #expect(throws: (any Error).self, "still not") { try await DataEraser.shared.retry() }
+            #expect(DataEraser.shared.latest?.step == .failed(left: nil))
+
+            FDConvDataArea.directoriesProvider = directories
+            try await DataEraser.shared.retry()
+            #expect(DataEraser.shared.latest?.step == .finished)
+            #expect(try old.left(in: #require(FDConvDataArea.activeArea)).isEmpty)
+            // Tapped once more: nothing is left to try.
+            try await DataEraser.shared.retry()
+            #expect(DataEraser.shared.latest?.step == .finished)
+        }
+    }
+
     // MARK: The List
 
+    @Test @MainActor
+    func `a chat that is not downloaded has the id it has in the list, also in a folder with capitals`() async throws {
+        try await Self.withChats(3, "capitals", isSynced: true) { device, area, old in
+            _ = try F.placeholder(for: area.conversationsURL.appendingPathComponent("Recipes/Bread/Loaf.fdconv", isDirectory: true))
+            await device.startAgain()
+            let id = try #require(ConversationManager.shared.conversations.value.keys.first { old.packages[$0] == nil })
+            #expect(id == ConversationIndex.placeholderId(forPackagePath: "Recipes/Bread/Loaf.fdconv").lowercased())
+            let record = EraseRecord.everything(in: area, token: nil, erasedAt: 1, listed: [], alsoSmallFiles: [], localModels: [])
+            #expect(record.deletionTimes[id] == 1, "hidden at once at the next launch")
+
+            ConversationManager.shared.setRichEditorObject(identifier: id, .init(text: "Not sent yet"))
+            let markers = area.deletedURL
+            try FileManager.default.createDirectory(at: markers, withIntermediateDirectories: true)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: markers.path) }
+            try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: markers.path)
+            await #expect(throws: (any Error).self) { try await DataMaintenance.eraseAllData() }
+            await device.settle()
+            #expect(ConversationManager.shared.conversations.value[id] != nil, "nothing was erased")
+            #expect(ConversationManager.shared.getRichEditorObject(identifier: id)?.text == "Not sent yet")
+        }
+    }
+
     @Test
-    func `a list that cannot be decoded is moved aside, and one of this device ends when iCloud is opened`() throws {
+    func `a list that cannot be decoded is moved aside, and one of this device stays when iCloud is opened`() throws {
         let sandbox = try DataAreaSandbox("erase-list")
         defer { sandbox.finish() }
         let local = try sandbox.setup(sandbox.environment(iCloud: false, syncEnabled: false)).area
@@ -256,9 +390,10 @@ struct EraseInBackgroundTests {
         try EraseRecordStore.save(record(local, nil), for: local)
         try EraseRecordStore.save(record(iCloud, DataAreaSandbox.tokenA), for: iCloud)
         #expect(try EraseRecordStore.record(for: local, token: nil) == record(local, nil))
-        #expect(try EraseRecordStore.open(for: iCloud, token: DataAreaSandbox.tokenA) == record(iCloud, DataAreaSandbox.tokenA))
-        #expect(try EraseRecordStore.record(for: local, token: nil) == nil)
+        #expect(try EraseRecordStore.record(for: iCloud, token: DataAreaSandbox.tokenA) == record(iCloud, DataAreaSandbox.tokenA))
         try EraseRecordStore.remove(for: iCloud, token: DataAreaSandbox.tokenA)
+        #expect(try EraseRecordStore.record(for: local, token: nil) == record(local, nil), "until it is erased, too")
+        try EraseRecordStore.remove(for: local, token: nil)
         #expect(!F.exists(url))
 
         try Data("not a list".utf8).write(to: url)
@@ -271,12 +406,12 @@ struct EraseInBackgroundTests {
     // MARK: Helpers
 
     /// The chats that were there, by id.
-    private struct Old: Sendable {
+    struct Old: Sendable {
         var packages: [String: URL]
         var count: Int { packages.count }
         private let ids: [String: String]
 
-        init(packages: [String: URL], in area: any DataArea) {
+        fileprivate init(packages: [String: URL], in area: any DataArea) {
             self.packages = packages
             var ids: [String: String] = [:]
             for (id, package) in packages {
@@ -297,7 +432,7 @@ struct EraseInBackgroundTests {
 
     /// Everything a person makes while the old chats still go.
     @MainActor
-    private struct Made {
+    struct Made {
         let model: String
         let chat: Conversation.ID
 
@@ -325,10 +460,16 @@ struct EraseInBackgroundTests {
             ConversationManager.shared.setRichEditorObject(identifier: id, .init(text: "Not sent yet"))
         }
 
-        func expectIsThere(on device: SyncedDevice, in area: any DataArea, sourceLocation: SourceLocation = #_sourceLocation) async {
+        /// `isMoved`: the app may have made an empty chat there, before anything was.
+        func expectIsThere(
+            on device: SyncedDevice, in area: any DataArea, isMoved: Bool = false, sourceLocation: SourceLocation = #_sourceLocation,
+        ) async {
             defer { ConversationManager.shared.setRichEditorObject(identifier: chat, .init(text: "Not sent yet")) }
-            #expect(device.conversationIds(in: area) == [chat.lowercased()], sourceLocation: sourceLocation)
-            #expect(device.titlesInApp == ["New chat"], sourceLocation: sourceLocation)
+            let empty = isMoved ? await EraseInBackgroundTests.emptyChats(on: device, in: area) : []
+            #expect(empty.count <= 1, sourceLocation: sourceLocation)
+            #expect(device.conversationIds(in: area).filter { !empty.contains($0) } == [chat.lowercased()], sourceLocation: sourceLocation)
+            let titles = ConversationManager.shared.conversations.value.filter { !empty.contains($0.key.lowercased()) }.values.map(\.title)
+            #expect(titles == ["New chat"], sourceLocation: sourceLocation)
             #expect(EraseInBackgroundTests.messages(of: chat, in: area) == ["New question"], sourceLocation: sourceLocation)
             #expect(ConversationManager.shared.getRichEditorObject(identifier: chat)?.text == "Not sent yet", sourceLocation: sourceLocation)
             #expect(ModelManager.shared.cloudModels.value.map(\.id) == [model], sourceLocation: sourceLocation)
@@ -340,7 +481,7 @@ struct EraseInBackgroundTests {
 
     /// What is on the disk at the moment the app is closed.
     @MainActor
-    private final class Disk {
+    final class Disk {
         private let folders: [(place: URL, copy: URL)]
         private var failure: (any Error)?
 
@@ -368,7 +509,7 @@ struct EraseInBackgroundTests {
     }
 
     /// Stops whoever first gets to one of the old chats once `after` of them are gone, or to `place`.
-    private final class Hold: @unchecked Sendable {
+    final class Hold: @unchecked Sendable {
         private let isReached = OSAllocatedUnfairLock(initialState: false)
         private let goOn = DispatchSemaphore(value: 0)
 
@@ -401,17 +542,20 @@ struct EraseInBackgroundTests {
         }
     }
 
-    /// After the update from 5.x: what the old database had is moved, and `count` chats in all are in the list.
+    /// After the update from 5.x: what the old database had is moved, and `count` chats in all are in the list. Without
+    /// `isSignedIn` iCloud is not there.
     @MainActor
-    private static func withChats(
-        _ count: Int, _ label: String, isSynced: Bool, _ body: @MainActor (SyncedDevice, any DataArea, Old) async throws -> Void,
+    static func withChats(
+        _ count: Int, _ label: String, isSynced: Bool, isSignedIn: Bool = true,
+        _ body: @MainActor (SyncedDevice, any DataArea, Old) async throws -> Void,
     ) async throws {
         try await SyncedDevice.with("erase-\(label)-\(isSynced)", oldDatabase: OldAppData.seed) { device in
             let probe = DataAreaFiles.accessProbe
             defer { DataAreaFiles.accessProbe = probe }
             SyncSettings.setSyncEnabled(isSynced)
+            if !isSignedIn { device.account.withLock { $0 = .init(container: nil, token: nil) } }
             let area = try await device.launch()
-            try #require(area.kind == (isSynced ? .iCloud : .local) && device.conversationIds(in: area) == OldAppData.chatIds)
+            try #require(area.kind == (isSynced && isSignedIn ? .iCloud : .local) && device.conversationIds(in: area) == OldAppData.chatIds)
             for index in 0 ..< count - OldAppData.chatIds.count {
                 try F.package(id: F.newId(), entries: ["Old \(index)"], root: area.conversationsURL, creationMs: F.creationMs - Int64(index) * 3_600_000)
             }
@@ -425,16 +569,26 @@ struct EraseInBackgroundTests {
         }
     }
 
-    private static func packages(at container: URL?) -> [URL] {
+    static func packages(at container: URL?) -> [URL] {
         guard let container else { return [] }
         return FDConvStore.packages(root: container.appendingPathComponent("FlowDown/Conversations", isDirectory: true))
     }
 
-    private static func setLocked(_ isLocked: Bool, _ packages: [String: URL]) {
+    static func setLocked(_ isLocked: Bool, _ packages: [String: URL]) {
         for package in packages.values { try? FileManager.default.setAttributes([.immutable: isLocked], ofItemAtPath: package.path) }
     }
 
-    fileprivate static func messages(of id: Conversation.ID, in area: any DataArea) -> [String] {
+    /// The ones without a message that the app made. Those of `Old` have none either, but they have dates of long ago.
+    @MainActor
+    static func emptyChats(on device: SyncedDevice, in area: any DataArea) async -> [String] {
+        await device.settle()
+        return device.conversationIds(in: area).filter { id in
+            guard messages(of: id, in: area).isEmpty, let chat = ConversationManager.shared.conversation(identifier: id) else { return false }
+            return chat.creation.timeIntervalSinceNow > -600
+        }
+    }
+
+    static func messages(of id: Conversation.ID, in area: any DataArea) -> [String] {
         guard let package = FDConvStore.existingPackage(conversationId: id, root: area.conversationsURL),
               let data = try? Data(contentsOf: ConversationPackage.jsonlURL(package: package))
         else { return [] }

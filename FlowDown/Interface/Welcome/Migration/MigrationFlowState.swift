@@ -93,6 +93,8 @@ enum MigrationBarAction: Equatable, Sendable {
     case retryFailedItems
     case tryAgain
     case dismissLater
+    /// Of `DeletionPage` only: opens the migration page.
+    case migrateData
 }
 
 /// Button configuration for `MigrationProgressPage`'s bottom `WelcomeActionBar`.

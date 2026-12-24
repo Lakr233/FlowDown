@@ -101,12 +101,15 @@ struct DataControlLegacyDataTests {
             "Move conversations, models, and templates from an earlier version of FlowDown to this version.",
             "Delete Old Data",
             "Remove the data an earlier version of FlowDown kept on this device and in iCloud.",
-            "Some old data could not be deleted. Tap to try again.",
+            "Not all old data has been deleted. Tap to try again.",
             "Delete Old Data?",
             "This deletes the data an earlier version of FlowDown kept on this device and in iCloud. It can't be undone. Devices still using an earlier version of FlowDown will no longer see this data. Your data in this version is not affected.",
             "The old data on this device could not be deleted. Try again later.",
             "The old data in iCloud could not be deleted. Check your internet connection and iCloud settings, then try again.",
-            "Old data can be deleted after everything from the earlier version has been moved to this version.",
+            "Check Not Finished",
+            "The old data in iCloud could not be read, so nothing was deleted this time. Check your internet connection and iCloud settings, then try again.",
+            "Some of the old data has not been moved yet, so nothing was deleted this time. Finish moving it, then delete the old data.",
+            "The old data could not be checked, so nothing was deleted this time. Try again later.",
             "Some conversations are still downloading from iCloud. The update continues automatically once they are here.",
             "%@ To keep your iCloud data end-to-end encrypted, turn on Advanced Data Protection for iCloud in system Settings. Turning off sync keeps your data on this device and does not delete iCloud data.",
             "Delete",
@@ -612,7 +615,7 @@ struct DataControlLegacyDataTests {
         #expect(controller.reimportICloudContainer?.isHidden == succeeds)
         #expect(controller.legacyDataHeaderContainer?.isHidden == succeeds)
         if !succeeds {
-            #expect(controller.deleteLegacyDataRow?.descriptionLabel.text == String(localized: "Some old data could not be deleted. Tap to try again."))
+            #expect(controller.deleteLegacyDataRow?.descriptionLabel.text == String(localized: "Not all old data has been deleted. Tap to try again."))
         }
     }
 
@@ -639,7 +642,7 @@ struct DataControlLegacyDataTests {
         #expect(controller.legacyDeletionFailed)
         #expect(controller.deleteLegacyDataContainer?.isHidden == false)
         #expect(controller.reimportICloudContainer?.isHidden == false)
-        #expect(controller.deleteLegacyDataRow?.descriptionLabel.text == String(localized: "Some old data could not be deleted. Tap to try again."))
+        #expect(controller.deleteLegacyDataRow?.descriptionLabel.text == String(localized: "Not all old data has been deleted. Tap to try again."))
         #expect(!FileManager.default.fileExists(atPath: fixture.objectsDB.path))
 
         // Retry succeeds: both rows disappear for good.

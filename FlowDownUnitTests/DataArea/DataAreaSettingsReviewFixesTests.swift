@@ -179,7 +179,7 @@ struct DataAreaSettingsReviewFixesTests {
             DataMaintenance.secretStore = secretStore
             DataMaintenance.appGroupCloudModelsURL = { fakeAppGroupDir }
             DataMaintenance.localModelDirProvider = { fakeLocalModelDir }
-            DataMaintenance.evaluationDeleteHandler = {}
+            DataMaintenance.evaluationDeleteHandler = { _ in }
 
             do {
                 // --- Part A: Local data area (`syncEnabled == false`) preserves `synchronizable: true` iCloud Keychain ---
