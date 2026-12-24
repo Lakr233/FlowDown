@@ -1,3 +1,4 @@
+import AlertController
 @testable import FlowDown
 import Foundation
 import Storage
@@ -134,6 +135,69 @@ struct WrittenFileCardTests {
                 return !shown.isEmpty
             }
             #expect(shown == "1 false")
+        }
+    }
+
+    /// Counts its starts, as a game would its rounds, and says so.
+    private static let game = """
+    <p id='p'></p><a id='part' href='#part'>part</a><a id='site' href='https://example.com/'>site</a><a id='blank' href='https://example.com/' target='_blank'>new window</a>
+    <a id='mail' href='mailto:a@example.com'>mail</a><a id='other' href='more.html'>other page</a><form id='form'><input name='q'></form>
+    <script>localStorage.n = Number(localStorage.n || 0) + 1; document.getElementById('p').textContent = 'start ' + localStorage.n</script>
+    """
+
+    /// What the page shows, or "blank" when the game is not on it, once it is `expected` or three seconds have passed.
+    private static func shown(in webView: WKWebView, after script: String = "", waitingFor expected: String) async throws -> String {
+        _ = try? await webView.evaluateJavaScript(script + "; 1")
+        var shown = ""
+        let deadline = ContinuousClock.now + .seconds(3)
+        repeat {
+            try await Task.sleep(for: .milliseconds(50))
+            shown = await (try? webView.evaluateJavaScript("document.getElementById('p') ? document.getElementById('p').textContent + location.search + location.hash : 'blank'")) as? String ?? "blank"
+        } while shown != expected && ContinuousClock.now < deadline
+        return shown
+    }
+
+    @Test
+    func `playing again starts the page again, from a file and from a code block, and a link in the page stays in it`() async throws {
+        for preview in [HTMLPreviewController(content: Self.game), HTMLPreviewController(content: Self.game, file: (Data(Self.game.utf8), "game", "html"))] {
+            preview.loadViewIfNeeded()
+            let webView = try #require(preview.webView)
+            #expect(try await Self.shown(in: webView, waitingFor: "start 1") == "start 1")
+            let over = "document.getElementById('p').textContent = 'over'"
+            #expect(try await Self.shown(in: webView, after: "\(over); location.reload()", waitingFor: "start 2") == "start 2")
+            #expect(try await Self.shown(in: webView, after: "\(over); location.href = location.href", waitingFor: "start 3") == "start 3")
+            // Keeps what was asked for, or a page that adds it at the start would do so for ever.
+            #expect(try await Self.shown(in: webView, after: "\(over); document.getElementById('form').submit()", waitingFor: "start 4?q=") == "start 4?q=")
+            // Another part of the page: the same page, still running.
+            #expect(try await Self.shown(in: webView, after: "\(over); document.getElementById('part').click()", waitingFor: "over?q=#part") == "over?q=#part")
+            #expect(try await Self.shown(in: webView, after: "location.reload()", waitingFor: "start 5?q=") == "start 5?q=")
+            // A page that is not in the file.
+            #expect(try await Self.shown(in: webView, after: "\(over); document.getElementById('other').click()", waitingFor: "-") == "over?q=")
+        }
+    }
+
+    @Test
+    func `a link to a website asks before it opens the browser, and the page stays`() async throws {
+        for script in ["document.getElementById('site').click()", "location.href = 'https://example.com/'", "document.getElementById('blank').click()"] {
+            let preview = HTMLPreviewController(content: Self.game)
+            try await withAsyncWindow(root: preview) { window, _ in
+                // In a window that is not drawn, an alert is taken down again as soon as it is presented.
+                window.windowScene = try #require(UIApplication.shared.connectedScenes.first { $0 is UIWindowScene } as? UIWindowScene)
+                let webView = try #require(preview.webView)
+                #expect(try await Self.shown(in: webView, waitingFor: "start 1") == "start 1")
+                #expect(try await Self.shown(in: webView, after: script, waitingFor: "-") == "start 1", "\(script)")
+                #expect(preview.presentedViewController is AlertViewController, "\(script)")
+                preview.dismiss(animated: false)
+            }
+        }
+        // Anything else, such as another app's link, opens nothing.
+        let preview = HTMLPreviewController(content: Self.game)
+        try await withAsyncWindow(root: preview) { window, _ in
+            window.windowScene = try #require(UIApplication.shared.connectedScenes.first { $0 is UIWindowScene } as? UIWindowScene)
+            let webView = try #require(preview.webView)
+            #expect(try await Self.shown(in: webView, waitingFor: "start 1") == "start 1")
+            #expect(try await Self.shown(in: webView, after: "document.getElementById('mail').click()", waitingFor: "-") == "start 1")
+            #expect(preview.presentedViewController == nil)
         }
     }
 

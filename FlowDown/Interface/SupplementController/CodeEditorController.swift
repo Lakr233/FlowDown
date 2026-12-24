@@ -205,9 +205,11 @@ class HTMLPreviewController: UIViewController {
     private let file: (data: Data, name: String, pathExtension: String)?
     /// The page's own origin, at an address that leads nowhere: without one `localStorage` throws, which stops many games. Not
     /// https, which would let the page ask for the camera and more.
-    private static let address = URL(string: "http://page.invalid/")
+    private static let address = URL(string: "http://page.invalid/")!
     let indicator = UIActivityIndicatorView(style: .medium)
     var webView: WKWebView?
+    /// Whether the next load of the page's address is the one of its text.
+    private var isLoadingText = false
 
     /// `file` is the file the page comes from, which the page is then named after and can be shared as.
     init(content: String, file: (data: Data, name: String, pathExtension: String)? = nil) {
@@ -235,9 +237,10 @@ class HTMLPreviewController: UIViewController {
             $0.top.equalTo(view.safeAreaLayoutGuide)
             $0.left.right.bottom.equalToSuperview()
         }
-        webView.loadHTMLString(content, baseURL: Self.address)
+        webView.navigationDelegate = self
         webView.alpha = 0
         self.webView = webView
+        loadText(at: Self.address)
         let doneItem = UIBarButtonItem.duoItem(
             title: String(localized: "Done"),
             symbol: "checkmark",
@@ -257,6 +260,11 @@ class HTMLPreviewController: UIViewController {
         }
     }
 
+    private func loadText(at address: URL) {
+        isLoadingText = true
+        webView?.loadHTMLString(content, baseURL: address)
+    }
+
     private func shareFile() {
         guard let file, let item = navigationItem.leftBarButtonItem else { return }
         DisposableExporter.make(files: [file], title: "Share")?.run(anchor: item, presenter: self, mode: .text)
@@ -268,6 +276,28 @@ class HTMLPreviewController: UIViewController {
             self.webView?.alpha = 1
             self.indicator.alpha = 0
         } completion: { _ in self.indicator.removeFromSuperview() }
+    }
+}
+
+extension HTMLPreviewController: WKNavigationDelegate {
+    /// Keeps the page on screen: there is nothing at its address to load, and no way back from a website.
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
+        guard let url = action.request.url, action.targetFrame?.isMainFrame != false else { return .allow }
+        guard url.absoluteString.hasPrefix(Self.address.absoluteString) else {
+            if url.isWebLink { MarkdownLinkTapHandler.handle(.url(url), from: webView) }
+            return .cancel
+        }
+        if isLoadingText {
+            isLoadingText = false
+            return .allow
+        }
+        let page = url.absoluteString.prefix { $0 != "#" }
+        let isShown = page == webView.url?.absoluteString.prefix { $0 != "#" }
+        // A link to a part of the page.
+        if isShown, url.fragment != nil, action.navigationType != .reload { return .allow }
+        // "Play again" reloads the page. Without the part, to which the web view would only scroll.
+        if isShown || url.path == "/", let address = URL(string: String(page)) { loadText(at: address) }
+        return .cancel
     }
 }
 
