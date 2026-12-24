@@ -108,90 +108,47 @@ struct MigrationFlowTests {
 
     // MARK: 1. Trigger Condition Matrix & WelcomeFlow Mutual Exclusion
 
+    /// What `migration.json` says, about whichever data area it was: it is one file for all of them. "There" is another one than
+    /// the one in use, for example the data on this device once iCloud was turned on while the app was closed.
+    ///
+    /// | `migration.json` | old database                         | launch                                                    |
+    /// |------------------|--------------------------------------|-----------------------------------------------------------|
+    /// | anything         | none, erased, or of another account  | shows nothing, moves nothing                              |
+    /// | says nothing     | there                                | first page, waits for "Continue"                          |
+    /// | finished here    | there                                | shows nothing                                             |
+    /// | begun here       | there                                | second page, goes on                                      |
+    /// | finished there   | there, of nobody or of this account  | shows nothing, moves it into the one in use               |
+    /// | begun there      | there, of nobody or of this account  | second page, goes on into the one in use                  |
+    ///
+    /// A data area that cannot be written: shows nothing, moves nothing. Only a first page that is there already stays.
+    /// Whose the old database is comes before (`isOldDatabaseFinished`): `hasLegacyDatabase` is false for another account's.
+    /// `FirstUpgradeGateTests` has the rows about "there", and what cannot be written, with a whole device.
     @Test
-    func `trigger condition matrix covers clean install, already migrated, read-only, first upgrade, and crash resume`() {
-        let areaId = "local-area-v1"
-
-        // Clean 6.0 install (no legacy Objects.db) -> never present
-        #expect(DataAreaMigrationCoordinator.evaluateLaunchDecision(
-            hasLegacyDatabase: false,
-            isAreaReadOnly: false,
-            areaIdentity: areaId,
-            state: MigrationState(),
-        ) == .notNeeded)
-
-        // Read-only newer-format area -> never present
-        #expect(DataAreaMigrationCoordinator.evaluateLaunchDecision(
-            hasLegacyDatabase: true,
-            isAreaReadOnly: true,
-            areaIdentity: areaId,
-            state: MigrationState(),
-        ) == .notNeeded)
-
-        // Already migrated for active area -> never present
-        var completedState = MigrationState()
-        completedState.targetAreaIdentity = areaId
-        completedState.smallFilesCompleted = true
-        completedState.conversationsCompleted = true
-        #expect(DataAreaMigrationCoordinator.evaluateLaunchDecision(
-            hasLegacyDatabase: true,
-            isAreaReadOnly: false,
-            areaIdentity: areaId,
-            state: completedState,
-        ) == .notNeeded)
-
-        // First upgrade (no state yet) -> Page 1 (.intro)
-        #expect(DataAreaMigrationCoordinator.evaluateLaunchDecision(
-            hasLegacyDatabase: true,
-            isAreaReadOnly: false,
-            areaIdentity: areaId,
-            state: MigrationState(),
-        ) == .intro)
-
-        // First upgrade for a new area identity -> Page 1 (.intro)
-        var otherAreaState = completedState
-        otherAreaState.targetAreaIdentity = "different-area-id"
-        #expect(DataAreaMigrationCoordinator.evaluateLaunchDecision(
-            hasLegacyDatabase: true,
-            isAreaReadOnly: false,
-            areaIdentity: areaId,
-            state: otherAreaState,
-        ) == .intro)
-
-        // Interrupted after Phase 1 (smallFilesCompleted == true, conversationsCompleted == false) -> Page 2 (.resumeProgress)
-        var afterPhase1 = MigrationState()
-        afterPhase1.targetAreaIdentity = areaId
-        afterPhase1.smallFilesCompleted = true
-        afterPhase1.conversationsCompleted = false
-        #expect(DataAreaMigrationCoordinator.evaluateLaunchDecision(
-            hasLegacyDatabase: true,
-            isAreaReadOnly: false,
-            areaIdentity: areaId,
-            state: afterPhase1,
-        ) == .resumeProgress)
-
-        // Interrupted mid-Phase 1 (partial small files checkpoint) -> Page 2 (.resumeProgress)
-        var midPhase1 = MigrationState()
-        midPhase1.targetAreaIdentity = areaId
-        midPhase1.completedSmallFiles["model:abc"] = 1000
-        #expect(DataAreaMigrationCoordinator.evaluateLaunchDecision(
-            hasLegacyDatabase: true,
-            isAreaReadOnly: false,
-            areaIdentity: areaId,
-            state: midPhase1,
-        ) == .resumeProgress)
-
-        // Interrupted mid-Phase 2 (partial conversations checkpoint) -> Page 2 (.resumeProgress)
-        var midPhase2 = MigrationState()
-        midPhase2.targetAreaIdentity = areaId
-        midPhase2.smallFilesCompleted = true
-        midPhase2.completedConversations["conv-1"] = 2000
-        #expect(DataAreaMigrationCoordinator.evaluateLaunchDecision(
-            hasLegacyDatabase: true,
-            isAreaReadOnly: false,
-            areaIdentity: areaId,
-            state: midPhase2,
-        ) == .resumeProgress)
+    func `trigger condition matrix covers clean install, already migrated, read-only, first upgrade, crash resume, and another data area`() {
+        func decision(_ state: MigrationState, hasOldData: Bool = true, isReadOnly: Bool = false) -> MigrationLaunchDecision {
+            DataAreaMigrationCoordinator.evaluateLaunchDecision(hasLegacyDatabase: hasOldData, isAreaReadOnly: isReadOnly, state: state)
+        }
+        // The launch does not tell them apart: the names are for the reader.
+        for area in ["here", "there"] {
+            let finished = MigrationState(targetAreaIdentity: area, smallFilesCompleted: true, conversationsCompleted: true)
+            let begun = [
+                MigrationState(targetAreaIdentity: area),
+                MigrationState(targetAreaIdentity: area, completedSmallFiles: ["model:abc": 1000]),
+                MigrationState(targetAreaIdentity: area, smallFilesCompleted: true),
+                MigrationState(targetAreaIdentity: area, smallFilesCompleted: true, completedConversations: ["conv-1": 2000]),
+                // What is new in the old database was found, and is not moved yet.
+                MigrationState(targetAreaIdentity: area, conversationsCompleted: true, legacyPullCompletedOnce: true),
+            ]
+            #expect(decision(finished) == .notNeeded)
+            for state in begun { #expect(decision(state) == .resumeProgress) }
+            for state in begun + [finished] {
+                #expect(decision(state, hasOldData: false) == .notNeeded)
+                #expect(decision(state, isReadOnly: true) == .notNeeded)
+            }
+        }
+        #expect(decision(MigrationState()) == .intro)
+        #expect(decision(MigrationState(), hasOldData: false) == .notNeeded)
+        #expect(decision(MigrationState(), isReadOnly: true) == .notNeeded)
 
         // Mutual exclusion with WelcomeFlow
         #expect(!MainController.shouldSuppressWelcome(for: .notNeeded))
@@ -651,6 +608,7 @@ struct MigrationFlowTests {
                 // 4. A MainController without a window neither shows the page nor lets the upgrade begin, also when it goes away
                 // (a scene the system closed). The one of the next window shows it.
                 try MigrationStateStore.update(at: MigrationStateStore.fileURL(for: area)) {
+                    $0.targetAreaIdentity = nil
                     $0.smallFilesCompleted = false
                     $0.conversationsCompleted = false
                     $0.completedSmallFiles = [:]

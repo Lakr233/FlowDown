@@ -412,6 +412,51 @@ struct MigrationSessionTests {
         }
     }
 
+    /// The tap says at once that it runs.
+    @Test @MainActor
+    func `"Try Again" before the app hears of another account does not run for ever`() async throws {
+        try await Self.with("ends-try-again") { device, history in
+            _ = try await device.setSync(false)
+            Self.coordinator.endSession()
+            history.setOffline(true)
+            Self.coordinator.openSession()
+            try await Self.waitUntilOver(device)
+            try #require(Self.coordinator.currentSession == .init(phase: .stopped, isRequested: true))
+            _ = history.takeRequests()
+
+            history.setOffline(false)
+            history.setAccount("user-b")
+            device.account.withLock { $0 = .init(container: device.containerB, token: DataAreaSandbox.tokenB) }
+            Self.coordinator.prepareForRetry(isReimport: true)
+            await Self.coordinator.retryFromFlow(isReimport: true)
+            await device.settle()
+            #expect(Self.coordinator.currentSession == nil)
+            #expect(history.takeRequests().isEmpty)
+            #expect(Self.coordinator.progress.value.phase == .stopped)
+            #expect(Self.coordinator.uiSnapshot.value.progress.phase == .stopped)
+        }
+    }
+
+    @Test @MainActor
+    func `the page can be left when a newer version wrote the iCloud data of the account that came in between`() async throws {
+        try await Self.with("ends-read-only") { device, history in
+            let areaB = try await device.changeAccount(container: device.containerB, token: DataAreaSandbox.tokenB)
+            try Data(#"{"version":99}"#.utf8).write(to: areaB.formatURL, options: .atomic)
+            _ = try await device.changeAccount(container: device.sandbox.container, token: DataAreaSandbox.tokenA)
+            Self.coordinator.endSession()
+            history.hold("t1")
+            Self.coordinator.openSession()
+            try await history.waitUntilHeld("t1")
+
+            let readOnly = try await device.changeAccount(container: device.containerB, token: DataAreaSandbox.tokenB)
+            try #require(readOnly.access.isReadOnly)
+            let page = MigrationProgressViewState.make(from: Self.coordinator.uiSnapshot.value)
+            #expect(page.title == String(localized: "Update Paused"))
+            #expect(page.actionBar.primaryAction == .tryAgain && page.actionBar.secondaryAction == .dismissLater)
+            #expect(!Self.coordinator.progress.value.isMigrating)
+        }
+    }
+
     @Test @MainActor
     func `Reset and Delete iCloud Data ends it, and nothing makes the deleted folder again`() async throws {
         try await Self.with("ends-deleted") { device, history in
@@ -561,6 +606,26 @@ struct MigrationSessionTests {
             let page = MigrationProgressViewState.make(from: Self.coordinator.uiSnapshot.value)
             #expect(page.steps[1] == MigrationStepItem(kind: .conversations, status: .warning(count: 1)))
             #expect(page.steps[2].status == .completed)
+        }
+    }
+
+    /// Closed right after that, nobody goes through this device before the page is shown again.
+    @Test @MainActor
+    func `a chat that fails when it is opened is one of this device`() async throws {
+        struct Broken: Error {}
+        let id = OldAppData.chatIds[0]
+        try await SyncedDevice.with("session-opened", puller: History.first, oldDatabase: OldAppData.seed) { device in
+            _ = try History.reset(chats: Self.chats)
+            Self.coordinator.itemFailureHook = { if $0.id == id { throw Broken() } }
+            Self.coordinator.pausesBeforePhase2ForTesting = true
+            Self.coordinator.startAtLaunch()
+            await Self.coordinator.waitForLaunchReady()
+            await #expect(throws: Broken.self) { try await Self.coordinator.ensureConversationMigrated(id: id) }
+            let area = try #require(FDConvDataArea.activeArea)
+            let failed = MigrationStateStore.read(from: MigrationStateStore.fileURL(for: area)).failedItems
+            #expect(failed.count == 1 && failed[MigrationState.failureKey(kind: .conversation, id: id)]?.isOnlyInLegacyHistory == false)
+            Self.coordinator.resumePausedPhase2ForTesting()
+            try await Self.waitUntilOver(device)
         }
     }
 

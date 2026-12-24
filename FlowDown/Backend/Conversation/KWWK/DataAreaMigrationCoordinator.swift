@@ -79,6 +79,8 @@ struct MigrationFlowSnapshot: Equatable, Sendable {
     var isDeviceGoneThrough: Bool
     /// The person was asked to continue in this launch, and never used this version before.
     var isFirstUpgrade: Bool
+    /// A newer version of the app wrote the data area in use: nothing can be moved into it.
+    var isAreaReadOnly: Bool
 
     init(
         progress: MigrationProgress = MigrationProgress(),
@@ -104,6 +106,7 @@ struct MigrationFlowSnapshot: Equatable, Sendable {
         isMovingPulledHistory: Bool = false,
         isDeviceGoneThrough: Bool = false,
         isFirstUpgrade: Bool = false,
+        isAreaReadOnly: Bool = false,
     ) {
         self.progress = progress
         self.smallFilesCompleted = smallFilesCompleted
@@ -128,6 +131,7 @@ struct MigrationFlowSnapshot: Equatable, Sendable {
         self.isMovingPulledHistory = isMovingPulledHistory
         self.isDeviceGoneThrough = isDeviceGoneThrough
         self.isFirstUpgrade = isFirstUpgrade
+        self.isAreaReadOnly = isAreaReadOnly
     }
 }
 
@@ -176,6 +180,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         var generation = 0
         var activeAreaIdentity: String?
         var activeAreaRootPath: String?
+        var isAreaReadOnly = false
         var activeMigrationState: MigrationState?
         /// As it was when the data area was opened, for what is asked before the launch applies it.
         var openedMigrationState: MigrationState?
@@ -660,32 +665,23 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     }
 
     /// Pure launch trigger matrix for `MigrationFlow`:
-    /// - Clean install (no legacy `Objects.db`), read-only area, or already-migrated area -> `.notNeeded`.
-    /// - First-time upgrade with no checkpoint progress yet -> `.intro` (Page 1).
-    /// - Interrupted upgrade with existing checkpoint progress for this area -> `.resumeProgress` (Page 2 directly).
+    /// - Clean install (no legacy `Objects.db`), read-only area, or everything migrated -> `.notNeeded`.
+    /// - First-time upgrade, nothing migrated yet -> `.intro` (Page 1).
+    /// - Interrupted upgrade -> `.resumeProgress` (Page 2 directly).
+    /// `state` may be about another data area, for example when iCloud was turned on while the app was closed. That was no first
+    /// upgrade either: what is there goes into the one in use without asking again. `hasLegacyDatabase` is false when the
+    /// old database does not belong into it (`isOldDatabaseFinished`).
     static func evaluateLaunchDecision(
         hasLegacyDatabase: Bool,
         isAreaReadOnly: Bool,
-        areaIdentity: String,
         state: MigrationState,
     ) -> MigrationLaunchDecision {
         guard hasLegacyDatabase, !isAreaReadOnly else {
             return .notNeeded
         }
-        let matchesArea = state.matchesAreaIdentity(areaIdentity)
-        if matchesArea, state.smallFilesCompleted, state.conversationsCompleted {
-            return .notNeeded
-        }
-        let hasCheckpointProgress = matchesArea && (
-            state.smallFilesCompleted
-                || state.conversationsCompleted
-                || !state.completedSmallFiles.isEmpty
-                || !state.completedConversations.isEmpty
-                || !state.failedItems.isEmpty
-                || state.pendingLegacyCloudPull
-                || state.legacyPullCompletedOnce
-        )
-        return hasCheckpointProgress ? .resumeProgress : .intro
+        // A migration names its data area before it moves anything.
+        guard state.targetAreaIdentity != nil else { return .intro }
+        return state.smallFilesCompleted && state.conversationsCompleted ? .notNeeded : .resumeProgress
     }
 
     /// Whether `state` shows conversations already migrated for `areaIdentity` while the previous (5.x) iCloud history
@@ -1018,7 +1014,11 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             throw DataAreaError.readOnly(path: area.rootURL.path, formatVersion: version)
         }
         state.withLock { $0.isStarted = true }
-        guard endSession(unlessIn: area) == nil else { return }
+        guard endSession(unlessIn: area) == nil else {
+            // The tap said that it runs.
+            if byPerson { publishStoppedAfterError() }
+            return
+        }
         startBackgroundMigrationIfNeeded(for: area, generation: state.withLock { $0.generation }, byPerson: byPerson, isResumed: !byPerson)
     }
 
@@ -1238,6 +1238,8 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         previousConfirmGate?.resume()
         previousBg?.cancel()
         previousLaunch?.cancel()
+        // At once: the first screen takes what it finds as the answer. And once more, after what an earlier start still has to say.
+        if Thread.isMainThread, launchDecision.value != .pending { launchDecision.send(.pending) }
         publishLaunchDecision(.pending, in: gen)
 
         let prepare = ConversationManager.prepareDataAreaAtLaunch
@@ -1315,7 +1317,6 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         let decision = Self.evaluateLaunchDecision(
             hasLegacyDatabase: hasLegacyDatabase,
             isAreaReadOnly: area.access.isReadOnly,
-            areaIdentity: area.identity,
             state: initialState,
         )
         let showsLegacyCloud = !config.skipLegacyCloudPull
@@ -1389,14 +1390,14 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     }
 
     /// The data area is another one before the launch has looked, or before "Continue": the first page still waits for its answer,
-    /// unless that one has nothing left to upgrade. False when nothing waits.
+    /// unless that one has nothing left to upgrade. A page that is there waits also with one that cannot be written: the next one
+    /// may be another again. False when nothing waits.
     private func waitsForFirstUpgrade(into area: any DataArea, _ diskState: MigrationState, generation: Int) -> Bool {
         guard holdsOldData else { return false }
         let hasLegacyDatabase = state.withLock { $0.legacyDatabaseExistsProvider }() && !isOldDatabaseFinished(for: area)
         let decision = Self.evaluateLaunchDecision(
             hasLegacyDatabase: hasLegacyDatabase,
-            isAreaReadOnly: area.access.isReadOnly,
-            areaIdentity: area.identity,
+            isAreaReadOnly: area.access.isReadOnly && launchDecision.value != .intro,
             state: diskState,
         )
         guard decision == .intro else {
@@ -1452,10 +1453,14 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         byPerson: Bool = false,
         isResumed: Bool = false,
     ) {
-        guard !area.access.isReadOnly else { return }
         let stateURL = MigrationStateStore.fileURL(for: area)
         let diskState = MigrationStateStore.read(from: stateURL)
         applyStateSnapshot(diskState, for: area, in: generation)
+        guard !area.access.isReadOnly else {
+            // After "Continue" or "Try Again" the page would wait for ever.
+            if state.withLock({ $0.latestProgress.isMigrating }) { publishStoppedAfterError(in: generation) }
+            return
+        }
 
         let token = sessionToken(in: area)
         var stateHere = diskState
@@ -2465,6 +2470,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             guard s.isCurrent(generation) else { return }
             s.activeAreaIdentity = area.identity
             s.activeAreaRootPath = area.rootURL.standardizedFileURL.path
+            s.isAreaReadOnly = area.access.isReadOnly
             s.activeMigrationState = migrationState
             if !s.isReimportMode, migrationState.matchesAreaIdentity(area.identity) {
                 s.updatedConversationCount = max(s.updatedConversationCount, migrationState.completedConversations.count)
@@ -2586,6 +2592,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                 && (s.movesOnlyHistory || s.legacyPullSucceededThisRun && s.hadMovedDeviceAtPull),
             isDeviceGoneThrough: matchesActiveArea && activeState?.hasGoneThroughDevice == true && !goesThroughDevice,
             isFirstUpgrade: s.firstUpgradeConfirmed && !s.isReimportMode,
+            isAreaReadOnly: s.isAreaReadOnly,
         )
     }
 
