@@ -678,6 +678,9 @@ struct MigrationSessionTests {
         private let page = SettingController.SettingContent.DataControlController()
 
         init() async {
+            // Its own count, a moment after the last change of the lists, would replace the status that is given.
+            monitor.downloadingCountProvider = { 0 }
+            monitor.downloadingConversationCountProvider = { 0 }
             page.loadViewIfNeeded()
             _ = await monitor.refreshNow()
         }
@@ -1577,6 +1580,7 @@ struct MigrationSessionTests {
                 await device.startAgain()
                 try await Self.waitUntilOver(device)
                 try #require(Self.coordinator.uiSnapshot.value.legacyCloudPullDeferred, "it was not asked for again")
+                #expect(!Self.coordinator.uiSnapshot.value.isHistoryUnread)
                 #expect(await DataPage().text(with: .synced).hasPrefix(DataPage.synced))
                 try await Self.expectNoDeletion(device)
             }
