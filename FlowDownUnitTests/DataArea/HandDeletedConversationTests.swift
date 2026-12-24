@@ -188,6 +188,61 @@ struct HandDeletedConversationTests {
     }
 
     @Test @MainActor
+    func `with sync turned off before iCloud has listed, what was deleted is left out once the listing is there`() async throws {
+        let originalScanner = ConversationManager.makePackageScanner
+        defer { ConversationManager.makePackageScanner = originalScanner }
+        try await SyncedDevice.with("gone-switch-early", oldDatabase: OldAppData.seed) { device in
+            let area = try await Self.launch(device)
+            let iCloud = LateListing()
+            _ = await Self.start(device) {
+                ConversationManager.makePackageScanner = { $0.kind == .iCloud ? iCloud : DataAreaPackageScanners.make(for: $0) }
+                try FileManager.default.removeItem(at: Self.package(Self.newest, in: area))
+            }
+            try #require(iCloud.isStarted && ConversationManager.shared.files.activeReconciler?.hasListed == false)
+            DispatchQueue.global().asyncAfter(deadline: .now() + 1) { iCloud.arrive(DataAreaDiscovery()) }
+            let local = try await device.setSync(false)
+            Self.expectNothingBack(device, in: local, left: [Self.older])
+        }
+    }
+
+    /// What this device can tell of a renamed package that is not downloaded when sync is turned off.
+    enum Renamed: CaseIterable, Sendable {
+        case knownFromBefore
+        case downloadedInTime
+        case unknown
+    }
+
+    @Test(arguments: Renamed.allCases) @MainActor
+    func `with sync turned off a renamed conversation that is not downloaded brings back nothing that was deleted`(renamed: Renamed) async throws {
+        try await SyncedDevice.with("gone-switch-renamed", oldDatabase: OldAppData.seed) { device in
+            let area = try await Self.launch(device)
+            let package = try Self.package(Self.older, in: area)
+            let newPlace = package.deletingLastPathComponent().appendingPathComponent("My trip.fdconv", isDirectory: true)
+            let placeholder = newPlace.deletingLastPathComponent().appendingPathComponent(DataAreaItems.placeholderName(for: newPlace.lastPathComponent))
+            let inICloud = device.sandbox.container.appendingPathComponent("in-icloud", isDirectory: true)
+            if renamed == .knownFromBefore {
+                _ = await Self.start(device) { try FileManager.default.moveItem(at: package, to: newPlace) }
+            }
+            _ = await Self.start(device) {
+                try FileManager.default.removeItem(at: Self.package(Self.newest, in: area))
+                try FileManager.default.moveItem(at: renamed == .knownFromBefore ? newPlace : package, to: inICloud)
+                _ = try F.placeholder(for: newPlace)
+            }
+            try #require(ConversationManager.shared.files.downloadingCount == 1)
+            try #require(ConversationManager.shared.isConversationDownloading(Self.older) == (renamed == .knownFromBefore))
+            if renamed == .downloadedInTime {
+                DispatchQueue.global().asyncAfter(deadline: .now() + 1) {
+                    try? FileManager.default.moveItem(at: inICloud, to: newPlace)
+                    try? FileManager.default.removeItem(at: placeholder)
+                }
+            }
+            let local = try await device.setSync(false)
+            // It may be the one that is missing: nothing is left out then.
+            Self.expectNothingBack(device, in: local, left: renamed == .unknown ? OldAppData.chatIds : [Self.older])
+        }
+    }
+
+    @Test @MainActor
     func `what is moved into iCloud before iCloud has listed takes nothing away that only iCloud has`() async throws {
         let originalScanner = ConversationManager.makePackageScanner
         defer { ConversationManager.makePackageScanner = originalScanner }

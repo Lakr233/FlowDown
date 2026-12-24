@@ -198,7 +198,7 @@ extension ModelManager {
                         if let error = client.collectedErrors, !error.isEmpty { throw NSError.localized(error) }
                         completion(.failure(NSError.localized(String(localized: "Failed to generate text."))))
                     } else {
-                        Logger.model.debugFile("model \(model.model_identifier) generates output for test case: \(trimmed)")
+                        Logger.model.debugFile("model \(model.model_identifier) generates output for test case: \(trimmed.count) characters")
                         completion(.success(()))
                     }
                 }
@@ -285,7 +285,7 @@ extension ModelManager {
     func infer(with modelID: ModelIdentifier, maxCompletionTokens: Int? = nil, input: [ChatRequestBody.Message], tools: [ChatRequestBody.Tool]? = nil, toolChoice: ChatRequestBody.ToolChoice? = nil) async throws -> ChatResponse {
         let (client, body) = try makeRequest(modelID: modelID, maxCompletionTokens: maxCompletionTokens, input: input, tools: tools, toolChoice: toolChoice)
         let response = try await withOnDeviceQueue(for: modelID) { try await client.chat(body: body) }
-        if let error = client.collectedErrors, !error.isEmpty { Logger.model.errorFile("model \(modelID) inference collected errors: \(error)") }
+        if let error = client.collectedErrors, !error.isEmpty { Logger.model.errorFile("model \(modelID) inference collected errors: \(error.count) characters") }
         return response
     }
 

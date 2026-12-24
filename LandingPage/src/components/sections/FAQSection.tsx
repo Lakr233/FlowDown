@@ -66,8 +66,7 @@ const faqs = [
         <p>FlowDown supports powerful Tool Call functionality:</p>
         <ul className="list-disc ml-6 space-y-1">
           <li>
-            <strong>Web search:</strong> Real-time access to latest
-            information
+            <strong>Web reader:</strong> Fetch and read web pages
           </li>
           <li>
             <strong>Document processing:</strong> Analyze and process

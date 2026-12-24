@@ -49,6 +49,8 @@ public struct MigrationFailureRecord: Codable, Equatable, Hashable, Sendable {
     public var attempts: Int
     public var lastError: String
     public var lastAttemptMs: Int64
+    /// Whether only the old iCloud history has this conversation, not the old database of this device. Nil when that is not known.
+    public var isOnlyInLegacyHistory: Bool?
 
     public init(
         kind: MigrationItemKind,
@@ -57,6 +59,7 @@ public struct MigrationFailureRecord: Codable, Equatable, Hashable, Sendable {
         attempts: Int,
         lastError: String,
         lastAttemptMs: Int64,
+        isOnlyInLegacyHistory: Bool? = nil,
     ) {
         self.kind = kind
         self.id = id
@@ -64,6 +67,7 @@ public struct MigrationFailureRecord: Codable, Equatable, Hashable, Sendable {
         self.attempts = attempts
         self.lastError = lastError
         self.lastAttemptMs = lastAttemptMs
+        self.isOnlyInLegacyHistory = isOnlyInLegacyHistory
     }
 }
 
@@ -85,8 +89,9 @@ public struct MigrationState: Codable, Equatable, Sendable {
     /// Completed pulls in milliseconds, by `"account:<CloudKit user>"` and by `"area:<iCloud data area identity>"`: this file
     /// serves every data area of the device, and each iCloud account has its own history.
     public var legacyPullCompletions: [String: Int64]?
-    /// Failure keys of pulled items that could not be merged. While all of them are out of automatic retries, the pull
-    /// waits for the person, with its saved batches kept (`isLegacyPullWaitingForPerson`).
+    /// Failure keys of pulled items that could not be merged, or not yet, without a file to be downloaded. While all of them are out of automatic retries, the pull
+    /// waits for the person, with its saved batches kept (`isLegacyPullWaitingForPerson`). Empty when the history was read to its
+    /// end and has nothing for what waits for a download; nil before a pull got that far, and once it is completed.
     public var legacyPullBlockedItems: Set<String>?
     /// Non-retired records iCloud could not deliver or that could not be decoded in the last completed legacy pull.
     /// Kept non-nil when positive so "Delete Old Data" stays unavailable until a clean rerun succeeds.
@@ -97,10 +102,23 @@ public struct MigrationState: Codable, Equatable, Sendable {
     /// `"<lowerId>" -> max source modifiedMs` across conversation + messages + attachments.
     public var completedConversations: [String: Int64]
     /// The `completedConversations` of the iCloud data areas used before, by their identity: back in one, a conversation
-    /// moved into it then and without a package now was deleted there, and is not made again.
+    /// moved into it then and without a package now was deleted there, and is not made again. By `local`, what is not to be made
+    /// again on this device once sync is turned off (`leaveOut`).
     public var completedConversationsByArea: [String: [String: Int64]]?
     /// `"<kind>:<lowerId>" -> failure record` (auto-retried up to 3 launches; manual retry ignores cap).
     public var failedItems: [String: MigrationFailureRecord]
+    /// The failure keys of what can only be moved once a file of this version is downloaded from iCloud. As long as there is one,
+    /// the old data stays: `conversationsCompleted` may be from before. 706 and 707 drop this.
+    public var itemsNotDownloaded: Set<String>?
+    /// For the migration page, as of the last run that went through them, and nil before one did: the conversations of the old
+    /// database that are in this version, those of them that were deleted, and those only the old iCloud history had.
+    public var deviceConversationCount: Int?
+    public var deletedConversationCount: Int?
+    public var addedConversationCount: Int?
+    /// How many `deviceConversationCount` and `addedConversationCount` would be if nothing had failed: what failed may be there
+    /// all the same, as it was before.
+    public var deviceConversationTotal: Int?
+    public var addedConversationTotal: Int?
 
     public init(
         version: Int = currentVersion,
@@ -224,6 +242,62 @@ public struct MigrationState: Codable, Equatable, Sendable {
         }
     }
 
+    /// Whether the old iCloud history is still to be read. It was, to its end, when only single items are left.
+    public var hasUnreadLegacyHistory: Bool {
+        pendingLegacyCloudPull && legacyPullBlockedItems == nil
+    }
+
+    /// Whether every conversation of this device was gone through. `conversationsCompleted` says more: that none of them waits for
+    /// a download.
+    public var hasGoneThroughDevice: Bool {
+        conversationsCompleted || deviceConversationCount != nil
+    }
+
+    /// Whether something of the old database on this device waits for a download. What the old iCloud history has new is due with
+    /// that, by `legacyPullBlockedItems`.
+    public var hasDeviceItemsNotDownloaded: Bool {
+        itemsNotDownloaded?.subtracting(legacyPullBlockedItems ?? []).isEmpty == false
+    }
+
+    /// Whether one of `itemsNotDownloaded` waits for no download any more. For callers off the main thread; `packages` are those of
+    /// `area`, listed once for all items.
+    private static func isDownloaded(_ key: String, in area: any DataArea, packages: FDConvStore.PackageListing) -> Bool {
+        let parts = key.split(separator: ":", maxSplits: 1).map(String.init)
+        guard parts.count == 2, let kind = MigrationItemKind(rawValue: parts[0]) else { return true }
+        if let kind = kind.smallFileKind { return area.status(of: kind.fileURL(in: area, id: parts[1])) != .notDownloaded }
+        let marker = ConversationDeletion.markerURL(root: area.conversationsURL, conversationId: parts[1])
+        return ConversationDeletion.marker(at: marker) != .notDownloaded
+            && packages.package(of: parts[1]).map(FDConvStore.packageStatus(of:)) != .notDownloaded
+    }
+
+    /// The ones of `itemsNotDownloaded` that wait for no download any more. For callers off the main thread.
+    public func itemsDownloadedSince(in area: any DataArea) -> Set<String> {
+        let packages = FDConvStore.PackageListing(root: area.conversationsURL)
+        return (itemsNotDownloaded ?? []).filter { Self.isDownloaded($0, in: area, packages: packages) }
+    }
+
+    /// Whether that is all of them; ends at the first one that is missing.
+    public func isEverythingDownloaded(in area: any DataArea) -> Bool {
+        let packages = FDConvStore.PackageListing(root: area.conversationsURL)
+        return (itemsNotDownloaded ?? []).allSatisfy { Self.isDownloaded($0, in: area, packages: packages) }
+    }
+
+    /// Whether the item can only be moved once a file is downloaded; nil changes nothing.
+    mutating func note(isNotDownloaded: Bool?, for key: MigrationItemKey) {
+        guard let isNotDownloaded else { return }
+        var keys = itemsNotDownloaded ?? []
+        if isNotDownloaded { keys.insert(key.storageKey) } else { keys.remove(key.storageKey) }
+        itemsNotDownloaded = keys.isEmpty ? nil : keys
+    }
+
+    /// The old data was gone through, and has only `items` of these kinds: nothing waits for others any more.
+    mutating func forgetNotDownloaded(besides items: [MigrationItemKey], of kinds: Set<MigrationItemKind>) {
+        guard let keys = itemsNotDownloaded else { return }
+        let there = Set(items.map(\.storageKey))
+        let left = keys.filter { key in there.contains(key) || !kinds.contains { key.hasPrefix("\($0.rawValue):") } }
+        itemsNotDownloaded = left.isEmpty ? nil : left
+    }
+
     /// Whether the pull is only held up by items that used up their automatic retries. Launches then leave it alone;
     /// "Try Again" and "Migrate Data" continue it. Once one of those items is migrated or deleted, it is due again.
     public func isLegacyPullWaitingForPerson(
@@ -262,6 +336,12 @@ public struct MigrationState: Codable, Equatable, Sendable {
         completedSmallFiles = [:]
         completedConversations = completedBefore
         failedItems = [:]
+        itemsNotDownloaded = nil
+        deviceConversationCount = nil
+        deletedConversationCount = nil
+        addedConversationCount = nil
+        deviceConversationTotal = nil
+        addedConversationTotal = nil
     }
 }
 
@@ -330,6 +410,12 @@ public enum MigrationStateStore {
                 if let token = snapshot.legacyPullChangeToken {
                     current.legacyPullChangeToken = token
                 }
+                current.itemsNotDownloaded = snapshot.itemsNotDownloaded
+                current.deviceConversationCount = snapshot.deviceConversationCount ?? current.deviceConversationCount
+                current.deletedConversationCount = snapshot.deletedConversationCount ?? current.deletedConversationCount
+                current.addedConversationCount = snapshot.addedConversationCount ?? current.addedConversationCount
+                current.deviceConversationTotal = snapshot.deviceConversationTotal ?? current.deviceConversationTotal
+                current.addedConversationTotal = snapshot.addedConversationTotal ?? current.addedConversationTotal
                 for (key, ms) in snapshot.completedSmallFiles {
                     current.completedSmallFiles[key] = max(current.completedSmallFiles[key] ?? .min, ms)
                 }

@@ -28,7 +28,7 @@ struct SearchConversationsIntent: AppIntent {
 
     func perform() async throws -> some IntentResult & ReturnsValue<[String]> & ProvidesDialog {
         try ShortcutEnvironmentGuard.ensureBootstrapped()
-        await ConversationManager.shared.conversationFilesListed()
+        try await ShortcutEnvironmentGuard.conversationsListed()
         let keyword = keyword.nilIfEmpty
         let limit = resultLimit
         let results = await Task.detached(priority: .userInitiated) {
@@ -56,7 +56,7 @@ struct FindConversationsIntent: AppIntent {
 
     func perform() async throws -> some IntentResult & ReturnsValue<[ShortcutsEntities.ConversationEntity]> & ProvidesDialog {
         try ShortcutEnvironmentGuard.ensureBootstrapped()
-        await ConversationManager.shared.conversationFilesListed()
+        try await ShortcutEnvironmentGuard.conversationsListed()
         let keyword = keyword.nilIfEmpty
         let limit = resultLimit
         let entities = await Task.detached(priority: .userInitiated) {
@@ -108,7 +108,7 @@ struct ContinueConversationIntent: AppIntent {
 
     func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
         try ShortcutEnvironmentGuard.ensureBootstrapped()
-        await ConversationManager.shared.conversationFilesListed()
+        try await ShortcutEnvironmentGuard.conversationsListed()
 
         let conversationID = conversation.id
         let dependencies = InferenceIntentHandler.defaultDependencies
@@ -148,14 +148,19 @@ struct ContinueConversationIntent: AppIntent {
             dependencies: dependencies,
         )
 
-        await InferenceIntentHandler.appendShortcutExchange(
-            to: session,
-            userMessage: message.trimmingCharacters(in: .whitespacesAndNewlines),
-            attachments: execution.attachments,
-            response: execution.persistedDocument,
-            reasoning: execution.reasoning,
-            applyFallbackTitle: true,
-        )
+        // The data area may have been switched meanwhile: the conversation goes on in another session then.
+        await ConversationManager.shared.conversationFilesListed()
+        await MainActor.run {
+            let isElsewhere = session.engine?.isDeleted == true && ConversationManager.shared.conversationExists(session.id)
+            InferenceIntentHandler.appendShortcutExchange(
+                to: isElsewhere ? ConversationSessionManager.shared.session(for: session.id) : session,
+                userMessage: message.trimmingCharacters(in: .whitespacesAndNewlines),
+                attachments: execution.attachments,
+                response: execution.persistedDocument,
+                reasoning: execution.reasoning,
+                applyFallbackTitle: true,
+            )
+        }
         await InferenceIntentHandler.flushConversationFile(for: session.id)
         return .result(value: execution.response, dialog: .verbatim(execution.response))
     }
@@ -181,7 +186,7 @@ struct FillConversationMessageIntent: AppIntent {
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
         try ShortcutEnvironmentGuard.ensureBootstrapped()
-        await ConversationManager.shared.conversationFilesListed()
+        try await ShortcutEnvironmentGuard.conversationsListed()
 
         let identifier = conversation.id
         guard await MainActor.run(body: { ConversationManager.shared.conversationExists(identifier) }) else {
@@ -249,7 +254,7 @@ struct CreateNewConversationIntent: AppIntent {
 
     func perform() async throws -> some IntentResult & ReturnsValue<ShortcutsEntities.ConversationEntity> {
         try ShortcutEnvironmentGuard.ensureBootstrapped()
-        await ConversationManager.shared.conversationFilesListed()
+        try await ShortcutEnvironmentGuard.conversationsListed()
         let trimmedTitle = title?.nilIfEmpty
 
         let conversation = try await MainActor.run { () throws -> Conversation in
@@ -308,7 +313,7 @@ struct GetConversationContentIntent: AppIntent {
 
     func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
         try ShortcutEnvironmentGuard.ensureBootstrapped()
-        await ConversationManager.shared.conversationFilesListed()
+        try await ShortcutEnvironmentGuard.conversationsListed()
         let conversationID = conversation.id
         let record = try await MainActor.run { () -> Conversation in
             guard let found = ConversationManager.shared.conversation(identifier: conversationID) else { throw ShortcutUtilitiesError.conversationNotFound }
@@ -360,7 +365,7 @@ struct GetLatestConversationDetailsIntent: AppIntent {
 
     func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
         try ShortcutEnvironmentGuard.ensureBootstrapped()
-        await ConversationManager.shared.conversationFilesListed()
+        try await ShortcutEnvironmentGuard.conversationsListed()
         let latest = try await MainActor.run { () -> Conversation in
             guard let found = ConversationManager.shared.usableConversations.first else {
                 throw ShortcutUtilitiesError.conversationNotFound
@@ -374,7 +379,7 @@ struct GetLatestConversationDetailsIntent: AppIntent {
 
 private func selectConversation(id: Conversation.ID, triggerSend: Bool, dialog: String) async throws -> some IntentResult & ProvidesDialog {
     try ShortcutEnvironmentGuard.ensureBootstrapped()
-    await ConversationManager.shared.conversationFilesListed()
+    try await ShortcutEnvironmentGuard.conversationsListed()
     try await MainActor.run {
         guard ConversationManager.shared.conversationExists(id) else {
             Logger.app.errorFile("conversation not found: \(id)")

@@ -2451,49 +2451,49 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "All Set"
+            "value" : "Some Items Not Moved"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "更新完成"
+            "value" : "部分内容未能迁移"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "更新完成"
+            "value" : "部分內容未能遷移"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "準備完了"
+            "value" : "移行できなかった項目があります"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "업데이트 완료"
+            "value" : "일부 항목을 이전하지 못함"
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Fertig"
+            "value" : "Nicht alles übertragen"
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Todo listo"
+            "value" : "Traslado incompleto"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tout est prêt"
+            "value" : "Transfert incomplet"
           }
         }
       }
@@ -13358,6 +13358,12 @@
             "state" : "translated",
             "value" : "完成"
           }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "完成"
+          }
         }
       }
     },
@@ -16398,52 +16404,6 @@
         }
       }
     },
-    "Export Database" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Datenbank exportieren"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Export Database"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Exportar base de datos"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Exporter la base de données"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "データベースをエクスポート"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "데이터베이스 내보내기"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "导出数据库"
-          }
-        }
-      }
-    },
     "Export Document" : {
       "localizations" : {
         "de" : {
@@ -16854,52 +16814,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "导出模板"
-          }
-        }
-      }
-    },
-    "Export the database file." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Datenbankdatei exportieren."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Export the database file."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Exporta el archivo de base de datos."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Exporter le fichier de base de données."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "データベースファイルをエクスポートします。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "데이터베이스 파일을 내보냅니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "导出数据库文件。"
           }
         }
       }
@@ -19926,48 +19840,48 @@
         }
       }
     },
-    "Get control of your data, configure cloud sync, export database or reset the app." : {
+    "Get control of your data, configure cloud sync, or reset the app." : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Behalte die Kontrolle über deine Daten, konfiguriere Cloud-Sync, exportiere die Datenbank oder setze die App zurück."
+            "value" : "Behalte die Kontrolle über deine Daten, konfiguriere Cloud-Sync oder setze die App zurück."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Get control of your data, configure cloud sync, export database or reset the app."
+            "value" : "Get control of your data, configure cloud sync, or reset the app."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Toma el control de tus datos, configura la sincronización en la nube, exporta la base de datos o restablece la app."
+            "value" : "Toma el control de tus datos, configura la sincronización en la nube o restablece la app."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Prenez le contrôle de vos données, configurez la synchronisation cloud, exportez la base de données ou réinitialisez l’app."
+            "value" : "Prenez le contrôle de vos données, configurez la synchronisation cloud ou réinitialisez l’app."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "データを管理し、クラウド同期を設定、データベースをエクスポート、またはアプリをリセットします。"
+            "value" : "データを管理し、クラウド同期を設定、またはアプリをリセットします。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "데이터를 제어하고 클라우드 동기화를 구성하며 데이터베이스를 내보내거나 앱을 초기화하세요."
+            "value" : "데이터를 제어하고 클라우드 동기화를 구성하거나 앱을 초기화하세요."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "管理你的数据，配置云同步，导出数据库，重置软件。"
+            "value" : "管理你的数据，配置云同步，重置软件。"
           }
         }
       }
@@ -21015,6 +20929,58 @@
         }
       }
     },
+    "Previous iCloud history has not been fully read. To continue, choose Migrate Data in Maintenance." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der frühere iCloud-Verlauf wurde noch nicht vollständig gelesen. Wähle unter „Wartung“ die Option „Daten migrieren“, um fortzufahren."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Previous iCloud history has not been fully read. To continue, choose Migrate Data in Maintenance."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El historial anterior de iCloud aún no se ha leído por completo. Para continuar, elige “Migrar datos” en Mantenimiento."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L’historique iCloud précédent n’a pas encore été entièrement lu. Pour continuer, choisissez « Migrer les données » dans Maintenance."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "以前の iCloud 履歴の読み込みが完了していません。続けるには、「メンテナンス」で「データを移行」を選択してください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이전 iCloud 기록을 아직 모두 읽지 못했습니다. 계속하려면 ‘유지 관리’에서 ‘데이터 이전’을 선택하세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "旧版 iCloud 历史记录尚未读取完毕。如需继续，请在“维护选项”中选择“迁移数据”。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "舊版 iCloud 歷史記錄尚未讀取完畢。如需繼續，請在「維護選項」中選擇「遷移資料」。"
+          }
+        }
+      }
+    },
     "Private Cloud Compute" : {
       "localizations" : {
         "en" : {
@@ -21394,49 +21360,49 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Retry Unupdated Items"
+            "value" : "Retry Items Not Moved"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "重试未更新项"
+            "value" : "重试未迁移项"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "重試未更新項目"
+            "value" : "重試未遷移項目"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "未更新の項目を再試行"
+            "value" : "未移行の項目を再試行"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "업데이트되지 않은 항목 다시 시도"
+            "value" : "이전되지 않은 항목 다시 시도"
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Nicht aktualisierte Einträge wiederholen"
+            "value" : "Nicht übertragene Einträge wiederholen"
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Reintentar elementos no actualizados"
+            "value" : "Reintentar elementos no movidos"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Réessayer les éléments non mis à jour"
+            "value" : "Réessayer les éléments non transférés"
           }
         }
       }
@@ -21648,49 +21614,49 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The update paused before finishing. You can try again now."
+            "value" : "The move paused before finishing. You can try again now."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "更新尚未完成，你可以立即重试。"
+            "value" : "迁移尚未完成，你可以立即重试。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "更新尚未完成，你可以立即再試一次。"
+            "value" : "遷移尚未完成，你可以立即再試一次。"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "更新が完了する前に一時停止しました。今すぐ再試行できます。"
+            "value" : "移行が完了する前に一時停止しました。今すぐ再試行できます。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "업데이트가 완료되기 전에 일시 중단되었습니다. 지금 다시 시도할 수 있습니다."
+            "value" : "이전이 완료되기 전에 일시 중단되었습니다. 지금 다시 시도할 수 있습니다."
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Die Aktualisierung wurde vor dem Abschluss angehalten. Du kannst es jetzt erneut versuchen."
+            "value" : "Die Übertragung wurde vor dem Abschluss angehalten. Du kannst es jetzt erneut versuchen."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "La actualización se pausó antes de terminar. Puedes intentarlo de nuevo ahora."
+            "value" : "El traslado se pausó antes de terminar. Puedes intentarlo de nuevo ahora."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "La mise à jour s'est interrompue avant la fin. Vous pouvez réessayer maintenant."
+            "value" : "Le transfert s’est interrompu avant la fin. Vous pouvez réessayer maintenant."
           }
         }
       }
@@ -21890,49 +21856,49 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Update Paused"
+            "value" : "Move Paused"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "更新已暂停"
+            "value" : "迁移已暂停"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "更新已暫停"
+            "value" : "遷移已暫停"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "更新が一時停止されました"
+            "value" : "移行が一時停止されました"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "업데이트가 일시 중단됨"
+            "value" : "이전이 일시 중단됨"
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Aktualisierung angehalten"
+            "value" : "Übertragung angehalten"
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Actualización en pausa"
+            "value" : "Traslado en pausa"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Mise à jour en pause"
+            "value" : "Transfert en pause"
           }
         }
       }
@@ -22202,49 +22168,49 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Updating…"
+            "value" : "Moving…"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在更新…"
+            "value" : "正在迁移…"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在更新…"
+            "value" : "正在遷移…"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "更新中…"
+            "value" : "移行中…"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "업데이트 중…"
+            "value" : "이전 중…"
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Aktualisieren…"
+            "value" : "Wird übertragen…"
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Actualizando…"
+            "value" : "Moviendo…"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Mise à jour…"
+            "value" : "Transfert…"
           }
         }
       }
@@ -26555,6 +26521,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "维护选项"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "維護選項"
           }
         }
       }
@@ -41575,6 +41547,58 @@
         }
       }
     },
+    "Some conversations are still downloading from iCloud. The update continues automatically once they are here." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Some conversations are still downloading from iCloud. The move continues automatically once they are here."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "部分对话仍在从 iCloud 下载，下载完成后将自动继续。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "部分對話仍在從 iCloud 下載，下載完成後將自動繼續。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "一部の会話を iCloud からダウンロードしています。完了すると自動的に続行します。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "일부 대화를 아직 iCloud에서 다운로드하고 있습니다. 완료되면 자동으로 계속됩니다."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Einige Unterhaltungen werden noch aus iCloud geladen. Danach geht es automatisch weiter."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Algunas conversaciones aún se están descargando de iCloud. El traslado continuará automáticamente cuando terminen."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Certaines conversations sont encore en cours de téléchargement depuis iCloud. Le transfert reprendra ensuite automatiquement."
+          }
+        }
+      }
+    },
     "Some messages have been removed to fit the model context length." : {
       "localizations" : {
         "de" : {
@@ -54695,49 +54719,49 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Your original data is untouched. %lld items could not be updated and remain readable."
+            "value" : "Your original data is untouched. %lld items could not be moved and remain readable."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "原有数据完好未动，有 %lld 项未能更新，仍可只读查看。"
+            "value" : "原有数据未被修改，有 %lld 项未能迁移，仍可以只读方式查看。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "原有資料完好未動，有 %lld 筆項目未能更新，仍可唯讀檢視。"
+            "value" : "原有資料未被修改，有 %lld 個項目未能遷移，仍可以唯讀方式檢視。"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "元のデータはそのまま残っています。%lld件の項目を更新できませんでしたが、閲覧は可能です。"
+            "value" : "元のデータはそのまま残っています。%lld件の項目を移行できませんでしたが、閲覧は可能です。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "기존 데이터는 그대로 유지됩니다. %lld개의 항목을 업데이트하지 못했지만 읽기 전용으로 볼 수 있습니다."
+            "value" : "기존 데이터는 그대로 유지됩니다. %lld개의 항목을 이전하지 못했지만 읽기 전용으로 볼 수 있습니다."
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Deine ursprünglichen Daten sind unverändert. %lld Einträge konnten nicht aktualisiert werden und bleiben lesbar."
+            "value" : "Deine ursprünglichen Daten sind unverändert. %lld Einträge konnten nicht übertragen werden und bleiben lesbar."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tus datos originales están intactos. %lld elementos no se pudieron actualizar y siguen disponibles para lectura."
+            "value" : "Tus datos originales están intactos. %lld elementos no se pudieron mover y siguen disponibles para lectura."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Vos données d'origine sont intactes. %lld éléments n'ont pas pu être mis à jour et restent lisibles."
+            "value" : "Vos données d'origine sont intactes. %lld éléments n'ont pas pu être transférés et restent lisibles."
           }
         }
       }
@@ -54747,49 +54771,49 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Deine ursprünglichen Daten sind unverändert. 1 Eintrag konnte nicht aktualisiert werden und bleibt lesbar."
+            "value" : "Deine ursprünglichen Daten sind unverändert. 1 Eintrag konnte nicht übertragen werden und bleibt lesbar."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Your original data is untouched. 1 item could not be updated and remains readable."
+            "value" : "Your original data is untouched. 1 item could not be moved and remains readable."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tus datos originales están intactos. 1 elemento no se pudo actualizar y sigue disponible para lectura."
+            "value" : "Tus datos originales están intactos. 1 elemento no se pudo mover y sigue disponible para lectura."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Vos données d'origine sont intactes. 1 élément n'a pas pu être mis à jour et reste lisible."
+            "value" : "Vos données d'origine sont intactes. 1 élément n'a pas pu être transféré et reste lisible."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "元のデータはそのまま残っています。1件の項目を更新できませんでしたが、閲覧は可能です。"
+            "value" : "元のデータはそのまま残っています。1件の項目を移行できませんでしたが、閲覧は可能です。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "기존 데이터는 그대로 유지됩니다. 1개의 항목을 업데이트하지 못했지만 읽기 전용으로 볼 수 있습니다."
+            "value" : "기존 데이터는 그대로 유지됩니다. 1개의 항목을 이전하지 못했지만 읽기 전용으로 볼 수 있습니다."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "原有数据完好未动，有 1 项未能更新，仍可只读查看。"
+            "value" : "原有数据未被修改，有 1 项未能迁移，仍可以只读方式查看。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "原有資料完好未動，有 1 筆項目未能更新，仍可唯讀檢視。"
+            "value" : "原有資料未被修改，有 1 個項目未能遷移，仍可以唯讀方式檢視。"
           }
         }
       }
@@ -57574,48 +57598,48 @@
         }
       }
     },
-    "Apple Intelligence models are built into your system. No API key or setup needed. Models you turn on here appear in the model menu." : {
+    "Apple Intelligence models are built into your system. No setup needed. Models you turn on here appear in the model menu." : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Apple Intelligence models are built into your system. No API key or setup needed. Models you turn on here appear in the model menu."
+            "value" : "Apple Intelligence models are built into your system. No setup needed. Models you turn on here appear in the model menu."
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Apple Intelligence Modelle sind in dein System integriert. Kein API-Schlüssel und keine Einrichtung nötig. Hier aktivierte Modelle erscheinen im Modellmenü."
+            "value" : "Apple Intelligence Modelle sind in dein System integriert. Keine Einrichtung nötig. Hier aktivierte Modelle erscheinen im Modellmenü."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Los modelos de Apple Intelligence vienen integrados en tu sistema. No necesitas clave API ni configuración. Los modelos que actives aquí aparecen en el menú de modelos."
+            "value" : "Los modelos de Apple Intelligence vienen integrados en tu sistema. No necesitas configurar nada. Los modelos que actives aquí aparecen en el menú de modelos."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Les modèles Apple Intelligence sont intégrés à votre système. Aucune clé API ni configuration requise. Les modèles activés ici apparaissent dans le menu des modèles."
+            "value" : "Les modèles Apple Intelligence sont intégrés à votre système. Aucune configuration requise. Les modèles activés ici apparaissent dans le menu des modèles."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Apple Intelligence のモデルはシステムに組み込まれています。API キーや設定は不要です。ここでオンにしたモデルがモデルメニューに表示されます。"
+            "value" : "Apple Intelligence のモデルはシステムに組み込まれています。設定は不要です。ここでオンにしたモデルがモデルメニューに表示されます。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Apple Intelligence 모델은 시스템에 내장되어 있습니다. API 키나 설정이 필요 없습니다. 여기서 켠 모델이 모델 메뉴에 나타납니다."
+            "value" : "Apple Intelligence 모델은 시스템에 내장되어 있습니다. 설정이 필요 없습니다. 여기서 켠 모델이 모델 메뉴에 나타납니다."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Apple 智能模型由系统自带，不用填 API 密钥，也不用另外设置。在这里打开的模型会出现在模型菜单里。"
+            "value" : "Apple 智能模型由系统提供，无需另行设置。在此处启用的模型会显示在模型菜单中。"
           }
         }
       }
@@ -58259,7 +58283,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "清除缓存、临时文件和没发出的草稿。"
+            "value" : "清除缓存、临时文件和未发送的草稿。"
           }
         }
       }
@@ -71090,106 +71114,106 @@
         }
       }
     },
-    "API key is not on this device yet." : {
+    "The authorization token is not on this device yet." : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "API key is not on this device yet."
+            "value" : "The authorization token is not on this device yet."
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Der API-Schlüssel ist auf diesem Gerät noch nicht vorhanden."
+            "value" : "Das Autorisierungs-Token ist auf diesem Gerät noch nicht vorhanden."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "La clave API aún no está en este dispositivo."
+            "value" : "El token de autorización aún no está en este dispositivo."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "La clé API n’est pas encore sur cet appareil."
+            "value" : "Le jeton d’autorisation n’est pas encore sur cet appareil."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "このデバイスにはまだ API キーがありません。"
+            "value" : "このデバイスにはまだ Authorization トークンがありません。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "이 기기에 아직 API 키가 없습니다."
+            "value" : "이 기기에 아직 Authorization 토큰이 없습니다."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "这台设备上还没有 API 密钥"
+            "value" : "授权令牌尚未保存在这台设备上"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "這台裝置上還沒有 API 金鑰"
+            "value" : "授權權杖尚未儲存在這台裝置上"
           }
         }
       }
     },
-    "Please re-enter the API key." : {
+    "Please re-enter the authorization token." : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Please re-enter the API key."
+            "value" : "Please re-enter the authorization token."
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Bitte geben Sie den API-Schlüssel erneut ein."
+            "value" : "Bitte geben Sie das Autorisierungs-Token erneut ein."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Vuelve a introducir la clave API."
+            "value" : "Vuelve a introducir el token de autorización."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Veuillez saisir à nouveau la clé API."
+            "value" : "Veuillez saisir à nouveau le jeton d’autorisation."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "API キーをもう一度入力してください。"
+            "value" : "Authorization トークンをもう一度入力してください。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "API 키를 다시 입력해 주세요."
+            "value" : "Authorization 토큰을 다시 입력해 주세요."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "需要重新填 API 密钥"
+            "value" : "请重新填写授权令牌"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "需要重新填寫 API 金鑰"
+            "value" : "請重新填寫授權權杖"
           }
         }
       }
@@ -71235,13 +71259,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "这台设备上还没有请求头"
+            "value" : "请求头尚未保存在这台设备上"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "這台裝置上還沒有標頭"
+            "value" : "標頭尚未儲存在這台裝置上"
           }
         }
       }
@@ -71287,13 +71311,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "需要重新填请求头"
+            "value" : "请重新填写请求头"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "需要重新填寫標頭"
+            "value" : "請重新填寫標頭"
           }
         }
       }
@@ -72754,6 +72778,58 @@
         }
       }
     },
+    "Some Items Could Not Be Moved to iCloud" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Some Items Could Not Be Moved to iCloud"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "部分内容未能移到 iCloud"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "部分內容未能移到 iCloud"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "一部の項目を iCloud に移動できませんでした"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "일부 항목을 iCloud로 이동하지 못했습니다"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Einige Objekte konnten nicht in iCloud bewegt werden"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se pudieron mover algunos elementos a iCloud"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Certains éléments n’ont pas pu être déplacés vers iCloud"
+          }
+        }
+      }
+    },
     "Some items in iCloud have not finished downloading and were not copied to this device. Turn iCloud Sync back on while online to access them." : {
       "localizations" : {
         "en" : {
@@ -72802,6 +72878,110 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Certains éléments sur iCloud n’ont pas fini d’être téléchargés et n’ont pas été copiés sur cet appareil. Réactivez la synchronisation iCloud lorsque vous êtes en ligne pour y accéder."
+          }
+        }
+      }
+    },
+    "They are still in iCloud. Turn iCloud Sync back on to see them." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "They are still in iCloud. Turn iCloud Sync back on to see them."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这些内容仍保存在 iCloud 中，重新打开 iCloud 同步即可看到。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "這些內容仍儲存在 iCloud 中，重新開啟 iCloud 同步即可看到。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "これらの項目は iCloud に残っています。iCloud 同期を再びオンにすると表示されます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "해당 항목은 iCloud에 그대로 있습니다. iCloud 동기화를 다시 켜면 볼 수 있습니다."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sie sind weiterhin in iCloud. Aktiviere die iCloud-Synchronisierung wieder, um sie zu sehen."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Siguen en iCloud. Vuelve a activar la sincronización con iCloud para verlos."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ils sont toujours dans iCloud. Réactivez la synchronisation iCloud pour les voir."
+          }
+        }
+      }
+    },
+    "They are still on this device, but won't appear for now. FlowDown will try again automatically." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "They are still on this device, but won't appear for now. FlowDown will try again automatically."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这些内容仍保存在这台设备上，但暂时不会显示。浮望将自动重试。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "這些內容仍儲存在這台裝置上，但暫時不會顯示。浮望將自動重試。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "これらの項目はこのデバイスに残っていますが、しばらくの間表示されません。FlowDown が自動的に再試行します。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "해당 항목은 이 기기에 그대로 있지만 당분간 표시되지 않습니다. FlowDown이 자동으로 다시 시도합니다."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sie sind weiterhin auf diesem Gerät, werden aber vorerst nicht angezeigt. FlowDown versucht es automatisch erneut."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Siguen en este dispositivo, pero no aparecerán por ahora. FlowDown volverá a intentarlo automáticamente."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ils sont toujours sur cet appareil, mais n’apparaîtront pas pour le moment. FlowDown réessaiera automatiquement."
           }
         }
       }
@@ -74665,7 +74845,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Updating conversations %1$lld/%2$lld"
+            "value" : "Updating %1$lld/%2$lld conversations"
           }
         },
         "zh-Hans" : {
@@ -74695,19 +74875,19 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Unterhaltungen werden aktualisiert %1$lld/%2$lld"
+            "value" : "%1$lld/%2$lld Unterhaltungen aktualisiert"
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Actualizando conversaciones %1$lld/%2$lld"
+            "value" : "%1$lld/%2$lld conversaciones actualizadas"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Mise à jour des conversations %1$lld/%2$lld"
+            "value" : "%1$lld/%2$lld conversations mises à jour"
           }
         }
       }
@@ -74915,7 +75095,7 @@
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Téléchargement de %lld conversations"
+            "value" : "%lld conversations en cours de téléchargement"
           }
         }
       }
@@ -74967,7 +75147,7 @@
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Synchronisation de %lld conversations"
+            "value" : "%lld conversations en cours de synchronisation"
           }
         }
       }
@@ -75648,6 +75828,110 @@
         }
       }
     },
+    "“%@” can't be read and may be one of your old conversations, so the old data was not deleted. Try again later. If it still can't be read and you don't need it, you can delete it in the Files app." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "“%@” can't be read and may be one of your old conversations, so the old data was not deleted. Try again later. If it still can't be read and you don't need it, you can delete it in the Files app."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未能读取“%@”。该文件可能是某个旧对话，因此未删除旧版数据。请稍后再试。如果仍然无法读取，且你不再需要此文件，可以在“文件”App 中将其删除。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法讀取「%@」。該檔案可能是某個舊對話，因此未刪除舊版資料。請稍後再試。如果仍然無法讀取，且你不再需要此檔案，可以在「檔案」App 中將其刪除。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "「%@」を読み込めません。以前の会話の可能性があるため、古いデータは削除されませんでした。しばらくしてからもう一度お試しください。それでも読み込めず、このファイルが不要な場合は、「ファイル」App で削除できます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "‘%@’ 파일을 읽을 수 없습니다. 이전 대화일 수 있어 이전 데이터를 삭제하지 않았습니다. 나중에 다시 시도하세요. 그래도 읽을 수 없고 필요하지 않은 파일이라면 파일 앱에서 삭제할 수 있습니다."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "„%@“ kann nicht gelesen werden und ist möglicherweise eine deiner alten Unterhaltungen. Die alten Daten wurden deshalb nicht gelöscht. Versuche es später erneut. Wenn die Datei weiterhin nicht gelesen werden kann und du sie nicht brauchst, kannst du sie in der App „Dateien“ löschen."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se puede leer “%@” y podría ser una de tus conversaciones antiguas, por lo que no se han eliminado los datos antiguos. Inténtalo de nuevo más tarde. Si sigue sin poder leerse y no lo necesitas, puedes eliminarlo en la app Archivos."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "« %@ » est illisible et correspond peut-être à l’une de vos anciennes conversations. Les anciennes données n’ont donc pas été supprimées. Réessayez plus tard. Si le fichier reste illisible et que vous n’en avez pas besoin, vous pouvez le supprimer dans l’app Fichiers."
+          }
+        }
+      }
+    },
+    "“%@” can't be read and may be one of your old conversations, so the old data was not deleted. Try again later." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "“%@” can't be read and may be one of your old conversations, so the old data was not deleted. Try again later."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未能读取“%@”。该文件可能是某个旧对话，因此未删除旧版数据。请稍后再试。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法讀取「%@」。該檔案可能是某個舊對話，因此未刪除舊版資料。請稍後再試。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "「%@」を読み込めません。以前の会話の可能性があるため、古いデータは削除されませんでした。しばらくしてからもう一度お試しください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "‘%@’ 파일을 읽을 수 없습니다. 이전 대화일 수 있어 이전 데이터를 삭제하지 않았습니다. 나중에 다시 시도하세요."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "„%@“ kann nicht gelesen werden und ist möglicherweise eine deiner alten Unterhaltungen. Die alten Daten wurden deshalb nicht gelöscht. Versuche es später erneut."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se puede leer “%@” y podría ser una de tus conversaciones antiguas, por lo que no se han eliminado los datos antiguos. Inténtalo de nuevo más tarde."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "« %@ » est illisible et correspond peut-être à l’une de vos anciennes conversations. Les anciennes données n’ont donc pas été supprimées. Réessayez plus tard."
+          }
+        }
+      }
+    },
     "The old data in iCloud could not be deleted. Check your internet connection and iCloud settings, then try again." : {
       "localizations" : {
         "en" : {
@@ -76324,158 +76608,158 @@
         }
       }
     },
-    "Model endpoint changed outside FlowDown. Confirm the new endpoint before sending your API key." : {
+    "Model endpoint changed outside FlowDown. Confirm the new endpoint before sending your authorization token." : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Der Endpunkt wurde außerhalb von FlowDown geändert. Bestätigen Sie ihn, bevor Ihr API-Schlüssel gesendet wird."
+            "value" : "Der Endpunkt wurde außerhalb von FlowDown geändert. Bestätigen Sie ihn, bevor Ihr Autorisierungs-Token gesendet wird."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Model endpoint changed outside FlowDown. Confirm the new endpoint before sending your API key."
+            "value" : "Model endpoint changed outside FlowDown. Confirm the new endpoint before sending your authorization token."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "El endpoint del modelo se cambió fuera de FlowDown. Confírmalo antes de enviar tu clave API."
+            "value" : "El endpoint del modelo se cambió fuera de FlowDown. Confírmalo antes de enviar tu token de autorización."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Le point d’accès du modèle a été modifié hors de FlowDown. Confirmez-le avant d’envoyer votre clé API."
+            "value" : "Le point d’accès du modèle a été modifié hors de FlowDown. Confirmez-le avant d’envoyer votre jeton d’autorisation."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "モデルのエンドポイントが FlowDown の外で変更されました。API キーを送る前に確認してください。"
+            "value" : "モデルのエンドポイントが FlowDown の外で変更されました。Authorization トークンを送る前に確認してください。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "모델 엔드포인트가 FlowDown 밖에서 변경되었습니다. API 키를 보내기 전에 확인해 주세요."
+            "value" : "모델 엔드포인트가 FlowDown 밖에서 변경되었습니다. Authorization 토큰을 보내기 전에 확인해 주세요."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "这个模型的推理端点在浮望以外被改过，请先确认，再发送 API 密钥。"
+            "value" : "此模型的推理端点已在浮望以外被修改。请确认新的端点后再发送授权令牌。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "這個模型的推理端點在浮望以外被改過，請先確認，再傳送 API 金鑰。"
+            "value" : "此模型的推理端點已在浮望以外被修改。請確認新的端點後再傳送授權權杖。"
           }
         }
       }
     },
-    "Model list address changed outside FlowDown. Confirm the new address before sending your API key." : {
+    "Model list address changed outside FlowDown. Confirm the new address before sending your authorization token." : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Die Adresse der Modellliste wurde außerhalb von FlowDown geändert. Bestätigen Sie sie, bevor Ihr API-Schlüssel gesendet wird."
+            "value" : "Die Adresse der Modellliste wurde außerhalb von FlowDown geändert. Bestätigen Sie sie, bevor Ihr Autorisierungs-Token gesendet wird."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Model list address changed outside FlowDown. Confirm the new address before sending your API key."
+            "value" : "Model list address changed outside FlowDown. Confirm the new address before sending your authorization token."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "La dirección de la lista de modelos se cambió fuera de FlowDown. Confírmala antes de enviar tu clave API."
+            "value" : "La dirección de la lista de modelos se cambió fuera de FlowDown. Confírmala antes de enviar tu token de autorización."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "L’adresse de la liste des modèles a été modifiée hors de FlowDown. Confirmez-la avant d’envoyer votre clé API."
+            "value" : "L’adresse de la liste des modèles a été modifiée hors de FlowDown. Confirmez-la avant d’envoyer votre jeton d’autorisation."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "モデル一覧のアドレスが FlowDown の外で変更されました。API キーを送る前に確認してください。"
+            "value" : "モデル一覧のアドレスが FlowDown の外で変更されました。Authorization トークンを送る前に確認してください。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "모델 목록 주소가 FlowDown 밖에서 변경되었습니다. API 키를 보내기 전에 확인해 주세요."
+            "value" : "모델 목록 주소가 FlowDown 밖에서 변경되었습니다. Authorization 토큰을 보내기 전에 확인해 주세요."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "这个模型的模型列表地址在浮望以外被改过，请先确认，再发送 API 密钥。"
+            "value" : "此模型的模型列表地址已在浮望以外被修改。请确认新的地址后再发送授权令牌。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "這個模型的模型列表位址在浮望以外被改過，請先確認，再傳送 API 金鑰。"
+            "value" : "此模型的模型列表位址已在浮望以外被修改。請確認新的位址後再傳送授權權杖。"
           }
         }
       }
     },
-    "Send API Key to the New Address?" : {
+    "Send the Token to the New Address?" : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "API-Schlüssel an die neue Adresse senden?"
+            "value" : "Token an die neue Adresse senden?"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Send API Key to the New Address?"
+            "value" : "Send the Token to the New Address?"
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "¿Enviar la clave API a la nueva dirección?"
+            "value" : "¿Enviar el token a la nueva dirección?"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Envoyer la clé API à la nouvelle adresse ?"
+            "value" : "Envoyer le jeton à la nouvelle adresse ?"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "新しいアドレスに API キーを送りますか？"
+            "value" : "新しいアドレスにトークンを送信しますか？"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "새 주소로 API 키를 보낼까요?"
+            "value" : "새 주소로 토큰을 보낼까요?"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "把 API 密钥发到新地址？"
+            "value" : "将授权令牌发送到新地址？"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "將 API 金鑰傳送到新位址？"
+            "value" : "將授權權杖傳送到新位址？"
           }
         }
       }
@@ -76521,117 +76805,117 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "没能保存你的选择，请再试一次。"
+            "value" : "未能保存你的选择，请重试。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "未能儲存你的選擇，請再試一次。"
+            "value" : "未能儲存你的選擇，請重試。"
           }
         }
       }
     },
-    "The inference endpoint of this model was changed outside FlowDown.\n\nBefore: %@\nNow: %@\n\nYour API key is sent there only if you allow it." : {
+    "The inference endpoint of this model was changed outside FlowDown.\n\nBefore: %@\nNow: %@\n\nYour authorization token is sent there only if you allow it." : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Der Inferenz-Endpunkt dieses Modells wurde außerhalb von FlowDown geändert.\n\nVorher: %@\nJetzt: %@\n\nIhr API-Schlüssel wird nur dorthin gesendet, wenn Sie es erlauben."
+            "value" : "Der Inferenz-Endpunkt dieses Modells wurde außerhalb von FlowDown geändert.\n\nVorher: %@\nJetzt: %@\n\nIhr Autorisierungs-Token wird nur dorthin gesendet, wenn Sie es erlauben."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The inference endpoint of this model was changed outside FlowDown.\n\nBefore: %@\nNow: %@\n\nYour API key is sent there only if you allow it."
+            "value" : "The inference endpoint of this model was changed outside FlowDown.\n\nBefore: %@\nNow: %@\n\nYour authorization token is sent there only if you allow it."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "El endpoint de inferencia de este modelo se cambió fuera de FlowDown.\n\nAntes: %@\nAhora: %@\n\nTu clave API solo se enviará allí si lo permites."
+            "value" : "El endpoint de inferencia de este modelo se cambió fuera de FlowDown.\n\nAntes: %@\nAhora: %@\n\nTu token de autorización solo se enviará allí si lo permites."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Le point d’accès d’inférence de ce modèle a été modifié hors de FlowDown.\n\nAvant : %@\nMaintenant : %@\n\nVotre clé API n’y est envoyée que si vous l’autorisez."
+            "value" : "Le point d’accès d’inférence de ce modèle a été modifié hors de FlowDown.\n\nAvant : %@\nMaintenant : %@\n\nVotre jeton d’autorisation n’y est envoyé que si vous l’autorisez."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "このモデルの推論エンドポイントが FlowDown の外で変更されました。\n\n変更前：%@\n変更後：%@\n\n許可した場合にのみ、API キーがそこに送られます。"
+            "value" : "このモデルの推論エンドポイントが FlowDown の外で変更されました。\n\n変更前：%@\n変更後：%@\n\n許可した場合にのみ、Authorization トークンがそこに送られます。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "이 모델의 추론 엔드포인트가 FlowDown 밖에서 변경되었습니다.\n\n이전: %@\n현재: %@\n\n허용한 경우에만 API 키를 그곳으로 보냅니다."
+            "value" : "이 모델의 추론 엔드포인트가 FlowDown 밖에서 변경되었습니다.\n\n이전: %@\n현재: %@\n\n허용한 경우에만 Authorization 토큰을 그곳으로 보냅니다."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "这个模型的推理端点在浮望以外被改过。\n\n原来：%@\n现在：%@\n\n只有你允许，浮望才会把 API 密钥发过去。"
+            "value" : "此模型的推理端点已在浮望以外被修改。\n\n原端点：%@\n现端点：%@\n\n经你允许后，浮望才会将授权令牌发送到新的端点。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "這個模型的推理端點在浮望以外被改過。\n\n原來：%@\n現在：%@\n\n只有你允許，浮望才會把 API 金鑰傳過去。"
+            "value" : "此模型的推理端點已在浮望以外被修改。\n\n原端點：%@\n現端點：%@\n\n經你允許後，浮望才會將授權權杖傳送到新的端點。"
           }
         }
       }
     },
-    "The address this model gets its model list from was changed outside FlowDown.\n\nBefore: %@\nNow: %@\n\nYour API key is sent there only if you allow it." : {
+    "The address this model gets its model list from was changed outside FlowDown.\n\nBefore: %@\nNow: %@\n\nYour authorization token is sent there only if you allow it." : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Die Adresse, von der dieses Modell seine Modellliste lädt, wurde außerhalb von FlowDown geändert.\n\nVorher: %@\nJetzt: %@\n\nIhr API-Schlüssel wird nur dorthin gesendet, wenn Sie es erlauben."
+            "value" : "Die Adresse, von der dieses Modell seine Modellliste lädt, wurde außerhalb von FlowDown geändert.\n\nVorher: %@\nJetzt: %@\n\nIhr Autorisierungs-Token wird nur dorthin gesendet, wenn Sie es erlauben."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The address this model gets its model list from was changed outside FlowDown.\n\nBefore: %@\nNow: %@\n\nYour API key is sent there only if you allow it."
+            "value" : "The address this model gets its model list from was changed outside FlowDown.\n\nBefore: %@\nNow: %@\n\nYour authorization token is sent there only if you allow it."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "La dirección de la que este modelo obtiene su lista de modelos se cambió fuera de FlowDown.\n\nAntes: %@\nAhora: %@\n\nTu clave API solo se enviará allí si lo permites."
+            "value" : "La dirección de la que este modelo obtiene su lista de modelos se cambió fuera de FlowDown.\n\nAntes: %@\nAhora: %@\n\nTu token de autorización solo se enviará allí si lo permites."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "L’adresse d’où ce modèle obtient sa liste de modèles a été modifiée hors de FlowDown.\n\nAvant : %@\nMaintenant : %@\n\nVotre clé API n’y est envoyée que si vous l’autorisez."
+            "value" : "L’adresse d’où ce modèle obtient sa liste de modèles a été modifiée hors de FlowDown.\n\nAvant : %@\nMaintenant : %@\n\nVotre jeton d’autorisation n’y est envoyé que si vous l’autorisez."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "このモデルがモデル一覧を取得するアドレスが FlowDown の外で変更されました。\n\n変更前：%@\n変更後：%@\n\n許可した場合にのみ、API キーがそこに送られます。"
+            "value" : "このモデルがモデル一覧を取得するアドレスが FlowDown の外で変更されました。\n\n変更前：%@\n変更後：%@\n\n許可した場合にのみ、Authorization トークンがそこに送られます。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "이 모델이 모델 목록을 가져오는 주소가 FlowDown 밖에서 변경되었습니다.\n\n이전: %@\n현재: %@\n\n허용한 경우에만 API 키를 그곳으로 보냅니다."
+            "value" : "이 모델이 모델 목록을 가져오는 주소가 FlowDown 밖에서 변경되었습니다.\n\n이전: %@\n현재: %@\n\n허용한 경우에만 Authorization 토큰을 그곳으로 보냅니다."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "这个模型的模型列表地址在浮望以外被改过。\n\n原来：%@\n现在：%@\n\n只有你允许，浮望才会把 API 密钥发过去。"
+            "value" : "此模型的模型列表地址已在浮望以外被修改。\n\n原地址：%@\n现地址：%@\n\n经你允许后，浮望才会将授权令牌发送到新的地址。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "這個模型的模型列表位址在浮望以外被改過。\n\n原來：%@\n現在：%@\n\n只有你允許，浮望才會把 API 金鑰傳過去。"
+            "value" : "此模型的模型列表位址已在浮望以外被修改。\n\n原位址：%@\n現位址：%@\n\n經你允許後，浮望才會將授權權杖傳送到新的位址。"
           }
         }
       }
@@ -76699,13 +76983,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "替换还没发出的内容？"
+            "value" : "替换尚未发送的内容？"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "取代還沒送出的內容？"
+            "value" : "取代尚未傳送的內容？"
           }
         },
         "ja" : {
@@ -76855,13 +77139,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "对这个模板的修改还没保存。"
+            "value" : "此模板的修改尚未保存。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "對這個範本的修改還沒儲存。"
+            "value" : "此範本的修改尚未儲存。"
           }
         },
         "ja" : {
@@ -77011,13 +77295,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "这条回复还没保存：%@"
+            "value" : "此回复尚未保存：%@"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "這則回覆還沒儲存：%@"
+            "value" : "此回覆尚未儲存：%@"
           }
         },
         "ja" : {
@@ -77100,6 +77384,1254 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Actualiza también FlowDown en tus otros dispositivos. El contenido nuevo de los dispositivos con versiones anteriores aparecerá aquí cuando se actualicen."
+          }
+        }
+      }
+    },
+    "Reading previous iCloud history, 1 item so far." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reading previous iCloud history, 1 item so far."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在读取旧版 iCloud 历史记录，已读取 1 条。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在讀取舊版 iCloud 歷史記錄，已讀取 1 筆。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "以前のiCloud履歴を読み込み中、これまでに 1 件。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이전 iCloud 기록을 읽는 중, 지금까지 1개."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Früherer iCloud-Verlauf wird gelesen, bisher 1 Eintrag."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Leyendo el historial anterior de iCloud, 1 elemento hasta ahora."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lecture de l'historique iCloud précédent, 1 élément jusqu'ici."
+          }
+        }
+      }
+    },
+    "Reading previous iCloud history, %lld items so far." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reading previous iCloud history, %lld items so far."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在读取旧版 iCloud 历史记录，已读取 %lld 条。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在讀取舊版 iCloud 歷史記錄，已讀取 %lld 筆。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "以前のiCloud履歴を読み込み中、これまでに %lld 件。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이전 iCloud 기록을 읽는 중, 지금까지 %lld개."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Früherer iCloud-Verlauf wird gelesen, bisher %lld Einträge."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Leyendo el historial anterior de iCloud, %lld elementos hasta ahora."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lecture de l'historique iCloud précédent, %lld éléments jusqu'ici."
+          }
+        }
+      }
+    },
+    "Conversation Count (Migration Page)" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld 件"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld개"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld 个"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld 個"
+          }
+        }
+      }
+    },
+    "%lld conversations added" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld conversations added"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld Unterhaltungen hinzugefügt"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld conversaciones añadidas"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld conversations ajoutées"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld 件の会話を追加"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "대화 %lld개 추가됨"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "新增 %lld 个对话"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "新增 %lld 個對話"
+          }
+        }
+      }
+    },
+    "%lld items read" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld items read"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld Einträge gelesen"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld elementos leídos"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld éléments lus"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld 件を読み込み済み"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld개 읽음"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已读取 %lld 条"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已讀取 %lld 筆"
+          }
+        }
+      }
+    },
+    "%lld more were deleted by you and were not moved again." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld more were deleted by you and were not moved again."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld weitere hast du gelöscht, sie wurden nicht erneut übertragen."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Otras %lld las eliminaste tú y no se han vuelto a mover."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld autres ont été supprimées par vous et n'ont pas été transférées de nouveau."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ほかに、削除済みの %lld 件は移行していません。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "그 밖에 삭제하신 %lld개는 다시 이전하지 않았습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "另有 %lld 个对话已由你删除，未再次迁移。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "另有 %lld 個對話已由你刪除，未再次遷移。"
+          }
+        }
+      }
+    },
+    "1 conversation added" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1 conversation added"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1 Unterhaltung hinzugefügt"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1 conversación añadida"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1 conversation ajoutée"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1 件の会話を追加"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "대화 1개 추가됨"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "新增 1 个对话"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "新增 1 個對話"
+          }
+        }
+      }
+    },
+    "1 item read" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1 item read"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1 Eintrag gelesen"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1 elemento leído"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1 élément lu"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1 件を読み込み済み"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1개 읽음"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已读取 1 条"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已讀取 1 筆"
+          }
+        }
+      }
+    },
+    "1 more was deleted by you and was not moved again." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1 more was deleted by you and was not moved again."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1 weitere hast du gelöscht, sie wurde nicht erneut übertragen."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Otra la eliminaste tú y no se ha vuelto a mover."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1 autre a été supprimée par vous et n'a pas été transférée de nouveau."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ほかに、削除済みの 1 件は移行していません。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "그 밖에 삭제하신 1개는 다시 이전하지 않았습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "另有 1 个对话已由你删除，未再次迁移。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "另有 1 個對話已由你刪除，未再次遷移。"
+          }
+        }
+      }
+    },
+    "All Moved" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "All Moved"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alles übertragen"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Todo se ha movido"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tout est transféré"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移行が完了しました"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이전 완료"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "迁移完成"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "遷移完成"
+          }
+        }
+      }
+    },
+    "Conversations (Migration Page)" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Conversations"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unterhaltungen"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Conversaciones"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Conversations"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "会話"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "대화"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "对话"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "對話"
+          }
+        }
+      }
+    },
+    "Data from the earlier version of FlowDown is being converted to the new format. The original data is not changed." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Data from the earlier version of FlowDown is being converted to the new format. The original data is not changed."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die Daten der früheren Version von FlowDown werden in das neue Format umgewandelt. Die ursprünglichen Daten bleiben unverändert."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Los datos de la versión anterior de FlowDown se están convirtiendo al nuevo formato. Los datos originales no se modifican."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Les données de la version antérieure de FlowDown sont converties au nouveau format. Les données d'origine ne sont pas modifiées."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "以前のバージョンの FlowDown のデータを新しい形式に変換しています。元のデータは変更されません。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이전 버전 FlowDown의 데이터를 새 형식으로 변환하고 있습니다. 원래 데이터는 변경되지 않습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "旧版浮望的数据将转换为新格式，\n原有数据将不会被修改。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "舊版浮望的資料將轉換為新格式，\n原有資料將不會被修改。"
+          }
+        }
+      }
+    },
+    "Data the earlier version of FlowDown left on this device and in iCloud. Keeping it does no harm, and you can delete it later in Maintenance." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Data the earlier version of FlowDown left on this device and in iCloud. Keeping it does no harm, and you can delete it later in Maintenance."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Daten, die die frühere Version von FlowDown auf diesem Gerät und in iCloud hinterlassen hat. Sie stören nicht, und du kannst sie später unter „Wartung“ löschen."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Datos que la versión anterior de FlowDown dejó en este dispositivo y en iCloud. Conservarlos no causa ningún problema y puedes eliminarlos más tarde en Mantenimiento."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Données que la version antérieure de FlowDown a laissées sur cet appareil et dans iCloud. Les conserver ne pose aucun problème, et vous pourrez les supprimer plus tard dans Maintenance."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "以前のバージョンの FlowDown がこのデバイスと iCloud に残したデータです。残しておいても問題はなく、あとからメンテナンスで削除できます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이전 버전 FlowDown이 이 기기와 iCloud에 남긴 데이터입니다. 그대로 두어도 문제가 없으며, 나중에 유지 관리에서 삭제할 수 있습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "旧版浮望保存在这台设备和 iCloud 中的数据。保留不影响使用，之后也可以在“维护选项”中删除。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "舊版浮望儲存在這台裝置和 iCloud 中的資料。保留不影響使用，之後也可以在「維護選項」中刪除。"
+          }
+        }
+      }
+    },
+    "Delete Old Data…" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Delete Old Data…"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alte Daten löschen…"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eliminar datos antiguos…"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Supprimer les anciennes données…"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "古いデータを削除…"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이전 데이터 삭제…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "删除旧版数据…"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "刪除舊版資料…"
+          }
+        }
+      }
+    },
+    "Deleting…" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Deleting…"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Löschen…"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eliminando…"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suppression…"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "削除中…"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "삭제 중…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在删除…"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在刪除…"
+          }
+        }
+      }
+    },
+    "Everything from the earlier version is now in this version." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Everything from the earlier version is now in this version."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alles aus der früheren Version ist jetzt in dieser Version."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Todo el contenido de la versión anterior ya está en esta versión."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tout le contenu de la version antérieure est maintenant dans cette version."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "以前のバージョンのデータは、すべてこのバージョンにあります。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이전 버전의 모든 데이터가 이제 이 버전에 있습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "旧版浮望的数据已全部迁移至新版本。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "舊版浮望的資料已全部遷移至新版本。"
+          }
+        }
+      }
+    },
+    "History" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "History"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verlauf"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Historial"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Historique"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "履歴"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "기록"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "历史记录"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "歷史記錄"
+          }
+        }
+      }
+    },
+    "Moving Your Data" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Moving Your Data"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Daten werden übertragen"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Moviendo tus datos"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transfert de vos données"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "データを移行しています"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "데이터를 이전하는 중"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在迁移数据"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在遷移資料"
+          }
+        }
+      }
+    },
+    "Nothing new" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nothing new"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nichts Neues"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nada nuevo"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rien de nouveau"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "新しいものはありません"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "새로운 항목 없음"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "没有新增对话"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "沒有新增對話"
+          }
+        }
+      }
+    },
+    "Nothing to move" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nothing to move"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nichts zu übertragen"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nada que mover"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rien à transférer"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移行するものはありません"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이전할 항목 없음"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无需迁移"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無需遷移"
+          }
+        }
+      }
+    },
+    "Older conversations from your other devices are being added. How long this takes depends on your connection and how much history there is. Conversations on this device are ready, so you don't have to wait here." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Older conversations from your other devices are being added. How long this takes depends on your connection and how much history there is. Conversations on this device are ready, so you don't have to wait here."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ältere Unterhaltungen von deinen anderen Geräten werden hinzugefügt. Wie lange das dauert, hängt von deiner Verbindung und der Menge des Verlaufs ab. Die Unterhaltungen auf diesem Gerät sind bereit, du musst also nicht hier warten."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se están añadiendo conversaciones antiguas de tus otros dispositivos. El tiempo que tarde depende de tu conexión y de cuánto historial haya. Las conversaciones de este dispositivo ya están listas, así que no tienes que esperar aquí."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Les anciennes conversations de vos autres appareils sont en cours d'ajout. La durée dépend de votre connexion et de la quantité d'historique. Les conversations de cet appareil sont prêtes, vous n'avez donc pas besoin d'attendre ici."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ほかのデバイスの古い会話を追加しています。かかる時間は、接続状況と履歴の量によって変わります。このデバイスの会話はもう使えるので、ここで待つ必要はありません。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "다른 기기의 이전 대화를 추가하고 있습니다. 걸리는 시간은 네트워크와 기록의 양에 따라 달라집니다. 이 기기의 대화는 이미 사용할 수 있으므로 여기에서 기다리지 않아도 됩니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在添加其他设备上的旧对话，所需时间取决于网络状况和历史记录的数量。这台设备上的对话已可使用，无需在此等待。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在加入其他裝置上的舊對話，所需時間取決於網路狀況和歷史記錄的數量。這台裝置上的對話已可使用，無需在此等待。"
+          }
+        }
+      }
+    },
+    "Previous iCloud" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Previous iCloud"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Früheres iCloud"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iCloud anterior"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ancien iCloud"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "以前の iCloud"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이전 iCloud"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "旧版 iCloud"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "舊版 iCloud"
+          }
+        }
+      }
+    },
+    "This Device" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This Device"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dieses Gerät"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este dispositivo"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cet appareil"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このデバイス"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 기기"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这台设备"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "這台裝置"
+          }
+        }
+      }
+    },
+    "Waiting" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Waiting"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wartet"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "En espera"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "En attente"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "待機中"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "대기 중"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "等待中"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "等待中"
           }
         }
       }

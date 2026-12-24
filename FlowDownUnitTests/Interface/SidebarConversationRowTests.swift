@@ -1,3 +1,4 @@
+import Combine
 @preconcurrency @testable import FlowDown
 import Foundation
 import Storage
@@ -289,6 +290,14 @@ struct SidebarConversationRowTests {
 
         let (window, selectionView) = await makeMountedSelectionView()
         defer { window.isHidden = true }
+        // The view takes the list published when it was made a moment later: after the 50 ms above when the main thread is
+        // busy. This one waits longer on the same queue, so the view's has had its turn, and what that published too.
+        let isQuiet = ConvTest.Flag()
+        let quiet = Publishers.CombineLatest(ConversationManager.shared.conversations, ChatSelection.shared.selection)
+            .debounce(for: .milliseconds(100), scheduler: DispatchQueue.main)
+            .sink { _ in isQuiet.value = true }
+        defer { quiet.cancel() }
+        try await ConvTest.waitUntil(timeout: .seconds(30)) { isQuiet.value }
 
         let pathA = try #require(selectionView.dataSource.indexPath(for: convA.id))
         let pathB = try #require(selectionView.dataSource.indexPath(for: convB.id))

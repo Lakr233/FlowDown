@@ -10,7 +10,13 @@ enum DataSyncFooterModel {
         migration: MigrationProgress,
         status: DataAreaSyncStatus,
         transfer: DataAreaSyncTransfer,
+        isHistoryUnread: Bool = false,
     ) -> String {
+        if migration.phase == .pullingLegacyCloud, migration.completed > 0 {
+            return migration.completed == 1
+                ? String(localized: "Reading previous iCloud history, 1 item so far.")
+                : String(format: String(localized: "Reading previous iCloud history, %lld items so far."), migration.completed)
+        }
         let input = SidebarSyncStatusInput(
             migration: migration,
             uploadingConversations: transfer.uploadingConversations,
@@ -20,7 +26,16 @@ enum DataSyncFooterModel {
         if let display = SidebarSyncStatusModel.display(for: input) {
             return String(localized: "\(display.text).")
         }
+        if status == .synced, isHistoryUnread {
+            return String(localized: "Previous iCloud history has not been fully read. To continue, choose Migrate Data in Maintenance.")
+        }
         return status.localizedDescription
+    }
+
+    /// Whether a part of the previous iCloud history is still missing, and nothing reads it now. Also a new install asks for that
+    /// history when sync is on: without old data nobody is told.
+    static func isHistoryUnread(_ snapshot: MigrationFlowSnapshot, hasOldData: @autoclosure () -> Bool) -> Bool {
+        snapshot.isHistoryUnread && !snapshot.progress.isMigrating && hasOldData()
     }
 
     static func footerText(statusSentence: String) -> String {
@@ -31,14 +46,15 @@ enum DataSyncFooterModel {
         migration: MigrationProgress,
         status: DataAreaSyncStatus,
         transfer: DataAreaSyncTransfer,
+        isHistoryUnread: Bool = false,
     ) -> String {
-        footerText(statusSentence: statusSentence(migration: migration, status: status, transfer: transfer))
+        footerText(statusSentence: statusSentence(migration: migration, status: status, transfer: transfer, isHistoryUnread: isHistoryUnread))
     }
 }
 
 #if DEBUG
     /// Debug-only fixed states for simulator screenshots of Settings > Data and its Maintenance page.
-    /// `FLOWDOWN_DATA_SYNC_PREVIEW=<synced|uploading|storage-full|off>` fixes the footer status;
+    /// `FLOWDOWN_DATA_SYNC_PREVIEW=<synced|uploading|reading|storage-full|off>` fixes the footer status;
     /// `FLOWDOWN_LEGACY_DATA_PREVIEW=<ready|incomplete|failed|deleted>` fixes the old-data rows in Maintenance. With `ready`,
     /// confirming the deletion runs against fakes that fail in iCloud, so nothing real is deleted.
     enum DataControlPreview {
@@ -49,6 +65,7 @@ enum DataSyncFooterModel {
             switch ProcessInfo.processInfo.environment[syncKey] {
             case "synced": (MigrationProgress(), .synced, .idle)
             case "uploading": (MigrationProgress(), .synced, DataAreaSyncTransfer(uploadingConversations: 3, downloadingConversations: 0))
+            case "reading": (MigrationProgress(phase: .pullingLegacyCloud, completed: 3335), .synced, .idle)
             case "storage-full": (MigrationProgress(), .storageFull, .idle)
             case "off": (MigrationProgress(), .syncOff, .idle)
             default: nil

@@ -156,6 +156,29 @@ public final class FDConvStore {
         set { runtimeState.withLock { $0.onUnwrittenChanged = newValue } }
     }
 
+    /// Writes what is shown but not in the file once more, after every write handed to the queue before. Throws when the
+    /// file still refuses something the person would miss. Nothing while the package is gone.
+    @MainActor
+    public func writeUnwritten() async throws {
+        let id = conversationId
+        let location = location
+        let unwritten = unwritten
+        let storeRef = StoreBox(self)
+        try await queue.perform {
+            guard !unwritten.isEmpty, !location.isMissing else { return }
+            defer { storeRef.store?.tellUnwrittenChange() }
+            do {
+                try Self.asyncWriteRules.withLock { $0.beforeWrite }?(id, 1)
+                try location.withPackage {
+                    try unwritten.write(to: ConversationPackage.jsonlURL(package: $0), filePresenter: storeRef.store?.ownFilePresenter)
+                }
+            } catch {
+                Logger.database.errorFile("[KWWK] still cannot write \(unwritten.lines.count) records to the file of conversation \(id): \(error)")
+                if unwritten.error != nil, !location.isMissing { throw error }
+            }
+        }
+    }
+
     /// How many times a failing async file write (`appendWithoutWaiting`, `eraseInFile`) is retried before reloading
     /// from disk (at least 1 retry = 2 total attempts; Ato 5738 item 1).
     public static var asyncWriteRetryCount: Int {
@@ -1048,8 +1071,28 @@ public final class FDConvStore {
             .appendingPathComponent("\(conversationId).json", isDirectory: false)
     }
 
+    /// Where a draft goes that has to make room for another one (`UnwrittenRecords`): `<conversation id>.<new id>.json`
+    /// beside it. An older version of the app leaves these files alone.
+    static func earlierReplyDraftURL(besides draft: URL) -> URL {
+        draft.deletingPathExtension().appendingPathExtension(newId()).appendingPathExtension(draft.pathExtension)
+    }
+
+    /// The drafts that made room for another one, the one kept first in front.
+    static func earlierReplyDraftURLs(besides draft: URL) -> [URL] {
+        let prefix = draft.deletingPathExtension().lastPathComponent + "."
+        let files = (try? FileManager.default.contentsOfDirectory(at: draft.deletingLastPathComponent(), includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        func kept(_ url: URL) -> Date { (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast }
+        return files.filter { $0.lastPathComponent.hasPrefix(prefix) && $0.lastPathComponent != draft.lastPathComponent }.sorted { kept($0) < kept($1) }
+    }
+
+    /// Removes everything kept beside the file of a conversation that is deleted.
+    static func removeReplyDrafts(conversationId: String, root: URL) {
+        let draft = replyDraftURL(conversationId: conversationId, root: root)
+        for url in earlierReplyDraftURLs(besides: draft) + [draft] { try? FileManager.default.removeItem(at: url) }
+    }
+
     /// Writes the draft over the one before it, whole (atomically), on the conversation's queue, unless that one holds a
-    /// finished reply that is not in the file.
+    /// finished reply that is not in the file. One from before the conversation was opened is moved aside.
     public func writeReplyDraft(_ draft: ReplyDraft) throws {
         guard !isClosed else { throw StoreError.closed(conversationId) }
         let unwritten = unwritten
@@ -1057,9 +1100,11 @@ public final class FDConvStore {
     }
 
     /// The draft, nil when there is none or it cannot be read.
-    public func readReplyDraft() -> ReplyDraft? {
-        let url = replyDraftURL
-        guard let data = try? queue.run("read the reply draft of conversation \(conversationId)", { try Data(contentsOf: url) }) else { return nil }
+    public func readReplyDraft() -> ReplyDraft? { try? readReplyDraft(at: replyDraftURL) }
+
+    /// Nil when what was read is no draft; throws when it cannot be read.
+    private func readReplyDraft(at url: URL) throws -> ReplyDraft? {
+        let data = try queue.run("read the reply draft of conversation \(conversationId)") { try Data(contentsOf: url) }
         return try? JSONDecoder().decode(ReplyDraft.self, from: data)
     }
 
@@ -1090,9 +1135,8 @@ public final class FDConvStore {
         }
     }
 
-    private func hasReplyDraft() -> Bool {
-        let url = replyDraftURL
-        return (try? queue.run("look for the reply draft of conversation \(conversationId)") { FileManager.default.fileExists(atPath: url.path) }) ?? false
+    private func hasReplyDraft(at url: URL) -> Bool {
+        (try? queue.run("look for the reply draft of conversation \(conversationId)") { FileManager.default.fileExists(atPath: url.path) }) ?? false
     }
 
     /// A draft left behind by a process that is gone (a crash mid-reply) written as the reply's interrupted record, then
@@ -1101,20 +1145,34 @@ public final class FDConvStore {
     /// (`completeInterruptedReply`). Nothing is written when the reply is in the file already, when nothing had arrived, or
     /// when the record it goes under is gone; the draft is removed then too. The draft's holders (generated images) are
     /// written after the reply's record, or, when there is none (only images arrived), where it would have gone; those in
-    /// the file already are not written again. A draft that cannot be read is removed; one that cannot be written stays for
-    /// the next open. Returns the reply record written, or the last holder written when only holders were.
+    /// the file already are not written again. A file that is no draft is removed. A draft that cannot be read stays for the
+    /// next open, and so does one that cannot be written, its reply shown and written before the next record. Returns the
+    /// reply record written, or the last holder written when only holders were. The drafts that made room for another one
+    /// are written first.
     ///
     /// Another device may have gone on meanwhile, and what it wrote may come before or after this. So nothing here is newer
     /// than when the reply was received, not even a select to keep pi's last line on the active branch: the conversation
     /// stays where the person went on. On the conversation's queue.
     @discardableResult
     public func recoverReplyDraft() throws -> ConversationEntry? {
-        guard !isClosed, hasReplyDraft() else { return nil }
-        guard let draft = readReplyDraft() else {
-            removeReplyDraft()
+        guard !isClosed else { return nil }
+        var written: ConversationEntry?
+        var failure: Error?
+        for url in Self.earlierReplyDraftURLs(besides: replyDraftURL) + [replyDraftURL] {
+            do { written = try recoverReplyDraft(at: url) ?? written } catch { failure = failure ?? error }
+        }
+        if let failure { throw failure }
+        return written
+    }
+
+    private func recoverReplyDraft(at url: URL) throws -> ConversationEntry? {
+        guard hasReplyDraft(at: url) else { return nil }
+        guard let draft = try readReplyDraft(at: url) else {
+            removeRecoveredDraft(at: url)
             return nil
         }
-        guard draft.launchId != Self.launchId else { return nil }
+        // Shown already, and nowhere but here.
+        guard draft.launchId != Self.launchId, !unwritten.lines.contains(where: { $0.id == draft.id }) else { return nil }
         func live(_ id: String?) -> ConversationEntry? { id.flatMap { tree.entry(id: $0) }.flatMap { $0.isErased ? nil : $0 } }
         func interrupted(_ id: String?) -> ConversationEntry? {
             guard let entry = live(id), case let .message(.assistant(message)) = entry.body, message.stopReason == Self.interruptedStopReason else { return nil }
@@ -1139,7 +1197,10 @@ public final class FDConvStore {
                 reply.stopReason = Self.interruptedStopReason
                 var record = Record(id: draft.id, parentId: draft.parentId, body: .message(.assistant(reply)))
                 record.milliseconds = received(under: draft.parentId)
-                written = try append(record, keepingLastLineOnActiveBranch: false)
+                do { written = try append(record, keepingLastLineOnActiveBranch: false) } catch {
+                    if (draft.holders ?? []).isEmpty { showRecovered(record, from: url, error: error) }
+                    throw error
+                }
             } else if half != nil, let parentId = draft.parentId {
                 // The file was replaced just now: the draft stays for the next open.
                 throw StoreError.unknownEntry(parentId)
@@ -1170,8 +1231,29 @@ public final class FDConvStore {
             }
         }
         try synchronize()
-        removeReplyDraft()
+        removeRecoveredDraft(at: url)
         return written
+    }
+
+    private func removeRecoveredDraft(at url: URL) {
+        let location = location
+        let unwritten = unwritten
+        try? fileWork("remove the recovered reply draft of conversation \(conversationId)") {
+            guard !location.isMissing else { return }
+            try unwritten.removeRecoveredDraft(at: url)
+        }
+    }
+
+    /// A recovered reply the file refused: in memory, and written before the next record, as one that just ended.
+    private func showRecovered(_ record: Record, from url: URL, error: Error) {
+        if error is StoreError { return }
+        if case .readOnly? = error as? DataAreaError { return }
+        let entry = ConversationEntry(id: record.id, parentId: record.parentId, timestamp: timestamp(of: record), fd: record.fd, body: record.body)
+        guard let line = try? ConversationLine(encoding: entry) else { return }
+        unwritten.addRecovered(line, from: url, error: error)
+        remember(line)
+        rebuildTree()
+        tellUnwrittenChange()
     }
 
     /// The whole reply into the record of its half, which keeps its id, place and time and gets a newer `fd.rev`: every
@@ -1502,9 +1584,11 @@ public final class FDConvStore {
     }
 
     /// Those of `ids` without a package under `root`. One the app named counts by its name, downloaded or not. Nil when that
-    /// cannot be told: a folder cannot be looked into, or a package that is not downloaded has a name the user gave it. For
-    /// callers off the main thread.
-    public static func idsWithoutPackage(_ ids: Set<String>, root: URL) -> Set<String>? {
+    /// cannot be told: a folder cannot be looked into, or a package that is not downloaded has a name the user gave it, and
+    /// `idOfRenamed` does not know whose it is. For callers off the main thread.
+    public static func idsWithoutPackage(
+        _ ids: Set<String>, root: URL, idOfRenamed: (URL) -> String? = { _ in nil },
+    ) -> Set<String>? {
         func folders(in parents: [URL]) -> [URL]? {
             guard let items = try? parents.flatMap(DataAreaItems.contents(of:)), items.allSatisfy({ $0.status == .downloaded }) else { return nil }
             return items.filter(\.isDirectory).map(\.url)
@@ -1525,7 +1609,7 @@ public final class FDConvStore {
             if ConversationPackage.isAppGivenName(name) {
                 shortIds.insert(String(name.suffix(8)))
             } else {
-                guard item.status == .downloaded, let id = conversationId(ofPackage: item.url) else { return nil }
+                guard let id = item.status == .downloaded ? conversationId(ofPackage: item.url) : idOfRenamed(item.url) else { return nil }
                 renamedIds.insert(id)
             }
         }
@@ -1831,6 +1915,11 @@ public final class FDConvStore {
     /// Takes a conversation off the list; the file goes once the list is empty.
     public static func removePendingDeletion(conversationId: String, in file: URL) throws {
         try removePendingDeletions(in: file) { $0.conversationId == conversationId.lowercased() }
+    }
+
+    /// The same, but a delete made after `deletedAt` stays on the list.
+    static func removePendingDeletion(conversationId: String, notAfter deletedAt: Int64, in file: URL) throws {
+        try removePendingDeletions(in: file) { $0.conversationId == conversationId.lowercased() && ($0.deletedAt ?? .min) <= deletedAt }
     }
 
     /// Takes an entry off the list if the list still holds it as it is (the launch clean-up: a delete may have listed the
@@ -2279,6 +2368,17 @@ public final class FDConvStore {
         return true
     }
 
+    /// How many records there are now and which is the last, for the log (`SyncLog`). What it returns is called on the
+    /// conversation's queue, once the writes handed to it before are done, and adds the size of the file.
+    public func logMark() -> @Sendable () -> String {
+        let mark = "records=\(contents.lines.count) last=\(SyncLog.record(contents.lines.last))"
+        return { [unwritten, location] in
+            let missing = unwritten.lines.count
+            let size = LocalDirectoryPackageScanner.jsonlStat(of: ConversationPackage.jsonlURL(package: location.url)).size
+            return "\(mark) bytes=\(size)\(missing > 0 ? " unwritten=\(missing)" : "")"
+        }
+    }
+
     /// Replaces in-memory contents with what was read from disk after an async write failed (`contents(at:with:)`; Ato
     /// 5738 item 1).
     public func replaceContentsFromFile(_ file: ConversationFileContents) {
@@ -2343,6 +2443,7 @@ public final class FDConvStore {
                                 try DataAreaFiles.replaceItem(at: actual, with: erased)
                             }
                         }
+                        if !keepingDraft { unwritten.removeEarlierDrafts(ofErased: ids) }
                         lastError = nil
                         break
                     } catch {
@@ -2409,7 +2510,7 @@ public final class FDConvStore {
         let unwritten = unwritten
         let erased: Data = try queue.run("erase records in the file of conversation \(conversationId)") {
             defer { storeRef.store?.tellUnwrittenChange() }
-            return try location.withPackage { package in
+            let erased = try location.withPackage { package in
                 try unwritten.write(to: ConversationPackage.jsonlURL(package: package), filePresenter: storeRef.store?.ownFilePresenter)
                 return try DataAreaFiles.writing(ConversationPackage.jsonlURL(package: package), options: .forReplacing, filePresenter: storeRef.store?.ownFilePresenter) { actual in
                     let erased = ConversationErasure.erase(ids: ids, rev: rev, in: try Data(contentsOf: actual), dropToolCalls: dropToolCalls)
@@ -2417,6 +2518,8 @@ public final class FDConvStore {
                     return erased
                 }
             }
+            if !keepingDraft { unwritten.removeEarlierDrafts(ofErased: ids) }
+            return erased
         }
         load(erased)
     }

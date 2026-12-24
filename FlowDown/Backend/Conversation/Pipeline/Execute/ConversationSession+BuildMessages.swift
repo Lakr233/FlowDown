@@ -288,7 +288,6 @@ extension ConversationSession {
         var existing = metadataDictionary(of: message) ?? [:]
         for (key, value) in dic { existing[key] = value }
         writeMetadata(existing, to: message)
-        logger.debugFile("[*] encoded additional info to message \(message.objectId) with value \(dic)")
     }
 
     func removeAdditionalInfoKeys(_ keys: [String], from message: Message) {
@@ -373,7 +372,7 @@ extension ConversationSession {
     func encodeToolRequestAndAttachToToolMessage(_ toolRequest: ToolRequest, message: Message) {
         let predic = (try? JSONEncoder().encode(toolRequest)).flatMap { try? JSONSerialization.jsonObject(with: $0, options: [.fragmentsAllowed]) as? [String: Any] } ?? [:]
         encodeAdditionalInfoAndAttachToMessage(message, dic: ["tool_request": predic])
-        logger.debugFile("[*] encoded tool request \(toolRequest.name) to message \(message.objectId) with value \(predic)")
+        logger.debugFile("[*] encoded tool request \(toolRequest.name) to message \(message.objectId)")
     }
 
     /// Stores a call the way it was sent: the request, its provider fields, and its place among the calls of one response.

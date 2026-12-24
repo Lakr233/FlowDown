@@ -422,7 +422,7 @@ struct DataAreaMigrationAppTests {
                     !statusView.isHidden && statusView.display?.tapAction == .showMigrationProgress
                 }
                 #expect(sidebar.conversationSelectionView.tableView.tableHeaderView == nil)
-                #expect(statusView.progressView.isHidden == false)
+                #expect(!statusView.progressBar.isHidden)
                 let bannerText = statusView.label.text ?? ""
                 #expect(bannerText.contains("1/3"))
                 #expect(!bannerText.contains(" · "))
@@ -1101,12 +1101,13 @@ struct DataAreaMigrationAppTests {
                 }
                 #expect(DataAreaMigrationCoordinator.shared.launchDecision.value == .notNeeded)
 
-                // While the previous iCloud history is read, conversations are NOT checked off (steps in order).
+                // While the previous iCloud history is read, the conversations of this device stay checked off: they were moved
+                // at an earlier launch, and are ready.
                 let duringPull = MigrationProgressViewState.make(from: DataAreaMigrationCoordinator.shared.uiSnapshot.value)
-                #expect(duringPull.steps.map(\.kind) == [.smallFiles, .legacyCloud, .conversations])
+                #expect(duringPull.steps.map(\.kind) == [.smallFiles, .conversations, .legacyCloud])
                 #expect(duringPull.steps[0].status == .completed)
-                #expect(duringPull.steps[1].status == .running(detail: nil))
-                #expect(duringPull.steps[2].status == .pending)
+                #expect(duringPull.steps[1].status == .completed)
+                #expect(duringPull.steps[2].status == .running(detail: nil))
                 try await ConvTest.waitUntil(timeout: .seconds(3)) {
                     !statusView.isHidden && statusView.label.text == String(localized: "Reading previous iCloud history")
                 }

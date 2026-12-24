@@ -63,12 +63,12 @@ enum LegacyDataCleanup {
     }
 
     /// Whether the 5.x -> 6.0 upgrade has fully finished for the active data area. All of these must hold:
-    /// - nothing is running (no pull, models/templates, or conversations step) and the progress page shows nothing
-    ///   deferred, pending, or failed;
+    /// - nothing is running (no pull, models/templates, or conversations step), "Migrate Data" is over, and the progress
+    ///   page shows nothing deferred, pending, or failed;
     /// - persisted: models/templates and conversations are done, the read-only legacy iCloud pull actually completed
     ///   and its conversations and deletions were migrated (`legacyPullCompletedOnce` is only set after that, in the
     ///   same run), it is not pending, and launch would not run the previous-iCloud-history catch-up;
-    /// - no failed items.
+    /// - no failed items, and nothing that waits for a file to be downloaded from iCloud.
     ///
     /// The snapshot alone is not enough: during a run it reports the pull as completed as soon as the pull ends,
     /// before the conversations it brought are migrated, and a run that stops there leaves the catch-up pending.
@@ -76,6 +76,7 @@ enum LegacyDataCleanup {
     static func isMigrationFullyCompleted(_ snapshot: MigrationFlowSnapshot, persisted: PersistedMigration) -> Bool {
         guard !snapshot.progress.isMigrating,
               snapshot.progress.phase != .stopped,
+              !snapshot.isUnfinished,
               snapshot.smallFilesCompleted,
               snapshot.conversationsCompleted,
               snapshot.legacyCloudPullCompleted,
@@ -93,6 +94,7 @@ enum LegacyDataCleanup {
             && state.legacyPullBlockedItems?.isEmpty != false
             && (state.legacyPullSkippedRecords ?? 0) == 0
             && state.failedItems.isEmpty
+            && state.itemsNotDownloaded?.isEmpty != false
             && !DataAreaMigrationCoordinator.needsLegacyHistoryCatchUp(
                 state: state,
                 areaIdentity: areaIdentity,
@@ -199,6 +201,8 @@ enum LegacyDataCleanupError: LocalizedError, Equatable {
     case cloudDeleteFailed
     case iCloudUnavailable
     case migrationNotFinished
+    /// It may be an old conversation. `name` is the one Files shows, without the extension.
+    case unreadableFile(name: String)
 
     var errorDescription: String? {
         switch self {
@@ -210,6 +214,12 @@ enum LegacyDataCleanupError: LocalizedError, Equatable {
             String(localized: "iCloud data cannot be accessed right now. Check your iCloud settings and try again.")
         case .migrationNotFinished:
             String(localized: "Old data can be deleted after everything from the earlier version has been moved to this version.")
+        case let .unreadableFile(name):
+            #if targetEnvironment(macCatalyst)
+                String(localized: "“\(name)” can't be read and may be one of your old conversations, so the old data was not deleted. Try again later.")
+            #else
+                String(localized: "“\(name)” can't be read and may be one of your old conversations, so the old data was not deleted. Try again later. If it still can't be read and you don't need it, you can delete it in the Files app.")
+            #endif
         }
     }
 }

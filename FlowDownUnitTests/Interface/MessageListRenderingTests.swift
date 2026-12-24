@@ -396,6 +396,45 @@ struct MessageListErrorAndRetainingTests {
         }
     }
 
+    /// iPhone, iPad and Mac widths, body text from the smallest to the largest accessibility size, in light and dark.
+    @Test(arguments: [320, 390, 744, 1400] as [CGFloat], [14, 17, 28, 53] as [CGFloat])
+    func `an error stays on one line, cut at its end before the arrow when it is too long`(width: CGFloat, fontSize: CGFloat) async throws {
+        try await withTemporarySession { session in
+            let notice = "此回复尚未保存：未能保存该文件，因为空间不足。"
+            let texts = ["Failed", notice, "This reply hasn't been saved yet: the volume is out of space.", String(repeating: "No answer from the server. ", count: 40)]
+            let entries = texts.map { text -> MessageListView.Entry in
+                let rep = MessageListView.MessageRepresentation(from: session.addAssistant(ReplyErrorDocument.document(for: text)))
+                return .error(rep.id, rep, text)
+            }
+            for style in [UIUserInterfaceStyle.light, .dark] {
+                try withWindow(size: CGSize(width: width, height: 1200)) { window, _ in
+                    window.overrideUserInterfaceStyle = style
+                    let list = makeHostedList(in: window, entries: [])
+                    list.theme.fonts.body = .systemFont(ofSize: fontSize)
+                    list.listView.apply(entries)
+                    list.listView.layoutIfNeeded()
+                    let insets = MessageListView.listRowInsets(for: width)
+                    let oneLine = ActivitySummaryView.headerHeight(font: ErrorMessageView.font(from: list.theme.fonts.body))
+                    var isCut: [Bool] = []
+                    for (index, entry) in entries.enumerated() {
+                        let row = try #require(list.listView.rowView(for: entry.id) as? ErrorMessageView)
+                        row.layoutIfNeeded()
+                        let button = try #require(row.contentView.subviews.first), room = row.contentView.bounds.width
+                        let label = try #require(button.subviews.compactMap { $0 as? UILabel }.first), chevron = try #require(button.subviews.compactMap { $0 as? UIImageView }.first)
+                        #expect(row.bounds.height == oneLine + insets.bottom && button.frame.height == oneLine, "\(texts[index]) takes \(row.bounds.height)")
+                        #expect(label.numberOfLines == 1 && label.lineBreakMode == .byTruncatingTail && label.textColor == .systemRed)
+                        #expect(label.frame.height == oneLine && chevron.frame.minX >= label.frame.maxX && chevron.frame.midY == label.frame.midY)
+                        #expect(button.frame.maxX <= room + 0.5, "\(texts[index]) goes past its row")
+                        isCut.append(label.intrinsicContentSize.width > label.bounds.width + 1)
+                        if isCut[index] { #expect(button.frame.width >= room - 1, "\(texts[index]) is cut although there is room") }
+                    }
+                    #expect(isCut.first == false && isCut.last == true, "\(isCut)")
+                    if fontSize == 17 { #expect(isCut[1] == (width < 500), "the notice: \(isCut)") }
+                }
+            }
+        }
+    }
+
     @Test
     func retainedRows_preserveIdentityNeverReuseDropOnRemovalAndResizeOffScreen() throws {
         @MainActor

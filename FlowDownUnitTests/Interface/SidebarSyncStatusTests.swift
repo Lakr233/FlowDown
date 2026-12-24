@@ -176,7 +176,7 @@ struct SidebarSyncStatusTests {
         #expect(row.label.lineBreakMode == .byTruncatingTail)
         #expect(row.accessibilityLabel == row.label.text)
         // First record starts a 15-item batch, so the bar is visible at zero.
-        #expect(row.progressView.isHidden == false)
+        #expect(!row.progressBar.isHidden && row.progressBar.fraction == 0)
 
         row.update(
             migration: MigrationProgress(),
@@ -184,11 +184,11 @@ struct SidebarSyncStatusTests {
             transfer: DataAreaSyncTransfer(uploadingConversations: 0, downloadingConversations: 5),
         )
         #expect(row.label.text == String(localized: "Downloading \(5) conversations"))
-        #expect(abs(Double(row.progressView.progress) - 10.0 / 15.0) < 0.001)
+        #expect(abs((row.progressBar.fraction ?? 0) - 10.0 / 15.0) < 0.001)
 
         row.update(migration: MigrationProgress(), status: .storageFull, transfer: .idle)
         #expect(row.label.text == String(localized: "iCloud storage is full"))
-        #expect(row.progressView.isHidden)
+        #expect(row.progressBar.isHidden)
 
         var taps: [SidebarSyncStatusDisplay.TapAction] = []
         row.onTap = { taps.append($0) }

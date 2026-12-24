@@ -2,9 +2,7 @@
 
 ## Overview
 
-FlowDown supports visual understanding through local MLX or cloud vision models. Images go straight to the selected model, which must support Vision. EXIF data is always stripped from images. When **Settings → General → Editor → Compress Image** is on (default), images are also resized to ~1024 px.
-
-![Image compression setting](../../../res/screenshots/imgs/flowdown-chat-compression-feature-ui.png)
+FlowDown supports visual understanding through local MLX or cloud vision models. Images go straight to the selected model, which must support Vision. EXIF data is always stripped from images, and larger images are resized to ~2048 px.
 
 ## Quick Start
 
@@ -19,7 +17,6 @@ Thumbnails appear above the composer; tap or hover to preview, rename, or remove
 ## Configuration Checklist
 
 - **Enable Vision capability**: Turn on Vision under **Settings → Model** (local) or on the cloud model edit page. Forcing Vision on unsupported models will fail.
-- **Compress Image**: **Settings → General → Editor → Compress Image**, on by default to shorten uploads and remove EXIF data.
 
 ![Model capability configuration](../../../res/screenshots/imgs/ai-model-capability-configuration.png)
 
@@ -30,7 +27,7 @@ Thumbnails appear above the composer; tap or hover to preview, rename, or remove
 
 Images already in a conversation follow the same rule. If you switch to a text-only model later, it receives any text stored with the attachment; an image without stored text is left out of the request.
 
-Images are always EXIF-stripped; compression depends on the Compress Image toggle.
+Images are always EXIF-stripped and compressed.
 
 ## Prompting & Verification
 

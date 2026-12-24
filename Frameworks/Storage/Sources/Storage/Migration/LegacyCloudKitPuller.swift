@@ -333,6 +333,8 @@ public struct LegacyPullRequest: Sendable {
     public var completedAccounts: Set<String>
     /// Called with `true` when records start being read from iCloud and with `false` when that ends, however it ends.
     public var onFetching: @Sendable (Bool) -> Void
+    /// Called while records are being read with how many were read so far, earlier launches included.
+    public var onRecordsRead: @Sendable (Int) -> Void
     /// Whether stopping at a record iCloud could not deliver counts towards going on without it.
     public var countsIncompleteAttempt: Bool
 
@@ -343,6 +345,7 @@ public struct LegacyPullRequest: Sendable {
         stageFolder: URL,
         completedAccounts: Set<String> = [],
         onFetching: @escaping @Sendable (Bool) -> Void = { _ in },
+        onRecordsRead: @escaping @Sendable (Int) -> Void = { _ in },
         countsIncompleteAttempt: Bool = true,
     ) {
         self.sinceChangeToken = sinceChangeToken
@@ -351,6 +354,7 @@ public struct LegacyPullRequest: Sendable {
         self.stageFolder = stageFolder
         self.completedAccounts = completedAccounts
         self.onFetching = onFetching
+        self.onRecordsRead = onRecordsRead
         self.countsIncompleteAttempt = countsIncompleteAttempt
     }
 }
@@ -575,11 +579,13 @@ public final class LegacyCloudKitPuller: LegacyCloudKitPulling, @unchecked Senda
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
             return .skipped
         }
+        let counter = LegacyPullCounter(report: request.onRecordsRead)
         return await LegacyPullRunner(
             zoneNames: [Self.zoneID.zoneName],
             fetcher: LegacyCloudKitZoneFetcher(
                 container: CKContainer(identifier: containerIdentifier),
                 incomingFolder: LegacyPullStage.incomingFolder(in: request.stageFolder),
+                onRecord: { counter.recordArrived() },
             ),
             policy: LegacyPullTimeoutPolicy(inactivityTimeout: request.timeout),
             stageFolder: request.stageFolder,
@@ -587,6 +593,7 @@ public final class LegacyCloudKitPuller: LegacyCloudKitPulling, @unchecked Senda
             completedAccounts: request.completedAccounts,
             onFetching: request.onFetching,
             countsIncompleteAttempt: request.countsIncompleteAttempt,
+            counter: counter,
         ).run()
     }
 }
@@ -601,6 +608,8 @@ private struct LegacyCloudKitZoneFetcher: LegacyZoneFetching {
     let container: CKContainer
     /// Where payloads that come as files are kept until their batch is saved.
     let incomingFolder: URL
+    /// Called for every record as it arrives, before its batch is complete.
+    let onRecord: @Sendable () -> Void
 
     /// `record` for the stage. Large inline payloads and `CKAsset` files are spilled to `incomingFolder` immediately so
     /// they do not sit in memory while the rest of the batch is received. `nil` when iCloud did not deliver an asset;
@@ -715,6 +724,7 @@ private struct LegacyCloudKitZoneFetcher: LegacyZoneFetching {
                     s.undelivered.append(recordID.recordName)
                 }
             }
+            if fetched != nil { onRecord() }
         }
         operation.recordWithIDWasDeletedBlock = { recordID, _ in
             collected.withLockUnchecked { s in

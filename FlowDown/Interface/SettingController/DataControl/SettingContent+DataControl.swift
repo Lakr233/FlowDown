@@ -4,6 +4,30 @@ import ConfigurableKit
 import Storage
 import UIKit
 
+extension DataAreaSwitchOutcome {
+    /// What is said after the iCloud Sync switch was used and something is missing in the list since. What waits for a
+    /// download when sync is turned on is in the list, as downloading, and gets no notice. What could not be read or stored
+    /// goes first: what is said of it is true of what is not downloaded, too.
+    var notice: (title: String.LocalizationValue, message: String.LocalizationValue)? {
+        guard case let .switched(area, report) = self else { return nil }
+        if area.kind == .iCloud {
+            guard !report.failedItems.isEmpty else { return nil }
+            return (
+                "Some Items Could Not Be Moved to iCloud",
+                "They are still on this device, but won't appear for now. FlowDown will try again automatically."
+            )
+        }
+        if !report.failedItems.isEmpty {
+            return ("Some Items Could Not Be Copied", "They are still in iCloud. Turn iCloud Sync back on to see them.")
+        }
+        guard !report.waitingForDownload.isEmpty else { return nil }
+        return (
+            "Some Items Could Not Be Copied",
+            "Some items in iCloud have not finished downloading and were not copied to this device. Turn iCloud Sync back on while online to access them."
+        )
+    }
+}
+
 extension SettingController.SettingContent {
     class DataControlController: SettingPageController {
         weak var syncToggleRow: ConfigurableToggleActionView?
@@ -22,7 +46,7 @@ extension SettingController.SettingContent {
 
         override func viewWillAppear(_ animated: Bool) {
             super.viewWillAppear(animated)
-            syncToggleRow?.boolValue = SyncSettings.isSyncEnabled
+            syncToggleRow?.boolValue = DataAreaSwitchCoordinator.shared.showsSyncOn
             DataAreaSyncStatusMonitor.shared.refresh()
             // The old data may have been deleted in Maintenance.
             applyUpdateOtherDevices(DataAreaMigrationCoordinator.shared.uiSnapshot.value)
@@ -39,6 +63,22 @@ extension SettingController.SettingContent {
             ).createView())
         }
 
+        func setSync(_ enabled: Bool) {
+            Indicator.progress(title: "Updating iCloud Sync...", controller: self) { [weak self] completion in
+                do {
+                    let outcome = try await DataAreaSwitchCoordinator.shared.setSyncEnabled(enabled)
+                    await completion { [weak self] in
+                        self?.syncToggleRow?.boolValue = SyncSettings.isSyncEnabled
+                        guard let notice = outcome.notice else { return }
+                        self?.presentSettingAlert(title: notice.title, message: notice.message, allowSimpleDispose: true)
+                    }
+                } catch {
+                    await MainActor.run { [weak self] in self?.syncToggleRow?.boolValue = SyncSettings.isSyncEnabled }
+                    throw error
+                }
+            }
+        }
+
         private func setupDataAreaSyncSection() {
             DataAreaSyncStatusMonitor.shared.start()
 
@@ -46,50 +86,20 @@ extension SettingController.SettingContent {
                 icon: "icloud",
                 title: "Enable iCloud Sync",
                 description: "Keep your conversations, models, and templates up to date across your devices with iCloud.",
-                isOn: SyncSettings.isSyncEnabled,
+                isOn: DataAreaSwitchCoordinator.shared.showsSyncOn,
             )
             syncToggleRow = syncToggle
             syncToggle.actionBlock = { [weak self, weak syncToggle] value in
                 guard let self else { return }
                 if value {
-                    Indicator.progress(title: "Updating iCloud Sync...", controller: self) { completion in
-                        do {
-                            _ = try await DataAreaSwitchCoordinator.shared.setSyncEnabled(true)
-                            await completion { [weak syncToggle] in
-                                syncToggle?.boolValue = SyncSettings.isSyncEnabled
-                            }
-                        } catch {
-                            await MainActor.run { syncToggle?.boolValue = SyncSettings.isSyncEnabled }
-                            throw error
-                        }
-                    }
+                    setSync(true)
                 } else {
                     presentSettingAlert(
                         title: "Disable iCloud Sync",
                         message: "Your data will be kept on this device. Existing iCloud data will not be deleted.",
                         confirmTitle: "Disable", cancelTitle: "Keep Enabled",
                         onCancel: { syncToggle?.boolValue = true },
-                        onConfirm: { [weak self, weak syncToggle] in
-                            guard let self else { return }
-                            Indicator.progress(title: "Updating iCloud Sync...", controller: self) { completion in
-                                do {
-                                    let outcome = try await DataAreaSwitchCoordinator.shared.setSyncEnabled(false)
-                                    await completion { [weak self, weak syncToggle] in
-                                        syncToggle?.boolValue = SyncSettings.isSyncEnabled
-                                        if case let .switched(_, report) = outcome, !report.waitingForDownload.isEmpty {
-                                            self?.presentSettingAlert(
-                                                title: "Some Items Could Not Be Copied",
-                                                message: "Some items in iCloud have not finished downloading and were not copied to this device. Turn iCloud Sync back on while online to access them.",
-                                                allowSimpleDispose: true,
-                                            )
-                                        }
-                                    }
-                                } catch {
-                                    await MainActor.run { syncToggle?.boolValue = SyncSettings.isSyncEnabled }
-                                    throw error
-                                }
-                            }
-                        },
+                        onConfirm: { [weak self] in self?.setSync(false) },
                     )
                 }
             }
@@ -135,15 +145,17 @@ extension SettingController.SettingContent {
 
             let monitor = DataAreaSyncStatusMonitor.shared
             let migration = DataAreaMigrationCoordinator.shared
-            applySyncStatus(monitor.status.value, transfer: monitor.transfer.value, migration: migration.progress.value)
+            applySyncStatus(
+                monitor.status.value, transfer: monitor.transfer.value, migration: migration.progress.value, snapshot: migration.uiSnapshot.value,
+            )
             applyUnreadableSummary(monitor.unreadableSummary.value)
             applyUpgradeIssues(migration.failedItems.value)
             applyUpdateOtherDevices(migration.uiSnapshot.value)
 
-            Publishers.CombineLatest3(monitor.status, monitor.transfer, migration.progress)
+            Publishers.CombineLatest4(monitor.status, monitor.transfer, migration.progress, migration.uiSnapshot)
                 .receive(on: DispatchQueue.main)
-                .sink { [weak self] status, transfer, progress in
-                    self?.applySyncStatus(status, transfer: transfer, migration: progress)
+                .sink { [weak self] status, transfer, progress, snapshot in
+                    self?.applySyncStatus(status, transfer: transfer, migration: progress, snapshot: snapshot)
                 }
                 .store(in: &cancellables)
 
@@ -163,15 +175,22 @@ extension SettingController.SettingContent {
                 .store(in: &cancellables)
         }
 
-        private func applySyncStatus(_ status: DataAreaSyncStatus, transfer: DataAreaSyncTransfer, migration: MigrationProgress) {
+        private func applySyncStatus(
+            _ status: DataAreaSyncStatus, transfer: DataAreaSyncTransfer, migration: MigrationProgress, snapshot: MigrationFlowSnapshot,
+        ) {
             var footerState = (migration: migration, status: status, transfer: transfer)
+            var isHistoryUnread = DataSyncFooterModel.isHistoryUnread(snapshot, hasOldData: LegacyDataCleanup.hasLegacyData(
+                hasLegacyDatabase: AppEnvironment.current.legacyDatabase.hasLegacyDatabase,
+                state: DataAreaMigrationCoordinator.shared.currentState,
+            ))
             #if DEBUG
-                if let preview = DataControlPreview.syncFooter { footerState = preview }
+                if let preview = DataControlPreview.syncFooter { (footerState, isHistoryUnread) = (preview, false) }
             #endif
             let text = DataSyncFooterModel.footerText(
                 migration: footerState.migration,
                 status: footerState.status,
                 transfer: footerState.transfer,
+                isHistoryUnread: isHistoryUnread,
             )
             if syncFooterView?.titleLabel.text != text {
                 syncFooterView?.with(rawFooter: text)
@@ -179,7 +198,7 @@ extension SettingController.SettingContent {
             footerOpensSystemSettings = footerState.status.opensSystemSettingsOnTap
             syncToggleRow?.switchView.isEnabled = (status != .switching)
             if status != .switching {
-                syncToggleRow?.boolValue = SyncSettings.isSyncEnabled
+                syncToggleRow?.boolValue = DataAreaSwitchCoordinator.shared.showsSyncOn
             }
         }
 
@@ -311,7 +330,7 @@ extension SettingController.SettingContent {
         private var cancellables: Set<AnyCancellable> = []
         /// Set when the last "Delete Old Data" attempt failed; the row then asks to try again.
         private(set) var legacyDeletionFailed = false
-        private var isPreparingLegacyDeletion = false
+        private static var isPreparingLegacyDeletion = false
         /// Injected by tests (and the DEBUG preview) to delete old data without touching real files or CloudKit.
         var legacyCleanupDependencies: LegacyDataCleanup.Dependencies?
         var hasLegacyDatabaseProvider: () -> Bool = { AppEnvironment.current.legacyDatabase.hasLegacyDatabase }
@@ -406,7 +425,16 @@ extension SettingController.SettingContent {
                 title: "Delete Old Data",
                 description: "Remove the data an earlier version of FlowDown kept on this device and in iCloud.",
             ) { [weak self] _ in
-                self?.presentDeleteLegacyDataConfirmation()
+                guard let self else { return }
+                Self.presentDeleteLegacyDataConfirmation(from: self) { [weak self] in
+                    guard let self else { return }
+                    Indicator.progress(title: "Deleting...", controller: self) { completion in
+                        try await self.performLegacyDataDeletion()
+                        await completion { [weak self] in
+                            Indicator.present(title: "Deleted", referencingView: self?.view)
+                        }
+                    }
+                }
             }
             deleteLegacyDataRow = deleteRow
             deleteLegacyDataContainer = deleteRow.superview
@@ -418,6 +446,11 @@ extension SettingController.SettingContent {
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] snapshot in self?.applyLegacyDataRows(snapshot) }
                 .store(in: &cancellables)
+            // The migration page may have been closed while it deletes.
+            OldDataDeletionRun.shared.phase
+                .dropFirst()
+                .sink { [weak self] _ in self?.applyLegacyDataRows(migration.uiSnapshot.value) }
+                .store(in: &cancellables)
         }
 
         private func performPreviousICloudReimport(from controller: UIViewController) {
@@ -425,15 +458,17 @@ extension SettingController.SettingContent {
         }
 
         /// Shows "Migrate Data" until old data has been deleted, and "Delete Old Data" only once the upgrade has
-        /// fully finished with nothing failed.
+        /// fully finished with nothing failed. While the migration page deletes, and until it was ended after that, it is behind
+        /// "Migrate Data".
         func applyLegacyDataRows(_ snapshot: MigrationFlowSnapshot) {
             let deleted = LegacyDataCleanup.isDeleted(defaults: currentCleanupDependencies.defaults)
-            var showMigrate = !deleted
+            var showMigrate = !deleted || OldDataDeletionRun.shared.isOnPage
             let persisted = persistedMigrationProvider()
             var showDelete = LegacyDataCleanup.canDelete(
                 snapshot, persisted: persisted, hasLegacyDatabase: hasLegacyDatabaseProvider(),
                 defaults: currentCleanupDependencies.defaults,
             )
+            if OldDataDeletionRun.shared.isRunning { showDelete = false }
             #if DEBUG
                 if legacyCleanupDependencies == nil, let preview = DataControlPreview.legacyRows {
                     showMigrate = preview.showMigrate
@@ -446,7 +481,7 @@ extension SettingController.SettingContent {
             deleteLegacyDataSeparator?.isHidden = !showDelete
             legacyDataHeaderContainer?.isHidden = !(showMigrate || showDelete)
             legacyDataHeaderSeparator?.isHidden = !(showMigrate || showDelete)
-            deleteLegacyDataRow?.descriptionLabel.text = legacyDeletionFailed
+            deleteLegacyDataRow?.descriptionLabel.text = legacyDeletionFailed || OldDataDeletionRun.shared.hasFailed
                 ? String(localized: "Some old data could not be deleted. Tap to try again.")
                 : String(localized: "Remove the data an earlier version of FlowDown kept on this device and in iCloud.")
         }
@@ -459,69 +494,79 @@ extension SettingController.SettingContent {
             return .live
         }
 
-        private func presentDeleteLegacyDataConfirmation() {
+        /// Also for the finished migration page.
+        static func presentDeleteLegacyDataConfirmation(from presenter: UIViewController, onConfirm: @escaping @MainActor () -> Void) {
             guard !isPreparingLegacyDeletion else { return }
             isPreparingLegacyDeletion = true
-            Task { [weak self] in
+            Task { [weak presenter] in
                 let message = await LegacyDataCleanup.confirmationMessage()
-                self?.isPreparingLegacyDeletion = false
-                self?.presentDeleteLegacyDataConfirmation(message: message)
+                isPreparingLegacyDeletion = false
+                guard let presenter else { return }
+                let alert = UIAlertController(title: String(localized: "Delete Old Data?"), message: message, preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: String(localized: "Cancel"), style: .cancel))
+                alert.addAction(UIAlertAction(title: String(localized: "Delete"), style: .destructive) { _ in onConfirm() })
+                presenter.presentOnTop(alert)
             }
-        }
-
-        private func presentDeleteLegacyDataConfirmation(message: String) {
-            let alert = UIAlertController(
-                title: String(localized: "Delete Old Data?"),
-                message: message,
-                preferredStyle: .alert,
-            )
-            alert.addAction(UIAlertAction(title: String(localized: "Cancel"), style: .cancel))
-            alert.addAction(UIAlertAction(title: String(localized: "Delete"), style: .destructive) { [weak self] _ in
-                guard let self else { return }
-                Indicator.progress(title: "Deleting...", controller: self) { completion in
-                    try await self.performLegacyDataDeletion()
-                    await completion { [weak self] in
-                        Indicator.present(title: "Deleted", referencingView: self?.view)
-                    }
-                }
-            })
-            presentOnTop(alert)
         }
 
         /// Runs after the person confirms. Re-checks eligibility, deletes, and refreshes the rows; on failure the
         /// "Delete Old Data" row stays and asks to try again.
         @MainActor
         func performLegacyDataDeletion() async throws {
+            OldDataDeletionRun.shared.forgetResult()
             let dependencies = currentCleanupDependencies
             var skipsEligibilityCheck = false
             #if DEBUG
                 skipsEligibilityCheck = legacyCleanupDependencies == nil && DataControlPreview.legacyRows != nil
             #endif
-            let skipCheck = skipsEligibilityCheck
-            let persistedProvider = persistedMigrationProvider
             do {
-                try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
-                    // Re-check under the data-area gate so a migration or re-import started meanwhile blocks deletion.
-                    // A pending previous-iCloud-history catch-up also blocks it.
-                    let (snapshot, persisted) = await MainActor.run {
-                        (DataAreaMigrationCoordinator.shared.uiSnapshot.value, persistedProvider())
-                    }
-                    guard skipCheck || LegacyDataCleanup.isMigrationFullyCompleted(snapshot, persisted: persisted) else {
-                        throw LegacyDataCleanupError.migrationNotFinished
-                    }
-                    // Deletes the only copy of what 5.x wrote since, unless that is moved first.
-                    if !skipCheck, await (try? DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion()) != true {
-                        Logger.app.errorFile("[LegacyDataCleanup] not everything was moved, the old data stays")
-                        throw LegacyDataCleanupError.localDeleteFailed
-                    }
-                    try await LegacyDataCleanup.deleteLegacyData(using: dependencies)
-                }
+                try await Self.deleteLegacyData(
+                    using: dependencies, persisted: persistedMigrationProvider, skipsEligibilityCheck: skipsEligibilityCheck,
+                )
                 legacyDeletionFailed = false
                 applyLegacyDataRows(DataAreaMigrationCoordinator.shared.uiSnapshot.value)
             } catch {
                 legacyDeletionFailed = true
                 applyLegacyDataRows(DataAreaMigrationCoordinator.shared.uiSnapshot.value)
                 throw error
+            }
+        }
+
+        /// Deletes the old data after the person confirmed, once everything in it is moved. Also for the finished migration page.
+        static func deleteLegacyData(
+            using dependencies: LegacyDataCleanup.Dependencies = .live,
+            persisted persistedProvider: @escaping @Sendable () -> LegacyDataCleanup.PersistedMigration = { .live },
+            skipsEligibilityCheck skipCheck: Bool = false,
+        ) async throws {
+            try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
+                // Re-check under the data-area gate so a migration or re-import started meanwhile blocks deletion.
+                // A pending previous-iCloud-history catch-up also blocks it.
+                let (snapshot, persisted) = await MainActor.run {
+                    (DataAreaMigrationCoordinator.shared.uiSnapshot.value, persistedProvider())
+                }
+                guard skipCheck || LegacyDataCleanup.isMigrationFullyCompleted(snapshot, persisted: persisted) else {
+                    throw LegacyDataCleanupError.migrationNotFinished
+                }
+                // Deletes the only copy of what 5.x wrote since, unless that is moved first.
+                if !skipCheck {
+                    let isMoved: Bool
+                    do {
+                        isMoved = try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion()
+                    } catch let error as LegacyDataCleanupError {
+                        throw error
+                    } catch {
+                        Logger.app.errorFile("[LegacyDataCleanup] the old data cannot be moved: \(error)")
+                        if let file = error as? UnreadableConversationFile {
+                            throw LegacyDataCleanupError.unreadableFile(name: (file.name as NSString).deletingPathExtension)
+                        }
+                        isMoved = false
+                    }
+                    guard isMoved else {
+                        Logger.app.errorFile("[LegacyDataCleanup] not everything was moved, the old data stays")
+                        throw LegacyDataCleanupError.localDeleteFailed
+                    }
+                }
+                try await LegacyDataCleanup.deleteLegacyData(using: dependencies)
             }
         }
     }

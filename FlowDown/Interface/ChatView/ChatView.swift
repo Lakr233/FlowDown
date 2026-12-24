@@ -201,7 +201,8 @@ class ChatView: UIView {
     }
 
     func focusEditor() {
-        guard !isReadOnlyMigrationFallback else { return }
+        // Over the migration page the keyboard would cover its only button.
+        guard !isReadOnlyMigrationFallback, MigrationFlow.presentedEntry == nil else { return }
         editor.focus()
     }
 
@@ -492,7 +493,8 @@ class ChatView: UIView {
 
     private func removeUnusedListViews() {
         let activeIDs = Set(ConversationManager.shared.conversations.value.keys)
-        for key in messageListViews.keys where !activeIDs.contains(key) { messageListViews.removeValue(forKey: key)?.removeFromSuperview() }
+        // Never the one on the screen: a conversation opened before the update moved it is listed in lowercase since.
+        for key in messageListViews.keys where key != conversationIdentifier && !activeIDs.contains(key) { messageListViews.removeValue(forKey: key)?.removeFromSuperview() }
     }
 }
 
@@ -580,6 +582,12 @@ extension ChatView {
         var onCreateNewChat: (() -> Void)?
         var onSuggestSelection: ((Conversation.ID) -> Void)?
         private var conv: Conversation.ID?
+        private struct Shown: Equatable {
+            var identifier: Conversation.ID?
+            var title: String?
+            var icon: Data?
+        }
+        private var shown = Shown()
         private(set) lazy var menuHost: MenuHost = MenuHost.makeConversationHost(
             viewControllerProvider: { [weak self] in self?.parentViewController },
             place: currentMenuPlace(),
@@ -683,9 +691,13 @@ extension ChatView {
         func use(identifier: Conversation.ID?) {
             conv = identifier
             let conversation = ConversationManager.shared.conversation(identifier: identifier)
-            icon.image = conversation?.interfaceImage
             // Blank until a conversation is selected, so launch goes straight to its title instead of rolling through the fallback.
             let title = identifier.map { _ in conversation?.title ?? String(localized: "Untitled") }
+            // The list is published for a change of any conversation, one after the other during a migration.
+            let new = Shown(identifier: identifier, title: title, icon: conversation?.icon)
+            guard new != shown else { return }
+            shown = new
+            icon.image = conversation?.interfaceImage
             doWithAnimation { self.textLabel.text = title }
         }
 

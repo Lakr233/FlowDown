@@ -30,6 +30,59 @@ struct LogStoreTests {
         }
     }
 
+    @Test func readRecent_goesAcrossRotatedFiles_fromTheStartOfALine() throws {
+        try withStore(maxFileSize: 200, maxFiles: 4) { store in
+            for index in 10 ..< 30 { store.append(level: .info, category: "Rotate", message: "中 \(index)") }
+            store.flush()
+            let whole = String(decoding: store.readRecent(), as: UTF8.self)
+            let lines = whole.split(separator: "\n").map(String.init)
+            #expect(lines.map { String($0.suffix(2)) } == (30 - lines.count ..< 30).map(String.init) && lines.count > 10)
+            let length = lines[0].utf8.count + 1
+            for maxBytes in length * 7 ..< length * 8 {
+                #expect(String(decoding: store.readRecent(maxBytes: maxBytes), as: UTF8.self) == lines.suffix(7).map { $0 + "\n" }.joined())
+            }
+            #expect(store.readRecent(maxBytes: length - 1).isEmpty && store.readRecent(maxBytes: 0).isEmpty)
+        }
+    }
+
+    @Test func whatOlderVersionsWrote_isGoneAtTheStart_andIsNeverShared() throws {
+        let fm = FileManager.default
+        let directory = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let logs = LogStore.logDirectory(baseDirectory: directory)
+        try fm.createDirectory(at: logs, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: directory) }
+        func writeAsBefore() throws {
+            for name in ["FlowDown.log"] + (1 ... 5).map({ "FlowDown.log.\($0)" }) {
+                try Data("my message, my key\n".utf8).write(to: logs.appendingPathComponent(name))
+            }
+        }
+        func shared(after line: String) throws -> [String] {
+            let store = LogStore(directory: directory)
+            store.append(level: .info, category: "Tests", message: line)
+            let text = String(decoding: store.readRecent(), as: UTF8.self)
+            #expect(try text == store.readTail() && fm.contentsOfDirectory(atPath: logs.path) == [store.logFileURL.lastPathComponent])
+            return text.split(separator: "\n").compactMap { $0.split(separator: " ").last.map(String.init) }
+        }
+        try writeAsBefore()
+        #expect(try shared(after: "first") == ["first"])
+        #expect(try shared(after: "second") == ["first", "second"])
+        // An older version was used once more in between.
+        try writeAsBefore()
+        #expect(try shared(after: "third") == ["first", "second", "third"])
+    }
+
+    @Test func errorsAreLoggedWithoutWhatTheySay_andPathsWithoutTheUser() throws {
+        let room = NSError(domain: NSPOSIXErrorDomain, code: 28)
+        let error = NSError(domain: NSCocoaErrorDomain, code: 640, userInfo: [NSLocalizedDescriptionKey: "Secret", NSUnderlyingErrorKey: room])
+        #expect(error.logCode == "NSCocoaErrorDomain 640 (NSPOSIXErrorDomain 28)")
+        guard let user = LogStore.userFolder else { return }
+        try withStore { store in
+            store.append(level: .info, category: "Tests", message: "cannot write \(user)/Documents/a")
+            store.flush()
+            #expect(store.readTail().hasSuffix("cannot write ~/Documents/a\n"))
+        }
+    }
+
     @Test func rotationRollsOverAndClearRemovesAllFiles() throws {
         try withStore(maxFileSize: 128, maxFiles: 2) { store in
             let fm = FileManager.default

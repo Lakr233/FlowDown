@@ -1,7 +1,7 @@
 {
   "schema_version": "0.1.0",
   "name": "FlowDown AI",
-  "description": "Native Apple-platform AI workspace with local models, OpenAI-compatible providers, MCP client support, web search, attachments, memory, and Shortcuts automation.",
+  "description": "Native Apple-platform AI workspace with local models, OpenAI-compatible providers, MCP client support, attachments, and Shortcuts automation.",
   "url": "https://flowdown.ai",
   "provider": {
     "name": "FlowDown Team",

@@ -134,9 +134,53 @@ struct OldDataFilledAgainTests {
                 #expect(try String(contentsOf: file, encoding: .utf8).contains(Self.texts[0]))
                 #expect(device.conversationIds(in: area) == Self.chats)
             } else {
-                await #expect(throws: LegacyDataCleanupError.localDeleteFailed) { try await settings.deleteOldData() }
+                let error = await #expect(throws: LegacyDataCleanupError.unreadableFile(name: "My trip")) { try await settings.deleteOldData() }
+                let message = try #require(error?.localizedDescription)
+                #expect(message.contains("My trip") && !message.contains(".fdconv"))
                 #expect(settings.isOldDataUntouched)
                 #expect(device.conversationIds(in: area) == [Self.chats[1]], "it may be deleted: it is not made again")
+            }
+            await device.settle()
+        }
+    }
+
+    @Test @MainActor
+    func `a file that cannot be read and may be an old conversation is named when it keeps the old data`() async throws {
+        try await Self.withDevice("fill-named") { device, area in
+            let package = try Self.package(Self.chats[0], in: area)
+            let renamed = package.deletingLastPathComponent().appendingPathComponent("My trip.fdconv", isDirectory: true)
+            await device.startAgain {
+                try? FileManager.default.moveItem(at: package, to: renamed)
+                Self.replace(ConversationPackage.jsonlURL(package: renamed), with: Data("damaged".utf8))
+            }
+            await #expect(throws: UnreadableConversationFile(name: "My trip.fdconv")) {
+                try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
+                    _ = try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion()
+                }
+            }
+            await device.settle()
+        }
+    }
+
+    @Test @MainActor
+    func `of several files that cannot be read the first is named, on this device by the title Files shows`() async throws {
+        try await SyncedDevice.with("fill-titled", puller: NothingInOldCloud(), oldDatabase: OldAppData.seed) { device in
+            SyncSettings.setSyncEnabled(false)
+            let area = try await device.launch()
+            try #require(area.kind == .local)
+            let packages = try Self.chats.map { try Self.package($0, in: area) }
+            await device.startAgain {
+                for (package, name) in zip(packages, ["My trip", "Your trip"]) {
+                    let file = ConversationPackage.jsonlURL(package: package)
+                    let rest = (try? Data(contentsOf: file))?.drop { $0 != UInt8(ascii: "\n") } ?? Data()
+                    Self.replace(file, with: Data("{broken".utf8) + rest)
+                    try? FileManager.default.moveItem(at: package, to: package.deletingLastPathComponent().appendingPathComponent("\(name).fdconv"))
+                }
+            }
+            await #expect(throws: UnreadableConversationFile(name: "\(OldAppData.chatTitles[0]).fdconv")) {
+                try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
+                    _ = try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion()
+                }
             }
             await device.settle()
         }
@@ -167,6 +211,70 @@ struct OldDataFilledAgainTests {
             await device.settle()
             #expect(settings.isOldDataDeleted)
             #expect(try String(contentsOf: file, encoding: .utf8).contains(Self.texts[0]))
+        }
+    }
+
+    // MARK: Not Readable For A Moment
+
+    @Test(arguments: [true, false]) @MainActor
+    func `a good file that only cannot be read just now is not replaced by what is in the old data`(isBackInTime: Bool) async throws {
+        try await Self.withDevice("fill-moment-\(isBackInTime)") { device, area in
+            let package = try Self.package(Self.chats[0], in: area)
+            let file = ConversationPackage.jsonlURL(package: package)
+            let moved = try Data(contentsOf: file)
+            let last = ConversationFileContents.parse(moved).lines.last?.id
+            let whole = try ConversationFileWriter.appending(F.entry("written-here", parent: last), to: moved)
+            try whole.write(to: file)
+            await device.settle()
+            try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
+            try #require(FDConvStore.isDamaged(package), "it looks like a damaged one")
+            let presenter = ReadableAtTheWrite(of: package, isOn: isBackInTime)
+            NSFileCoordinator.addFilePresenter(presenter)
+            defer {
+                NSFileCoordinator.removeFilePresenter(presenter)
+                ReadableAtTheWrite.makeReadable(package)
+            }
+
+            let settings = try SettingsPage(device)
+            if isBackInTime {
+                try await settings.deleteOldData()
+            } else {
+                await #expect(throws: LegacyDataCleanupError.localDeleteFailed) { try await settings.deleteOldData() }
+                #expect(settings.isOldDataUntouched)
+                ReadableAtTheWrite.makeReadable(package)
+            }
+            await device.settle()
+            #expect(presenter.wasAsked.withLock { $0 }, "it came as far as the write")
+            #expect(try String(contentsOf: file, encoding: .utf8).contains("written-here"))
+            #expect(try Self.keptFiles(in: package).isEmpty)
+
+            if !isBackInTime { try await settings.deleteOldData() }
+            await device.settle()
+            #expect(settings.isOldDataDeleted)
+            #expect(try String(contentsOf: file, encoding: .utf8).contains("written-here"))
+        }
+    }
+
+    /// Hears of a write to the package before it happens; the file in it can be read again from then on.
+    private final class ReadableAtTheWrite: NSObject, NSFilePresenter, @unchecked Sendable {
+        let presentedItemURL: URL?
+        let presentedItemOperationQueue = OperationQueue()
+        let wasAsked = OSAllocatedUnfairLock(initialState: false)
+        private let isOn: Bool
+
+        init(of package: URL, isOn: Bool) {
+            presentedItemURL = package
+            self.isOn = isOn
+        }
+
+        func relinquishPresentedItem(toWriter writer: @escaping @Sendable ((@Sendable () -> Void)?) -> Void) {
+            wasAsked.withLock { $0 = true }
+            if isOn, let presentedItemURL { Self.makeReadable(presentedItemURL) }
+            writer(nil)
+        }
+
+        static func makeReadable(_ package: URL) {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: ConversationPackage.jsonlURL(package: package).path)
         }
     }
 

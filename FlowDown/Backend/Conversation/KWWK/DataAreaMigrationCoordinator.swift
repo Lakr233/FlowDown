@@ -19,6 +19,12 @@ struct DataAreaReimportOutcome: Equatable, Sendable {
     }
 }
 
+/// Keeps the old data: it may be a conversation of it that was moved, and nothing in the file says so any more.
+struct UnreadableConversationFile: Error, Equatable {
+    /// The name of its package, as Files shows it.
+    let name: String
+}
+
 /// Outcome of advancing an unfinished read-only legacy CloudKit catch-up pull during a background processing task.
 enum BackgroundLegacyPullOutcome: String, Equatable, Sendable {
     case notNeeded
@@ -43,14 +49,38 @@ struct MigrationFlowSnapshot: Equatable, Sendable {
     var conversationsCompleted: Bool
     var showsLegacyCloudStep: Bool
     var legacyCloudPullDeferred: Bool
+    /// A part of the previous iCloud history was never read. Not so when that was only asked again, for single items that are left.
+    var isHistoryUnread: Bool
     var legacyCloudPullCompleted: Bool
     var updatedConversationCount: Int
     var smallFileFailedCount: Int
+    /// Of this device, or of which nobody knows from where they are.
     var conversationFailedCount: Int
     var totalFailedCount: Int
     var isReimportMode: Bool
     /// The migration goes on later: something of it is still to come, however this run ended.
     var isUnfinished: Bool
+    /// Only because of files that iCloud has not downloaded yet.
+    var isWaitingForDownload: Bool
+    /// Conversations of this device's old data that are in this version now. Nil when that is not known.
+    var deviceConversationCount: Int?
+    /// Conversations this device did not have, from the previous iCloud history. Nil when that is not known.
+    var addedConversationCount: Int?
+    /// Conversations of the old data that were deleted in this version, and stay deleted.
+    var deletedConversationCount: Int
+    /// How many `deviceConversationCount` would be with everything moved. Nil when that is not known.
+    var deviceConversationTotal: Int?
+    /// The same for `addedConversationCount`, and how many of those could not be moved.
+    var addedConversationTotal: Int?
+    var addedConversationFailedCount: Int
+    /// What is being moved came with the previous iCloud history; everything of this device was gone through before.
+    var isMovingPulledHistory: Bool
+    /// The conversations of this device are done for the page, also while `conversationsCompleted` waits for a download.
+    var isDeviceGoneThrough: Bool
+    /// The person was asked to continue in this launch, and never used this version before.
+    var isFirstUpgrade: Bool
+    /// A newer version of the app wrote the data area in use: nothing can be moved into it.
+    var isAreaReadOnly: Bool
 
     init(
         progress: MigrationProgress = MigrationProgress(),
@@ -58,6 +88,7 @@ struct MigrationFlowSnapshot: Equatable, Sendable {
         conversationsCompleted: Bool = false,
         showsLegacyCloudStep: Bool = false,
         legacyCloudPullDeferred: Bool = false,
+        isHistoryUnread: Bool = false,
         legacyCloudPullCompleted: Bool = false,
         updatedConversationCount: Int = 0,
         smallFileFailedCount: Int = 0,
@@ -65,12 +96,24 @@ struct MigrationFlowSnapshot: Equatable, Sendable {
         totalFailedCount: Int = 0,
         isReimportMode: Bool = false,
         isUnfinished: Bool = false,
+        isWaitingForDownload: Bool = false,
+        deviceConversationCount: Int? = nil,
+        addedConversationCount: Int? = nil,
+        deletedConversationCount: Int = 0,
+        deviceConversationTotal: Int? = nil,
+        addedConversationTotal: Int? = nil,
+        addedConversationFailedCount: Int = 0,
+        isMovingPulledHistory: Bool = false,
+        isDeviceGoneThrough: Bool = false,
+        isFirstUpgrade: Bool = false,
+        isAreaReadOnly: Bool = false,
     ) {
         self.progress = progress
         self.smallFilesCompleted = smallFilesCompleted
         self.conversationsCompleted = conversationsCompleted
         self.showsLegacyCloudStep = showsLegacyCloudStep
         self.legacyCloudPullDeferred = legacyCloudPullDeferred
+        self.isHistoryUnread = isHistoryUnread
         self.legacyCloudPullCompleted = legacyCloudPullCompleted
         self.updatedConversationCount = updatedConversationCount
         self.smallFileFailedCount = smallFileFailedCount
@@ -78,6 +121,17 @@ struct MigrationFlowSnapshot: Equatable, Sendable {
         self.totalFailedCount = totalFailedCount
         self.isReimportMode = isReimportMode
         self.isUnfinished = isUnfinished
+        self.isWaitingForDownload = isWaitingForDownload
+        self.deviceConversationCount = deviceConversationCount
+        self.addedConversationCount = addedConversationCount
+        self.deletedConversationCount = deletedConversationCount
+        self.deviceConversationTotal = deviceConversationTotal
+        self.addedConversationTotal = addedConversationTotal
+        self.addedConversationFailedCount = addedConversationFailedCount
+        self.isMovingPulledHistory = isMovingPulledHistory
+        self.isDeviceGoneThrough = isDeviceGoneThrough
+        self.isFirstUpgrade = isFirstUpgrade
+        self.isAreaReadOnly = isAreaReadOnly
     }
 }
 
@@ -126,6 +180,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         var generation = 0
         var activeAreaIdentity: String?
         var activeAreaRootPath: String?
+        var isAreaReadOnly = false
         var activeMigrationState: MigrationState?
         /// As it was when the data area was opened, for what is asked before the launch applies it.
         var openedMigrationState: MigrationState?
@@ -154,7 +209,13 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         /// True once the current run's legacy CloudKit pull finished successfully; its conversations and deletions are
         /// being (or have been) migrated by the same run.
         var legacyPullSucceededThisRun = false
+        /// Whether everything of this device was gone through when that pull finished, so that only what it brought is left.
+        var hadMovedDeviceAtPull = false
+        /// The same, from before the pull until the run is over.
+        var movesOnlyHistory = false
         var updatedConversationCount = 0
+        /// Records of the previous iCloud history read so far, until all of it was read.
+        var legacyRecordsRead = 0
         var isReimportMode = false
         /// That the old iCloud history was read already is noted, but could not be taken over.
         var holdsLegacyPull = false
@@ -170,6 +231,10 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         /// Of a launch only one run counts towards going on without what iCloud cannot deliver.
         var countsIncompletePull = false
         var firstListingTimeout: TimeInterval = 30
+        /// The last run left only what waits for a download: before that is here, another one would only read everything again.
+        var waitsForDownload = false
+        /// What of it was here when a run was last started for it: that does not start another one.
+        var downloadedBefore: Set<String> = []
         /// Something wanted the session to go on while it ran.
         var resumesAfterRun = false
         /// From a tap or an event until its run is there.
@@ -181,10 +246,15 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         /// How many records of the old iCloud history the unfinished pull had saved when it was last looked at.
         var savedRecords = 0
         var isInBackground = false
+        var heatProvider: @Sendable () -> (heat: ProcessInfo.ThermalState, savesPower: Bool) = {
+            (ProcessInfo.processInfo.thermalState, ProcessInfo.processInfo.isLowPowerModeEnabled)
+        }
 
         var isRunning: Bool {
             isStarting || launchingGeneration != nil || activeRun != nil || isBackgroundLegacyCatchUpRunning
         }
+
+        func isCurrent(_ asked: Int?) -> Bool { asked == nil || asked == generation }
 
         func migrationState(for area: any DataArea) -> MigrationState? {
             [activeMigrationState, openedMigrationState].compactMap(\.self).first { $0.matchesAreaIdentity(area.identity) }
@@ -192,6 +262,10 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
+    /// From the start of the app until it is known that this is no first upgrade, or "Continue" was tapped.
+    private let firstUpgradeHold = OSAllocatedUnfairLock(uncheckedState: (isHolding: false, waiting: [() -> Void]()))
+    /// The changes of the lists, once something waited for a download.
+    @MainActor private var listChanges: AnyCancellable?
 
     /// What is known about the old database, of its own lock: `legacyDB` asks for it from anywhere.
     private struct OldDatabaseKnowledge {
@@ -442,6 +516,11 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         set { state.withLock { $0.itemFailureHook = newValue } }
     }
 
+    var heatProvider: @Sendable () -> (heat: ProcessInfo.ThermalState, savesPower: Bool) {
+        get { state.withLock { $0.heatProvider } }
+        set { state.withLock { $0.heatProvider = newValue } }
+    }
+
     var phase1DidCompleteObserver: (@Sendable (MigrationState) -> Void)? {
         get { state.withLock { $0.phase1DidCompleteObserver } }
         set { state.withLock { $0.phase1DidCompleteObserver = newValue } }
@@ -495,22 +574,60 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     }
 
     /// Before `area` is left because sync is switched: the old conversations that were moved into it and deleted there since,
-    /// with no marker that says so. `notDownloaded` are the short ids of the packages only iCloud has.
-    func conversationsDeletedSinceMoved(in area: any DataArea, notDownloaded: Set<String>) -> [String: Int64] {
-        let moved = MigrationStateStore.read(from: MigrationStateStore.fileURL(for: area)).completedConversations(inArea: area.identity)
-        guard let deleted = FDConvStore.idsWithoutPackage(Set(moved.keys), root: area.conversationsURL) else { return [:] }
-        return moved.filter { deleted.contains($0.key) && !notDownloaded.contains(ConversationPackage.shortId($0.key)) }
+    /// with no marker that says so. `notDownloaded` are the short ids of the packages only iCloud has. A package that is not
+    /// downloaded and was renamed may be any of them, unless `index` knows it from before: its download is waited for.
+    /// None while "Migrate Data" is to bring back what is gone and has not looked for it yet.
+    func conversationsDeletedSinceMoved(
+        in area: any DataArea, notDownloaded: Set<String>, index: ConversationIndex?, downloadWait: TimeInterval = 5,
+    ) -> [String: Int64] {
+        let isToBringBack = state.withLock {
+            $0.session.map { $0.isRequested && !$0.isFinished && $0.lookedForLostConversations != true } ?? false
+        }
+        guard !isToBringBack else { return [:] }
+        let moved = movedConversations(in: area)
+        var unknown: [URL] = []
+        let missing = FDConvStore.idsWithoutPackage(Set(moved.keys), root: area.conversationsURL) { package in
+            let path = FDConvStore.relativePath(ofPackage: package, root: area.conversationsURL)
+            if let row = path.flatMap({ (try? index?.entry(packagePath: $0)) ?? nil }), row.problem == nil, !row.isPlaceholderId { return row.id }
+            unknown.append(package)
+            return ""
+        }
+        var deleted = moved.filter { missing?.contains($0.key) == true && !notDownloaded.contains(ConversationPackage.shortId($0.key)) }
+        guard !deleted.isEmpty, !unknown.isEmpty else { return deleted }
+        unknown.forEach { try? area.startDownloading($0) }
+        let deadline = Date().addingTimeInterval(downloadWait)
+        while unknown.contains(where: { FDConvStore.packageStatus(of: $0) == .notDownloaded }), Date() < deadline { Thread.sleep(forTimeInterval: 0.1) }
+        for package in unknown {
+            guard FDConvStore.packageStatus(of: package) == .downloaded, let id = FDConvStore.conversationId(ofPackage: package) else {
+                Logger.app.infoFile("[Migration] it is not known whose renamed package is not downloaded; none of \(deleted.count) conversations counts as deleted")
+                return [:]
+            }
+            deleted[id] = nil
+        }
+        return deleted
     }
 
-    /// They count as moved into `area`, too, where the migration would make them again.
-    func leaveOut(_ deleted: [String: Int64], of area: any DataArea) {
+    /// Whether one of those may be missing, before iCloud has listed its packages.
+    func mayHaveDeletedSinceMoved(in area: any DataArea) -> Bool {
+        FDConvStore.idsWithoutPackage(Set(movedConversations(in: area).keys), root: area.conversationsURL) { _ in "" }?.isEmpty == false
+    }
+
+    private func movedConversations(in area: any DataArea) -> [String: Int64] {
+        MigrationStateStore.read(from: MigrationStateStore.fileURL(for: area)).completedConversations(inArea: area.identity)
+    }
+
+    /// They count as moved into the data area on this device, too, where the migration would make them again. Called before that
+    /// one is opened, and changes nothing for `area`: when the app is closed now, `area` stays in use.
+    func leaveOut(_ deleted: [String: Int64], whenLeaving area: any DataArea) {
         guard !deleted.isEmpty else { return }
         do {
-            let updated = try MigrationStateStore.update(at: MigrationStateStore.fileURL(for: area)) { state in
-                state.prepareForAreaIdentity(area.identity)
-                state.completedConversations.merge(deleted, uniquingKeysWith: max)
+            try MigrationStateStore.update(at: MigrationStateStore.fileURL(for: area)) { state in
+                if state.matchesAreaIdentity(LocalDataArea.identity) {
+                    state.completedConversations.merge(deleted, uniquingKeysWith: max)
+                } else {
+                    state.completedConversationsByArea = (state.completedConversationsByArea ?? [:]).merging([LocalDataArea.identity: deleted]) { $1 }
+                }
             }
-            state.withLock { $0.openedMigrationState = updated }
         } catch {
             Logger.app.errorFile("[Migration] \(deleted.count) deleted conversations may be made again: \(error)")
         }
@@ -556,32 +673,23 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     }
 
     /// Pure launch trigger matrix for `MigrationFlow`:
-    /// - Clean install (no legacy `Objects.db`), read-only area, or already-migrated area -> `.notNeeded`.
-    /// - First-time upgrade with no checkpoint progress yet -> `.intro` (Page 1).
-    /// - Interrupted upgrade with existing checkpoint progress for this area -> `.resumeProgress` (Page 2 directly).
+    /// - Clean install (no legacy `Objects.db`), read-only area, or everything migrated -> `.notNeeded`.
+    /// - First-time upgrade, nothing migrated yet -> `.intro` (Page 1).
+    /// - Interrupted upgrade -> `.resumeProgress` (Page 2 directly).
+    /// `state` may be about another data area, for example when iCloud was turned on while the app was closed. That was no first
+    /// upgrade either: what is there goes into the one in use without asking again. `hasLegacyDatabase` is false when the
+    /// old database does not belong into it (`isOldDatabaseFinished`).
     static func evaluateLaunchDecision(
         hasLegacyDatabase: Bool,
         isAreaReadOnly: Bool,
-        areaIdentity: String,
         state: MigrationState,
     ) -> MigrationLaunchDecision {
         guard hasLegacyDatabase, !isAreaReadOnly else {
             return .notNeeded
         }
-        let matchesArea = state.matchesAreaIdentity(areaIdentity)
-        if matchesArea, state.smallFilesCompleted, state.conversationsCompleted {
-            return .notNeeded
-        }
-        let hasCheckpointProgress = matchesArea && (
-            state.smallFilesCompleted
-                || state.conversationsCompleted
-                || !state.completedSmallFiles.isEmpty
-                || !state.completedConversations.isEmpty
-                || !state.failedItems.isEmpty
-                || state.pendingLegacyCloudPull
-                || state.legacyPullCompletedOnce
-        )
-        return hasCheckpointProgress ? .resumeProgress : .intro
+        // A migration names its data area before it moves anything.
+        guard state.targetAreaIdentity != nil else { return .intro }
+        return state.smallFilesCompleted && state.conversationsCompleted ? .notNeeded : .resumeProgress
     }
 
     /// Whether `state` shows conversations already migrated for `areaIdentity` while the previous (5.x) iCloud history
@@ -605,7 +713,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         state.withLock { $0.waitingForFirstUpgradeConfirmation }
     }
 
-    /// Releases the interactive first-upgrade gate after the user taps "Continue" on `MigrationIntroPage`.
+    /// Opens the first-upgrade gate: the person tapped "Continue" on `MigrationIntroPage`, or "Migrate Data" before it was shown.
     func confirmFirstUpgradeMigration() {
         let (cont, shouldPublishStarting, currentFailed) = state.withLock { s -> (CheckedContinuation<Void, Never>?, Bool, Int) in
             s.firstUpgradeConfirmed = true
@@ -620,47 +728,87 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         if shouldPublishStarting {
             publishProgress(MigrationProgress(phase: .smallFiles, completed: 0, total: 0, failedCount: currentFailed))
         }
+        // The page is not shown again, also not in a new window.
+        letOldDataMove(.notNeeded)
         cont?.resume()
     }
 
-    /// Immediately updates the UI snapshot into pulling state before Settings opens `MigrationFlow(.reimport)`
+    /// Whether nothing of 5.x may be moved yet, not even a conversation that is opened: a first upgrade waits for "Continue",
+    /// and until the launch has looked nobody knows whether this is one.
+    var holdsOldData: Bool { firstUpgradeHold.withLock { $0.isHolding } }
+
+    /// Runs `work` on the main thread once old data may be moved, at once when it may be by now.
+    func whenOldDataMayMove(_ work: @escaping () -> Void) {
+        assert(Thread.isMainThread)
+        let waits = firstUpgradeHold.withLockUnchecked { hold -> Bool in
+            if hold.isHolding { hold.waiting.append(work) }
+            return hold.isHolding
+        }
+        if !waits { work() }
+    }
+
+    /// `decision`: what a window that opens from now on shows.
+    private func letOldDataMove(_ decision: MigrationLaunchDecision, in generation: Int? = nil) {
+        guard state.withLock({ $0.isCurrent(generation) }) else { return }
+        let waiting = firstUpgradeHold.withLockUnchecked { hold -> [() -> Void]? in
+            guard hold.isHolding else { return nil }
+            defer { hold = (false, []) }
+            return hold.waiting
+        }
+        guard let waiting else { return }
+        publishLaunchDecision(decision, in: generation)
+        nonisolated(unsafe) let works = waiting
+        DispatchQueue.main.async { for work in works { work() } }
+    }
+
+    /// Immediately updates the UI snapshot into updating state before Settings opens `MigrationFlow(.reimport)`
     /// so Page 2 never flashes a stale `.completed` state while awaiting the serialized coordinator gate.
     func prepareForReimport() {
-        let snapshot = state.withLock { s -> MigrationFlowSnapshot in
+        state.withLock { s in
             let currentFailed = s.activeMigrationState?.failedItems.count ?? 0
             s.isReimportMode = true
             s.showsLegacyCloudStep = true
             s.legacyCloudPullDeferred = false
             s.legacyPullSucceededThisRun = false
             s.updatedConversationCount = 0
-            s.latestProgress = MigrationProgress(phase: .pullingLegacyCloud, completed: s.savedRecords, total: 0, failedCount: currentFailed)
-            return buildFlowSnapshotLocked(s)
+            s.latestProgress = MigrationProgress(phase: .smallFiles, completed: 0, total: 0, failedCount: currentFailed)
+            publishLocked(s)
         }
-        publishFlowSnapshot(snapshot)
     }
 
     /// Immediately transitions the UI snapshot into active updating state when the user taps retry in `MigrationFlow`.
     /// A session goes on as what it is, and one that runs is left as it is.
     func prepareForRetry(isReimport: Bool) {
-        let (isRunning, session, isPutOff) = state.withLock { ($0.isRunning, $0.session, $0.legacyCloudPullDeferred) }
+        let (isRunning, session, isPutOff, isDeviceMoved) = state.withLock { s in
+            (s.isRunning, s.session, s.legacyCloudPullDeferred || s.activeMigrationState?.hasUnreadLegacyHistory == true, s.activeMigrationState.map {
+                $0.smallFilesCompleted && $0.conversationsCompleted && $0.failedItems.isEmpty
+            } ?? false)
+        }
         guard !isRunning else { return }
-        publishStart(isReimport: session?.isRequested ?? isReimport, readsHistory: isReimport || isPutOff && session?.isFinished == false)
+        // "Try Again" looks for what is gone, too.
+        let movesDevice = session?.isRequested == true || !isDeviceMoved
+        publishStart(
+            isReimport: session?.isRequested ?? isReimport,
+            readsHistory: isReimport || isPutOff && session?.isFinished == false,
+            movesDeviceFirst: movesDevice,
+        )
     }
 
-    private func publishStart(isReimport: Bool, readsHistory: Bool) {
-        let snapshot = state.withLock { s -> MigrationFlowSnapshot in
+    private func publishStart(isReimport: Bool, readsHistory: Bool, movesDeviceFirst: Bool, in generation: Int? = nil) {
+        state.withLock { s in
+            guard s.isCurrent(generation) else { return }
             let currentFailed = s.activeMigrationState?.failedItems.count ?? 0
-            let phase: MigrationProgress.Phase = readsHistory ? .pullingLegacyCloud : .smallFiles
+            let startsWithHistory = readsHistory && !movesDeviceFirst
+            let phase: MigrationProgress.Phase = startsWithHistory ? .pullingLegacyCloud : .smallFiles
             s.isReimportMode = isReimport
             if readsHistory {
                 s.showsLegacyCloudStep = true
                 s.legacyCloudPullDeferred = false
             }
             s.legacyPullSucceededThisRun = false
-            s.latestProgress = MigrationProgress(phase: phase, completed: readsHistory ? s.savedRecords : 0, total: 0, failedCount: currentFailed)
-            return buildFlowSnapshotLocked(s)
+            s.latestProgress = MigrationProgress(phase: phase, completed: startsWithHistory ? s.savedRecords : 0, total: 0, failedCount: currentFailed)
+            publishLocked(s)
         }
-        publishFlowSnapshot(snapshot)
     }
 
     /// Resumes or retries migration from `MigrationProgressPage` after a `.stopped` interruption: the session goes on as what
@@ -705,14 +853,14 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     /// the person's from now on: "Try Again" then brings back what is gone, too.
     @MainActor
     func openSession() {
-        let taken = state.withLock { s -> MigrationFlowSnapshot? in
-            guard s.session?.isFinished == false, s.session?.isRequested == false, !s.isRunning else { return nil }
+        let isTaken = state.withLock { s -> Bool in
+            guard s.session?.isFinished == false, s.session?.isRequested == false, !s.isRunning else { return false }
             s.session?.isRequested = true
             s.isReimportMode = true
-            return buildFlowSnapshotLocked(s)
+            publishLocked(s)
+            return true
         }
-        if let taken {
-            publishFlowSnapshot(taken)
+        if isTaken {
             DataAreaQueue.shared.enqueue { [weak self] in try? self?.saveSessionOnQueue() }
             return
         }
@@ -734,21 +882,74 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     }
 
     /// Goes on with a session that is not finished, after anything that may have ended its run: the app comes to the front,
-    /// or the network is back. While it runs that is noted, for the case that this run stops.
+    /// or the network is back. While it runs that is noted, for the case that this run stops. What only waits for downloads goes
+    /// on when some of them are here.
     @discardableResult
     func resumeSession() -> Task<Void, Never> {
         let starts = state.withLock { s -> Bool in
-            guard s.session?.isFinished == false else { return false }
+            guard let session = s.session, !s.waitsForDownload else { return false }
             guard !s.isRunning else {
+                // Also of one that is finished: it is not, when this run does not get to its end.
                 s.resumesAfterRun = true
                 return false
             }
-            guard !s.isInBackground else { return false }
+            guard !session.isFinished, !s.isInBackground else { return false }
             s.isStarting = true
             return true
         }
         if starts { startSession(byPerson: false) }
-        return Task { await waitForBackgroundMigration() }
+        return Task {
+            if !starts { await goOnAfterDownloads(once: .someAreHere) }
+            await waitForBackgroundMigration()
+        }
+    }
+
+    private enum Downloads { case someAreHere, allAreHere }
+
+    /// Goes on with what waited for a download, also after the session was finished or ended. Looks at those files only, and
+    /// only while something waits. A run goes through the whole old history: while the app is in use it is worth it once for
+    /// all of them, and when the app comes to the front for whatever is new.
+    private func goOnAfterDownloads(once downloads: Downloads) async {
+        guard let area = currentActiveArea(), !area.access.isReadOnly else { return }
+        let (waiting, generation) = state.withLock { s in
+            (s.isRunning || s.isInBackground ? nil : s.activeMigrationState, s.generation)
+        }
+        guard let waiting, waiting.matchesAreaIdentity(area.identity), waiting.itemsNotDownloaded?.isEmpty == false else { return }
+        let starts = await Task.detached(priority: .utility) { [self] in
+            let downloaded = switch downloads {
+            case .someAreHere: waiting.itemsDownloadedSince(in: area)
+            case .allAreHere: waiting.isEverythingDownloaded(in: area) ? waiting.itemsNotDownloaded ?? [] : []
+            }
+            return state.withLock { s -> Bool in
+                // One that iCloud took off this device again counts anew.
+                if downloads == .someAreHere { s.downloadedBefore.formIntersection(downloaded) }
+                guard s.generation == generation, !s.isRunning, !s.isInBackground, !downloaded.isSubset(of: s.downloadedBefore)
+                else { return false }
+                s.downloadedBefore = downloaded
+                s.isStarting = true
+                return true
+            }
+        }.value
+        if starts { startSession(byPerson: false, afterDownloadsIn: generation) }
+    }
+
+    /// After a run that left something waiting: it may be here by now, or a change of the lists says when it is.
+    @MainActor
+    private func followDownloads() {
+        if listChanges == nil {
+            listChanges = Publishers.Merge4(
+                ConversationManager.shared.conversations.dropFirst().map { _ in () },
+                ModelManager.shared.cloudModels.dropFirst().map { _ in () },
+                MCPService.shared.servers.dropFirst().map { _ in () },
+                ChatTemplateManager.shared.$templates.dropFirst().map { _ in () },
+            )
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in
+                guard let self, state.withLock({ $0.activeMigrationState?.itemsNotDownloaded?.isEmpty == false }) else { return }
+                Task { await self.goOnAfterDownloads(once: .allAreHere) }
+            }
+        }
+        Task { await goOnAfterDownloads(once: .allAreHere) }
     }
 
     /// The finishing button of the page. A session that is not finished goes on.
@@ -788,34 +989,44 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         return resumeSession()
     }
 
-    /// The one place a run of the session starts, whoever asked for it, with `isStarting` set.
-    private func startSession(byPerson: Bool) {
-        let task = Task.detached(priority: .userInitiated) { [self] in await startSessionInTurn(byPerson: byPerson) }
+    /// The one place a run of the session starts, whoever asked for it, with `isStarting` set. For what was downloaded it needs
+    /// no session, and is not started any more once something else took over from that `generation`.
+    private func startSession(byPerson: Bool, afterDownloadsIn generation: Int? = nil) {
+        let task = Task.detached(priority: .userInitiated) { [self] in
+            await startSessionInTurn(byPerson: byPerson, afterDownloadsIn: generation)
+        }
         state.withLock { $0.startTask = task }
     }
 
-    private func startSessionInTurn(byPerson: Bool) async {
+    private func startSessionInTurn(byPerson: Bool, afterDownloadsIn generation: Int?) async {
         do {
             // Only to start: a switch to another data area does not wait for the whole run, it stops it.
             try await DataAreaSwitchCoordinator.shared.runSerializedOperation { [self] in
-                try await startSessionInActiveArea(byPerson: byPerson)
+                try await startSessionInActiveArea(byPerson: byPerson, afterDownloadsIn: generation)
             }
         } catch {
             Logger.app.errorFile("[Migration] the session cannot go on: \(error)")
-            publishStoppedAfterError()
+            // One that is finished stays so on the page.
+            if generation == nil || state.withLock({ $0.session?.isFinished == false }) { publishStoppedAfterError() }
         }
         finish { $0.isStarting = false }
     }
 
-    private func startSessionInActiveArea(byPerson: Bool) async throws {
+    private func startSessionInActiveArea(byPerson: Bool, afterDownloadsIn generation: Int?) async throws {
         // It may have ended, or run again with the data area, while this waited.
-        guard state.withLock({ $0.session != nil && $0.activeRun == nil && $0.launchingGeneration == nil }) else { return }
+        guard state.withLock({ s in
+            (generation.map { $0 == s.generation } ?? (s.session != nil)) && s.activeRun == nil && s.launchingGeneration == nil
+        }) else { return }
         let area = try await resolveActiveAreaForAction()
         if case let .readOnly(version) = area.access {
             throw DataAreaError.readOnly(path: area.rootURL.path, formatVersion: version)
         }
         state.withLock { $0.isStarted = true }
-        guard endSession(unlessIn: area) == nil else { return }
+        guard endSession(unlessIn: area) == nil else {
+            // The tap said that it runs.
+            if byPerson { publishStoppedAfterError() }
+            return
+        }
         startBackgroundMigrationIfNeeded(for: area, generation: state.withLock { $0.generation }, byPerson: byPerson, isResumed: !byPerson)
     }
 
@@ -823,36 +1034,82 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         state.withLock { s in
             s.lastRun += 1
             s.activeRun = s.lastRun
+            s.waitsForDownload = false
             return s.lastRun
         }
     }
 
     private func endRun(_ run: Int) {
         finish { if $0.activeRun == run { $0.activeRun = nil } }
+        // What waits for its turn while conversations are moved.
+        Task.detached(priority: .utility) { await ConversationManager.finishFileProviderTitles() }
+    }
+
+    /// Whether conversation after conversation may change now, with the app in front: once it is not, nothing can be left for later.
+    var isMovingInFront: Bool { state.withLock { $0.activeRun != nil && !$0.isInBackground } }
+
+    // MARK: Rest
+
+    /// The longest rest between two conversations.
+    private static let longestRest: Duration = .seconds(5)
+
+    /// Between two conversations of a migration, on a device that is hot or saves power: as long as the last one `took`, or
+    /// three times as long when it is about to protect itself. That makes the whole of it two or four times as long, so
+    /// minutes stay minutes. It ends as soon as somebody waits for the migration, or time is short.
+    private func rest(after took: Duration) async {
+        var rested: Duration = .zero
+        while let times = restTimes {
+            let slice = min(.milliseconds(250), min(took * times, Self.longestRest) - rested)
+            guard slice > .zero, (try? await Task.sleep(for: slice)) != nil else { return }
+            rested += slice
+        }
+    }
+
+    /// Nil: it goes on.
+    private var restTimes: Int? {
+        let (mayRest, provider) = state.withLock { (!$0.isInBackground && !$0.isBackgroundLegacyCatchUpRunning, $0.heatProvider) }
+        guard mayRest, !DataAreaSwitchCoordinator.shared.hasWaiting else { return nil }
+        let (heat, savesPower) = provider()
+        return switch heat {
+        case .critical: 3
+        case .serious: 1
+        default: savesPower ? 1 : nil
+        }
     }
 
     /// Ends something that ran, and with it starts what was asked for meanwhile: in between the session would look stopped.
     private func finish(_ change: @Sendable (inout State) -> Void) {
-        let (isNew, goesOn) = state.withLock { s -> (Bool, Bool) in
+        let (isNew, goesOn, waits) = state.withLock { s -> (Bool, Bool, Bool) in
             change(&s)
-            guard !s.isRunning else { return (false, false) }
+            guard !s.isRunning else { return (false, false, false) }
+            s.movesOnlyHistory = false
             let isNew = s.wantsSession && s.session == nil
-            let goesOn = s.resumesAfterRun && s.session?.isFinished == false && !s.isInBackground
+            let goesOn = s.resumesAfterRun && s.session?.isFinished == false && !s.waitsForDownload && !s.isInBackground
             if isNew { s.session = MigrationSessionRecord(areaIdentity: "", accountToken: nil, isRequested: true) }
             s.wantsSession = false
             s.resumesAfterRun = false
             s.isStarting = isNew || goesOn
-            return (isNew, goesOn)
+            let waiting = s.activeMigrationState?.itemsNotDownloaded ?? []
+            s.downloadedBefore.formIntersection(waiting)
+            return (isNew, goesOn, !waiting.isEmpty)
         }
         if isNew { prepareForReimport() }
-        if isNew || goesOn { startSession(byPerson: isNew) }
+        if isNew || goesOn {
+            startSession(byPerson: isNew)
+        } else if waits {
+            Task { @MainActor in followDownloads() }
+        }
     }
 
     /// Keeps what came of a run. `isWhole`: it was all that the session is for.
-    private func noteRun(_ result: MigrationRunResult, isWhole: Bool) async -> MigrationSessionRecord? {
+    private func noteRun(_ result: MigrationRunResult, isWhole: Bool, in generation: Int) async -> MigrationSessionRecord? {
         let session = state.withLock { s -> MigrationSessionRecord? in
+            guard s.isCurrent(generation) else { return s.session }
+            // What is new in the old data for a file that is not downloaded is still to be moved.
+            let isWaiting = result.state.itemsNotDownloaded?.isEmpty == false
+            s.waitsForDownload = isWaiting && !result.stoppedEarly && !result.legacyPullDeferred
             guard var session = s.session else { return nil }
-            let didEverything = !session.isRequested || isWhole && session.lookedForLostConversations == true
+            let didEverything = !session.isRequested || isWhole && session.lookedForLostConversations == true && !isWaiting
             if didEverything, !result.stoppedEarly, !result.legacyPullDeferred { session.isFinished = true }
             // The app looked, and there was nothing: that is no migration to show.
             let isEmpty = !session.isRequested && session.isFinished && (session.updatedConversations ?? 0) == 0
@@ -864,9 +1121,17 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         return session
     }
 
+    /// The app's own run ended before it was through, without a `result` by an error: a session that was finished has something
+    /// to go on with again. Nothing else would ask for that before the next launch.
+    private func noteInterruption(in generation: Int, _ result: MigrationRunResult? = nil) {
+        guard result.map({ $0.stoppedEarly || $0.legacyPullDeferred }) ?? true else { return }
+        state.withLock { if $0.generation == generation { $0.session?.isFinished = false } }
+    }
+
     /// One more conversation is there. Saved now and then, so that the app may be closed.
-    private func noteWrittenConversation(_ id: String) {
+    private func noteWrittenConversation(_ id: String, into area: any DataArea) {
         let savesNow = state.withLock { s -> Bool in
+            guard let session = s.session, session.areaIdentity.isEmpty || session.areaIdentity == area.identity else { return false }
             if s.session?.updatedIds == nil { s.session?.updatedIds = [] }
             guard s.session?.updatedIds?.insert(id.lowercased()).inserted == true else { return false }
             guard Date().timeIntervalSince(s.sessionSavedAt) >= 2 else { return false }
@@ -886,7 +1151,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             s.movedBeforeSession = (area.identity, earlier.union([id.lowercased()]))
             return false
         }
-        if hasSession { noteWrittenConversation(id) }
+        if hasSession { noteWrittenConversation(id, into: area) }
     }
 
     private func noteLookedForLostConversations() async {
@@ -977,13 +1242,19 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
 
     /// Starts the 6.0 launch pipeline off the main thread (returns immediately):
     /// 1. Prepares the data area off-main and evaluates whether `MigrationFlow` should present (Page 1 or Page 2).
-    /// 2. On interactive first upgrade (`awaitUserConfirmationOnFirstUpgrade == true` and decision `.intro`), pauses
-    ///    before Phase 1 until `confirmFirstUpgradeMigration()` is called when the user taps "Continue".
+    /// 2. On a first upgrade (`awaitUserConfirmationOnFirstUpgrade == true` and decision `.intro`), pauses before Phase 1
+    ///    until `confirmFirstUpgradeMigration()` is called when the user taps "Continue", also when nobody sees the app:
+    ///    started in the background it moves nothing, and shows the page once it is opened (`holdsOldData`).
     /// 3. Runs Phase 1 (small files + Keychain) and reloads `ModelManager` / `MCPService` / `ChatTemplateManager`
     ///    BEFORE revealing the conversation list (Ato question 4 item 1).
     /// 4. Reveals the conversation list via `ConversationManager.attachDataAreaForLaunch`.
     /// 5. Runs background read-only CloudKit pull (if needed) + Phase 2 conversations newest-to-oldest.
     func startAtLaunch(awaitUserConfirmationOnFirstUpgrade: Bool = false) {
+        if awaitUserConfirmationOnFirstUpgrade {
+            firstUpgradeHold.withLock { $0.isHolding = true }
+        } else {
+            letOldDataMove(.pending)
+        }
         let listToken = ConversationManager.shared.files.startListing()
         let (gen, previousBg, previousLaunch, previousConfirmGate) = state.withLock {
             s -> (Int, Task<MigrationRunResult?, Never>?, Task<Void, Never>?, CheckedContinuation<Void, Never>?) in
@@ -1009,7 +1280,9 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         previousConfirmGate?.resume()
         previousBg?.cancel()
         previousLaunch?.cancel()
-        publishLaunchDecision(.pending)
+        // At once: the first screen takes what it finds as the answer. And once more, after what an earlier start still has to say.
+        if Thread.isMainThread, launchDecision.value != .pending { launchDecision.send(.pending) }
+        publishLaunchDecision(.pending, in: gen)
 
         let prepare = ConversationManager.prepareDataAreaAtLaunch
         let task = Task.detached(priority: .userInitiated) { [weak self] in
@@ -1065,7 +1338,8 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             }
             LaunchLoadCoordinator.shared.finish(.models)
             LaunchLoadCoordinator.shared.finish(.tools)
-            publishLaunchDecision(.notNeeded)
+            publishLaunchDecision(.notNeeded, in: generation)
+            letOldDataMove(.notNeeded, in: generation)
             FDConvSession.removeDeletedPackages()
             await MainActor.run {
                 ConversationManager.shared.files.adopt(indexEntries: nil, pendingEdits: [], generation: listToken) {
@@ -1085,23 +1359,24 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         let decision = Self.evaluateLaunchDecision(
             hasLegacyDatabase: hasLegacyDatabase,
             isAreaReadOnly: area.access.isReadOnly,
-            areaIdentity: area.identity,
             state: initialState,
         )
         let showsLegacyCloud = !config.skipLegacyCloudPull
             && (SyncSettings.isSyncEnabled || initialState.pendingLegacyCloudPull)
         state.withLock { s in
+            guard s.isCurrent(generation) else { return }
             s.showsLegacyCloudStep = showsLegacyCloud
-            s.legacyCloudPullDeferred = initialState.pendingLegacyCloudPull
             s.isReimportMode = s.session?.isRequested == true
             s.updatedConversationCount = initialState.matchesAreaIdentity(area.identity) ? initialState.completedConversations.count : 0
         }
-        applyStateSnapshot(initialState, for: area)
-        publishLaunchDecision(decision)
+        applyStateSnapshot(initialState, for: area, in: generation)
+        publishLaunchDecision(decision, in: generation)
 
         if awaitUserConfirmationOnFirstUpgrade, decision == .intro {
             await waitForFirstUpgradeConfirmation(generation: generation)
             guard isCurrentGeneration(generation), !Task.isCancelled else { return }
+        } else {
+            letOldDataMove(decision, in: generation)
         }
 
         let localModels = await MainActor.run { FDConvSession.localModelNames() }
@@ -1123,13 +1398,14 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                 localModels: localModels,
                 reconciler: nil,
                 publishProgress: true,
+                generation: generation,
             )
             do {
                 let phase1Result = try await phase1Orchestrator.runPhase1SmallFilesOnly(configuration: config)
-                applyStateSnapshot(phase1Result.state, for: area)
+                applyStateSnapshot(phase1Result.state, for: area, in: generation)
             } catch {
                 Logger.app.errorFile("[Migration] Phase 1 small-file migration stopped: \(error)")
-                applyStateSnapshot(MigrationStateStore.read(from: stateURL), for: area)
+                applyStateSnapshot(MigrationStateStore.read(from: stateURL), for: area, in: generation)
             }
         }
 
@@ -1153,6 +1429,35 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
 
         // Start background CloudKit pull + Phase 2 (conversations newest-to-oldest).
         startBackgroundMigrationIfNeeded(for: area, generation: generation, phase1AlreadyRanThisLaunch: needsPhase1)
+    }
+
+    /// The data area is another one before the launch has looked, or before "Continue": the first page still waits for its answer,
+    /// unless that one has nothing left to upgrade. A page that is there waits also with one that cannot be written: the next one
+    /// may be another again. False when nothing waits.
+    private func waitsForFirstUpgrade(into area: any DataArea, _ diskState: MigrationState, generation: Int) -> Bool {
+        guard holdsOldData else { return false }
+        let hasLegacyDatabase = state.withLock { $0.legacyDatabaseExistsProvider }() && !isOldDatabaseFinished(for: area)
+        let decision = Self.evaluateLaunchDecision(
+            hasLegacyDatabase: hasLegacyDatabase,
+            isAreaReadOnly: area.access.isReadOnly && launchDecision.value != .intro,
+            state: diskState,
+        )
+        guard decision == .intro else {
+            letOldDataMove(decision, in: generation)
+            return false
+        }
+        publishLaunchDecision(decision, in: generation)
+        state.withLock { if $0.isCurrent(generation) { $0.launchingGeneration = generation } }
+        let task = Task.detached(priority: .userInitiated) { [self] in
+            defer { finish { if $0.launchingGeneration == generation { $0.launchingGeneration = nil } } }
+            await waitForFirstUpgradeConfirmation(generation: generation)
+            guard isCurrentGeneration(generation), !Task.isCancelled else { return }
+            startBackgroundMigrationIfNeeded(for: area, generation: generation)
+        }
+        state.withLock { s in
+            if s.isCurrent(generation) { s.launchTask = task } else { task.cancel() }
+        }
+        return true
     }
 
     private func waitForFirstUpgradeConfirmation(generation: Int) async {
@@ -1190,10 +1495,14 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         byPerson: Bool = false,
         isResumed: Bool = false,
     ) {
-        guard !area.access.isReadOnly else { return }
         let stateURL = MigrationStateStore.fileURL(for: area)
         let diskState = MigrationStateStore.read(from: stateURL)
-        applyStateSnapshot(diskState, for: area)
+        applyStateSnapshot(diskState, for: area, in: generation)
+        guard !area.access.isReadOnly else {
+            // After "Continue" or "Try Again" the page would wait for ever.
+            if state.withLock({ $0.latestProgress.isMigrating }) { publishStoppedAfterError(in: generation) }
+            return
+        }
 
         let token = sessionToken(in: area)
         var stateHere = diskState
@@ -1221,13 +1530,14 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             syncEnabled: SyncSettings.isSyncEnabled,
         )
         let changes = oldDatabaseChanges(for: area)
-        let needsWork = !diskState.matchesAreaIdentity(area.identity)
+        let isDeviceUnfinished = !diskState.matchesAreaIdentity(area.identity)
             || changes.smallFiles || changes.conversations
             || !diskState.smallFilesCompleted
             || !diskState.conversationsCompleted
             || hasRetriableConversations
             || hasRetriableSmallFiles
-            || needsCatchUp
+            || diskState.hasDeviceItemsNotDownloaded
+        let needsWork = isDeviceUnfinished || needsCatchUp
         if needsCatchUp {
             // Conversations were migrated earlier (for example on 6.0.0 builds 691/692) but the previous iCloud history
             // never finished pulling: pull it now and migrate what it brings, once per launch, automatically.
@@ -1248,13 +1558,13 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             } else {
                 diskState.matchesAreaIdentity(area.identity) ? diskState.completedConversations.count : 0
             }
-            state.withLock { $0.updatedConversationCount = doneCount }
+            state.withLock { if $0.isCurrent(generation) { $0.updatedConversationCount = doneCount } }
             publishProgress(MigrationProgress(
                 phase: .completed,
                 completed: doneCount,
                 total: doneCount,
                 failedCount: diskState.failedItems.count,
-            ))
+            ), in: generation)
             return
         }
 
@@ -1271,13 +1581,15 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             defer { s.countsIncompletePull = false }
             return s.countsIncompletePull
         }
-        let hasLooked = session?.lookedForLostConversations == true
-        let bringsBack = isRequested && (byPerson || !hasLooked)
+        let bringsBack = isRequested && (byPerson || session?.lookedForLostConversations != true)
+        // Looked for again, with what was deleted since.
+        if bringsBack { state.withLock { $0.session?.lookedForLostConversations = nil } }
+        let movesDevice = isDeviceUnfinished || bringsBack || byPerson && !diskState.failedItems.isEmpty
         let run = beginRun()
         let task = Task.detached(priority: .utility) { [weak self] () -> MigrationRunResult? in
             guard let self else { return nil }
             defer { endRun(run) }
-            if isRequested { publishStart(isReimport: true, readsHistory: true) }
+            if isRequested { publishStart(isReimport: true, readsHistory: true, movesDeviceFirst: movesDevice, in: generation) }
             await saveSession()
             // Optionally pause before Phase 2 starts so unit tests can exercise mid-migration actions deterministically
             // after `waitForLaunchReady()` returns.
@@ -1301,11 +1613,11 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             if state.withLock({ $0.holdsLegacyPull }) { runConfig.skipLegacyCloudPull = true }
             if byPerson { runConfig.includeExhaustedRetries = true }
             if isRequested { runConfig.goThroughEverything(bringsBack: bringsBack) }
+            runConfig.onlyPulledConversations = !movesDevice
             runConfig.countsIncompletePullAttempt = countsIncompletePull
-            runConfig.endsWhenPullIsDeferred = (isRequested ? hasLooked && !byPerson : isResumed)
-                && diskState.smallFilesCompleted && diskState.conversationsCompleted
-                && !changes.smallFiles && !changes.conversations
             state.withLock { s in
+                guard s.isCurrent(generation) else { return }
+                s.legacyCloudPullDeferred = false
                 s.legacyPullSucceededThisRun = false
                 s.showsLegacyCloudStep = isRequested || !runConfig.skipLegacyCloudPull
                     && (SyncSettings.isSyncEnabled || diskState.pendingLegacyCloudPull || hasBlockedPullItems)
@@ -1316,9 +1628,10 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                 localModels: localModels,
                 reconciler: reconciler,
                 publishProgress: true,
+                generation: generation,
             )
             do {
-                let result = try await orchestrator.run(configuration: runConfig)
+                let result = try await runDeviceFirst(orchestrator, configuration: runConfig, for: area, generation: generation)
                 noteSavedRecords(for: area)
                 guard isCurrentGeneration(generation) else { return result }
                 // Drain the index reconciler and flush its main-queue adoption BEFORE retiring the read-only legacy
@@ -1331,17 +1644,19 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                     }
                 }
                 guard isCurrentGeneration(generation) else { return result }
-                let noted = await noteRun(result, isWhole: isRequested)
+                noteInterruption(in: generation, result)
+                let noted = await noteRun(result, isWhole: isRequested, in: generation)
                 let updatedCount = if let noted {
                     noted.updatedConversations ?? 0
                 } else {
                     max(result.conversationsMigrated, result.state.completedConversations.count)
                 }
                 state.withLock { s in
-                    s.legacyCloudPullDeferred = result.legacyPullDeferred || (!isRequested && result.state.pendingLegacyCloudPull)
+                    guard s.isCurrent(generation) else { return }
+                    s.legacyCloudPullDeferred = result.legacyPullDeferred || (!isRequested && result.state.hasUnreadLegacyHistory)
                     s.updatedConversationCount = updatedCount
                 }
-                applyStateSnapshot(result.state, for: area)
+                applyStateSnapshot(result.state, for: area, in: generation)
                 if result.legacyPullHadSmallFileChanges || result.smallFilesMigrated > 0 {
                     await SmallFilesCoordinator.shared.reloadNow()
                 }
@@ -1356,17 +1671,18 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                         completed: updatedCount,
                         total: updatedCount,
                         failedCount: result.state.failedItems.count,
-                    ))
+                    ), in: generation)
                 }
                 return result
             } catch {
                 Logger.app.errorFile("[Migration] background migration ended with error: \(error)")
                 noteSavedRecords(for: area)
+                noteInterruption(in: generation)
                 await saveSession()
                 let latest = MigrationStateStore.read(from: stateURL)
-                applyStateSnapshot(latest, for: area)
+                applyStateSnapshot(latest, for: area, in: generation)
                 let reached = state.withLock { $0.latestProgress }
-                publishProgress(MigrationProgress(phase: .stopped, completed: reached.completed, total: reached.total, failedCount: latest.failedItems.count))
+                publishProgress(MigrationProgress(phase: .stopped, completed: reached.completed, total: reached.total, failedCount: latest.failedItems.count), in: generation)
                 return nil
             }
         }
@@ -1376,6 +1692,67 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             } else {
                 task.cancel()
             }
+        }
+    }
+
+    // MARK: This Device First
+
+    /// One migration in two runs: what is on this device can be used from the first one on, and the second one reads the old
+    /// iCloud history and moves what that adds. With `onlyPulledConversations` an earlier start did the first.
+    private func runDeviceFirst(
+        _ orchestrator: DataAreaMigrationOrchestrator,
+        configuration: DataAreaMigrationOrchestrator.Configuration,
+        for area: any DataArea,
+        generation: Int,
+    ) async throws -> MigrationRunResult {
+        guard !configuration.skipLegacyCloudPull else { return try await orchestrator.run(configuration: configuration) }
+        guard !configuration.onlyPulledConversations else { return try await runHistory(orchestrator, configuration: configuration, generation: generation) }
+        var ofDevice = configuration
+        ofDevice.skipLegacyCloudPull = true
+        ofDevice.forceLegacyCloudPull = false
+        let failedBefore = MigrationStateStore.read(from: MigrationStateStore.fileURL(for: area)).failedItems
+        let moved = try await orchestrator.run(configuration: ofDevice)
+        guard !moved.stoppedEarly, isCurrentGeneration(generation) else { return moved }
+        await showMovedDevice(moved, in: area, generation: generation)
+
+        var ofHistory = configuration
+        ofHistory.onlyPulledConversations = true
+        ofHistory.skipSmallFilesWhenNoPullChanges = true
+        // What was gone is back, or counts as not moved until the history is read. What is deleted from then on stays deleted.
+        if state.withLock({ $0.session?.lookedForLostConversations == true }) { ofHistory.restoresLostConversations = false }
+        ofHistory.failuresBefore = Set(moved.state.failedItems.filter { failedBefore[$0.key]?.attempts != $0.value.attempts }.keys)
+        var result = try await runHistory(orchestrator, configuration: ofHistory, generation: generation)
+        result.smallFilesMigrated += moved.smallFilesMigrated
+        result.conversationsMigrated += moved.conversationsMigrated
+        return result
+    }
+
+    private func runHistory(
+        _ orchestrator: DataAreaMigrationOrchestrator, configuration: DataAreaMigrationOrchestrator.Configuration, generation: Int,
+    ) async throws -> MigrationRunResult {
+        // What of this device only waits for a download is gone through again, and nothing of it is new.
+        state.withLock { s in
+            guard s.isCurrent(generation) else { return }
+            s.movesOnlyHistory = true
+            // Its numbers are not those of the history.
+            if s.latestProgress.phase == .conversations { s.latestProgress = MigrationProgress(phase: .conversations, failedCount: s.latestProgress.failedCount) }
+        }
+        var configuration = configuration
+        configuration.endsWhenPullIsDeferred = true
+        return try await orchestrator.run(configuration: configuration)
+    }
+
+    /// The list has everything of this device before the old database is left out of it, as at the end of a migration.
+    private func showMovedDevice(_ moved: MigrationRunResult, in area: any DataArea, generation: Int) async {
+        if let reconciler = ConversationManager.shared.files.activeReconciler {
+            await reconciler.drain()
+            await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        }
+        applyStateSnapshot(moved.state, for: area, in: generation)
+        if moved.smallFilesMigrated > 0 { await SmallFilesCoordinator.shared.reloadNow() }
+        await MainActor.run {
+            ConversationManager.shared.scanAll()
+            DataAreaSyncStatusMonitor.shared.refreshCountsOnly()
         }
     }
 
@@ -1403,7 +1780,6 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         let hasLooked = session?.lookedForLostConversations == true
         let isRequested = session?.isRequested == true && session?.isFinished == false && session?.isOver(with: diskState) != true
             && session?.belongs(toArea: area.identity, accountToken: sessionToken(in: area)) == true
-        let changes = oldDatabaseChanges(for: area)
         guard isRequested || Self.needsLegacyHistoryCatchUp(
             state: diskState,
             areaIdentity: area.identity,
@@ -1412,10 +1788,24 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             return .notNeeded
         }
         guard !Task.isCancelled else { return .stoppedEarly }
+        if state.withLock({ $0.waitsForDownload && !$0.isRunning }) {
+            let downloaded = diskState.itemsDownloadedSince(in: area)
+            let isNew = state.withLock { s -> Bool in
+                defer { s.downloadedBefore = downloaded }
+                return !downloaded.isSubset(of: s.downloadedBefore)
+            }
+            guard isNew else { return .notNeeded }
+        }
+        let changes = oldDatabaseChanges(for: area)
+        let movesDevice = isRequested && !hasLooked
+            || !diskState.matchesAreaIdentity(area.identity) || !diskState.smallFilesCompleted || !diskState.conversationsCompleted
+            || changes.smallFiles || changes.conversations
+            || diskState.failedItems.values.contains { $0.attempts < configuredMaxAutoRetryAttempts }
 
         let (acquired, generation) = state.withLock { s -> (Bool, Int) in
             guard !s.isRunning else { return (false, s.generation) }
             s.isBackgroundLegacyCatchUpRunning = true
+            s.waitsForDownload = false
             // The system keeps the app awake for this.
             s.clock.resume()
             return (true, s.generation)
@@ -1442,12 +1832,11 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             runConfig.legacyPullTimeout = max(1, min(runConfig.legacyPullTimeout, timeout))
             runConfig.skipSmallFilesWhenNoPullChanges = true
             runConfig.skipLegacyCloudPull = false
+            runConfig.onlyPulledConversations = !movesDevice
             runConfig.countsIncompletePullAttempt = false
             if isRequested {
                 runConfig.goThroughEverything(bringsBack: !hasLooked)
-                runConfig.endsWhenPullIsDeferred = hasLooked && diskState.smallFilesCompleted && diskState.conversationsCompleted
-                    && !changes.smallFiles && !changes.conversations
-                publishStart(isReimport: true, readsHistory: true)
+                publishStart(isReimport: true, readsHistory: true, movesDeviceFirst: movesDevice, in: generation)
             }
 
             let orchestrator = makeOrchestrator(
@@ -1456,17 +1845,22 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                 localModels: localModels,
                 reconciler: reconciler,
                 publishProgress: isRequested,
+                generation: generation,
             )
             do {
-                let result = try await orchestrator.run(configuration: runConfig)
+                let result = try await runDeviceFirst(orchestrator, configuration: runConfig, for: area, generation: generation)
                 noteSavedRecords(for: area)
                 guard isCurrentGeneration(generation) else { return .stoppedEarly }
                 if let reconciler {
                     await reconciler.drain()
                 }
-                let noted = await noteRun(result, isWhole: isRequested)
-                state.withLock { $0.legacyCloudPullDeferred = result.legacyPullDeferred || (!isRequested && result.state.pendingLegacyCloudPull) }
-                applyStateSnapshot(result.state, for: area)
+                noteInterruption(in: generation, result)
+                let noted = await noteRun(result, isWhole: isRequested, in: generation)
+                state.withLock { s in
+                    guard s.isCurrent(generation) else { return }
+                    s.legacyCloudPullDeferred = result.legacyPullDeferred || (!isRequested && result.state.hasUnreadLegacyHistory)
+                }
+                applyStateSnapshot(result.state, for: area, in: generation)
                 if result.legacyPullHadSmallFileChanges || result.smallFilesMigrated > 0 {
                     await SmallFilesCoordinator.shared.reloadNow()
                 }
@@ -1475,7 +1869,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                 }
                 if isRequested {
                     let count = noted?.updatedConversations ?? 0
-                    publishProgress(MigrationProgress(phase: .completed, completed: count, total: count, failedCount: result.state.failedItems.count))
+                    publishProgress(MigrationProgress(phase: .completed, completed: count, total: count, failedCount: result.state.failedItems.count), in: generation)
                 }
                 if result.state.isLegacyPullWaitingForPerson(maxAutoRetryAttempts: runConfig.maxAutoRetryAttempts) {
                     return .notNeeded
@@ -1490,7 +1884,8 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                 return .completed
             } catch {
                 Logger.app.errorFile("[BackgroundSync] legacy history catch-up failed: \(error)")
-                if isRequested { publishStoppedAfterError() }
+                noteInterruption(in: generation)
+                if isRequested { publishStoppedAfterError(in: generation) }
                 return .deferred
             }
         }
@@ -1582,11 +1977,12 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     }
 
     /// For "Delete Old Data", inside `runSerializedOperation`: does what "Migrate Data" does once more, because 5.x may have
-    /// been used since, here or on another device. False when something may be left that exists only in the old data.
+    /// been used since, here or on another device. False when something may be left that exists only in the old data;
+    /// `UnreadableConversationFile` when that is for a file the person can do something about.
     func moveOldDataBeforeDeletion() async throws -> Bool {
         // What the person asked to bring back may be in the old data only.
         let isUnfinished = state.withLock { $0.session.map { $0.isRequested && !$0.isFinished } ?? false }
-        guard !isUnfinished else { return false }
+        guard !isUnfinished else { throw LegacyDataCleanupError.migrationNotFinished }
         let database = AppEnvironment.current.legacyDatabase
         // Not `hasLegacyDatabase`: the folder is gone when only the old iCloud data could not be deleted the last time.
         let hasDatabase = FileManager.default.fileExists(atPath: database.databaseLocation.path)
@@ -1611,6 +2007,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                 state.withLock { $0.legacyCloudPullDeferred = false }
                 applyStateSnapshot(restored, for: area)
             }
+            if let name = outcome.result.unreadablePackage { throw UnreadableConversationFile(name: name) }
             guard outcome.isEverythingMoved,
                   LocalSecretFailures.all(in: LocalSecretFailures.fileURL(for: area)).isEmpty
             else { return false }
@@ -1623,6 +2020,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
 
     private func reimportSerialized(isQuiet: Bool = false, repairsDamagedConversations: Bool = false) async throws -> DataAreaReimportOutcome {
         await stopAndWait(isQuiet: isQuiet)
+        letOldDataMove(.notNeeded)
         let run = beginRun()
         defer { endRun(run) }
 
@@ -1659,23 +2057,24 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             reconciler: reconciler,
             publishProgress: true,
             isQuiet: isQuiet,
+            generation: gen,
         )
         let result: MigrationRunResult
         do {
             result = try await orchestrator.run(configuration: config)
         } catch {
-            if !isQuiet { publishStoppedAfterError() }
+            if !isQuiet { publishStoppedAfterError(in: gen) }
             throw error
         }
         noteSavedRecords(for: area)
         if isCurrentGeneration(gen) {
-            if !isQuiet { _ = await noteRun(result, isWhole: false) }
+            if !isQuiet { _ = await noteRun(result, isWhole: false, in: gen) }
             state.withLock { s in
-                guard !isQuiet else { return }
+                guard !isQuiet, s.isCurrent(gen) else { return }
                 s.legacyCloudPullDeferred = result.legacyPullDeferred
                 s.updatedConversationCount = result.conversationsMigrated
             }
-            applyStateSnapshot(result.state, for: area)
+            applyStateSnapshot(result.state, for: area, in: gen)
         }
         await SmallFilesCoordinator.shared.reloadNow()
         if let reconciler {
@@ -1696,7 +2095,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                     completed: result.conversationsMigrated,
                     total: result.conversationsMigrated,
                     failedCount: result.state.failedItems.count,
-                ))
+                ), in: gen)
             }
         }
         return DataAreaReimportOutcome(deferred: result.legacyPullDeferred, result: result)
@@ -1730,6 +2129,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                 s.isStarted = true
                 s.generation += 1
                 s.isReimportMode = s.session?.isRequested == true
+                s.legacyCloudPullDeferred = false
                 s.legacyPullSucceededThisRun = false
                 return s.generation
             }
@@ -1740,7 +2140,9 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             var config = state.withLock { $0.configurationProvider() }
             config.includeExhaustedRetries = true
             // What "Migrate Data" could not bring back is among what failed.
-            config.restoresLostConversations = state.withLock { $0.session?.isRequested == true }
+            let session = state.withLock { $0.session }
+            config.restoresLostConversations = session?.isRequested == true
+            config.restoresOnlyFailed = session?.lookedForLostConversations == true
             // The pulled part of a failed item is in the saved batches of the pull, not in `Objects.db`.
             let retryState = MigrationStateStore.read(from: stateURL)
             config.skipLegacyCloudPull = !retryState.pendingLegacyCloudPull && retryState.legacyPullBlockedItems?.isEmpty != false
@@ -1751,26 +2153,28 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                 localModels: localModels,
                 reconciler: reconciler,
                 publishProgress: true,
+                generation: gen,
             )
             let result: MigrationRunResult
             do {
                 result = try await orchestrator.run(configuration: config)
             } catch {
-                publishStoppedAfterError()
+                publishStoppedAfterError(in: gen)
                 throw error
             }
             noteSavedRecords(for: area)
             if isCurrentGeneration(gen) {
-                let noted = await noteRun(result, isWhole: false)
+                let noted = await noteRun(result, isWhole: false, in: gen)
                 state.withLock { s in
-                    s.legacyCloudPullDeferred = result.legacyPullDeferred || result.state.pendingLegacyCloudPull
+                    guard s.isCurrent(gen) else { return }
+                    s.legacyCloudPullDeferred = result.legacyPullDeferred || result.state.hasUnreadLegacyHistory
                     s.updatedConversationCount = if let noted {
                         noted.updatedConversations ?? 0
                     } else {
                         max(result.conversationsMigrated, result.state.completedConversations.count)
                     }
                 }
-                applyStateSnapshot(result.state, for: area)
+                applyStateSnapshot(result.state, for: area, in: gen)
             }
             await SmallFilesCoordinator.shared.reloadNow()
             if let reconciler {
@@ -1801,7 +2205,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                     completed: doneCount,
                     total: doneCount,
                     failedCount: result.state.failedItems.count,
-                ))
+                ), in: gen)
             }
             return result
         }
@@ -1812,8 +2216,9 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     /// Stops any active launch or background migration pass and waits for it to exit cleanly before a data-area switch.
     /// `isQuiet`: for a run nobody is to see.
     func stopAndWait(isQuiet: Bool = false) async {
-        let (launchTask, bgTask, legacyCatchUpTask, pausedGate, confirmGate) = state.withLock {
+        let (generation, launchTask, bgTask, legacyCatchUpTask, pausedGate, confirmGate) = state.withLock {
             s -> (
+                Int,
                 Task<Void, Never>?,
                 Task<MigrationRunResult?, Never>?,
                 Task<BackgroundLegacyPullOutcome, Never>?,
@@ -1832,7 +2237,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             s.backgroundLegacyCatchUpTask = nil
             s.pausePhase2Gate = nil
             s.firstUpgradeConfirmationGate = nil
-            return (lt, bt, lct, gate, confirm)
+            return (s.generation, lt, bt, lct, gate, confirm)
         }
         confirmGate?.resume()
         pausedGate?.resume()
@@ -1843,7 +2248,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         _ = await bgTask?.value
         _ = await legacyCatchUpTask?.value
         guard !isQuiet else { return }
-        publishProgress(MigrationProgress(phase: .idle, completed: 0, total: 0, failedCount: failedItems.value.count))
+        publishProgress(MigrationProgress(phase: .idle, completed: 0, total: 0, failedCount: failedItems.value.count), in: generation)
     }
 
     /// Called by `DataAreaSwitchCoordinator.activateArea(_:)` after switching to a new active data area.
@@ -1852,19 +2257,25 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             s.activeAreaIdentity = area.identity
             s.activeAreaRootPath = area.rootURL.standardizedFileURL.path
             s.generation += 1
+            s.waitsForDownload = false
+            s.downloadedBefore = []
             return (s.isStarted, s.generation)
         }
         endSession(unlessIn: area)
         adoptPulledHistories(for: area)
         let diskState = MigrationStateStore.read(from: MigrationStateStore.fileURL(for: area))
         if started {
-            applyStateSnapshot(diskState, for: area)
+            applyStateSnapshot(diskState, for: area, in: gen)
+            guard !waitsForFirstUpgrade(into: area, diskState, generation: gen) else { return }
             startBackgroundMigrationIfNeeded(for: area, generation: gen)
         } else if diskState.matchesAreaIdentity(area.identity) {
-            applyStateSnapshot(diskState, for: area)
+            applyStateSnapshot(diskState, for: area, in: gen)
         } else {
-            state.withLock { $0.activeMigrationState = nil }
-            publishFailedItems([])
+            state.withLock { s in
+                guard s.isCurrent(gen) else { return }
+                s.activeMigrationState = nil
+                publishLocked(s, failedItems: [])
+            }
         }
     }
 
@@ -1889,28 +2300,55 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
 
     /// Ends the legacy pull for good before `DataMaintenance.eraseAllData()` erases anything: conversations that exist only
     /// in the previous iCloud history are not known here, so they get no deletion marker and a later pull would bring them
-    /// back. Throws when that cannot be saved; nothing is erased then.
-    func endLegacyPullBeforeEraseOnQueue(for area: any DataArea) throws {
-        let stateURL = MigrationStateStore.fileURL(for: area)
+    /// back. Throws when that cannot be saved; nothing is erased then. Returns what takes that back: it is read again from its
+    /// beginning then.
+    func endLegacyPullBeforeEraseOnQueue(for area: any DataArea) throws -> () -> Void {
+        let stateURL = MigrationStateStore.fileURL(for: area), sessionURL = MigrationSessionStore.fileURL(for: area)
+        let previous = MigrationStateStore.read(from: stateURL)
         // First: one that goes on at the next launch would read everything back.
-        state.withLock {
-            $0.session = nil
-            $0.movedBeforeSession = nil
+        let (session, moved) = state.withLock { s in
+            defer {
+                s.session = nil
+                s.movedBeforeSession = nil
+            }
+            return (s.session, s.movedBeforeSession)
         }
-        try MigrationSessionStore.save(nil, to: MigrationSessionStore.fileURL(for: area))
-        let account = LegacyPullStage.account(besideStateFile: stateURL)
-        try MigrationStateStore.update(at: stateURL) { state in
-            state.prepareForAreaIdentity(area.identity)
-            state.completeLegacyPull(account: account, atMs: ConversationTimestamp.milliseconds(of: Date()))
+        let takeBack = { [self] in
+            state.withLock {
+                $0.session = session
+                $0.movedBeforeSession = moved
+            }
+            do {
+                try MigrationSessionStore.save(session?.areaIdentity.isEmpty == true ? nil : session, to: sessionURL)
+                try MigrationStateStore.update(at: stateURL) { $0 = previous }
+            } catch {
+                Logger.syncEngine.errorFile("[MigrationPull] nothing was erased, but the previous iCloud is not read any more: \(error)")
+            }
+        }
+        do {
+            try MigrationSessionStore.save(nil, to: sessionURL)
+            let account = LegacyPullStage.account(besideStateFile: stateURL)
+            try MigrationStateStore.update(at: stateURL) { state in
+                state.prepareForAreaIdentity(area.identity)
+                state.completeLegacyPull(account: account, atMs: ConversationTimestamp.milliseconds(of: Date()))
+            }
+        } catch {
+            takeBack()
+            throw error
         }
         LegacyPullStage.discard(besideStateFile: stateURL)
         Logger.syncEngine.infoFile("[MigrationPull] ended: all data is being erased")
+        return takeBack
     }
 
     /// Marks migration completed and clears all `failedItems` for `area` after `DataMaintenance.eraseAllData()` writes
     /// deletion markers for every legacy DB item, closing temporary read-only overlays immediately (Ato 5824 M4).
     func markMigrationCompletedAfterEraseOnQueue(for area: any DataArea) {
-        state.withLock { $0.session = nil }
+        state.withLock { s in
+            s.session = nil
+            // Nobody is to read the old iCloud history any more.
+            s.legacyCloudPullDeferred = false
+        }
         let stateURL = MigrationStateStore.fileURL(for: area)
         if let updated = try? MigrationStateStore.update(at: stateURL, { state in
             state.prepareForAreaIdentity(area.identity)
@@ -1929,15 +2367,20 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         }
         AppEnvironment.current.legacyDatabase.close()
         publishProgress(MigrationProgress(phase: .completed, completed: 0, total: 0, failedCount: 0))
+        letOldDataMove(.notNeeded)
     }
 
     /// Resets coordinator state and test hooks back to production defaults (tests).
     func resetForTesting() async {
         await stopAndWait()
         state.withLock { s in
+            // What is still about to start belongs to the time before.
+            let generation = s.generation
             s = State()
+            s.generation = generation
         }
         oldDatabaseKnowledge.withLock { $0 = OldDatabaseKnowledge() }
+        firstUpgradeHold.withLockUnchecked { $0 = (false, []) }
         await MainActor.run {
             progress.send(MigrationProgress())
             failedItems.send([])
@@ -1975,6 +2418,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         reconciler: ConversationIndexReconciler?,
         publishProgress shouldPublishProgress: Bool,
         isQuiet: Bool = false,
+        generation: Int,
     ) -> DataAreaMigrationOrchestrator {
         let puller = state.withLock { $0.cloudPullerFactory() }
         let beforeItem = state.withLock { $0.beforeItemHook }
@@ -1993,7 +2437,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         }
         let onPhase1Completed: @Sendable (MigrationState) async -> Void = { [weak self] updatedState in
             guard let self, !isQuiet else { return }
-            applyStateSnapshot(updatedState, for: area)
+            applyStateSnapshot(updatedState, for: area, in: generation)
         }
         // A conversation the migration turns into a deletion marker (for example one deleted on another 5.x device and
         // brought in by the legacy CloudKit pull after it was already migrated) leaves the list right away; the index
@@ -2001,21 +2445,21 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         // before may still be on its way to the main thread with the conversation in it.
         let onConversationMigrated: @Sendable (String, URL?) -> Void = { [weak self] id, packageURL in
             guard packageURL == nil else {
-                if !isQuiet { self?.noteWrittenConversation(id) }
+                if !isQuiet { self?.noteWrittenConversation(id, into: area) }
                 return
             }
             ConversationManager.shared.files.deleted(id)
         }
         let onLegacyPullEnded: @Sendable (LegacyPullEndOutcome) -> Void = { [weak self] outcome in
             guard let self, !isQuiet else { return }
-            handleLegacyPullEnded(outcome)
+            handleLegacyPullEnded(outcome, in: generation)
         }
         let onProgress: (@Sendable (MigrationProgress) -> Void)?
         if shouldPublishProgress, !isQuiet {
             onProgress = { [weak self] update in
                 // It is over only when its result is in place: whoever runs it says so then.
                 guard let self, update.phase != .completed else { return }
-                publishProgress(update)
+                publishProgress(update, in: generation)
             }
         } else {
             onProgress = nil
@@ -2034,6 +2478,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             onConversationMigrated: onConversationMigrated,
             onLegacyPullEnded: onLegacyPullEnded,
             onLookedForLostConversations: { [weak self] in await self?.noteLookedForLostConversations() },
+            betweenConversations: { [weak self] in await self?.rest(after: $0) },
             beforeItem: beforeItem,
             itemFailureHook: itemFailure,
             shortIdsNotDownloaded: {
@@ -2056,54 +2501,66 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         AppEnvironment.current.legacyDatabase.close()
     }
 
-    private func applyStateSnapshot(_ migrationState: MigrationState, for area: any DataArea) {
+    /// `generation`: of the launch or run that asks for it; nil for what holds whatever runs. Nothing of an earlier one is taken
+    /// over or shown any more.
+    private func applyStateSnapshot(_ migrationState: MigrationState, for area: any DataArea, in generation: Int? = nil) {
         let sortedFailures = migrationState.failedItems.values.sorted { lhs, rhs in
             if lhs.kind.rawValue != rhs.kind.rawValue { return lhs.kind.rawValue < rhs.kind.rawValue }
             if lhs.title != rhs.title { return lhs.title < rhs.title }
             return lhs.id < rhs.id
         }
-        let snapshot = state.withLock { s -> MigrationFlowSnapshot in
+        state.withLock { s in
+            guard s.isCurrent(generation) else { return }
             s.activeAreaIdentity = area.identity
             s.activeAreaRootPath = area.rootURL.standardizedFileURL.path
+            s.isAreaReadOnly = area.access.isReadOnly
             s.activeMigrationState = migrationState
             if !s.isReimportMode, migrationState.matchesAreaIdentity(area.identity) {
                 s.updatedConversationCount = max(s.updatedConversationCount, migrationState.completedConversations.count)
             }
-            return buildFlowSnapshotLocked(s)
+            publishLocked(s, failedItems: sortedFailures)
         }
-        publishFailedItems(sortedFailures)
-        publishFlowSnapshot(snapshot)
     }
 
-    private func publishProgress(_ update: MigrationProgress) {
-        let snapshot = state.withLock { s -> MigrationFlowSnapshot in
-            s.latestProgress = update
+    private func publishProgress(_ update: MigrationProgress, in generation: Int? = nil) {
+        state.withLock { s in
+            guard s.isCurrent(generation) else { return }
+            var update = update
             if update.phase == .pullingLegacyCloud {
                 s.showsLegacyCloudStep = true
+                // While a pull that goes on asks iCloud who is signed in, the number is not known yet: it stays as it was.
+                if update.completed > 0 { s.legacyRecordsRead = update.completed }
+                update.completed = s.legacyRecordsRead
             }
+            s.latestProgress = update
             if update.phase == .conversations, update.completed > s.updatedConversationCount {
                 s.updatedConversationCount = update.completed
             }
-            return buildFlowSnapshotLocked(s)
+            publishLocked(s, progress: update)
         }
+    }
+
+    /// With the lock held, so that it reaches the main thread in the order it came about.
+    private func publishLocked(_ s: State, progress update: MigrationProgress? = nil, failedItems items: [MigrationFailureRecord]? = nil) {
+        let snapshot = buildFlowSnapshotLocked(s)
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            if progress.value != update {
-                progress.send(update)
-            }
-            if uiSnapshot.value != snapshot {
-                uiSnapshot.send(snapshot)
-            }
+            if let update, progress.value != update { progress.send(update) }
+            if let items, failedItems.value != items { failedItems.send(items) }
+            if uiSnapshot.value != snapshot { uiSnapshot.send(snapshot) }
         }
     }
 
     /// Records how the legacy CloudKit pull of the current run ended so the progress page shows the steps in order:
     /// the conversation step stays pending while the pull runs and turns to running for the pulled conversations next.
-    private func handleLegacyPullEnded(_ outcome: LegacyPullEndOutcome) {
-        let snapshot = state.withLock { s -> MigrationFlowSnapshot in
+    private func handleLegacyPullEnded(_ outcome: LegacyPullEndOutcome, in generation: Int) {
+        state.withLock { s in
+            guard s.isCurrent(generation) else { return }
             switch outcome {
             case .completed:
+                s.legacyRecordsRead = 0
                 s.legacyPullSucceededThisRun = true
+                s.hadMovedDeviceAtPull = s.activeMigrationState?.hasGoneThroughDevice ?? false
                 s.legacyCloudPullDeferred = false
             case .deferred:
                 s.legacyPullSucceededThisRun = false
@@ -2111,30 +2568,21 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             case .skipped:
                 break
             }
-            return buildFlowSnapshotLocked(s)
+            publishLocked(s)
         }
-        publishFlowSnapshot(snapshot)
     }
 
-    private func publishStoppedAfterError() {
+    private func publishStoppedAfterError(in generation: Int? = nil) {
         let currentFailed = state.withLock { $0.activeMigrationState?.failedItems.count ?? 0 }
-        publishProgress(MigrationProgress(phase: .stopped, completed: 0, total: 0, failedCount: currentFailed))
+        publishProgress(MigrationProgress(phase: .stopped, completed: 0, total: 0, failedCount: currentFailed), in: generation)
     }
 
-    private func publishLaunchDecision(_ decision: MigrationLaunchDecision) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            if launchDecision.value != decision {
+    private func publishLaunchDecision(_ decision: MigrationLaunchDecision, in generation: Int? = nil) {
+        state.withLock { s in
+            guard s.isCurrent(generation) else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, launchDecision.value != decision else { return }
                 launchDecision.send(decision)
-            }
-        }
-    }
-
-    private func publishFlowSnapshot(_ snapshot: MigrationFlowSnapshot) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            if uiSnapshot.value != snapshot {
-                uiSnapshot.send(snapshot)
             }
         }
     }
@@ -2142,41 +2590,55 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     private func buildFlowSnapshotLocked(_ s: State) -> MigrationFlowSnapshot {
         let activeState = s.activeMigrationState
         let matchesActiveArea = s.activeAreaIdentity.map { activeState?.matchesAreaIdentity($0) ?? false } ?? false
+        // "Migrate Data" goes through it again, whatever an earlier migration did.
+        let goesOn = s.session.map { $0.isRequested && !$0.isFinished } ?? false
+        let goesThroughDevice = goesOn && s.session?.lookedForLostConversations != true && !s.movesOnlyHistory
         let smallFilesDone = matchesActiveArea && (activeState?.smallFilesCompleted ?? false)
-        let conversationsDone = matchesActiveArea && (activeState?.conversationsCompleted ?? false)
+        let conversationsDone = matchesActiveArea && (activeState?.conversationsCompleted ?? false) && !goesThroughDevice
         let failures = matchesActiveArea ? Array(activeState?.failedItems.values ?? [:].values) : []
         let smallFailed = failures.filter { $0.kind != .conversation }.count
-        let convFailed = failures.filter { $0.kind == .conversation }.count
+        let failedConversations = failures.filter { $0.kind == .conversation }
+        // With one of which nobody knows from where it is, only how many failed is said.
+        let areSidesKnown = failedConversations.allSatisfy { $0.isOnlyInLegacyHistory != nil }
+        let failedInHistory = areSidesKnown ? failedConversations.filter { $0.isOnlyInLegacyHistory == true }.count : 0
         let totalFailed = max(failures.count, s.latestProgress.failedCount)
+        let isPullPending = activeState?.pendingLegacyCloudPull == true && !s.legacyPullSucceededThisRun
+        // While something runs it waits for its turn, until iCloud was asked and could not be reached.
         let deferred = s.legacyCloudPullDeferred
-            || ((activeState?.pendingLegacyCloudPull ?? false) && !s.legacyPullSucceededThisRun)
-        let pullCompleted = s.legacyPullSucceededThisRun
-            || ((activeState?.legacyPullCompletedOnce ?? false) && !deferred)
+            || isPullPending && !s.latestProgress.isMigrating && activeState?.hasUnreadLegacyHistory == true
+        // One that stopped has not moved what was read.
+        let pullCompleted = s.legacyPullSucceededThisRun && s.latestProgress.phase != .stopped
+            || ((activeState?.legacyPullCompletedOnce ?? false) && !deferred && !isPullPending && !goesOn)
         return MigrationFlowSnapshot(
             progress: s.latestProgress,
             smallFilesCompleted: smallFilesDone,
             conversationsCompleted: conversationsDone,
-            showsLegacyCloudStep: s.showsLegacyCloudStep || s.isReimportMode || deferred,
+            showsLegacyCloudStep: s.showsLegacyCloudStep || s.isReimportMode || deferred || isPullPending,
             legacyCloudPullDeferred: deferred,
+            isHistoryUnread: deferred && activeState?.hasUnreadLegacyHistory == true,
             legacyCloudPullCompleted: pullCompleted,
             // Not how many are done: that counts deleted ones, too, and those of earlier migrations.
             updatedConversationCount: s.session.map { $0.updatedConversations ?? 0 } ?? s.updatedConversationCount,
             smallFileFailedCount: smallFailed,
-            conversationFailedCount: convFailed,
+            conversationFailedCount: failedConversations.count - failedInHistory,
             totalFailedCount: totalFailed,
             isReimportMode: s.isReimportMode,
             isUnfinished: s.session?.isFinished == false,
+            isWaitingForDownload: s.waitsForDownload && s.session?.isFinished == false,
+            deviceConversationCount: matchesActiveArea ? activeState?.deviceConversationCount : nil,
+            addedConversationCount: matchesActiveArea ? activeState?.addedConversationCount : nil,
+            deletedConversationCount: matchesActiveArea ? activeState?.deletedConversationCount ?? 0 : 0,
+            deviceConversationTotal: matchesActiveArea && areSidesKnown ? activeState?.deviceConversationTotal : nil,
+            addedConversationTotal: matchesActiveArea && areSidesKnown ? activeState?.addedConversationTotal : nil,
+            addedConversationFailedCount: failedInHistory,
+            isMovingPulledHistory: s.latestProgress.isMigrating
+                && (s.movesOnlyHistory || s.legacyPullSucceededThisRun && s.hadMovedDeviceAtPull),
+            isDeviceGoneThrough: matchesActiveArea && activeState?.hasGoneThroughDevice == true && !goesThroughDevice,
+            isFirstUpgrade: s.firstUpgradeConfirmed && !s.isReimportMode,
+            isAreaReadOnly: s.isAreaReadOnly,
         )
     }
 
-    private func publishFailedItems(_ items: [MigrationFailureRecord]) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            if failedItems.value != items {
-                failedItems.send(items)
-            }
-        }
-    }
 }
 
 private extension DataAreaMigrationOrchestrator.Configuration {

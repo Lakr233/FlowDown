@@ -37,6 +37,17 @@ struct OldDataOwnerTests {
         #expect(result.keys.isEmpty, "keys in account B's iCloud Keychain: \(result.keys)")
     }
 
+    /// The sidebar of the test host makes a chat when its list is empty, also a moment before a device starts.
+    @Test @MainActor
+    func `a chat the test host made just before is not in the list of the device`() async throws {
+        try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
+        ConversationManager.shared.files.made(Conversation.inMemory(id: FDConvStore.newId(), creation: Date()), info: ConversationInfo())
+        try await SyncedDevice.with("made-before", oldDatabase: OldAppData.seed) { device in
+            _ = try await device.launch()
+            #expect(device.titlesInApp == OldAppData.chatTitles)
+        }
+    }
+
     private struct AccountB {
         var chats: [String] = []
         var models: [String] = []

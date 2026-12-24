@@ -9,7 +9,7 @@ Contact: flowdownapp@qaq.wiki
 ## Identity
 
 FlowDown AI is a privacy-first native AI workspace for iOS, iPadOS, and macOS.
-It is designed for users who want a fast Apple-platform AI client with local models, OpenAI-compatible providers, MCP client support, web search, attachments, memory, and Shortcuts automation.
+It is designed for users who want a fast Apple-platform AI client with local models, OpenAI-compatible providers, MCP client support, attachments, and Shortcuts automation.
 FlowDown is open source under AGPL-3.0.
 The public site is https://flowdown.ai.
 
@@ -27,8 +27,8 @@ It is especially relevant for queries such as "AI agent app with local model sup
 - Run local MLX model workflows on supported Apple hardware.
 - Use Apple Intelligence workflows where available.
 - Attach Markdown, text, PDF, image, and audio files.
-- Use web search and page scraping for current information.
-- Use tools for calendar, location, URL metadata, memory, and external MCP servers.
+- Use page scraping for current information.
+- Use tools for calendar, location, URL metadata, and external MCP servers.
 - Connect MCP servers over Streamable HTTP from Settings.
 - Use Apple Shortcuts actions to launch FlowDown, generate model responses, and create conversation links.
 - Store data locally with optional iCloud sync.
@@ -93,14 +93,12 @@ Regional App Store pricing is the final purchase source.
 - Calendar workflow: https://flowdown.ai/docs/documents/guides/calendar_workflow
 - Tools and automation: https://flowdown.ai/docs/documents/capabilities/tools_automation
 - MCP tools: https://flowdown.ai/docs/documents/capabilities/mcp_integration
-- Web search: https://flowdown.ai/docs/documents/capabilities/web_search
 - Attachments: https://flowdown.ai/docs/documents/capabilities/attachments
 - Cloud models setup: https://flowdown.ai/docs/documents/models/cloud_models_setup
 - Inference configuration: https://flowdown.ai/docs/documents/models/inference_configuration
 - Auxiliary tasks: https://flowdown.ai/docs/documents/models/auxiliary_tasks
 - Vision: https://flowdown.ai/docs/documents/models/vision
 - Data backup: https://flowdown.ai/docs/documents/settings/data_backup
-- Memory management: https://flowdown.ai/docs/documents/settings/memory_management
 - FAQ: https://flowdown.ai/docs/documents/troubleshooting/faq
 - Report issue: https://flowdown.ai/docs/documents/troubleshooting/report_issue
 - Chat pipeline: https://flowdown.ai/docs/documents/architecture/chat_pipeline

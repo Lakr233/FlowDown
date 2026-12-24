@@ -30,6 +30,19 @@ public struct ConversationIndexChangeSet: Equatable, Sendable {
     public var summary: String {
         "+\(addedIds.count) ~\(upserted.count - addedIds.count) -\(removedIds.count) !\(unreadableAdded.count)"
     }
+
+    /// `summary`, and which rows they are. The size and the last message's time are the same on every device that has the same
+    /// file.
+    public var logText: String {
+        var text = "\(summary) own=\(isOwnWrite ? "yes" : "no")"
+        guard upserted.count + removedIds.count <= SyncLog.namedLimit else { return text }
+        for entry in upserted {
+            let state = entry.isDownloaded ? "bytes=\(entry.jsonlSize) last=\(SyncLog.time(entry.latestChatMessageMs))" : "not downloaded"
+            text += " \(SyncLog.name(entry.id))(\(state))"
+        }
+        for id in removedIds.sorted() { text += " \(SyncLog.name(id))(removed)" }
+        return text
+    }
 }
 
 /// The index as one pass sees and changes it: reads fall through to `index.sqlite` (or come from a preloaded copy for a

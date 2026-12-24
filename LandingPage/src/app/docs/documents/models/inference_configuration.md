@@ -47,9 +47,9 @@ For providers that support chain-of-thought keys in the request body:
 
 ## Context and tools
 
-- Counted toward context: global/per-conversation system prompts, recent messages, attachment text/media, web search results, tool definitions and outputs, reasoning fields.
+- Counted toward context: global/per-conversation system prompts, recent messages, attachment text/media, tool definitions and outputs, reasoning fields.
 - Media estimates: images ~512 tokens; audio ~1024 tokens. When trimmed, FlowDown shows “Some messages were removed to fit the model’s memory.”
-- Control usage: lower search page limits or MCP result counts, compress long chats, or move recurring facts into Memory.
+- Control usage: lower MCP result counts or compress long chats.
 
 ## Provider & networking options
 
@@ -60,4 +60,4 @@ For providers that support chain-of-thought keys in the request body:
 ## Related links
 
 - For endpoint, header/body layout, see [Cloud Models Setup](./cloud_models_setup.md#advanced-custom-enterprise-setup).
-- For conversation compression or prompt hygiene, see [System Prompts](../configuration/system_prompts.md) and [Memory Management](../settings/memory_management.md).
+- For conversation compression or prompt hygiene, see [System Prompts](../configuration/system_prompts.md).

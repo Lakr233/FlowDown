@@ -111,6 +111,7 @@ struct ConversationIndexReviewFixesTests {
             let manager = ConversationManager.shared
             ConversationManager.listConversationFilesAtLaunch()
             await manager.conversationFilesListed()
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { Self.listed(placeholderId) != nil }
             #expect(Self.listed(placeholderId) != nil && manager.isConversationDownloading(placeholderId))
 
             // Observe every published sidebar snapshot after deletion so we assert neither placeholder nor realId ever flashes back.
@@ -348,12 +349,18 @@ struct ConversationIndexReviewFixesTests {
             let manager = ConversationManager.shared
             ConversationManager.listConversationFilesAtLaunch()
             await manager.conversationFilesListed()
+            // The list comes month by month. The app's own window may have made a conversation here after the last test, today's:
+            // then that one is first and this one follows. An edit made in between would go another way.
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { Self.listed(placeholderId) != nil }
+            #expect(manager.isConversationDownloading(placeholderId))
 
             // Edit the placeholder offline while it is still not downloaded.
             manager.editConversation(identifier: placeholderId) {
                 $0.update(\.title, to: "Edited Offline Before Open")
                 $0.update(\.isFavorite, to: true)
             }
+            #expect(Self.listed(placeholderId)?.title == "Edited Offline Before Open", "the list shows the edit at once")
+            #expect(Self.listed(placeholderId)?.isFavorite == true)
             try await DataAreaQueue.conversation(placeholderId).perform {}
             let pendingFile = PendingConversationEdits.fileURL(root: root)
             #expect(F.exists(pendingFile))
@@ -442,6 +449,175 @@ struct ConversationIndexReviewFixesTests {
             ConversationDataAreaSessionTests.close(realId2)
             try await DataAreaQueue.conversation(realId).perform {}
             try await DataAreaQueue.conversation(realId2).perform {}
+        }
+    }
+
+    // MARK: An Edit of a Conversation That Is Not Downloaded
+
+    @Test @MainActor
+    func `what is changed while it cannot be stored stays in the list, is stored later, and is in the file once it arrives`() async throws {
+        try await Self.withAppArea("edit-not-stored", iCloud: true) { sandbox, area, _ in
+            let root = area.conversationsURL
+            let realId = F.newId()
+            let creationMs = F.creationMs + 90_000
+            let package = ConversationPackage.packageURL(root: root, conversationId: realId, creationMilliseconds: creationMs)
+            let placeholder = try F.placeholder(for: package)
+            let placeholderId = try ConversationIndex.placeholderId(forPackagePath: #require(FDConvStore.relativePath(ofPackage: package, root: root)))
+            func scan() -> DataAreaDiscovery { LocalDirectoryPackageScanner.scanDirectories(conversationsURL: root, deletedURL: area.deletedURL) }
+            let scanner = ConversationIndexTests.FakeScanner(scan())
+            ConversationManager.makePackageScanner = { _ in scanner }
+            let manager = ConversationManager.shared
+            ConversationManager.listConversationFilesAtLaunch()
+            await manager.conversationFilesListed()
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { Self.listed(placeholderId) != nil }
+
+            /// Another conversation is listed: the list takes over what is stored of the edits.
+            func listAnother(_ offset: Int64) async throws {
+                let other = ConversationPackage.packageURL(root: root, conversationId: F.newId(), creationMilliseconds: creationMs + offset)
+                try F.placeholder(for: other)
+                let id = try ConversationIndex.placeholderId(forPackagePath: #require(FDConvStore.relativePath(ofPackage: other, root: root)))
+                scanner.push(scan())
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { Self.listed(id) != nil }
+            }
+
+            let local = sandbox.directories.local
+            let pendingFile = PendingConversationEdits.fileURL(root: root)
+            try FileManager.default.createDirectory(at: local, withIntermediateDirectories: true)
+            try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: local.path)
+            defer { try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: local.path) }
+            manager.editConversation(identifier: placeholderId) {
+                $0.update(\.title, to: "Named on the train")
+                $0.update(\.isFavorite, to: true)
+            }
+            try await DataAreaQueue.conversation(placeholderId).perform {}
+            try #require(!F.exists(pendingFile))
+            #expect(Self.listed(placeholderId)?.title == "Named on the train")
+            try await listAnother(1000)
+            #expect(Self.listed(placeholderId)?.title == "Named on the train")
+            #expect(Self.listed(placeholderId)?.isFavorite == true)
+
+            try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: local.path)
+            try await listAnother(2000)
+            #expect(F.exists(pendingFile), "stored as soon as it can be, for the next start of the app")
+
+            try ConversationIndexTests.writeConversation(
+                id: realId, title: "Remote Title", autoRename: false, messages: [("u1", "user", "Hello")], creationMs: creationMs, root: root,
+            )
+            try FileManager.default.removeItem(at: placeholder)
+            scanner.push(scan())
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { Self.listed(realId) != nil }
+            #expect(Self.listed(realId)?.title == "Named on the train")
+            let info = try ConversationInfo(contents: ConvArea.contents(package))
+            #expect(info.title == "Named on the train" && info.isFavorite == true)
+            #expect(!F.exists(pendingFile))
+        }
+    }
+
+    /// `inFiles`: the person gave the package a name in Files, so its place does not say when it was made.
+    @Test(arguments: [nil, "My trip notes"]) @MainActor
+    func `what is changed in a conversation the list does not have at that moment is in its file once it arrives`(inFiles: String?) async throws {
+        try await Self.withAppArea("edit-not-listed", iCloud: true) { _, area, _ in
+            let root = area.conversationsURL
+            let realId = F.newId()
+            let creationMs = F.creationMs + 95_000
+            let made = ConversationPackage.packageURL(root: root, conversationId: realId, creationMilliseconds: creationMs)
+            let package = inFiles.map { ConversationPackageSafetyTests.renamed(made, $0) } ?? made
+            let placeholderId = try ConversationIndex.placeholderId(forPackagePath: #require(FDConvStore.relativePath(ofPackage: package, root: root)))
+            let scanner = ConversationIndexTests.FakeScanner()
+            ConversationManager.makePackageScanner = { _ in scanner }
+            let manager = ConversationManager.shared
+            ConversationManager.listConversationFilesAtLaunch()
+            await manager.conversationFilesListed()
+            try #require(Self.listed(placeholderId) == nil)
+
+            manager.editConversation(identifier: placeholderId) {
+                $0.update(\.title, to: "Named in a dialog")
+                $0.update(\.shouldAutoRename, to: false)
+            }
+            try await DataAreaQueue.conversation(placeholderId).perform {}
+            #expect(F.exists(PendingConversationEdits.fileURL(root: root)))
+            #expect(Self.listed(placeholderId) == nil, "no row of a conversation that is not there")
+            try ConversationIndexTests.writeConversation(
+                id: realId, title: "Remote Title", messages: [("u1", "user", "Hello")], creationMs: creationMs, root: root,
+            )
+            if package != made { try FileManager.default.moveItem(at: made, to: package) }
+            scanner.push(LocalDirectoryPackageScanner.scanDirectories(conversationsURL: root, deletedURL: area.deletedURL))
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { Self.listed(realId) != nil }
+            #expect(Self.listed(realId)?.title == "Named in a dialog")
+            #expect(try ConversationInfo(contents: ConvArea.contents(package)).title == "Named in a dialog")
+        }
+    }
+
+    @Test @MainActor
+    func `a title given to a conversation another device deleted meanwhile does not bring it back`() async throws {
+        try await Self.withAppArea("edit-deleted-elsewhere", iCloud: true) { _, area, _ in
+            let root = area.conversationsURL
+            let realId = F.newId()
+            let creationMs = F.creationMs + 97_000
+            let package = ConversationPackage.packageURL(root: root, conversationId: realId, creationMilliseconds: creationMs)
+            let placeholderId = try ConversationIndex.placeholderId(forPackagePath: #require(FDConvStore.relativePath(ofPackage: package, root: root)))
+            func scan() -> DataAreaDiscovery { LocalDirectoryPackageScanner.scanDirectories(conversationsURL: root, deletedURL: area.deletedURL) }
+            let scanner = ConversationIndexTests.FakeScanner()
+            ConversationManager.makePackageScanner = { _ in scanner }
+            let manager = ConversationManager.shared
+            ConversationManager.listConversationFilesAtLaunch()
+            await manager.conversationFilesListed()
+
+            // The file and the deletion arrive while the dialog is open.
+            try ConversationIndexTests.writeConversation(
+                id: realId, title: "Remote Title", messages: [("u1", "user", "Hello")], creationMs: creationMs, root: root,
+            )
+            let marker = ConversationDeletion.markerURL(root: root, conversationId: realId)
+            _ = try ConversationDeletion.writeMarker(at: marker, deletedAt: creationMs + 1_000_000)
+            let jsonl = try Data(contentsOf: ConversationPackage.jsonlURL(package: package))
+            scanner.push(scan())
+            let reconciler = try #require(manager.files.activeReconciler)
+            await reconciler.waitUntilIdle()
+            try #require(Self.listed(placeholderId) == nil && Self.listed(realId) == nil)
+
+            manager.editConversation(identifier: placeholderId) { $0.update(\.title, to: "Named in a dialog") }
+            await DataAreaQueue.drainAllQueues()
+            #expect(try Data(contentsOf: ConversationPackage.jsonlURL(package: package)) == jsonl)
+            scanner.push(scan())
+            await reconciler.waitUntilIdle()
+            #expect(PendingConversationEdits.all(in: PendingConversationEdits.fileURL(root: root)).isEmpty)
+            // As at the next start.
+            #expect(try await ConvTest.runOffMain { ConversationDeletion.cleanUp(root: root).cameBack }.isEmpty)
+            #expect(!F.exists(package) && F.exists(marker))
+        }
+    }
+
+    @Test
+    func `changes the file cannot take are kept with later ones, never replace what it holds, and are forgotten when all is erased`() throws {
+        try DataAreaSandbox.with("edits-not-stored") { sandbox in
+            let file = try PendingConversationEdits.fileURL(root: ConvArea.area(sandbox).conversationsURL)
+            let id = F.newId()
+            func record(_ info: ConversationInfo) throws {
+                try PendingConversationEdits.record(.init(conversationId: id, packagePath: "p", creationMs: F.creationMs, info: info), in: file)
+            }
+            func setReadable(_ isReadable: Bool) throws {
+                try FileManager.default.setAttributes([.posixPermissions: isReadable ? 0o600 : 0], ofItemAtPath: file.path)
+            }
+            try record(ConversationInfo(title: "First", autoRename: false))
+            let stored = try Data(contentsOf: file)
+
+            try setReadable(false)
+            #expect(throws: (any Error).self) { try record(ConversationInfo(title: "Second")) }
+            #expect(throws: (any Error).self) { try record(ConversationInfo(isFavorite: true)) }
+            #expect(PendingConversationEdits.all(in: file).map(\.title) == ["Second"])
+            try setReadable(true)
+            #expect(try Data(contentsOf: file) == stored)
+            _ = PendingConversationEdits.all(in: file)
+            // Only what the file holds from here on.
+            PendingConversationEdits.forgetUnstored(in: file)
+            let all = PendingConversationEdits.all(in: file)
+            #expect(all.count == 1 && all.first?.info == ConversationInfo(title: "Second", isFavorite: true, autoRename: false))
+
+            try setReadable(false)
+            #expect(throws: (any Error).self) { try record(ConversationInfo(title: "Third")) }
+            PendingConversationEdits.forgetUnstored(in: file)
+            try setReadable(true)
+            #expect(PendingConversationEdits.all(in: file) == all)
         }
     }
 

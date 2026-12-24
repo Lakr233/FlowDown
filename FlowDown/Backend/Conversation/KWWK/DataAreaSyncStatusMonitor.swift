@@ -33,6 +33,21 @@ enum DataAreaSyncStatus: Equatable, Sendable {
         }
     }
 
+    /// The case, in the log.
+    var logName: String {
+        switch self {
+        case .syncOff: "syncOff"
+        case .switching: "switching"
+        case .notSignedIn: "notSignedIn"
+        case .iCloudDriveDisabled: "iCloudDriveDisabled"
+        case .readOnlyNewerFormat: "readOnlyNewerFormat"
+        case .storageFull: "storageFull"
+        case .downloading: "downloading"
+        case .uploading: "uploading"
+        case .synced: "synced"
+        }
+    }
+
     var isWarning: Bool {
         switch self {
         case .notSignedIn, .iCloudDriveDisabled, .readOnlyNewerFormat, .storageFull:
@@ -183,6 +198,8 @@ final class DataAreaSyncStatusMonitor {
     private var isSwitching = false
     private var refreshGeneration = 0
     private var lastForegroundRefreshAt: Date?
+    /// What the log said last: `didBecomeActive` also follows an alert or Control Center.
+    private var isLoggedActive = false
     private var autoSwitchTask: Task<Void, Never>?
     private var cancellables: Set<AnyCancellable> = []
 
@@ -223,6 +240,14 @@ final class DataAreaSyncStatusMonitor {
         center.publisher(for: UIApplication.willEnterForegroundNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.handleWillEnterForeground() }
+            .store(in: &cancellables)
+
+        // For the log, as what other devices wrote arrives late in the background. At once: the app may be suspended right after.
+        center.publisher(for: UIApplication.didEnterBackgroundNotification)
+            .sink { [weak self] _ in self?.noteActive(false) }
+            .store(in: &cancellables)
+        status.map(\.logName).removeDuplicates().dropFirst()
+            .sink { SyncLog.info("status shown: \($0)") }
             .store(in: &cancellables)
 
         // Manager list updates use a debounced lightweight refresh (unreadable counts + `.synced` <-> `.downloading`
@@ -325,6 +350,7 @@ final class DataAreaSyncStatusMonitor {
         isSwitching = false
         refreshGeneration += 1
         lastForegroundRefreshAt = nil
+        isLoggedActive = false
         syncEnabledProvider = { SyncSettings.isSyncEnabled }
         activeAreaProvider = { SmallFilesCoordinator.shared.activeArea ?? FDConvDataArea.activeArea }
         environmentProvider = { syncEnabled in FDConvDataArea.currentEnvironment(syncEnabled: syncEnabled) }
@@ -395,13 +421,21 @@ final class DataAreaSyncStatusMonitor {
         }
     }
 
+    private func noteActive(_ isActive: Bool) {
+        guard isLoggedActive != isActive else { return }
+        isLoggedActive = isActive
+        SyncLog.info(isActive ? "app active" : "app background")
+    }
+
     private func handleWillEnterForeground() {
+        noteActive(true)
         lastForegroundRefreshAt = Date()
         triggerAutoSwitchIfNeeded()
         refresh()
     }
 
     private func handleDidBecomeActive() {
+        noteActive(true)
         if let last = lastForegroundRefreshAt, Date().timeIntervalSince(last) < 1.0 {
             return
         }

@@ -129,6 +129,8 @@ final class SyncedDevice {
         let sandbox = try DataAreaSandbox(label)
         defer { sandbox.finish() }
         let device = try SyncedDevice(sandbox, keychain: keychain, puller: puller, oldDatabase: oldDatabase)
+        // The app starts with an empty list; the test host's may hold a conversation its sidebar made a moment ago.
+        await ConversationManager.shared.files.resetAndStopReconciler()
         do {
             try await body(device)
         } catch {
@@ -202,9 +204,10 @@ final class SyncedDevice {
     }
 
     /// The app is closed and started again: the calls of `main.swift`, the selected chat opened by the first screen, then
-    /// `AppDelegate`. `beforeOpening` runs while the data area is not open yet. Returns the selected chat.
+    /// `AppDelegate`. `beforeOpening` runs while the data area is not open yet. Returns the selected chat. `waitsForContinue`: as
+    /// outside of tests, where a first upgrade waits for "Continue"; when it does, this returns.
     @discardableResult
-    func startAgain(beforeOpening: () -> Void = {}) async -> Conversation.ID? {
+    func startAgain(waitsForContinue: Bool = false, beforeOpening: () -> Void = {}) async -> Conversation.ID? {
         ChatSelection.shared.select(.none)
         ConversationSessionManager.shared.closeAndInvalidateAllSessions()
         await DataAreaMigrationCoordinator.shared.resetForTesting()
@@ -222,9 +225,18 @@ final class SyncedDevice {
         MCPService.shared.purgeOrphanedAuthorization()
         MCPService.shared.purgeOrphanedEnabledStates()
         let selection = ChatSelection()
-        if let id = selection.latestSelection.identifier { _ = ConversationSessionManager.shared.session(for: id) }
+        let openSelected = {
+            if let id = selection.latestSelection.identifier { _ = ConversationSessionManager.shared.session(for: id) }
+        }
+        if !waitsForContinue { openSelected() }
         beforeOpening()
-        DataAreaMigrationCoordinator.shared.startAtLaunch()
+        AppDelegate.startMigration(isRunningTests: !waitsForContinue)
+        // Here as in the app: its first screen is made after `AppDelegate` was asked.
+        if waitsForContinue { openSelected() }
+        if waitsForContinue, await isWaitingForContinue() {
+            if let area = FDConvDataArea.activeArea { sandbox.track(area) }
+            return selection.latestSelection.identifier
+        }
         await settle()
         if let area = FDConvDataArea.activeArea { sandbox.track(area) }
         let selected = selection.latestSelection.identifier
@@ -243,7 +255,19 @@ final class SyncedDevice {
     func changeAccount(container: URL?, token: Data?) async throws -> any DataArea {
         account.withLock { $0 = Account(container: container, token: token) }
         await DataAreaSwitchCoordinator.shared.handleAccountIdentityChange()
+        guard await !isWaitingForContinue() else {
+            let area = try #require(FDConvDataArea.activeArea)
+            sandbox.track(area)
+            return area
+        }
         return try await settledArea()
+    }
+
+    /// Whether the launch waits for "Continue", once it knows.
+    private func isWaitingForContinue() async -> Bool {
+        let coordinator = DataAreaMigrationCoordinator.shared
+        try? await ConvTest.waitUntil(timeout: .seconds(20)) { !coordinator.holdsOldData || coordinator.isAwaitingFirstUpgradeConfirmation }
+        return coordinator.isAwaitingFirstUpgradeConfirmation
     }
 
     func setSync(_ enabled: Bool) async throws -> any DataArea {

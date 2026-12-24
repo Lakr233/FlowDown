@@ -18,14 +18,33 @@
             case workingSet
         }
 
+        private enum Question { case anchor, items }
+
+        private struct Kept {
+            /// For the other one of `currentSyncAnchor` and `enumerateItems`: Files asks for the items inside the answer to the
+            /// anchor. The same question asked again lists anew, or the other answer would be newer than what Files was given.
+            /// Used once and only at once, and never for `enumerateChanges`, which is where deletes are told.
+            var shared: (listing: MappedWorkingSet, askedFor: Question, at: Date, storeChanges: Int)?
+            /// Goes up with each drop, so that a listing made meanwhile is not kept.
+            var drops = 0
+            /// What the pages after the first one are cut from: listing everything again for each would be slow, and could
+            /// give an item twice or leave one out.
+            var pages: MappedWorkingSet?
+            /// While they are handed over, the anchor says what is in them, until Files was told of changes.
+            var isAnchorOfPages = false
+
+            mutating func dropShared() {
+                shared = nil
+                drops += 1
+            }
+        }
+
         private let scope: Scope
         private let mappedStore: MappedFileProviderStore
         private let snapshotStore: MappedFilesSnapshotStore
         private let watcherLock = NSLock()
         private var onChange: (() -> Void)?
-        /// What the pages after the first one are cut from: listing everything again for each would be slow, and could
-        /// give an item twice or leave one out.
-        private let listed = OSAllocatedUnfairLock<[MappedFileProviderEntry]?>(uncheckedState: nil)
+        private let kept = OSAllocatedUnfairLock(uncheckedState: Kept())
         private var watcher: (url: URL, source: DispatchSourceFileSystemObject)?
 
         init(
@@ -43,6 +62,7 @@
         }
 
         func invalidate() {
+            kept.withLockUnchecked { $0.dropShared() }
             watcherLock.withLock {
                 watcher?.source.cancel()
                 watcher = nil
@@ -51,10 +71,10 @@
         }
 
         func enumerateItems(for observer: NSFileProviderEnumerationObserver, startingAt page: NSFileProviderPage) {
-            let entries: [MappedFileProviderEntry]
+            let listing: MappedWorkingSet
             do {
                 let isLater = SharedFilesPaging.decode(page.rawValue) != nil
-                entries = try (isLater ? listed.withLockUnchecked { $0 } : nil) ?? currentEntries().entries
+                listing = try (isLater ? kept.withLockUnchecked { $0.pages } : nil) ?? sharedEntries(for: .items)
             } catch {
                 observer.finishEnumeratingWithError(Self.fileProviderError(error, store: mappedStore))
                 return
@@ -68,13 +88,21 @@
                 order = page.rawValue == (NSFileProviderPage.initialPageSortedByDate as Data) ? .date : .name
             }
             let size = min(max(observer.suggestedPageSize ?? 200, 50), 1000)
-            let result = MappedFilesPaging.page(entries, order: order, offset: offset, size: size)
-            listed.withLockUnchecked { $0 = result.next == nil ? nil : entries }
+            let result = MappedFilesPaging.page(listing.entries, order: order, offset: offset, size: size)
+            kept.withLockUnchecked {
+                // Once changes were told between the pages, only a new first page makes the anchor theirs again.
+                $0.isAnchorOfPages = result.next != nil && (offset == 0 || $0.isAnchorOfPages)
+                $0.pages = result.next == nil ? nil : listing
+            }
             observer.didEnumerate(makeItems(result.items))
             observer.finishEnumerating(upTo: result.next.map { NSFileProviderPage($0) })
         }
 
         func enumerateChanges(for observer: NSFileProviderChangeObserver, from syncAnchor: NSFileProviderSyncAnchor) {
+            kept.withLockUnchecked {
+                $0.dropShared()
+                $0.isAnchorOfPages = false
+            }
             let listing: MappedWorkingSet
             do {
                 listing = try currentEntries()
@@ -112,7 +140,8 @@
         }
 
         func currentSyncAnchor(completionHandler: @escaping @Sendable (NSFileProviderSyncAnchor?) -> Void) {
-            guard let listing = try? currentEntries() else {
+            let pages = kept.withLockUnchecked { $0.isAnchorOfPages ? $0.pages : nil }
+            guard let listing = try? pages ?? sharedEntries(for: .anchor) else {
                 completionHandler(nil)
                 return
             }
@@ -124,6 +153,25 @@
                 return
             }
             completionHandler(NSFileProviderSyncAnchor(snapshotStore.remember(snapshot)))
+        }
+
+        /// What was listed a moment ago for the other call, or what is there now, kept for that.
+        private func sharedEntries(for question: Question) throws -> MappedWorkingSet {
+            let storeChanges = mappedStore.changeCount
+            let (shared, drops) = kept.withLockUnchecked { state in
+                defer { state.shared = nil }
+                return (state.shared, state.drops)
+            }
+            if let shared, shared.askedFor != question, shared.storeChanges == storeChanges, (0 ..< 2).contains(mappedStore.config.now().timeIntervalSince(shared.at)) {
+                return shared.listing
+            }
+            let listing = try currentEntries()
+            let at = mappedStore.config.now()
+            kept.withLockUnchecked { state in
+                guard state.drops == drops else { return }
+                state.shared = (listing, question, at, storeChanges)
+            }
+            return listing
         }
 
         private func currentEntries() throws -> MappedWorkingSet {
@@ -170,7 +218,10 @@
                 let descriptor = open(url.path, O_EVTONLY)
                 guard descriptor >= 0 else { return }
                 let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: descriptor, eventMask: mask, queue: .global(qos: .utility))
-                source.setEventHandler(handler: onChange)
+                source.setEventHandler { [kept] in
+                    kept.withLockUnchecked { $0.dropShared() }
+                    onChange()
+                }
                 source.setCancelHandler { close(descriptor) }
                 source.resume()
                 watcher = (url, source)

@@ -7,6 +7,16 @@ enum DataAreaSwitchOutcome: Sendable {
     case switched(area: any DataArea, report: DataAreaMergeReport)
     case stayedLocal(area: (any DataArea)?, status: DataAreaSyncStatus)
     case alreadyActive(area: (any DataArea)?)
+
+    /// In the log.
+    var logText: String {
+        switch self {
+        case let .switched(area, report):
+            "switched area=\(area.kind.rawValue) waiting=\(report.waitingForDownload.count) failed=\(report.failedItems.count)"
+        case let .stayedLocal(_, status): "stayedLocal status=\(status.logName)"
+        case let .alreadyActive(area): "alreadyActive area=\(area?.kind.rawValue ?? "none")"
+        }
+    }
 }
 
 /// Non-reentrant async FIFO gate serializing data-area switches, live account changes, erase, delete, and reset so
@@ -25,6 +35,11 @@ final class AsyncSerialGate: @unchecked Sendable {
 
     var isLocked: Bool {
         state.withLock { $0.locked }
+    }
+
+    /// Whether somebody waits for the one that holds the gate.
+    var hasWaiting: Bool {
+        state.withLock { !$0.waiters.isEmpty }
     }
 
     /// Whether the one that holds the gate may replace the data area in use.
@@ -126,7 +141,17 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
 
     private let waitingMove = OSAllocatedUnfairLock<WaitingMove?>(initialState: nil)
 
+    /// Conversations opened, made or written to during a switch wait here for the data area that follows.
+    private let chatsLock = NSLock()
+    private var holdsChats = false
+    private var waitingChats: [() -> Void] = []
+
+    private let turnsSyncOff = OSAllocatedUnfairLock(initialState: false)
+
     private init() {}
+
+    /// What the iCloud Sync switch shows. While sync is turned off, the stored choice stays on until everything is copied.
+    var showsSyncOn: Bool { SyncSettings.isSyncEnabled && !turnsSyncOff.withLock { $0 } }
 
     /// True while a serialized data-area switch, live account change, erase, delete, or reset is running.
     var isTransitioning: Bool {
@@ -156,6 +181,39 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
         }
     }
 
+    /// Whether the open conversations are being closed, and their files moved or left: what is written to one now may be lost
+    /// (`whenChatsGoOn`). Not at every return to the app, when the account is only looked at.
+    var isHoldingChats: Bool { chatsLock.withLock { holdsChats } }
+
+    /// Runs `work` once the data area that follows is in use with its list, in the order asked for; at once when no switch
+    /// runs. On the main thread.
+    func whenChatsGoOn(_ work: @escaping () -> Void) {
+        assert(Thread.isMainThread)
+        let waits = chatsLock.withLock { () -> Bool in
+            if holdsChats { waitingChats.append(work) }
+            return holdsChats
+        }
+        if !waits { work() }
+    }
+
+    @MainActor
+    func chatsGoOn() async {
+        await withCheckedContinuation { continuation in whenChatsGoOn { continuation.resume() } }
+    }
+
+    @MainActor
+    private func letChatsGoOn() {
+        let waiting = chatsLock.withLock { () -> [() -> Void] in
+            holdsChats = false
+            defer { waitingChats = [] }
+            return waitingChats
+        }
+        for work in waiting { work() }
+    }
+
+    /// Whether a switch, an erase or the like waits for the one that runs.
+    var hasWaiting: Bool { gate.hasWaiting }
+
     /// Runs `operation` mutually exclusively with all sync toggles, live account switches, and maintenance actions.
     func runSerializedOperation<T: Sendable>(_ operation: @Sendable () async throws -> T) async rethrows -> T {
         try await gate.withLock {
@@ -167,7 +225,8 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
     /// turning ON, or non-destructive iCloud -> Local copy when turning OFF).
     @discardableResult
     func setSyncEnabled(_ enabled: Bool) async throws -> DataAreaSwitchOutcome {
-        try await gate.withLock {
+        SyncLog.info("switch requested \(enabled ? "on" : "off")")
+        return try await gate.withLock {
             await DataAreaSyncStatusMonitor.shared.setSwitching(true)
             do {
                 let outcome: DataAreaSwitchOutcome = if enabled {
@@ -175,6 +234,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
                 } else {
                     try await disableSyncLocked()
                 }
+                SyncLog.info("switch \(enabled ? "on" : "off"): \(outcome.logText)")
                 await MainActor.run {
                     DataAreaSyncStatusMonitor.shared.setSwitching(false, triggerRefresh: false)
                 }
@@ -182,6 +242,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
                 continueMoveAfterDownloads()
                 return outcome
             } catch {
+                SyncLog.error("switch \(enabled ? "on" : "off") failed: \(error.logCode)")
                 await MainActor.run {
                     DataAreaSyncStatusMonitor.shared.setSwitching(false, triggerRefresh: false)
                 }
@@ -248,7 +309,19 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
             Logger.app.infoFile("[DataAreaSwitch] live account change detected: \(current.state.identity) -> \(chosen.identity)")
             await DataAreaSyncStatusMonitor.shared.setSwitching(true)
 
-            let previousSelection = await stopActiveSessionsAndWatchers()
+            let previousSelection: Conversation.ID?
+            do {
+                // The iCloud of an account that is gone cannot stay in use.
+                previousSelection = try await stopBeforeSwitch(evenIfNotStored: current.area.kind == .iCloud)
+            } catch {
+                Logger.app.errorFile("[DataAreaSwitch] cannot store what was said last, staying on this device: \(error)")
+                await goOn(in: current.area)
+                await MainActor.run {
+                    DataAreaSyncStatusMonitor.shared.setSwitching(false, triggerRefresh: false)
+                }
+                _ = await DataAreaSyncStatusMonitor.shared.refreshNow()
+                return
+            }
             if current.area.kind == .iCloud {
                 DataAreaStorageQuotaTracker.shared.clear(forAreaRoot: current.area.rootURL)
             }
@@ -344,7 +417,14 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
             return .alreadyActive(area: active)
         }
 
-        let previousSelection = await stopActiveSessionsAndWatchers()
+        let previousSelection: Conversation.ID?
+        do {
+            previousSelection = try await stopBeforeSwitch()
+        } catch {
+            SyncSettings.setSyncEnabled(previousSyncEnabled)
+            await goOn(in: previousArea)
+            throw error
+        }
 
         var undoMove: (@Sendable () throws -> Void)?
         do {
@@ -371,6 +451,8 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
             }
             if let previousArea {
                 await activateArea(previousArea, preferredSelection: previousSelection)
+            } else {
+                await letChatsGoOn()
             }
             throw error
         }
@@ -382,11 +464,13 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
         let (directories, environment) = try await DataAreaQueue.shared.perform {
             (try FDConvDataArea.directoriesProvider(), FDConvDataArea.currentEnvironment(syncEnabled: false))
         }
-        SyncSettings.setSyncEnabled(false)
+        turnsSyncOff.withLock { $0 = true }
+        defer { turnsSyncOff.withLock { $0 = false } }
         BackgroundSyncCoordinator.shared.handleSyncStateChanged(isEnabled: false, areaKind: .local)
 
         let currentArea = FDConvDataArea.activeArea ?? SmallFilesCoordinator.shared.activeArea
         guard let iCloudArea = currentArea, iCloudArea.kind == .iCloud else {
+            SyncSettings.setSyncEnabled(false)
             return .alreadyActive(area: currentArea)
         }
         let iCloudToken = FDConvDataArea.activeResult?.state.ubiquityIdentityToken
@@ -395,17 +479,29 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
         // when sync is on again.
         await FilesRequestRunner.shared.run(whileSwitching: true, waitingAtMost: 10)
         let files = ConversationManager.shared.files
+        // What was deleted in Files right after the start is only known to be gone once iCloud has listed its packages.
+        if let reconciler = files.activeReconciler, !reconciler.hasListed,
+           await (try? DataAreaQueue.shared.perform({ DataAreaMigrationCoordinator.shared.mayHaveDeletedSinceMoved(in: iCloudArea) })) == true
+        {
+            await reconciler.waitForListing(timeout: 10)
+        }
         let hasListed = files.activeReconciler?.hasListed == true
         // What that listing changed is on its way to the main thread.
         await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
-        let notDownloaded = files.shortIdsNotDownloaded
-        let previousSelection = await stopActiveSessionsAndWatchers()
+        let notDownloaded = files.shortIdsNotDownloaded, index = files.activeIndex
+        // Before iCloud has listed its packages, nothing that is not here counts as deleted.
+        let deleted = !hasListed ? [:] : await (try? DataAreaQueue.shared.perform {
+            DataAreaMigrationCoordinator.shared.conversationsDeletedSinceMoved(in: iCloudArea, notDownloaded: notDownloaded, index: index)
+        }) ?? [:]
+        let previousSelection: Conversation.ID?
+        do {
+            previousSelection = try await stopBeforeSwitch()
+        } catch {
+            await goOn(in: iCloudArea)
+            throw error
+        }
 
         do {
-            // Before iCloud has listed its packages, nothing that is not here counts as deleted.
-            let deleted = !hasListed ? [:] : try await DataAreaQueue.shared.perform {
-                DataAreaMigrationCoordinator.shared.conversationsDeletedSinceMoved(in: iCloudArea, notDownloaded: notDownloaded)
-            }
             let report = try await DataAreaQueue.shared.perform {
                 try directories.prepare()
                 let versions = FDConvDataArea.versionProviderFactory()
@@ -417,6 +513,12 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
                     DataAreaRegistry.unregister(localArea)
                     if let previouslyRegistered { DataAreaRegistry.register(previouslyRegistered) }
                 }
+                do {
+                    let recordURL = ICloudMoveStore.fileURL(in: directories.local)
+                    try ICloudMoveStore.beginCopy(of: iCloudArea, to: localArea, token: iCloudToken, at: recordURL)
+                } catch {
+                    Logger.app.errorFile("[DataAreaSwitch] cannot record what is copied from iCloud: \(error)")
+                }
                 // Before anything can be deleted from the copy.
                 try SharedSecretRecord.addItems(of: iCloudArea, to: directories.local)
                 return try DataAreaMerger.copyICloudToLocal(icloud: iCloudArea, local: localArea)
@@ -424,17 +526,23 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
 
             DataAreaStorageQuotaTracker.shared.clear(forAreaRoot: iCloudArea.rootURL)
 
+            // In this order: the app can be closed after each step. Until the choice is stored the next launch opens iCloud, and from
+            // then on this device's data, which has to be complete and without what was deleted.
+            _ = try? await DataAreaQueue.shared.perform { DataAreaMigrationCoordinator.shared.leaveOut(deleted, whenLeaving: iCloudArea) }
+            SyncSettings.setSyncEnabled(false)
             let next = try await DataAreaQueue.shared.perform {
                 try FDConvDataArea.reopen(environment: environment, directories: directories, post: true)
             }
-            DataAreaMigrationCoordinator.shared.leaveOut(deleted, of: next.area)
-            // What was waiting for iCloud is shown on this device again, and moved with everything else the next time.
-            await forgetMove(to: iCloudArea.identity, token: iCloudToken, directories: directories)
             await activateArea(next.area, preferredSelection: previousSelection)
             return .switched(area: next.area, report: report)
         } catch {
             SyncSettings.setSyncEnabled(previousSyncEnabled)
             await activateArea(iCloudArea, preferredSelection: previousSelection)
+            // The copy would stay until the next launch, and be shown with what is deleted in iCloud until sync is turned off again.
+            if let opened = FDConvDataArea.activeResult {
+                _ = try? await DataAreaQueue.shared.perform { self.loadWaitingMove(for: opened, directories: directories) }
+                await continueMoveLocked()
+            }
             throw error
         }
     }
@@ -581,6 +689,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
         let report = try DataAreaMerger.mergeLocalIntoICloud(
             local: local, icloud: icloud,
             excluding: record?.itemsOfOthers(than: icloud.identity, token: token) ?? [],
+            copied: record?.account(of: icloud.identity, token: token)?.copied ?? [],
             mergesMarkers: record?.account(of: icloud.identity, token: token)?.hasMergedMarkers != true,
             isStillCurrent: isStillCurrent,
         )
@@ -652,10 +761,52 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
     func stopActiveSessionsAndWatchers() async -> Conversation.ID? {
         await DataAreaMigrationCoordinator.shared.stopAndWait()
         _ = await ConversationManager.shared.endAllRepliesBeforeErase()
+        return await closeSessionsAndWatchers()
+    }
+
+    /// The same before a switch, once everything shown in the open conversations is in their files. Throws when a file does
+    /// not take it, with nothing closed (`goOn(in:)`), unless `evenIfNotStored`.
+    private func stopBeforeSwitch(evenIfNotStored: Bool = false) async throws -> Conversation.ID? {
+        await DataAreaMigrationCoordinator.shared.stopAndWait()
+        await holdChatsAndEndReplies()
+        do {
+            try await storeOpenConversations()
+        } catch where evenIfNotStored {
+            Logger.app.errorFile("[DataAreaSwitch] cannot store what was said last: \(error)")
+        }
+        return await closeSessionsAndWatchers(keepingDrafts: true)
+    }
+
+    @MainActor
+    private func holdChatsAndEndReplies() async {
+        chatsLock.withLock { holdsChats = true }
+        ConversationManager.shared.dataAreaSwitchBegins()
+        _ = await ConversationManager.shared.endAllRepliesBeforeErase()
+    }
+
+    /// Each of them, also after one that failed.
+    @MainActor
+    private func storeOpenConversations() async throws {
+        var failure: Error?
+        for session in ConversationSessionManager.shared.cachedSessions {
+            do { try await session.engine?.storeBeforeClosing() } catch { failure = failure ?? error }
+        }
+        if let failure { throw failure }
+    }
+
+    /// The switch did not begin: `area` stays in use.
+    private func goOn(in area: (any DataArea)?) async {
+        if let area { DataAreaMigrationCoordinator.shared.handleActiveAreaChanged(to: area) }
+        await letChatsGoOn()
+    }
+
+    private func closeSessionsAndWatchers(keepingDrafts: Bool = false) async -> Conversation.ID? {
         let previousSelection = await MainActor.run { () -> Conversation.ID? in
             let current = ChatSelection.shared.latestSelection.identifier
             ChatSelection.shared.select(.none)
-            ConversationSessionManager.shared.closeAndInvalidateAllSessions()
+            ConversationSessionManager.shared.closeAndInvalidateAllSessions(keepingDrafts: keepingDrafts)
+            // From here on the list stays as it is.
+            ConversationManager.shared.showWaitingChanges()
             return current
         }
         await ConversationManager.shared.files.resetAndStopReconciler(holdingList: true)
@@ -666,8 +817,9 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
 
     func activateArea(_ area: any DataArea, preferredSelection: Conversation.ID? = nil) async {
         await MainActor.run {
-            // A chat opened during the switch still has its file in the data area that is left: moved away, or written to unseen.
-            ConversationSessionManager.shared.closeAndInvalidateAllSessions()
+            // A chat opened while iCloud data is deleted still has its file in the data area that is left: moved away, or
+            // written to unseen. During a switch it waits.
+            ConversationSessionManager.shared.closeAndInvalidateAllSessions(keepingDrafts: true)
         }
         await ConversationManager.switchDataArea(to: area)
         await SmallFilesCoordinator.shared.activate(area: area)
@@ -678,6 +830,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
         )
         await MainActor.run {
             ConversationManager.shared.scanAll()
+            letChatsGoOn()
             if let preferredSelection, ConversationManager.shared.conversationExists(preferredSelection) {
                 ChatSelection.shared.select(preferredSelection)
             } else if let selected = ChatSelection.shared.latestSelection.identifier,

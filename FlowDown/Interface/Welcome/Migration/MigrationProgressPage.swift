@@ -4,13 +4,28 @@ import Storage
 import UIKit
 
 final class MigrationProgressPage: UIViewController, UITableViewDelegate {
-    nonisolated enum Section: Hashable { case steps }
+    nonisolated enum Section: Hashable {
+        case steps(MigrationStepGroup.Place)
+        case oldData
+    }
+
+    nonisolated enum Row: Hashable {
+        case step(MigrationStepKind)
+        case deleteOldData
+    }
 
     private let flow: MigrationFlow
     private let isReimport: Bool
-    private var latestIsReimportMode = false
+    private var shownSnapshot: MigrationFlowSnapshot
     private var cancellables: Set<AnyCancellable> = []
-    private var currentViewState: MigrationProgressViewState
+    private(set) var currentViewState: MigrationProgressViewState
+    private var deletion = OldDataDeletion.unavailable
+    /// Asked with every snapshot. Replaced by tests and by the DEBUG preview, like what deletes.
+    var canDeleteOldData: (MigrationFlowSnapshot) -> Bool = {
+        LegacyDataCleanup.canDelete($0, persisted: .live, hasLegacyDatabase: AppEnvironment.current.legacyDatabase.hasLegacyDatabase)
+    }
+
+    var deleteOldData: () async throws -> Void = { try await SettingController.SettingContent.MaintenanceController.deleteLegacyData() }
 
     let tableView = UITableView(frame: .zero, style: .insetGrouped)
     private let headerContainer = UIView()
@@ -30,49 +45,35 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
         $0.textAlignment = .center
         $0.numberOfLines = 0
     }
-    let progressView = UIProgressView(progressViewStyle: .default).with {
-        $0.tintColor = .accent
-        $0.trackTintColor = .tertiarySystemFill
-        $0.layer.cornerRadius = 3
-        $0.clipsToBounds = true
-    }
-    let countLabel = UILabel().with {
-        let baseSize = UIFont.preferredFont(forTextStyle: .footnote).pointSize
-        $0.font = .monospacedDigitSystemFont(ofSize: baseSize, weight: .regular)
-        $0.textColor = .secondaryLabel
-        $0.textAlignment = .center
-        $0.numberOfLines = 1
-    }
-    let headerSpinner = UIActivityIndicatorView(style: .medium).with {
-        $0.hidesWhenStopped = true
-        $0.color = .secondaryLabel
-    }
-    private let progressStack = UIStackView().with {
-        $0.axis = .vertical
-        $0.alignment = .fill
-        $0.spacing = 8
-    }
-
     private(set) lazy var actionBar = WelcomeActionBar(
         title: String(localized: "Updating…"),
         isPrimaryEnabled: false,
         action: {},
     )
 
-    private lazy var dataSource = UITableViewDiffableDataSource<Section, MigrationStepKind>(tableView: tableView) { [weak self] tv, indexPath, kind in
-        let cell = tv.dequeueReusableCell(withIdentifier: "step", for: indexPath)
-        self?.configure(cell, for: kind)
-        return cell
+    private lazy var dataSource = UITableViewDiffableDataSource<Section, Row>(tableView: tableView) { [weak self] tv, indexPath, row in
+        switch row {
+        case let .step(kind):
+            let cell = tv.dequeueReusableCell(withIdentifier: "step", for: indexPath)
+            if let item = self?.currentViewState.steps.first(where: { $0.kind == kind }) { (cell as? MigrationStepCell)?.show(item) }
+            return cell
+        case .deleteOldData:
+            let cell = tv.dequeueReusableCell(withIdentifier: "delete", for: indexPath)
+            if let deletion = self?.currentViewState.deletion { (cell as? MigrationStepCell)?.show(deletion) }
+            return cell
+        }
     }
 
     #if DEBUG
         private let previewSnapshot: MigrationFlowSnapshot?
+        private var previewDidLoad = {}
 
         init(flow: MigrationFlow, isReimport: Bool = false, previewSnapshot: MigrationFlowSnapshot? = nil) {
             self.flow = flow
             self.isReimport = isReimport
             self.previewSnapshot = previewSnapshot
             let initial = previewSnapshot ?? DataAreaMigrationCoordinator.shared.uiSnapshot.value
+            shownSnapshot = initial
             currentViewState = MigrationProgressViewState.make(from: initial)
             super.init(nibName: nil, bundle: nil)
             navigationItem.largeTitleDisplayMode = .never
@@ -83,6 +84,7 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
             self.flow = flow
             self.isReimport = isReimport
             let initial = DataAreaMigrationCoordinator.shared.uiSnapshot.value
+            shownSnapshot = initial
             currentViewState = MigrationProgressViewState.make(from: initial)
             super.init(nibName: nil, bundle: nil)
             navigationItem.largeTitleDisplayMode = .never
@@ -93,18 +95,39 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
     @available(*, unavailable)
     required init?(coder _: NSCoder) { fatalError("Use init(flow:)") }
 
+    #if DEBUG
+        /// Deletes nothing.
+        func preview(_ scenario: MigrationFlowPreviewScenario) {
+            canDeleteOldData = { _ in scenario.deletion != .unavailable }
+            deleteOldData = { try await Task.sleep(for: .seconds(scenario == .deleting ? 3600 : 4)) }
+            previewDidLoad = { [weak self] in
+                if scenario == .deleting { self?.performDeletion() }
+                guard scenario == .counting else { return }
+                Task {
+                    for count in stride(from: 0, through: 4022, by: 7) {
+                        self?.apply(snapshot: MigrationFlowPreviewScenario.reading(count))
+                        try? await Task.sleep(for: .milliseconds(200))
+                    }
+                }
+            }
+        }
+    #endif
+
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = WelcomeFlow.groupedBackground
+        // A sheet is a level up, where black turns to gray.
+        traitOverrides.userInterfaceLevel = .base
+        view.backgroundColor = .systemGroupedBackground
         buildHeaderView()
 
         tableView.with {
-            $0.backgroundColor = WelcomeFlow.groupedBackground
+            $0.backgroundColor = .systemGroupedBackground
             $0.delegate = self
-            $0.register(UITableViewCell.self, forCellReuseIdentifier: "step")
+            $0.register(MigrationStepCell.self, forCellReuseIdentifier: "step")
+            $0.register(MigrationStepCell.self, forCellReuseIdentifier: "delete")
+            $0.register(UITableViewHeaderFooterView.self, forHeaderFooterViewReuseIdentifier: "text")
             $0.dataSource = dataSource
             $0.tableHeaderView = headerContainer
-            $0.allowsSelection = false
         }
 
         [tableView, actionBar].forEach(view.addSubview)
@@ -113,21 +136,26 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
             make.bottom.equalTo(actionBar.snp.top)
         }
         actionBar.snp.makeConstraints { $0.leading.trailing.bottom.equalToSuperview() }
+        // Nothing scrolls below it: it has the color of the page.
+        actionBar.blur.isHidden = true
 
         #if DEBUG
             if let previewSnapshot {
-                apply(snapshot: previewSnapshot, animated: false)
+                apply(snapshot: previewSnapshot)
+                followDeletion()
+                previewDidLoad()
                 return
             }
         #endif
 
-        apply(snapshot: DataAreaMigrationCoordinator.shared.uiSnapshot.value, animated: false)
+        apply(snapshot: DataAreaMigrationCoordinator.shared.uiSnapshot.value)
         DataAreaMigrationCoordinator.shared.uiSnapshot
             .receive(on: DispatchQueue.main)
             .sink { [weak self] snapshot in
-                self?.apply(snapshot: snapshot, animated: true)
+                self?.apply(snapshot: snapshot)
             }
             .store(in: &cancellables)
+        followDeletion()
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -140,6 +168,7 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         navigationController?.interactivePopGestureRecognizer?.isEnabled = false
+        noteDeletionShown()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -152,48 +181,42 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
         layoutTableHeaderIfNeeded()
     }
 
-    func apply(snapshot: MigrationFlowSnapshot, animated: Bool = false) {
-        latestIsReimportMode = snapshot.isReimportMode
-        let nextState = MigrationProgressViewState.make(from: snapshot)
+    func apply(snapshot: MigrationFlowSnapshot) {
+        let isDeletion = deletion == .running || deletion == .done
+        // Before the old data is deleted everything in it is moved once more. The page stays on what is finished meanwhile.
+        guard !isDeletion || shownSnapshot.progress.phase != .completed else { return }
+        shownSnapshot = snapshot
+        if !isDeletion { deletion = canDeleteOldData(snapshot) ? .offered : .unavailable }
+        showState()
+    }
+
+    private func showState() {
+        let previous = dataSource.snapshot().numberOfSections == 0 ? nil : currentViewState
+        let nextState = MigrationProgressViewState.make(from: shownSnapshot, deletion: deletion)
+        guard nextState != previous else { return }
         currentViewState = nextState
 
         titleLabel.text = nextState.title
         subtitleLabel.text = nextState.subtitle
 
-        switch nextState.indicator {
-        case .hidden:
-            progressView.isHidden = true
-            countLabel.isHidden = true
-            headerSpinner.stopAnimating()
-            headerSpinner.isHidden = true
-            progressStack.isHidden = true
-        case .indeterminate:
-            progressView.isHidden = true
-            countLabel.isHidden = true
-            headerSpinner.isHidden = false
-            headerSpinner.startAnimating()
-            progressStack.isHidden = false
-        case let .determinate(fraction, countText):
-            headerSpinner.stopAnimating()
-            headerSpinner.isHidden = true
-            progressView.isHidden = false
-            let shouldAnimateProgress = animated && !UIAccessibility.isReduceMotionEnabled
-            progressView.setProgress(Float(fraction), animated: shouldAnimateProgress)
-            if let countText, !countText.isEmpty {
-                countLabel.text = countText
-                countLabel.isHidden = false
-            } else {
-                countLabel.text = nil
-                countLabel.isHidden = true
-            }
-            progressStack.isHidden = false
+        var tableSnapshot = NSDiffableDataSourceSnapshot<Section, Row>()
+        for group in nextState.groups {
+            tableSnapshot.appendSections([.steps(group.place)])
+            tableSnapshot.appendItems(group.items.map { .step($0.kind) })
         }
-
-        let kinds = nextState.steps.map(\.kind)
-        var tableSnapshot = NSDiffableDataSourceSnapshot<Section, MigrationStepKind>()
-        tableSnapshot.appendSections([.steps])
-        tableSnapshot.appendItems(kinds, toSection: .steps)
-        tableSnapshot.reconfigureItems(kinds)
+        if nextState.deletion != .unavailable {
+            tableSnapshot.appendSections([.oldData])
+            tableSnapshot.appendItems([.deleteOldData])
+        }
+        // Reconfigured, not reloaded, while only the numbers move: the spinner turns on.
+        tableSnapshot.reconfigureItems(tableSnapshot.itemIdentifiers)
+        let withNewFooter = nextState.groups.filter { group in
+            previous?.groups.contains { $0.place == group.place && $0.footer != group.footer } ?? false
+        }
+        tableSnapshot.reloadSections(withNewFooter.map { .steps($0.place) })
+        if let previous, previous.deletion != .unavailable, nextState.deletion != .unavailable, previous.deletion != nextState.deletion {
+            tableSnapshot.reloadSections([.oldData])
+        }
         dataSource.apply(tableSnapshot, animatingDifferences: false)
 
         let bar = nextState.actionBar
@@ -219,19 +242,15 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
         case .retryFailedItems:
             flow.performRetryFailedItems()
         case .tryAgain:
-            flow.performTryAgain(isReimport: isReimport || latestIsReimportMode)
+            flow.performTryAgain(isReimport: isReimport || shownSnapshot.isReimportMode)
         }
     }
 
     private func buildHeaderView() {
-        progressView.snp.makeConstraints { $0.height.equalTo(6) }
-        [progressView, countLabel, headerSpinner].forEach(progressStack.addArrangedSubview)
-
-        let stack = UIStackView(arrangedSubviews: [titleLabel, subtitleLabel, progressStack]).with {
+        let stack = UIStackView(arrangedSubviews: [titleLabel, subtitleLabel]).with {
             $0.axis = .vertical
             $0.alignment = .fill
             $0.spacing = 12
-            $0.setCustomSpacing(20, after: subtitleLabel)
         }
         headerContainer.addSubview(stack)
         stack.snp.makeConstraints { make in
@@ -257,91 +276,226 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
         }
     }
 
-    private func configure(_ cell: UITableViewCell, for kind: MigrationStepKind) {
-        let item = currentViewState.steps.first { $0.kind == kind }
-        var content = cell.defaultContentConfiguration()
-        content.text = item?.title ?? kind.localizedTitle
-        content.textProperties.color = .label
-        content.textProperties.font = .preferredFont(forTextStyle: .body)
-        cell.contentConfiguration = content
-        cell.selectionStyle = .none
-        cell.accessoryType = .none
-        cell.tintColor = .accent
+    // MARK: Table
 
-        switch item?.status ?? .pending {
+    func tableView(_: UITableView, viewForHeaderInSection section: Int) -> UIView? {
+        guard case let .steps(place)? = dataSource.sectionIdentifier(for: section) else { return nil }
+        return makeText(place.localizedTitle, style: .groupedHeader(), font: .subheadline)
+    }
+
+    func tableView(_: UITableView, heightForHeaderInSection section: Int) -> CGFloat {
+        // It has no title, only the space above it.
+        dataSource.sectionIdentifier(for: section) == .oldData ? 6 : UITableView.automaticDimension
+    }
+
+    func tableView(_: UITableView, viewForFooterInSection section: Int) -> UIView? {
+        let footer: String? = switch dataSource.sectionIdentifier(for: section) {
+        case let .steps(place): currentViewState.groups.first { $0.place == place }?.footer
+        // About a choice that is there no more once it was made.
+        case .oldData where currentViewState.deletion == .offered:
+            String(localized: "Data the earlier version of FlowDown left on this device and in iCloud. Keeping it does no harm, and you can delete it later in Maintenance.")
+        case .oldData, nil: nil
+        }
+        guard let footer else { return nil }
+        return makeText(footer, style: .groupedFooter(), font: .footnote, bottom: 16)
+    }
+
+    private func makeText(_ text: String, style: UIListContentConfiguration, font: UIFont.TextStyle, bottom: CGFloat? = nil) -> UIView? {
+        var content = style
+        content.text = text
+        content.textProperties.font = .preferredFont(forTextStyle: font)
+        content.textProperties.color = .secondaryLabel
+        content.textProperties.transform = .none
+        content.directionalLayoutMargins.leading = MigrationStepCell.inset
+        content.directionalLayoutMargins.trailing = MigrationStepCell.inset
+        if let bottom { content.directionalLayoutMargins.bottom = bottom }
+        content.axesPreservingSuperviewLayoutMargins = []
+        let view = tableView.dequeueReusableHeaderFooterView(withIdentifier: "text")
+        view?.contentConfiguration = content
+        return view
+    }
+
+    func tableView(_: UITableView, shouldHighlightRowAt indexPath: IndexPath) -> Bool {
+        canSelect(indexPath)
+    }
+
+    func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: true)
+        guard canSelect(indexPath) else { return }
+        SettingController.SettingContent.MaintenanceController.presentDeleteLegacyDataConfirmation(from: self) { [weak self] in
+            self?.performDeletion()
+        }
+    }
+
+    private func canSelect(_ indexPath: IndexPath) -> Bool {
+        dataSource.itemIdentifier(for: indexPath) == .deleteOldData && deletion == .offered
+    }
+
+    // MARK: Delete Old Data
+
+    @discardableResult
+    func performDeletion() -> Task<Void, Never>? {
+        guard deletion == .offered else { return nil }
+        return OldDataDeletionRun.shared.start(deleteOldData)
+    }
+
+    /// Also one that began on a page closed by now.
+    private func followDeletion() {
+        OldDataDeletionRun.shared.phase
+            .sink { [weak self] phase in self?.show(phase) }
+            .store(in: &cancellables)
+    }
+
+    private func show(_ phase: OldDataDeletionRun.Phase) {
+        switch phase {
+        case .none: return
+        case .running, .done:
+            deletion = if case .running = phase { .running } else { .done }
+            showState()
+        case .failed:
+            deletion = .unavailable
+            apply(snapshot: liveSnapshot)
+        }
+        DispatchQueue.main.async { [weak self] in self?.noteDeletionShown() }
+    }
+
+    /// What went wrong is said once, on a page the person sees.
+    private func noteDeletionShown() {
+        let phase = OldDataDeletionRun.shared.phase
+        guard viewIfLoaded?.window != nil, case let .failed(error) = phase.value else { return }
+        phase.send(.none)
+        Indicator.present(error, on: self)
+    }
+
+    private var liveSnapshot: MigrationFlowSnapshot {
+        #if DEBUG
+            if let previewSnapshot { return previewSnapshot }
+        #endif
+        return DataAreaMigrationCoordinator.shared.uiSnapshot.value
+    }
+}
+
+/// One row of the page: its name and how far it is, with a bar below while the total is known.
+final class MigrationStepCell: UITableViewCell {
+    static let inset: CGFloat = 18
+
+    let nameLabel = UILabel().with {
+        $0.font = .preferredFont(forTextStyle: .body)
+        $0.adjustsFontForContentSizeCategory = true
+        $0.numberOfLines = 0
+    }
+    let detailLabel = UILabel().with {
+        $0.font = UIFontMetrics(forTextStyle: .subheadline).scaledFont(for: .monospacedDigitSystemFont(ofSize: 15, weight: .regular))
+        $0.adjustsFontForContentSizeCategory = true
+        $0.adjustsFontSizeToFitWidth = true
+        $0.minimumScaleFactor = 0.6
+    }
+    let bar = CapsuleProgressBar(color: .accent)
+    let spinner = UIActivityIndicatorView(style: .medium)
+    let icon = MigrationStepCell.makeCheckmark()
+    private let line = UIStackView()
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        selectionStyle = .none
+        separatorInset = UIEdgeInsets(top: 0, left: Self.inset, bottom: 0, right: Self.inset)
+        isAccessibilityElement = true
+
+        for view in [detailLabel, spinner, icon] {
+            view.setContentHuggingPriority(.required, for: .horizontal)
+            view.setContentCompressionResistancePriority(view === detailLabel ? .init(751) : .required, for: .horizontal)
+        }
+        let trailing = UIStackView(arrangedSubviews: [detailLabel, spinner, icon]).with {
+            $0.alignment = .center
+            $0.spacing = 10
+        }
+        [nameLabel, trailing].forEach(line.addArrangedSubview)
+        line.spacing = 10
+        let stack = UIStackView(arrangedSubviews: [line, bar]).with {
+            $0.axis = .vertical
+            $0.spacing = 12
+        }
+        contentView.addSubview(stack)
+        stack.snp.makeConstraints { make in
+            make.top.bottom.equalToSuperview().inset(16).priority(999)
+            make.leading.trailing.equalToSuperview().inset(Self.inset)
+        }
+        line.snp.makeConstraints { $0.height.greaterThanOrEqualTo(22) }
+        bar.snp.makeConstraints { $0.height.equalTo(6) }
+    }
+
+    @available(*, unavailable)
+    required init?(coder _: NSCoder) { nil }
+
+    static func makeCheckmark() -> UIImageView {
+        UIImageView(
+            image: UIImage(systemName: "checkmark")?.applyingSymbolConfiguration(.init(pointSize: 15, weight: .semibold)),
+        ).with { $0.tintColor = .accent }
+    }
+
+    /// The row of the old data. What stands at its end is in line with the rows above it.
+    func show(_ deletion: OldDataDeletion) {
+        switch deletion {
+        case .unavailable, .offered:
+            nameLabel.text = String(localized: "Delete Old Data…")
+            nameLabel.textColor = .systemRed
+        case .running:
+            nameLabel.text = String(localized: "Deleting…")
+            nameLabel.textColor = .secondaryLabel
+            spinner.startAnimating()
+        case .done:
+            nameLabel.text = String(localized: "Deleted")
+            nameLabel.textColor = .label
+        }
+        spinner.isHidden = deletion != .running
+        icon.isHidden = deletion != .done
+        for view in [detailLabel, bar] { view.isHidden = true }
+        selectionStyle = deletion == .offered ? .default : .none
+        accessibilityLabel = nameLabel.text
+        accessibilityTraits = deletion == .offered ? .button : []
+    }
+
+    func show(_ item: MigrationStepItem) {
+        let isLarge = traitCollection.preferredContentSizeCategory.isAccessibilityCategory
+        line.axis = isLarge ? .vertical : .horizontal
+        line.alignment = isLarge ? .leading : .center
+        nameLabel.text = item.kind.localizedTitle
+        nameLabel.textColor = item.status == .pending ? .tertiaryLabel : .label
+        detailLabel.textColor = .secondaryLabel
+        var isSpinning = false
+        var symbol: String?
+        switch item.status {
         case .pending:
-            cell.accessoryView = nil
+            detailLabel.text = String(localized: "Waiting")
         case let .running(detail):
-            cell.accessoryView = makeRunningAccessory(detail: detail)
+            detailLabel.text = detail
+            isSpinning = item.fraction == nil
         case .completed:
-            let check = UIImageView(
-                image: UIImage(systemName: "checkmark")?.applyingSymbolConfiguration(.init(pointSize: 15, weight: .semibold)),
-            ).with {
-                $0.tintColor = .accent
-                $0.contentMode = .scaleAspectFit
-            }
-            check.sizeToFit()
-            cell.accessoryView = check
+            detailLabel.text = item.result
+            symbol = "checkmark"
         case .skippedOffline:
-            let label = UILabel().with {
-                $0.text = String(localized: "Skipped Offline")
-                $0.font = .preferredFont(forTextStyle: .subheadline)
-                $0.textColor = .secondaryLabel
-            }
-            label.sizeToFit()
-            cell.accessoryView = label
+            detailLabel.text = String(localized: "Skipped Offline")
         case let .warning(count):
-            cell.accessoryView = makeWarningAccessory(count: count)
+            detailLabel.text = item.result ?? (count > 0 ? "\(count)" : nil)
+            detailLabel.textColor = .systemOrange
+            symbol = "exclamationmark.circle.fill"
         }
-    }
+        detailLabel.isHidden = detailLabel.text == nil
 
-    private func makeRunningAccessory(detail: String?) -> UIView {
-        let spinner = UIActivityIndicatorView(style: .medium)
-        spinner.startAnimating()
-        guard let detail, !detail.isEmpty else {
-            spinner.sizeToFit()
-            return spinner
+        spinner.isHidden = !isSpinning
+        if isSpinning { spinner.startAnimating() } else { spinner.stopAnimating() }
+        icon.isHidden = symbol == nil
+        if let symbol {
+            icon.image = UIImage(systemName: symbol)?.applyingSymbolConfiguration(.init(pointSize: 15, weight: .semibold))
+            icon.tintColor = item.status == .completed ? .accent : .systemOrange
         }
-        let label = UILabel().with {
-            let baseSize = UIFont.preferredFont(forTextStyle: .subheadline).pointSize
-            $0.text = detail
-            $0.font = .monospacedDigitSystemFont(ofSize: baseSize, weight: .regular)
-            $0.textColor = .secondaryLabel
-        }
-        let stack = UIStackView(arrangedSubviews: [label, spinner]).with {
-            $0.axis = .horizontal
-            $0.alignment = .center
-            $0.spacing = 8
-        }
-        let size = stack.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
-        stack.frame = CGRect(origin: .zero, size: size)
-        return stack
-    }
 
-    private func makeWarningAccessory(count: Int) -> UIView {
-        let icon = UIImageView(
-            image: UIImage(systemName: "exclamationmark.circle.fill")?.applyingSymbolConfiguration(.init(pointSize: 16, weight: .semibold)),
-        ).with {
-            $0.tintColor = .systemOrange
-            $0.contentMode = .scaleAspectFit
-        }
-        guard count > 0 else {
-            icon.sizeToFit()
-            return icon
-        }
-        let label = UILabel().with {
-            let baseSize = UIFont.preferredFont(forTextStyle: .subheadline).pointSize
-            $0.text = "\(count)"
-            $0.font = .monospacedDigitSystemFont(ofSize: baseSize, weight: .medium)
-            $0.textColor = .systemOrange
-        }
-        let stack = UIStackView(arrangedSubviews: [label, icon]).with {
-            $0.axis = .horizontal
-            $0.alignment = .center
-            $0.spacing = 6
-        }
-        let size = stack.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
-        stack.frame = CGRect(origin: .zero, size: size)
-        return stack
+        // The share before the bar is shown: one that appears has nowhere to slide from.
+        bar.fraction = item.fraction
+        bar.isHidden = item.fraction == nil
+
+        accessibilityLabel = nameLabel.text
+        accessibilityValue = [detailLabel.text, item.status == .completed ? String(localized: "Done") : nil]
+            .compactMap(\.self).joined(separator: ", ")
     }
 }

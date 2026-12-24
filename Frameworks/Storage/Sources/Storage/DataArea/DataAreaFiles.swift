@@ -145,9 +145,12 @@ public final class DataAreaQueue: @unchecked Sendable {
     /// `run` for code that awaits: the caller's thread is not held while the work runs.
     public func perform<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
         pendingOperations.withLock { $0 += 1 }
+        let times = MigrationTimes.current
+        let waited = MigrationTimes.wait(for: .queue)
         return try await withCheckedThrowingContinuation { continuation in
             queue.async {
-                let result = Result { try work() }
+                waited?()
+                let result = MigrationTimes.$current.withValue(times) { Result { try work() } }
                 // Before the caller wakes, as in `wait`.
                 self.pendingOperations.withLock { $0 = max(0, $0 - 1) }
                 continuation.resume(with: result)
@@ -317,6 +320,7 @@ public enum DataAreaFiles {
         defer { scope?.canceller.end(coordinator) }
         var result: Result<T, Error>?
         var coordinationError: NSError?
+        let waited = MigrationTimes.wait(for: .files)
         func access(_ first: URL, _ second: URL) {
             let onMain = Thread.isMainThread
             threadProbe?(onMain)
@@ -325,6 +329,7 @@ public enum DataAreaFiles {
             thread.threadDictionary[coordinatingKey] = true
             defer { thread.threadDictionary[coordinatingKey] = nil }
             if let delay = coordinationDelay { Thread.sleep(forTimeInterval: delay) }
+            waited?()
             result = Result {
                 if request.writeDestination != nil { try scope?.mayWrite() }
                 return try body(first, second, coordinator)

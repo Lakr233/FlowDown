@@ -23,6 +23,7 @@ final class ChatTemplateDataAreaBox: @unchecked Sendable {
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
+    private let syncLog = SmallFileSyncLog()
 
     var unreadableFiles: [String] {
         state.withLock { $0.unreadableFiles }
@@ -59,6 +60,7 @@ final class ChatTemplateDataAreaBox: @unchecked Sendable {
     }
 
     func adoptLoad(_ result: SmallFileLoadResult<ChatTemplateFile>, areaRootPath: String) {
+        syncLog.note(result, areaRootPath: areaRootPath)
         state.withLock { s in
             if s.areaRootPath != areaRootPath {
                 s.areaRootPath = areaRootPath

@@ -39,24 +39,17 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
     let chatView = ChatView()
     let sidebar = Sidebar()
 
-    private struct LaunchMigrationRetryState {
-        var pendingIntroGate = false
-        var retryTask: Task<Void, Never>?
-    }
-
     var hasScheduledWelcome = false
     var hasScheduledLaunchExperience = false
     var hasPresentedLaunchMigration = false
     var pendingLaunchMigrationEntry: MigrationFlow.Entry?
     var launchMigrationPresentationDelay: TimeInterval = 0.15
     var launchMigrationRetryInterval: TimeInterval = 0.3
-    var launchMigrationDetachedTimeout: TimeInterval = 5.0
     var launchMigrationPresenter: (UIViewController, MigrationFlow.Entry) -> Bool = { presenter, entry in
         MigrationFlow.present(from: presenter, entry: entry) != nil
     }
     private var launchExperienceCancellable: AnyCancellable?
-    private let launchMigrationRetryState = OSAllocatedUnfairLock(initialState: LaunchMigrationRetryState())
-    private var pendingLaunchMigrationDetachedSince: Date?
+    private let launchMigrationRetryTask = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
     var appliedSidebarFoldSplit: SidebarFoldSplit?
     var bootAlertMessageQueue: [String] = []
     var cancellables = Set<AnyCancellable>()
@@ -95,6 +88,8 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
 
     var isSidebarCollapsed: Bool {
         didSet {
+            // Nobody closes a row that was left open in a list out of sight, and the list keeps still for it.
+            if isSidebarCollapsed { sidebar.conversationSelectionView.menuHost.closeSwipe() }
             guard oldValue != isSidebarCollapsed, !isAdaptingSidebarToLayout else { return }
             if sidebarPresentation != .drawer { UserDefaults.standard.set(isSidebarCollapsed, forKey: Self.sidebarCollapsedKey) }
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -129,17 +124,8 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
     @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
     deinit {
         NotificationCenter.default.removeObserver(self)
-        let (shouldReleaseIntroGate, retryTask) = launchMigrationRetryState.withLock { state -> (Bool, Task<Void, Never>?) in
-            let release = state.pendingIntroGate
-            let task = state.retryTask
-            state.pendingIntroGate = false
-            state.retryTask = nil
-            return (release, task)
-        }
-        retryTask?.cancel()
-        if shouldReleaseIntroGate, DataAreaMigrationCoordinator.shared.isAwaitingFirstUpgradeConfirmation {
-            DataAreaMigrationCoordinator.shared.confirmFirstUpgradeMigration()
-        }
+        // A first upgrade goes on waiting for "Continue": the next window shows the page.
+        launchMigrationRetryTask.withLock { $0 }?.cancel()
     }
 
     private func suggestSidebar(collapsed: Bool) -> Bool {
@@ -603,7 +589,7 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
     @objc func searchConversationsFromMenu(_: Any? = nil) { sidebar.searchButton.delegate?.searchButtonDidTap() }
 
     func sendMessageToCurrentConversation(_ message: String) {
-        Logger.app.infoFile("attempting to send message: \(message)")
+        Logger.app.infoFile("attempting to send message: \(message.count) characters")
         guard let conversationID = chatView.conversationIdentifier else { return }
         guard ConversationManager.shared.conversationExists(conversationID) else {
             showErrorAlert(title: "Conversation Missing", message: "The selected conversation could not be found. Please choose another conversation or create a new one.")
@@ -709,8 +695,6 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
             guard !hasPresentedLaunchMigration else { return }
             let entry: MigrationFlow.Entry = decision == .intro ? .intro : .progress
             pendingLaunchMigrationEntry = entry
-            pendingLaunchMigrationDetachedSince = nil
-            launchMigrationRetryState.withLock { $0.pendingIntroGate = (entry == .intro) }
             schedulePendingLaunchMigrationAttempt(delay: launchMigrationPresentationDelay)
         }
     }
@@ -718,31 +702,16 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
     func attemptPresentPendingLaunchMigrationIfPossible() {
         guard !hasPresentedLaunchMigration, let entry = pendingLaunchMigrationEntry else { return }
 
-        if MigrationFlow.isPresenting {
+        if let shown = MigrationFlow.presentedEntry {
             hasPresentedLaunchMigration = true
             // The page of "Migrate Data" is there already, and that tap was the "Continue" the launch waits for.
-            if entry == .intro { DataAreaMigrationCoordinator.shared.confirmFirstUpgradeMigration() }
+            if entry == .intro, shown == .reimport { DataAreaMigrationCoordinator.shared.confirmFirstUpgradeMigration() }
             clearPendingLaunchMigration()
             return
         }
 
-        let isAttachedToWindow = viewIfLoaded?.window != nil && !isBeingDismissed
-        if !isAttachedToWindow {
-            let now = Date()
-            let detachedSince = pendingLaunchMigrationDetachedSince ?? now
-            pendingLaunchMigrationDetachedSince = detachedSince
-            if now.timeIntervalSince(detachedSince) >= launchMigrationDetachedTimeout {
-                clearPendingLaunchMigration()
-                if entry == .intro, DataAreaMigrationCoordinator.shared.isAwaitingFirstUpgradeConfirmation {
-                    DataAreaMigrationCoordinator.shared.confirmFirstUpgradeMigration()
-                }
-                return
-            }
-            schedulePendingLaunchMigrationAttempt(delay: launchMigrationRetryInterval)
-            return
-        }
-
-        pendingLaunchMigrationDetachedSince = nil
+        // Nobody can see it. `viewDidAppear` tries again.
+        guard viewIfLoaded?.window != nil else { return }
 
         guard presentedViewController == nil else {
             schedulePendingLaunchMigrationAttempt(delay: launchMigrationRetryInterval)
@@ -767,22 +736,18 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
             guard !Task.isCancelled else { return }
             self?.attemptPresentPendingLaunchMigrationIfPossible()
         }
-        let previousTask = launchMigrationRetryState.withLock { state -> Task<Void, Never>? in
-            let old = state.retryTask
-            state.retryTask = nextTask
-            return old
+        let previousTask = launchMigrationRetryTask.withLock { task -> Task<Void, Never>? in
+            defer { task = nextTask }
+            return task
         }
         previousTask?.cancel()
     }
 
     private func clearPendingLaunchMigration() {
         pendingLaunchMigrationEntry = nil
-        pendingLaunchMigrationDetachedSince = nil
-        let previousTask = launchMigrationRetryState.withLock { state -> Task<Void, Never>? in
-            state.pendingIntroGate = false
-            let old = state.retryTask
-            state.retryTask = nil
-            return old
+        let previousTask = launchMigrationRetryTask.withLock { task -> Task<Void, Never>? in
+            defer { task = nil }
+            return task
         }
         previousTask?.cancel()
     }

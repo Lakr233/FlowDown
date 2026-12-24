@@ -191,7 +191,7 @@ class JsonStringMapEditorController: CodeEditorController {
         }
         do {
             let object = try JSONDecoder().decode([String: String].self, from: data)
-            Logger.ui.infoFile("JsonStringMapEditorController done with object: \(object)")
+            Logger.ui.infoFile("JsonStringMapEditorController done with \(object.count) entries")
         } catch {
             presentOKAlert(title: "Error", message: "Unable to decode string key value map from text: \(error.localizedDescription)")
             return

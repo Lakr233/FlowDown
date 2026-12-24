@@ -537,22 +537,31 @@ public enum SmallFileStore {
         in area: any DataArea,
         secretStore: SecretStore?,
     ) throws -> SmallFileConflictResolution<T> {
-        guard !area.conflictVersions(of: url).isEmpty else { return .noConflicts }
+        let waiting = area.conflictVersions(of: url)
+        guard !waiting.isEmpty else { return .noConflicts }
+        /// Nil for a version that cannot be read: it stays until it can be.
+        func read(_ version: DataAreaConflictVersion) -> (data: Data, payload: T)? {
+            guard let data = try? Data(contentsOf: version.url), let payload = try? type.decode(from: data) else { return nil }
+            return (data, payload)
+        }
+        // Nothing to merge: a write each time the file is loaded would only tell iCloud and the watcher.
+        if waiting.allSatisfy({ read($0) == nil }), let current = try DataAreaFiles.readIfPresent(url), (try? type.decode(from: current)) != nil {
+            return .noConflicts
+        }
 
         return try DataAreaFiles.writing(url, options: .forMerging) { actual in
             let conflicts = area.conflictVersions(of: actual)
             guard !conflicts.isEmpty else { return .noConflicts }
-            let manager = FileManager.default
-            let currentData = manager.fileExists(atPath: actual.path) ? try? Data(contentsOf: actual) : nil
+            let currentData = DataAreaItems.status(of: actual) == .missing ? nil : try Data(contentsOf: actual)
             var candidates: [(data: Data, payload: T)] = []
             if let currentData, let currentPayload = try? type.decode(from: currentData) {
                 candidates.append((currentData, currentPayload))
             }
+            var merged: [DataAreaConflictVersion] = []
             for version in conflicts {
-                guard let versionData = try? Data(contentsOf: version.url),
-                      let versionPayload = try? type.decode(from: versionData)
-                else { continue }
-                candidates.append((versionData, versionPayload))
+                guard let candidate = read(version) else { continue }
+                candidates.append(candidate)
+                merged.append(version)
             }
             guard let winner = pickWinner(from: candidates) else {
                 // Corrupt file with NO valid version: NEVER overwrite or delete!
@@ -591,7 +600,7 @@ public enum SmallFileStore {
             if finalData != currentData {
                 try DataAreaFiles.replaceItem(at: actual, with: finalData)
             }
-            try area.versions.removeConflictVersions(of: actual)
+            try area.versions.removeConflictVersions(merged, of: actual)
             if T.kind == .model {
                 SmallFileContentHashTracker.record(
                     data: finalData,
@@ -601,7 +610,7 @@ public enum SmallFileStore {
                     in: area,
                 )
             }
-            Logger.database.infoFile("[SmallFiles] resolved \(conflicts.count) conflict version(s) of \(actual.lastPathComponent)")
+            Logger.database.infoFile("[SmallFiles] resolved \(merged.count) of \(conflicts.count) conflict version(s) of \(actual.lastPathComponent)")
             return .resolved(finalPayload)
         }
     }

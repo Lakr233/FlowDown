@@ -10,7 +10,19 @@ extension IntentDialog {
 
 enum ShortcutEnvironmentGuard {
     static func ensureBootstrapped() throws {
-        guard AppEnvironment.isBootstrapped else { throw ShortcutError.appNotReady }
+        // A first upgrade waits for "Continue" in the app, which a shortcut cannot wait for.
+        guard AppEnvironment.isBootstrapped, !DataAreaMigrationCoordinator.shared.isAwaitingFirstUpgradeConfirmation else {
+            throw ShortcutError.appNotReady
+        }
+    }
+
+    /// Waits for the conversation list, unless that waits for the person.
+    static func conversationsListed() async throws {
+        while ConversationManager.shared.isListingConversationFiles {
+            try ensureBootstrapped()
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        await ConversationManager.shared.conversationFilesListed()
     }
 }
 

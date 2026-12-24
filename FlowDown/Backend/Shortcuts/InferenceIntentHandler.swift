@@ -130,6 +130,8 @@ enum InferenceIntentHandler {
         if trimmedMessage.isEmpty, !(options.allowsImages && !images.isEmpty), !(options.allowsAudio && audio != nil), !(options.allowsAttachments && !attachments.isEmpty) {
             throw ShortcutError.emptyMessage
         }
+        // Before anything is sent: a first upgrade may turn out to wait for the person, and the answer could not be saved.
+        if options.saveToConversation { try await ShortcutEnvironmentGuard.conversationsListed() }
 
         let (modelIdentifier, modelCapabilities) = try await MainActor.run { () throws -> (ModelManager.ModelIdentifier, Set<ModelCapabilities>) in
             let id = try dependencies.resolveModelIdentifier(model)

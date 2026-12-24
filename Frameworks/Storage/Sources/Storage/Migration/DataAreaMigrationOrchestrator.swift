@@ -16,6 +16,7 @@ public struct MigrationProgress: Equatable, Sendable {
     }
 
     public var phase: Phase
+    /// While `pullingLegacyCloud`, the records read so far: how many there are is not known, and `total` stays 0.
     public var completed: Int
     public var total: Int
     public var failedCount: Int
@@ -99,6 +100,8 @@ public struct MigrationRunResult: Equatable, Sendable {
     public var conversationsDeferredNotDownloaded = 0
     /// Whether this run completed a legacy CloudKit pull (its conversations and deletions are migrated in the same run).
     public var legacyPullCompleted = false
+    /// The name Files shows of a package that cannot be read and may be the one of an old conversation: nothing says whose it is.
+    public var unreadablePackage: String?
     public var state: MigrationState = .init()
 
     public init() {}
@@ -348,16 +351,13 @@ public final class LegacyMigrationSource: @unchecked Sendable {
         touchedConversationLowerIds.contains(id.lowercased())
     }
 
-    /// Failure keys in `state` of items the pulled delta adds, changes, or deletes.
-    func failedKeysTouchedByPull(in state: MigrationState) -> Set<String> {
-        Set(state.failedItems.filter { _, failure in
-            switch failure.kind {
-            case .conversation: isConversationTouchedByPull(failure.id)
-            case .model: isCloudModelTouchedByPull(failure.id)
-            case .mcp: isMCPServerTouchedByPull(failure.id)
-            case .template: isChatTemplateTouchedByPull(failure.id)
-            }
-        }.keys)
+    /// Failure keys in `state` of items the pulled delta adds, changes, or deletes, and that failed or are not downloaded.
+    func keysTouchedByPull(leftIn state: MigrationState) -> Set<String> {
+        let touched: [(MigrationItemKind, Set<String>)] = [
+            (.conversation, touchedConversationLowerIds), (.model, touchedModelLowerIds), (.mcp, touchedMCPLowerIds), (.template, touchedTemplateLowerIds),
+        ]
+        let keys = Set(touched.flatMap { kind, ids in ids.map { MigrationState.failureKey(kind: kind, id: $0) } })
+        return keys.filter { state.failedItems[$0] != nil || state.itemsNotDownloaded?.contains($0) == true }
     }
 
     /// Number of conversations the pulled delta adds, changes, or deletes.
@@ -457,6 +457,11 @@ public final class LegacyMigrationSource: @unchecked Sendable {
             }
         }
         return byLowerId.values.sorted { $0.objectId.lowercased() < $1.objectId.lowercased() }
+    }
+
+    /// The lowercased ids of the conversations in `Objects.db` that were not deleted in 5.x.
+    func deviceConversationIds() throws -> Set<String> {
+        try Set(reader.legacyAllConversationSummaries().filter { !$0.removed && !$0.objectId.isEmpty }.map { $0.objectId.lowercased() })
     }
 
     /// Conversation summaries ordered newest-to-oldest (`creation` descending, then `objectId` ascending).
@@ -650,8 +655,15 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         /// Makes conversations again that were moved before and whose packages are gone since, without a deletion marker. Only
         /// for a migration the person asked for: they may have deleted them in Files.
         public var restoresLostConversations: Bool
+        /// Of those only what failed: the others were looked for already, and what is gone now was deleted since.
+        public var restoresOnlyFailed: Bool
         /// Ends the run when the pull is deferred: an earlier one did everything else.
         public var endsWhenPullIsDeferred: Bool
+        /// Goes only through the conversations the pull adds or changes: an earlier run went through all of this device. Has
+        /// no effect when that is not so, or when the old database was written to since.
+        public var onlyPulledConversations: Bool
+        /// The failures (`MigrationState.failureKey`) of that earlier run: what fails again is still the same attempt.
+        public var failuresBefore: Set<String>
         /// Fills conversations again that were moved before and whose packages are here but cannot be read. For the run before
         /// the old data is deleted. One that is gone stays gone.
         public var repairsDamagedConversations: Bool
@@ -668,7 +680,10 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             skipLegacyCloudPull: Bool = false,
             skipSmallFilesWhenNoPullChanges: Bool = false,
             restoresLostConversations: Bool = false,
+            restoresOnlyFailed: Bool = false,
             endsWhenPullIsDeferred: Bool = false,
+            onlyPulledConversations: Bool = false,
+            failuresBefore: Set<String> = [],
             repairsDamagedConversations: Bool = false,
             countsIncompletePullAttempt: Bool = true,
         ) {
@@ -681,9 +696,17 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             self.skipLegacyCloudPull = skipLegacyCloudPull
             self.skipSmallFilesWhenNoPullChanges = skipSmallFilesWhenNoPullChanges
             self.restoresLostConversations = restoresLostConversations
+            self.restoresOnlyFailed = restoresOnlyFailed
             self.endsWhenPullIsDeferred = endsWhenPullIsDeferred
+            self.onlyPulledConversations = onlyPulledConversations
+            self.failuresBefore = failuresBefore
             self.repairsDamagedConversations = repairsDamagedConversations
             self.countsIncompletePullAttempt = countsIncompletePullAttempt
+        }
+
+        fileprivate func restores(_ lowerId: String, state: MigrationState) -> Bool {
+            restoresLostConversations
+                && (!restoresOnlyFailed || state.failedItems[MigrationState.failureKey(kind: .conversation, id: lowerId)] != nil)
         }
     }
 
@@ -703,6 +726,8 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
     public let onLegacyPullEnded: (@Sendable (LegacyPullEndOutcome) -> Void)?
     /// Called once a run with `restoresLostConversations` went through all of them and could tell which are gone.
     public let onLookedForLostConversations: (@Sendable () async -> Void)?
+    /// Called before the next conversation, with the time the last one took. Not after one there was nothing to do for.
+    public let betweenConversations: (@Sendable (Duration) async -> Void)?
     /// Injectable fault hook invoked before item `index` (0-based across models, MCP, templates, conversations).
     /// Throwing simulates a process crash/abort: checkpoint flushes immediately without marking the item failed, and the error rethrows.
     public let beforeItem: (@Sendable (MigrationItemKey, Int) throws -> Void)?
@@ -725,6 +750,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         onConversationMigrated: (@Sendable (String, URL?) -> Void)? = nil,
         onLegacyPullEnded: (@Sendable (LegacyPullEndOutcome) -> Void)? = nil,
         onLookedForLostConversations: (@Sendable () async -> Void)? = nil,
+        betweenConversations: (@Sendable (Duration) async -> Void)? = nil,
         beforeItem: (@Sendable (MigrationItemKey, Int) throws -> Void)? = nil,
         itemFailureHook: (@Sendable (MigrationItemKey) throws -> Void)? = nil,
         shortIdsNotDownloaded: @escaping @Sendable () -> Set<String>? = { [] },
@@ -744,6 +770,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         self.onConversationMigrated = onConversationMigrated
         self.onLegacyPullEnded = onLegacyPullEnded
         self.onLookedForLostConversations = onLookedForLostConversations
+        self.betweenConversations = betweenConversations
         self.beforeItem = beforeItem
         self.itemFailureHook = itemFailureHook
     }
@@ -813,10 +840,11 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     configuration.skipSmallFilesWhenNoPullChanges && state.smallFilesCompleted ? .conversations : .smallFiles
                 let failedCount = state.failedItems.count
                 let onProgress = self.onProgress
+                let recordsRead = OSAllocatedUnfairLock(initialState: 0)
                 let onFetching: @Sendable (Bool) -> Void = { fetching in
                     onProgress?(MigrationProgress(
                         phase: fetching ? .pullingLegacyCloud : nextPhase,
-                        completed: fetching ? LegacyPullStage.savedRecords(at: stageFolder) : 0,
+                        completed: fetching ? recordsRead.withLock { $0 > 0 ? $0 : LegacyPullStage.savedRecords(at: stageFolder) } : 0,
                         failedCount: failedCount,
                     ))
                 }
@@ -832,6 +860,10 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     stageFolder: stageFolder,
                     completedAccounts: retriesBlockedItems ? [] : state.completedLegacyPullAccounts,
                     onFetching: onFetching,
+                    onRecordsRead: { count in
+                        recordsRead.withLock { $0 = count }
+                        onFetching(true)
+                    },
                     countsIncompleteAttempt: configuration.countsIncompletePullAttempt,
                 ))
                 // Also when nothing was read: a rerun shows the pull as running from the moment it is tapped.
@@ -893,11 +925,13 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         // The first query reads the whole database file, which is for nothing when nothing in it is new. Only a run that found
         // nothing in the old iCloud history either, and that the person did not ask for.
         let mayLeaveUnread = fingerprint != nil && pulledDelta.isEmpty && !configuration.forceLegacyCloudPull
-            && !configuration.includeExhaustedRetries
+            && !configuration.includeExhaustedRetries && !state.hasDeviceItemsNotDownloaded
         let leavesSmallFilesUnread = mayLeaveUnread && state.smallFilesCompleted && readBefore?.readSmallFiles == fingerprint
             && !state.hasRetriableSmallFileFailures(maxAutoRetryAttempts: configuration.maxAutoRetryAttempts)
             && LocalSecretFailures.all(in: LocalSecretFailures.fileURL(for: area)).isEmpty
-        let leavesConversationsUnread = mayLeaveUnread && state.conversationsCompleted && readBefore?.readConversations == fingerprint
+        let onlyPulled = configuration.onlyPulledConversations && state.conversationsCompleted && readBefore?.readConversations == fingerprint
+        let leavesConversationsUnread = onlyPulled && pulledDelta.isEmpty
+            || mayLeaveUnread && state.conversationsCompleted && readBefore?.readConversations == fingerprint
             && !state.failedItems.values.contains { $0.kind == .conversation && $0.attempts < configuration.maxAutoRetryAttempts }
         let shouldRunSmallFiles = !leavesSmallFilesUnread
             && (!(configuration.skipSmallFilesWhenNoPullChanges && !result.legacyPullHadSmallFileChanges && state.smallFilesCompleted)
@@ -936,6 +970,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     configuration: configuration,
                     startedAreaIdentity: startedAreaIdentity,
                 )
+                state.note(isNotDownloaded: outcome.isNotDownloaded, for: key)
                 switch outcome {
                 case .migrated: result.smallFilesMigrated += 1
                 case .skipped: result.smallFilesSkipped += 1
@@ -977,6 +1012,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     configuration: configuration,
                     startedAreaIdentity: startedAreaIdentity,
                 )
+                state.note(isNotDownloaded: outcome.isNotDownloaded, for: key)
                 switch outcome {
                 case .migrated: result.smallFilesMigrated += 1
                 case .skipped: result.smallFilesSkipped += 1
@@ -1018,6 +1054,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     configuration: configuration,
                     startedAreaIdentity: startedAreaIdentity,
                 )
+                state.note(isNotDownloaded: outcome.isNotDownloaded, for: key)
                 switch outcome {
                 case .migrated: result.smallFilesMigrated += 1
                 case .skipped: result.smallFilesSkipped += 1
@@ -1034,6 +1071,11 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 onProgress?(MigrationProgress(phase: .smallFiles, completed: smallCompletedProgress, total: totalSmallFiles, failedCount: state.failedItems.count))
             }
 
+            state.forgetNotDownloaded(
+                besides: cloudModels.map { .init(kind: .model, id: $0.objectId) } + mcpServers.map { .init(kind: .mcp, id: $0.objectId) }
+                    + chatTemplates.map { .init(kind: .template, id: $0.objectId) },
+                of: [.model, .mcp, .template],
+            )
             if result.smallFilesDeferredNotDownloaded == 0 {
                 state.smallFilesCompleted = true
             }
@@ -1050,23 +1092,32 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         }
 
         // Step 3 (Phase 2): Conversations newest-to-oldest in background, off main thread.
-        let summaries: [LegacyConversationSummary] = try leavesConversationsUnread ? [] : source.orderedConversationSummaries()
+        let everySummary: [LegacyConversationSummary] = try leavesConversationsUnread ? [] : source.orderedConversationSummaries()
+        let summaries = onlyPulled ? everySummary.filter { source.isConversationTouchedByPull($0.objectId) } : everySummary
+        let deviceIds = try leavesConversationsUnread ? [] : source.deviceConversationIds()
         let modelLookup: LegacyConversationConverter.ModelLookup = try leavesConversationsUnread ? { _ in nil } : source.modelLookup()
         // Listed once for the run: the packages it writes itself are at their computed paths.
         let packages = FDConvStore.PackageListing(root: area.conversationsURL)
         // Those with a deletion marker are gone through like the others, but nothing of them is moved: they do not count.
         let deleted = markedAsDeleted(summaries)
-        let onlyInICloud = configuration.restoresLostConversations ? shortIdsNotDownloaded() : []
-        let totalConversations = summaries.count - deleted.count
+        // The earlier run for this device could not tell what is gone: this one cannot either, and what it reads is kept.
+        let onlyInICloud = !configuration.restoresLostConversations ? [] : onlyPulled ? nil : shortIdsNotDownloaded()
+        // Nor do those deleted in 5.x, which only leave a marker, nor in a run for what was pulled those it has nothing for: they
+        // are gone through again only while something waits for a download, or to retry what failed.
+        let countsOnlyPulled = configuration.onlyPulledConversations || cloudPullCompletedThisRun && state.hasGoneThroughDevice
+        let uncounted = deleted.union(summaries.filter {
+            $0.removed || countsOnlyPulled && !source.isConversationTouchedByPull($0.objectId)
+        }.map { $0.objectId.lowercased() })
+        let totalConversations = summaries.count - uncounted.count
         var processedConversations = 0
         var written = LegacyWrittenConversations(stageFolder: cloudPullCompletedThisRun ? stageFolder : nil)
         defer { written.save() }
         // An interrupted run goes on where it was.
         let alreadyWritten = summaries.filter { summary in
             let lower = summary.objectId.lowercased()
-            return state.completedConversations[lower] != nil && !deleted.contains(lower)
+            return state.completedConversations[lower] != nil && !uncounted.contains(lower)
                 && (!source.isConversationTouchedByPull(summary.objectId) || written.contains(lower))
-                && !(configuration.restoresLostConversations && isGone(lower, packages: packages, onlyInICloud: onlyInICloud))
+                && !(configuration.restores(lower, state: state) && isGone(lower, packages: packages, onlyInICloud: onlyInICloud))
         }.count
 
         if totalConversations > 0 {
@@ -1078,7 +1129,16 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             ))
         }
 
+        var lastTook: Duration?
+        let times = MigrationTimes(isAfterPull: cloudPullCompletedThisRun)
+        defer { times.ended() }
         for summary in summaries {
+            if let took = lastTook {
+                lastTook = nil
+                let start = ContinuousClock.now
+                await betweenConversations?(took)
+                times.add(.pause, start.duration(to: .now))
+            }
             if let reason = checkStopReason() {
                 result.stoppedEarly = true
                 result.stoppedReason = reason
@@ -1111,31 +1171,41 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     state.failedItems.removeValue(forKey: failKey)
                     try writer.markItemChanged(touchedFailureKey: failKey, state: state)
                 }
+                state.note(isNotDownloaded: false, for: key)
                 continue
             }
 
-            let outcome = try await migrateConversation(
-                summary: summary,
-                source: source,
-                modelLookup: modelLookup,
-                state: &state,
-                writer: writer,
-                configuration: configuration,
-                startedAreaIdentity: startedAreaIdentity,
-                packages: packages,
-                onlyInICloud: onlyInICloud,
-                wasWrittenFromPull: written.contains(lower),
-            )
+            let started = ContinuousClock.now
+            let outcome = try await MigrationTimes.$current.withValue(times) {
+                try await migrateConversation(
+                    summary: summary,
+                    source: source,
+                    modelLookup: modelLookup,
+                    state: &state,
+                    writer: writer,
+                    configuration: configuration,
+                    startedAreaIdentity: startedAreaIdentity,
+                    packages: packages,
+                    onlyInICloud: onlyInICloud,
+                    // As in `countConversations`: one that should be deleted is on neither side.
+                    isOnlyInHistory: deviceIds.contains(lower) ? false : summary.removed ? nil : true,
+                    wasWrittenFromPull: written.contains(lower),
+                    unreadablePackage: &result.unreadablePackage,
+                )
+            }
+            state.note(isNotDownloaded: outcome.isNotDownloaded, for: key)
             switch outcome {
             case .migrated:
                 written.insert(lower)
                 result.conversationsMigrated += 1
+                lastTook = started.duration(to: .now)
             case .skipped:
                 result.conversationsSkipped += 1
             case .deferredNotDownloaded:
                 result.conversationsDeferredNotDownloaded += 1
             case .failed:
                 result.conversationsFailed += 1
+                lastTook = started.duration(to: .now)
             case let .stopped(reason):
                 result.stoppedEarly = true
                 result.stoppedReason = reason
@@ -1148,7 +1218,9 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 ))
                 return result
             }
+            times.conversationEnded(isSkipped: lastTook == nil)
 
+            guard !uncounted.contains(summary.objectId.lowercased()) else { continue }
             processedConversations += 1
             onProgress?(MigrationProgress(
                 phase: .conversations,
@@ -1158,8 +1230,16 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             ))
         }
 
+        if !leavesConversationsUnread, !onlyPulled {
+            state.forgetNotDownloaded(besides: everySummary.map { .init(kind: .conversation, id: $0.objectId) }, of: [.conversation])
+        }
+        if !leavesConversationsUnread {
+            countConversations(everySummary, onThisDevice: deviceIds, withHistory: cloudPullCompletedThisRun, in: &state, writer: writer)
+        } else if cloudPullCompletedThisRun, state.addedConversationCount == nil {
+            (state.addedConversationCount, state.addedConversationTotal) = (0, 0)
+        }
         // Before `migration.json` says that everything is merged: closed in between, the next run finds both or goes on.
-        if configuration.restoresLostConversations, onlyInICloud != nil {
+        if configuration.restoresLostConversations, !configuration.restoresOnlyFailed, onlyInICloud != nil {
             if !cloudPullCompletedThisRun {
                 state = try forgetGone(besides: summaries, packages: packages, onlyInICloud: onlyInICloud, state: state, writer: writer)
             }
@@ -1171,8 +1251,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             // saved batches stay on disk, however often the item failed.
             // They stay, too, while nobody knows which conversations are gone: some are nowhere else.
             if cloudPullCompletedThisRun, result.smallFilesDeferredNotDownloaded == 0, onlyInICloud != nil {
-                let blocked = source.failedKeysTouchedByPull(in: state)
-                if blocked.isEmpty {
+                if source.keysTouchedByPull(leftIn: state).isEmpty {
                     if let token = pulledDelta.nextChangeToken {
                         state.legacyPullChangeToken = token
                     }
@@ -1182,16 +1261,15 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                         skippedRecords: pulledDelta.skippedRecordCount,
                     )
                     legacyPullMerged = true
-                } else {
-                    state.legacyPullBlockedItems = blocked
                 }
             }
         }
-        if cloudPullCompletedThisRun, !legacyPullMerged,
-           result.conversationsDeferredNotDownloaded > 0 || result.smallFilesDeferredNotDownloaded > 0 || onlyInICloud == nil
-        {
-            // Packages still in iCloud arrive by themselves: the next launch merges again.
-            state.legacyPullBlockedItems = nil
+        if cloudPullCompletedThisRun, !legacyPullMerged {
+            // Packages still in iCloud arrive by themselves, and have no attempts to use up: the next launch merges again. What
+            // failed stays noted besides them, or its older version would count as all there is.
+            let blocked = source.keysTouchedByPull(leftIn: state)
+            // Empty, not nil, when it has nothing for what waits.
+            state.legacyPullBlockedItems = blocked.isEmpty && state.itemsNotDownloaded == nil ? nil : blocked
         }
         state = try writer.flushNow(state: state)
         if legacyPullMerged {
@@ -1324,7 +1402,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 {
                     packageURL = existing
                 }
-                try writeAndVerifyRemovedConversation(
+                let isRemoved = try writeAndVerifyRemovedConversation(
                     lowerId: lower,
                     deletedAt: deletedAt,
                     markerURL: markerURL,
@@ -1337,6 +1415,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                         state.failedItems.removeValue(forKey: failKey)
                     }
                 }
+                guard isRemoved else { return .migrated(packageURL: packageURL) }
                 reconciler?.removeOptimistic(id: lower, recordDeletedMarker: true)
                 onConversationMigrated?(snapshot.conversation.objectId, nil)
                 return .deleted
@@ -1393,6 +1472,8 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                         attempts: previousAttempts + 1,
                         lastError: error.localizedDescription,
                         lastAttemptMs: nowMs,
+                        // Read from the database of this device.
+                        isOnlyInLegacyHistory: state.failedItems[failKey]?.isOnlyInLegacyHistory ?? false,
                     )
                 }
             }
@@ -1408,6 +1489,15 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         case deferredNotDownloaded
         case failed
         case stopped(MigrationStopReason)
+
+        /// Nil when it was not looked at.
+        var isNotDownloaded: Bool? {
+            switch self {
+            case .deferredNotDownloaded: true
+            case .migrated, .skipped, .failed: false
+            case .stopped: nil
+            }
+        }
     }
 
     private func migrateCloudModel(
@@ -1565,6 +1655,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 error: error,
                 state: &state,
                 writer: writer,
+                configuration: configuration,
             )
             return .failed
         }
@@ -1718,6 +1809,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 error: error,
                 state: &state,
                 writer: writer,
+                configuration: configuration,
             )
             return .failed
         }
@@ -1816,6 +1908,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 error: error,
                 state: &state,
                 writer: writer,
+                configuration: configuration,
             )
             return .failed
         }
@@ -1833,7 +1926,9 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         startedAreaIdentity: String,
         packages: FDConvStore.PackageListing,
         onlyInICloud: Set<String>?,
+        isOnlyInHistory: Bool?,
         wasWrittenFromPull: Bool,
+        unreadablePackage: inout String?,
     ) async throws -> ItemOutcome {
         let lower = summary.objectId.lowercased()
         let failKey = MigrationState.failureKey(kind: .conversation, id: summary.objectId)
@@ -1848,9 +1943,10 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         let snapshot: LegacyConversationSnapshot
         do {
             try itemFailureHook?(MigrationItemKey(kind: .conversation, id: summary.objectId))
-            guard let loaded = try autoreleasepool(invoking: { try source.conversationSnapshot(for: summary.objectId) }) else {
-                return .skipped
+            let loaded = try MigrationTimes.time(.read) {
+                try autoreleasepool { try source.conversationSnapshot(for: summary.objectId) }
             }
+            guard let loaded else { return .skipped }
             snapshot = loaded
         } catch {
             recordFailure(
@@ -1858,8 +1954,10 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 id: summary.objectId,
                 title: summary.title,
                 error: error,
+                isOnlyInHistory: isOnlyInHistory,
                 state: &state,
                 writer: writer,
+                configuration: configuration,
             )
             return .failed
         }
@@ -1872,14 +1970,15 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             switch damage(to: lower, packages: packages) {
             case .none: break
             case let .package(url): damagedPackage = url
-            case .unknownPackage:
+            case let .unknownPackage(url):
                 guard wasMovedWhole else { break }
+                unreadablePackage = nameInFiles(of: url)
                 Logger.database.errorFile("[Migration] a package that cannot be read may be the one of conversation \(lower)")
                 return .failed
             }
         }
         if !touchedByPull, wasMovedWhole, damagedPackage == nil {
-            guard configuration.restoresLostConversations, !snapshot.conversation.removed,
+            guard configuration.restores(lower, state: state), !snapshot.conversation.removed,
                   isGone(lower, packages: packages, onlyInICloud: onlyInICloud)
             else {
                 // It only could not be read in between. What failed with changes from the old iCloud history still needs those,
@@ -1904,7 +2003,9 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         let convertedResult: Result<ConvertedConversation?, Error> = if snapshot.conversation.removed {
             .success(nil)
         } else {
-            Result { try autoreleasepool { try LegacyConversationConverter.convert(snapshot, models: modelLookup) } }
+            Result {
+                try MigrationTimes.time(.convert) { try autoreleasepool { try LegacyConversationConverter.convert(snapshot, models: modelLookup) } }
+            }
         }
 
         let converted: ConvertedConversation?
@@ -1917,8 +2018,10 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 id: summary.objectId,
                 title: snapshot.conversation.title,
                 error: error,
+                isOnlyInHistory: isOnlyInHistory,
                 state: &state,
                 writer: writer,
+                configuration: configuration,
             )
             return .failed
         }
@@ -1931,7 +2034,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         // One found by its id is updated where it is, too: another device converted it and the user renamed it.
         let wasMigratedBefore = state.completedConversations[lower] != nil
         let hasLostPackage = Self.hasLostPackage(lowerId: lower, maxModifiedMs: maxModifiedMs, state: state, area: area)
-        let restoresLostPackage = hasLostPackage && configuration.restoresLostConversations
+        let restoresLostPackage = hasLostPackage && configuration.restores(lower, state: state)
             && isGone(lower, packages: packages, onlyInICloud: onlyInICloud)
 
         do {
@@ -1965,12 +2068,13 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     {
                         packageURL = existing
                     }
-                    try Self.writeAndVerifyRemovedConversation(
+                    let isRemoved = try Self.writeAndVerifyRemovedConversation(
                         lowerId: lower,
                         deletedAt: deletedAt,
                         markerURL: markerURL,
                         packageURL: packageURL,
                     )
+                    guard isRemoved else { return .migrated }
                     reconciler?.removeOptimistic(id: lower, recordDeletedMarker: true)
                     onMigrated?(originalId, nil)
                     return .migrated
@@ -2010,7 +2114,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             case .migrated:
                 state.completedConversations[lower] = max(state.completedConversations[lower] ?? .min, maxModifiedMs)
                 state.failedItems.removeValue(forKey: failKey)
-                try writer.markItemChanged(touchedFailureKey: failKey, state: state)
+                try MigrationTimes.time(.save) { try writer.markItemChanged(touchedFailureKey: failKey, state: state) }
                 return .migrated
             case .deferredNotDownloaded, .stopped, .skipped, .failed:
                 return queueOutcome
@@ -2026,8 +2130,10 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 id: summary.objectId,
                 title: snapshot.conversation.title,
                 error: error,
+                isOnlyInHistory: isOnlyInHistory,
                 state: &state,
                 writer: writer,
+                configuration: configuration,
             )
             return .failed
         }
@@ -2037,7 +2143,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         case none
         case package(URL)
         /// There is a package that cannot be read, and it may be this conversation's.
-        case unknownPackage
+        case unknownPackage(URL)
     }
 
     /// Whether the package of a conversation is here and cannot be read. Not when it is gone, or only not downloaded.
@@ -2047,16 +2153,26 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         let renamed = packages.damagedRenamed()
         guard !renamed.isEmpty, shortIdsNotDownloaded()?.contains(ConversationPackage.shortId(lowerId)) != true else { return .none }
         // A name the user gave does not say whose package it is, but the index may know it from before.
-        var isUnknown = false
+        var unknown: URL?
         for package in renamed {
             let path = FDConvStore.relativePath(ofPackage: package, root: area.conversationsURL)
             guard let row = path.flatMap({ (try? reconciler?.index.entry(packagePath: $0)) ?? nil }), row.problem == nil, !row.isPlaceholderId else {
-                isUnknown = true
+                unknown = unknown ?? package
                 continue
             }
             if row.id == lowerId { return .package(package) }
         }
-        return isUnknown ? .unknownPackage : .none
+        return unknown.map(Damage.unknownPackage) ?? .none
+    }
+
+    /// What a package that cannot be read is called in Files. The iCloud Drive folder shows its name. Data on this device is only
+    /// in FlowDown's own location there, which shows the title while the file still has one (`MappedFileProviderStore`).
+    private func nameInFiles(of package: URL) -> String {
+        guard area.kind == .local,
+              let data = try? DataAreaFiles.read(ConversationPackage.jsonlURL(package: package)),
+              let title = ConversationInfo(contents: .parse(data)).title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty
+        else { return package.lastPathComponent }
+        return title.replacingOccurrences(of: "[/:]", with: "-", options: .regularExpression) + "." + package.pathExtension
     }
 
     /// Whether a conversation that was moved before has no package any more, as far as this device can tell: not when only
@@ -2067,6 +2183,41 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         // Once they are here their contents say whose they are.
         candidates.forEach { try? area.startDownloading($0) }
         return candidates.isEmpty
+    }
+
+    /// What came of the old conversations, for the migration page: those of this device and, once its history was read, what
+    /// the old iCloud adds to them. One that is not downloaded is there, too.
+    private func countConversations(
+        _ summaries: [LegacyConversationSummary],
+        onThisDevice deviceIds: Set<String>,
+        withHistory: Bool,
+        in state: inout MigrationState,
+        writer: MigrationCheckpointWriter,
+    ) {
+        let marked = markedAsDeleted(summaries)
+        // One the history says was deleted elsewhere stays when it went on in this version.
+        let kept = Set(summaries.filter { !$0.removed || deviceIds.contains($0.objectId.lowercased()) }.map { $0.objectId.lowercased() })
+            .subtracting(marked)
+        let notDownloaded = shortIdsNotDownloaded() ?? []
+        let missing = (FDConvStore.idsWithoutPackage(kept, root: area.conversationsURL) ?? kept.filter { state.completedConversations[$0] == nil })
+            .filter { !notDownloaded.contains(ConversationPackage.shortId($0)) }
+        let there = kept.subtracting(missing)
+        state.deviceConversationCount = there.intersection(deviceIds).count
+        state.deletedConversationCount = marked.intersection(deviceIds).count
+        if withHistory { state.addedConversationCount = there.subtracting(deviceIds).count }
+
+        let failed = summaries.map { $0.objectId.lowercased() }.filter { id in
+            state.failedItems[MigrationState.failureKey(kind: .conversation, id: id)] != nil
+        }
+        for id in failed {
+            let key = MigrationState.failureKey(kind: .conversation, id: id)
+            // One that should be deleted is in neither number.
+            state.failedItems[key]?.isOnlyInLegacyHistory = kept.contains(id) ? !deviceIds.contains(id) : nil
+            writer.recordFailureKey(key)
+        }
+        let wanted = there.union(kept.intersection(failed))
+        state.deviceConversationTotal = wanted.intersection(deviceIds).count
+        if withHistory { state.addedConversationTotal = wanted.subtracting(deviceIds).count }
     }
 
     /// Whether a conversation that was moved before is nowhere in this version, and was not deleted in it.
@@ -2342,19 +2493,27 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         try requireField(actual.modifiedMs == expected.modifiedMs, "modifiedMs")
     }
 
+    /// False when the conversation stays: it went on in 6.0 after it was deleted.
     private static func writeAndVerifyRemovedConversation(
         lowerId: String,
         deletedAt: Int64,
         markerURL: URL,
         packageURL: URL,
-    ) throws {
+    ) throws -> Bool {
+        var deletedAt = deletedAt
         // If an earlier offline migration created a package and a later CloudKit pull brought a deletion for it,
         // remove the package unless a device already wrote newer post-delete 6.0 records into it (table 2.13).
         if FDConvStore.packageStatus(of: packageURL) == .downloaded {
             if let data = try? DataAreaFiles.read(ConversationPackage.jsonlURL(package: packageURL)) {
                 let contents = ConversationFileContents.parse(data)
+                // The conversion dates its own records right after the last message: later than the delete, although nobody
+                // went on. The marker covers them too, for the devices that still have the package.
+                let made = Set([".select", ".title", ".meta"].map { lowerId + $0 })
+                for line in contents.lines where line.id.map(made.contains) ?? false {
+                    deletedAt = max(deletedAt, line.timestampMilliseconds ?? deletedAt)
+                }
                 if ConversationDeletion.hasRecords(after: deletedAt, in: contents) {
-                    return
+                    return false
                 }
             }
             try ConversationDeletion.writeMarker(at: markerURL, deletedAt: deletedAt)
@@ -2365,6 +2524,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         guard case .deletedAt? = ConversationDeletion.marker(at: markerURL) else {
             throw MigrationVerificationError.deletionMarkerMissing(markerURL.lastPathComponent)
         }
+        return true
     }
 
     private static func writeAndVerifyConversation(
@@ -2373,15 +2533,19 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         area: any DataArea,
         existedBefore: Bool,
     ) throws {
-        if existedBefore {
-            _ = try? ConversationConflicts.resolve(package: packageURL, versions: area.versions)
-        }
-        try DataAreaFiles.writing(packageURL) { actual in
-            if existedBefore { try ConversationPackage.keepDamagedFiles(of: actual, attachments: converted.attachments) }
-            try ConversationPackage.write(jsonl: converted.jsonl, attachments: converted.attachments, to: actual)
+        try MigrationTimes.time(.write) {
+            if existedBefore {
+                _ = try? ConversationConflicts.resolve(package: packageURL, versions: area.versions)
+            }
+            try DataAreaFiles.writing(packageURL) { actual in
+                if existedBefore { try ConversationPackage.keepDamagedFiles(of: actual, attachments: converted.attachments) }
+                try ConversationPackage.write(jsonl: converted.jsonl, attachments: converted.attachments, to: actual)
+            }
         }
         do {
-            try verifyConversationPackage(expected: converted, at: packageURL, mergedWithExisting: existedBefore)
+            try MigrationTimes.time(.check) {
+                try verifyConversationPackage(expected: converted, at: packageURL, mergedWithExisting: existedBefore)
+            }
         } catch {
             // If we just created a brand-new package and read-back verification failed, remove the broken partial
             // package so a later retry starts cleanly (never remove a pre-existing package!).
@@ -2476,22 +2640,25 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         id: String,
         title: String,
         error: Error,
+        isOnlyInHistory: Bool? = nil,
         state: inout MigrationState,
         writer: MigrationCheckpointWriter,
+        configuration: Configuration,
     ) {
         let failKey = MigrationState.failureKey(kind: kind, id: id)
-        let previousAttempts = state.failedItems[failKey]?.attempts ?? 0
+        let attempts = (state.failedItems[failKey]?.attempts ?? 0) + (configuration.failuresBefore.contains(failKey) ? 0 : 1)
         let nowMs = ConversationTimestamp.milliseconds(of: Date())
         state.failedItems[failKey] = MigrationFailureRecord(
             kind: kind,
             id: id,
             title: title,
-            attempts: previousAttempts + 1,
+            attempts: attempts,
             lastError: error.localizedDescription,
             lastAttemptMs: nowMs,
+            isOnlyInLegacyHistory: isOnlyInHistory ?? state.failedItems[failKey]?.isOnlyInLegacyHistory,
         )
         writer.recordFailureKey(failKey)
-        Logger.database.errorFile("[Migration] failed \(kind.rawValue) \(id) (attempt \(previousAttempts + 1)): \(error)")
+        Logger.database.errorFile("[Migration] failed \(kind.rawValue) \(id) (attempt \(attempts)): \(error)")
         _ = try? writer.flushNow(state: state)
     }
 }

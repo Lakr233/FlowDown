@@ -33,14 +33,16 @@ public struct DataAreaMergeReport: Equatable, Sendable {
 public enum DataAreaMerger {
     /// Mode A (turning sync ON): merges `local` into `icloud`, preserving deletion markers symmetrically both ways.
     /// Refuses all writes and leaves both sides untouched if `icloud` is read-only.
-    /// `excluding`: items in `local` that wait for another iCloud account (`ICloudMoveRecord`), left alone. `mergesMarkers` is
-    /// false when only the rest is moved. Once `isStillCurrent` says no, everything left stays and is reported as failed.
+    /// `excluding`: items in `local` that wait for another iCloud account (`ICloudMoveRecord`), left alone. `copied`: copies of
+    /// what was in `icloud`, not made there again. `mergesMarkers` is false when only the rest is moved. Once `isStillCurrent`
+    /// says no, everything left stays and is reported as failed.
     @discardableResult
     public static func mergeLocalIntoICloud(
         local: any DataArea,
         icloud: any DataArea,
         secretStore: SecretStore? = nil,
         excluding excluded: Set<String> = [],
+        copied: Set<String> = [],
         mergesMarkers: Bool = true,
         isStillCurrent: () -> Bool = { true },
     ) throws -> DataAreaMergeReport {
@@ -83,10 +85,21 @@ public enum DataAreaMerger {
                     report.waitingForDownload.append(relPath)
                     continue
                 }
+                let targetURL = icloud.conversationsURL.appendingPathComponent(relPath, isDirectory: true)
+                if copied.contains(relPath), FDConvStore.packageStatus(of: targetURL) == .missing {
+                    // One that cannot be removed stays in the record.
+                    if !local.access.isReadOnly { try? DataAreaFiles.remove(item.url) }
+                    continue
+                }
                 let loaded: LoadedPackage
                 do {
                     loaded = try readPackageReadOnly(at: item.url, in: local, includeConflicts: false)
                 } catch {
+                    // Without its jsonl: the app was closed while this one was copied from iCloud.
+                    if !local.access.isReadOnly, isContained(item.url, in: targetURL) {
+                        try? DataAreaFiles.remove(item.url)
+                        continue
+                    }
                     Logger.database.errorFile("[DataAreaSwitch] cannot read local conversation \(relPath): \(error)")
                     report.failedItems.append(relPath)
                     continue
@@ -126,7 +139,6 @@ public enum DataAreaMerger {
                     }
                 }
 
-                let targetURL = icloud.conversationsURL.appendingPathComponent(relPath, isDirectory: true)
                 do {
                     switch FDConvStore.packageStatus(of: targetURL) {
                     case .notDownloaded:
@@ -151,6 +163,11 @@ public enum DataAreaMerger {
                         }
                     }
                 } catch {
+                    // A file that cannot be read cannot be merged, but one that is there already needs no merge.
+                    if !local.access.isReadOnly, isContained(item.url, in: targetURL) {
+                        try? DataAreaFiles.remove(item.url)
+                        continue
+                    }
                     Logger.database.errorFile("[DataAreaSwitch] cannot merge conversation \(relPath) into iCloud: \(error)")
                     report.failedItems.append(relPath)
                 }
@@ -171,16 +188,16 @@ public enum DataAreaMerger {
 
             // 3. Merge small files (`Models/`, `MCP/`, `Templates/`) from local -> iCloud.
             mergeSmallFiles(
-                CloudModelFile.self, from: local, into: icloud, secretStore: secretStore, excluding: excluded, isStillCurrent: isStillCurrent,
-                report: &report,
+                CloudModelFile.self, from: local, into: icloud, secretStore: secretStore, excluding: excluded, copied: copied,
+                isStillCurrent: isStillCurrent, report: &report,
             )
             mergeSmallFiles(
-                MCPServerFile.self, from: local, into: icloud, secretStore: secretStore, excluding: excluded, isStillCurrent: isStillCurrent,
-                report: &report,
+                MCPServerFile.self, from: local, into: icloud, secretStore: secretStore, excluding: excluded, copied: copied,
+                isStillCurrent: isStillCurrent, report: &report,
             )
             mergeSmallFiles(
-                ChatTemplateFile.self, from: local, into: icloud, secretStore: secretStore, excluding: excluded, isStillCurrent: isStillCurrent,
-                report: &report,
+                ChatTemplateFile.self, from: local, into: icloud, secretStore: secretStore, excluding: excluded, copied: copied,
+                isStillCurrent: isStillCurrent, report: &report,
             )
 
             report.waitingForDownload = Array(Set(report.waitingForDownload)).sorted()
@@ -302,7 +319,9 @@ public enum DataAreaMerger {
                         report.waitingForDownload.append(relPath)
                     case .missing:
                         try DataAreaFiles.writing(targetURL) { actual in
-                            try ConversationPackage.write(jsonl: loaded.jsonl, attachments: loaded.attachments, to: actual)
+                            // The file first: a package without it could not be moved back (`ICloudMoveStore.beginCopy`).
+                            try ConversationPackage.write(jsonl: loaded.jsonl, attachments: [:], to: actual)
+                            try ConversationPackage.writeAttachments(loaded.attachments, to: actual)
                         }
                         report.conversationsCopied += 1
                     case .downloaded:
@@ -359,6 +378,19 @@ public enum DataAreaMerger {
         var jsonl: Data
         var attachments: [String: Data]
         var undownloadedAttachments: [String]
+    }
+
+    /// Whether every file in the folder `package` is in `other` too, with the same bytes.
+    private static func isContained(_ package: URL, in other: URL) -> Bool {
+        guard let items = try? DataAreaItems.contents(of: package) else { return false }
+        return items.allSatisfy { item in
+            let there = other.appendingPathComponent(item.name, isDirectory: item.isDirectory)
+            if item.isDirectory { return isContained(item.url, in: there) }
+            guard item.status == .downloaded, DataAreaItems.status(of: there) == .downloaded,
+                  let data = try? DataAreaFiles.read(item.url)
+            else { return false }
+            return (try? DataAreaFiles.read(there)) == data
+        }
     }
 
     private static func ensureStandardFolders(in area: any DataArea) throws {
@@ -510,6 +542,7 @@ public enum DataAreaMerger {
         into icloud: any DataArea,
         secretStore: SecretStore?,
         excluding excluded: Set<String>,
+        copied: Set<String>,
         isStillCurrent: () -> Bool,
         report: inout DataAreaMergeReport,
     ) {
@@ -553,6 +586,8 @@ public enum DataAreaMerger {
                 case .notDownloaded:
                     try? icloud.startDownloading(target.url)
                     report.waitingForDownload.append(label)
+                case .missing where copied.contains(label):
+                    if !local.access.isReadOnly { try DataAreaFiles.remove(item.url) }
                 case .missing:
                     let localPayload = try? type.decode(from: localData)
                     guard let safeData = sanitizedDataForSmallFileWrite(
@@ -581,7 +616,12 @@ public enum DataAreaMerger {
                     if let localPayload { candidates.append((localData, localPayload)) }
                     if let targetPayload { candidates.append((targetData, targetPayload)) }
                     guard let winner = SmallFileStore.pickWinner(from: candidates) else {
-                        report.failedItems.append(label)
+                        // Neither can be read. The same bytes are in iCloud already.
+                        if localData == targetData, !local.access.isReadOnly {
+                            try DataAreaFiles.remove(item.url)
+                        } else {
+                            report.failedItems.append(label)
+                        }
                         continue
                     }
                     guard let safeData = sanitizedDataForSmallFileWrite(

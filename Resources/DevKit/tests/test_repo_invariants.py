@@ -105,6 +105,60 @@ class RepoInvariantsTests(unittest.TestCase):
         self.assertTrue(any("Welcome" in v for v in violations))
         self.assertTrue(any("BadBrand" in v for v in violations))
 
+    def test_no_api_key_text_in_any_language_key_or_interface_code(self) -> None:
+        def unit(value: str) -> dict:
+            return {"stringUnit": {"state": "translated", "value": value}}
+
+        flagged = {
+            "en": "Paste your API Key.",
+            "de": "Der API-Schlüssel fehlt.",
+            "es": "Tu clave API y la clave de la API.",
+            "fr": "La clé d’API est absente.",
+            "ja": "APIキーを入力してください。",
+            "ko": "API 키를 입력해 주세요.",
+            "zh-Hans": "需要重新填 api密钥",
+            "zh-Hant": "還沒有 API 金鑰",
+        }
+        plural = {
+            "variations": {"plural": {"one": unit("%lld key"), "other": unit("%lld API keys")}}
+        }
+        catalog = {
+            "sourceLanguage": "en",
+            "strings": {
+                "Missing": {"localizations": {lang: unit(text) for lang, text in flagged.items()}},
+                "%lld keys": {"localizations": {"en": plural}},
+                "Your API key is sent there.": {},
+                "Token": {
+                    "localizations": {
+                        "en": unit("Enter the authorization token. The capital key opens the API."),
+                        "zh-Hans": unit("此模型文件包含密钥。API 端点"),
+                    }
+                },
+            },
+        }
+        for rel in ("FlowDown/Resources/Localizable.xcstrings", "FlowDownWidgets/InfoPlist.xcstrings"):
+            write_file(self.root, rel, json.dumps(catalog, ensure_ascii=False, indent=2))
+            violations = cri.check_no_api_key_text(self.root, [rel])
+            self.assertEqual(len(violations), len(flagged) + 2, violations)
+            for lang in flagged:
+                self.assertTrue(any(f"] {lang} says" in v for v in violations), (lang, violations))
+            self.assertTrue(any("] key says" in v for v in violations), violations)
+
+        code = """import Foundation
+// An API key comment.
+let title = String(localized: "Send API Key to the New Address?")
+let header = ["x-api-key": apiKey, "api-key": apiKey]
+view.show(message: "Before: \\(before)\\n\\nYour api key is sent there.")
+"""
+        write_file(self.root, "FlowDown/Interface/Page.swift", code)
+        write_file(self.root, "FlowDownUnitTests/PageTests.swift", code)
+        violations = cri.check_no_api_key_text(
+            self.root, ["FlowDown/Interface/Page.swift", "FlowDownUnitTests/PageTests.swift"]
+        )
+        self.assertEqual(len(violations), 2, violations)
+        self.assertTrue(any("Page.swift:3:" in v for v in violations), violations)
+        self.assertTrue(any("Page.swift:5:" in v for v in violations), violations)
+
     def test_shell_script_hygiene_and_locations(self) -> None:
         bad_sh = "Resources/DevKit/scripts/bad.sh"
         write_file(

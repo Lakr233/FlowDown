@@ -20,7 +20,10 @@ final class MessageListView: UIView, UIScrollViewDelegate {
     private var isFirstLoad = true
     private let autoScrollTolerance: CGFloat = 2
     private var isAutoScrollingToBottom = true
-    private(set) var pendingFocusMessageID: Message.ID?
+    private(set) var pendingFocusMessageID: Message.ID? { didSet { readingPosition = nil } }
+    /// Where the conversation was read before its session was replaced (its data area changed): the row at the top of the
+    /// list, and how much of it was above. Gone with `pendingFocusMessageID`.
+    private var readingPosition: (row: Entry.ID, above: CGFloat)?
     private var viewCancellables = Set<AnyCancellable>()
     private var sessionScopedCancellables = Set<AnyCancellable>()
 
@@ -28,6 +31,7 @@ final class MessageListView: UIView, UIScrollViewDelegate {
         didSet {
             isFirstLoad = true
             pendingFocusMessageID = nil
+            if oldValue?.id == session.id { readingPosition = currentReadingPosition() }
             alpha = 0
             sessionScopedCancellables.removeAll()
             updateQueue.async { [weak self] in
@@ -195,6 +199,7 @@ final class MessageListView: UIView, UIScrollViewDelegate {
 
     @discardableResult
     private func scrollToPendingFocus(animated: Bool) -> Bool {
+        if let readingPosition { return scroll(to: readingPosition) }
         guard let messageID = pendingFocusMessageID,
               let index = Self.entryIndex(showing: messageID, entryIDs: listView.content.map(\.id), messageOrder: session.messages.map(\.objectId))
         else { return false }
@@ -202,6 +207,26 @@ final class MessageListView: UIView, UIScrollViewDelegate {
         isAutoScrollingToBottom = false
         // The list measures the rows around the target before jumping, so a far-off row lands where it really is.
         listView.scrollToRow(at: index, at: .top, animated: animated)
+        return true
+    }
+
+    /// Nothing while the list follows its end.
+    private func currentReadingPosition() -> (row: Entry.ID, above: CGFloat)? {
+        guard !isAutoScrollingToBottom else { return nil }
+        let top = listView.contentOffset.y
+        guard let index = entries.indices.first(where: { listView.rectForRow(at: $0).maxY > top }) else { return nil }
+        return (entries[index].id, top - listView.rectForRow(at: index).minY)
+    }
+
+    private func scroll(to position: (row: Entry.ID, above: CGFloat)) -> Bool {
+        guard let index = entries.firstIndex(where: { $0.id == position.row }) else { return false }
+        // A list that was laid out before its rows came counts as being at its end.
+        isAutoScrollingToBottom = false
+        layoutIfNeeded()
+        // Measures the rows around it first.
+        listView.scrollToRow(at: index, at: .top, animated: false)
+        let offset = listView.rectForRow(at: index).minY + position.above
+        listView.setContentOffset(CGPoint(x: listView.contentOffset.x, y: min(offset, listView.maximumContentOffset.y)), animated: false)
         return true
     }
 

@@ -145,7 +145,7 @@ final class LogViewerController: UIViewController, UITableViewDataSource, UITabl
     }
 
     private func shareLog() {
-        DisposableExporter(data: Data(LogStore.shared.readTail(maxBytes: 512 * 1024).utf8), pathExtension: "txt")
+        DisposableExporter(data: LogStore.shared.readRecent(), pathExtension: "txt")
             .run(anchor: navigationItem.rightBarButtonItem, fallback: view, presenter: self, mode: .text)
     }
 

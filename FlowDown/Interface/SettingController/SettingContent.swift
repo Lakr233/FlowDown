@@ -16,7 +16,7 @@ extension SettingController {
             .init(icon: "bolt", title: "Inference", explain: "Configure global prompt, adjust parameters when inferencing.", ephemeralAnnotation: .page { InferenceController() }),
             .init(icon: "doc.text.magnifyingglass", title: "Model", explain: "Manage language model providers or download local models.", ephemeralAnnotation: .page { ModelController() }),
             .init(icon: "hammer", title: "Tools", explain: "Choose which tools models can use and manage MCP servers.", ephemeralAnnotation: .page { ToolsController() }),
-            .init(icon: "lock.shield", title: "Data", explain: "Get control of your data, configure cloud sync, export database or reset the app.", ephemeralAnnotation: .page { DataControlController() }),
+            .init(icon: "lock.shield", title: "Data", explain: "Get control of your data, configure cloud sync, or reset the app.", ephemeralAnnotation: .page { DataControlController() }),
             .init(icon: "key", title: "Permission", explain: "Manage permissions for the application. Your privacy is important to us.", ephemeralAnnotation: .page { PermissionController() }),
             .init(icon: "envelope", title: "Support", explain: "Have any questions or just wanna keep in touch? Contact us.", ephemeralAnnotation: .page { SupportController() }),
         ]

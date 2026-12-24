@@ -207,9 +207,12 @@ public extension FDConvStore {
                 let package = resolvedRoot.appendingPathComponent(resolvedPath, isDirectory: true)
                 if id.hasPrefix(ConversationIndex.placeholderIdPrefix) {
                     let status = packageStatus(of: package)
+                    // With a deletion marker it stays a pending edit, which looks at the marker: a line newer than the
+                    // deletion would bring the conversation back on every device.
                     if status == .downloaded,
                        let realId = Self.conversationId(ofPackage: package),
-                       ConversationDeletion.isValidMarkerConversationId(realId)
+                       ConversationDeletion.isValidMarkerConversationId(realId),
+                       DataAreaItems.status(of: ConversationDeletion.markerURL(root: resolvedRoot, conversationId: realId)) == .missing
                     {
                         // Never open or write a real package on the placeholder queue (Ato 5768 H3): forward onto the
                         // real conversation's serial queue once its header UUID is known.

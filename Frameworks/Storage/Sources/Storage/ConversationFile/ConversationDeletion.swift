@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Deleting a conversation in a data area (step 3, mapping 二.12–二.13): its deletion marker, the local list of deletions
 /// in progress, and the rule the launch applies to both.
@@ -27,11 +28,15 @@ public enum ConversationDeletion {
         /// A placeholder id (`fdconv-pending:...`) or path-containing id was passed where a real conversation id is
         /// required.
         case invalidConversationId(String)
+        /// Another device wrote to the conversation after the delete, which only a conflict version said.
+        case wentOnElsewhere(String)
 
         public var description: String {
             switch self {
             case let .invalidConversationId(id):
                 "invalid conversation id for deletion marker: \(id)"
+            case let .wentOnElsewhere(id):
+                "another device wrote to conversation \(id) after its delete"
             }
         }
     }
@@ -202,13 +207,18 @@ public enum ConversationDeletion {
     /// then the edits waiting for its package dropped (never before the marker: a delete that fails there loses nothing), then the package removed when it is downloaded (a package not downloaded stays where it is: the marker removes it
     /// on the devices that have it), then the entry off the list. Coordinated; runs on the conversation's queue
     /// (`DataAreaQueue.conversation`), after the writes handed to it before. Throws at the first step that fails: the
-    /// entry then stays on the list, and the next launch finishes the delete (`cleanUp`).
+    /// entry then stays on the list, and the next launch finishes the delete (`cleanUp`). So does a package with a conflict
+    /// version that cannot be read, or that has something newer than the delete.
     public static func delete(conversationId: String, package: URL?, root: URL, deletedAt: Int64) throws {
         let id = conversationId.lowercased()
         guard isValidMarkerConversationId(id) else {
             throw DeletionError.invalidConversationId(conversationId)
         }
-        try writeMarker(at: markerURL(root: root, conversationId: id), deletedAt: deletedAt)
+        let list = FDConvStore.pendingDeletionsURL(root: root)
+        let isWritten = try writeMarker(at: markerURL(root: root, conversationId: id), deletedAt: deletedAt)
+        SyncLog.deleted(id, deletedAt: deletedAt, isWritten: isWritten)
+        let listed = FDConvStore.pendingDeletions(in: list).filter { $0.conversationId == id }
+        listedWithMarker.withLock { $0.formUnion(listed) }
         // The package where it is now (renamed or moved, say), never one at its path that names another conversation. A header
         // whose id is no conversation's is damaged: that package is this conversation's own.
         var target = package
@@ -219,6 +229,9 @@ public enum ConversationDeletion {
             }
         } else {
             target = FDConvStore.existingPackage(conversationId: id, root: root)
+        }
+        if let target, FDConvStore.packageStatus(of: target) == .downloaded, try hasNewerConflictVersion(target, than: deletedAt) {
+            throw DeletionError.wentOnElsewhere(id)
         }
         do {
             try PendingConversationEdits.remove(
@@ -233,10 +246,40 @@ public enum ConversationDeletion {
             try DataAreaFiles.remove(target)
         }
         // A reply kept because the package had gone (`UnwrittenRecords`) goes with the conversation.
-        try? FileManager.default.removeItem(at: FDConvStore.localStateFolder(forRoot: root)
-            .appendingPathComponent(FDConvStore.replyDraftsFolderName, isDirectory: true)
-            .appendingPathComponent("\(id).json", isDirectory: false))
-        try FDConvStore.removePendingDeletion(conversationId: id, in: FDConvStore.pendingDeletionsURL(root: root))
+        FDConvStore.removeReplyDrafts(conversationId: id, root: root)
+        try FDConvStore.removePendingDeletion(conversationId: id, in: list)
+        listedWithMarker.withLock { $0.subtract(listed) }
+    }
+
+    /// The deletes on the list whose marker was here since the app started. The launch looks at every one before the
+    /// conversations are listed (`cleanUp`), so one that is not in it has not run yet.
+    private static let listedWithMarker = OSAllocatedUnfairLock(initialState: Set<FDConvStore.PendingDeletion>())
+
+    /// Takes a delete off the list when another device removed its marker, as the conversation went on there, and `contents`,
+    /// its file here, has that too: the next launch would write the marker again. On the conversation's queue.
+    static func removeOvertakenPendingDeletion(conversationId id: String, contents: ConversationFileContents, root: URL) throws {
+        let list = FDConvStore.pendingDeletionsURL(root: root)
+        guard marker(at: markerURL(root: root, conversationId: id)) == nil else { return }
+        for entry in FDConvStore.pendingDeletions(in: list) where entry.conversationId == id {
+            guard let deletedAt = entry.deletedAt, hasRecords(after: deletedAt, in: contents), listedWithMarker.withLock({ $0.contains(entry) }) else { continue }
+            try FDConvStore.removePendingDeletion(entry, in: list)
+            listedWithMarker.withLock { _ = $0.remove(entry) }
+            Logger.database.infoFile("[KWWK] conversation \(id) came back from another device: its delete goes off the list")
+        }
+    }
+
+    /// Reads the conflict versions of a package, into its file: whether they brought something written after `deletedAt`.
+    /// What was in the file already does not count, the person deleted it. Throws when one cannot be read.
+    private static func hasNewerConflictVersion(_ package: URL, than deletedAt: Int64) throws -> Bool {
+        let jsonl = ConversationPackage.jsonlURL(package: package)
+        guard let versions = DataAreaRegistry.area(containing: package)?.versions,
+              !versions.conflictVersions(of: jsonl).isEmpty || !versions.conflictVersions(of: package).isEmpty
+        else { return false }
+        let known = try Set(ConversationFileContents.parse(DataAreaFiles.read(jsonl)).lines.map(\.raw))
+        try ConversationConflicts.resolve(package: package, versions: versions)
+        var merged = try ConversationFileContents.parse(DataAreaFiles.read(jsonl))
+        merged.lines.removeAll { known.contains($0.raw) }
+        return hasRecords(after: deletedAt, in: merged)
     }
 
     /// Finishes deleting a placeholder conversation (`fdconv-pending:<path>`) whose `package` and original `deletedAt`
@@ -311,7 +354,8 @@ public enum ConversationDeletion {
                         try FDConvStore.removePendingDeletion(entry, in: list)
                         return .resurrected(realId: realId)
                     }
-                    try writeMarker(at: markerPath, deletedAt: deletedAt)
+                    let isWritten = try writeMarker(at: markerPath, deletedAt: deletedAt)
+                    SyncLog.deleted(realId, deletedAt: deletedAt, isWritten: isWritten)
                     try? PendingConversationEdits.remove(
                         conversationId: realId,
                         packagePath: entry.package,
@@ -426,7 +470,8 @@ public enum ConversationDeletion {
             }
             if marker == nil {
                 do {
-                    try writeMarker(at: url, deletedAt: entry.deletedAt ?? nowMs)
+                    let isWritten = try writeMarker(at: url, deletedAt: entry.deletedAt ?? nowMs)
+                    SyncLog.deleted(id, deletedAt: entry.deletedAt ?? nowMs, isWritten: isWritten)
                     result.markersWritten.append(id)
                 } catch {
                     Logger.database.errorFile("[KWWK] cannot write the deletion marker of conversation \(id): \(error)")
@@ -434,9 +479,11 @@ public enum ConversationDeletion {
                     continue
                 }
             }
+            listedWithMarker.withLock { _ = $0.insert(entry) }
             finishing.append(entry)
         }
 
+        var removals: [String] = []
         let markers = markers(in: markersFolder(root: root))
         if !markers.isEmpty {
             for package in FDConvStore.packages(root: root) {
@@ -466,16 +513,23 @@ public enum ConversationDeletion {
                     }
                     do {
                         try DataAreaFiles.remove(package)
+                        // Another device may have deleted it. A second copy of it that is still here may come back.
+                        if FDConvStore.existingPackage(conversationId: id, root: root) == nil { FDConvStore.removeReplyDrafts(conversationId: id, root: root) }
                         return (package, nil)
                     } catch {
                         Logger.database.errorFile("[KWWK] cannot remove the file of deleted conversation \(id): \(error)")
                         return (nil, nil)
                     }
                 }) ?? (nil, nil)
-                if let removed = outcome.removed { result.removed.append(removed) }
+                if let removed = outcome.removed {
+                    result.removed.append(removed)
+                    if case let .deletedAt(deletedAt)? = markers[id] { removals.append("\(id) file removed, marker deletedAt=\(SyncLog.time(deletedAt))") }
+                }
                 if let cameBack = outcome.cameBack { result.cameBack.append(cameBack) }
             }
         }
+
+        SyncLog.info(each: removals) { "\($0) files removed, their conversations have markers" }
 
         for entry in finishing {
             let id = entry.conversationId
@@ -489,6 +543,7 @@ public enum ConversationDeletion {
                 continue
             }
             if !result.cameBack.contains(id) {
+                FDConvStore.removeReplyDrafts(conversationId: id, root: root)
                 PendingConversationEdits.discardIfDeleted(
                     conversationId: id,
                     packagePath: (entry.package.isEmpty || otherAtPath) ? nil : entry.package,

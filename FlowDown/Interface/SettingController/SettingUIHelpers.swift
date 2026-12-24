@@ -389,7 +389,7 @@ enum ModelActions {
                 title: "Export Model",
                 keepsPublicCopy: false,
             ).run(anchor: barItem, fallback: controller.view, presenter: controller)
-        } catch { Logger.model.errorFile("failed to export model: \(error)") }
+        } catch { Logger.model.errorFile("failed to export model: \(error.logCode)") }
     }
 
     @discardableResult

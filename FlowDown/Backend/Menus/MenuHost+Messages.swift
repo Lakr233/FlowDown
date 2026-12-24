@@ -328,7 +328,7 @@ enum MessageMenuExecutor {
             let messageID = ref.id
             editorController.collectEditedContent { [weak listView] text in
                 guard let currentSession = listView?.session, !Self.isSessionReadOnly(currentSession) else { return }
-                Logger.ui.infoFile("edited \(messageID) content: \(text)")
+                Logger.ui.infoFile("edited \(messageID): \(text.count) characters")
                 currentSession.update(messageIdentifier: messageID, content: text)
             }
 

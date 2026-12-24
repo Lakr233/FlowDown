@@ -47,7 +47,7 @@ You can add custom prompts that append to the selected preset to:
 
 **Note:**
 
-- Additional prompts append after the selected preset and apply to search/tool reasoning requests as well as direct replies.
+- Additional prompts append after the selected preset and apply to tool reasoning requests as well as direct replies.
 - Per-conversation overrides are available from the conversation quick menu (long-press or right-click the composer) when you need temporary adjustments.
 
 ### Runtime System Prompt
@@ -79,8 +79,6 @@ Open settings and use the Inference settings page. During a conversation, you ca
 ### Default Prompt
 
 To set the system prompt, click the underlined text in "Default Prompt" to open the menu.
-
-![Global inference settings and default prompt](../../../res/screenshots/imgs/inference-global-settings-configuration.png)
 
 ### Additional Prompts
 

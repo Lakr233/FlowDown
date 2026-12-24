@@ -29,15 +29,22 @@ final class MigrationFlow {
         }
     #endif
 
-    static var isPresenting: Bool {
-        activeFlow?.container?.presentingViewController != nil
+    /// What the page that is shown was opened for.
+    static var presentedEntry: Entry? {
+        activeFlow.flatMap { $0.container?.presentingViewController == nil ? nil : $0.entry }
+    }
+
+    /// The window is gone, and its page with it: the next one shows it again.
+    static func windowClosed(of presenter: UIViewController) {
+        if activeFlow?.container?.presentingViewController === presenter { activeFlow = nil }
     }
 
     @discardableResult
     static func present(from presenter: UIViewController, entry: Entry) -> MigrationFlow? {
         guard activeFlow?.container?.presentingViewController == nil else { return activeFlow }
         guard presenter.viewIfLoaded?.window != nil, presenter.presentedViewController == nil else { return nil }
-        if entry == .reimport {
+        // The old data is being deleted, or gone: the page only shows that.
+        if entry == .reimport, !OldDataDeletionRun.shared.isOnPage {
             DataAreaMigrationCoordinator.shared.openSession()
         }
         let flow = MigrationFlow(entry: entry)
@@ -61,7 +68,9 @@ final class MigrationFlow {
             return MigrationIntroPage(flow: self)
         case .progress, .reimport:
             #if DEBUG
-                return MigrationProgressPage(flow: self, isReimport: entry == .reimport, previewSnapshot: previewSnapshot)
+                let page = MigrationProgressPage(flow: self, isReimport: entry == .reimport, previewSnapshot: previewSnapshot)
+                if previewSnapshot != nil, let scenario = MigrationFlowPreviewScenario.current { page.preview(scenario) }
+                return page
             #else
                 return MigrationProgressPage(flow: self, isReimport: entry == .reimport)
             #endif
@@ -77,11 +86,13 @@ final class MigrationFlow {
             $0.navigationBar.tintColor = .accent
         }
         navigation = nav
+        // Taller than the welcome pages: everything of the finished page is in view.
+        let preferredSize = CGSize(width: WelcomeFlow.preferredSize.width, height: 720)
         #if targetEnvironment(macCatalyst)
             let container = AlertBaseController(
                 rootViewController: nav,
-                preferredWidth: WelcomeFlow.preferredSize.width,
-                preferredHeight: WelcomeFlow.preferredSize.height,
+                preferredWidth: preferredSize.width,
+                preferredHeight: preferredSize.height,
             ).with {
                 $0.shouldDismissWhenTappedAround = false
                 $0.shouldDismissWhenEscapeKeyPressed = false
@@ -91,7 +102,7 @@ final class MigrationFlow {
             let container: UIViewController = nav
             nav.modalTransitionStyle = .coverVertical
             nav.modalPresentationStyle = .formSheet
-            nav.pinnedPreferredContentSize = WelcomeFlow.preferredSize
+            nav.pinnedPreferredContentSize = preferredSize
         #endif
         self.container = container
         Self.activeFlow = self
@@ -128,6 +139,7 @@ final class MigrationFlow {
     /// The finishing button of the completed page. Every other way out only closes the page, and so does this one while
     /// something is still to come.
     func finish() {
+        OldDataDeletionRun.shared.endFinished()
         #if DEBUG
             if previewSnapshot != nil { return dismiss() }
         #endif

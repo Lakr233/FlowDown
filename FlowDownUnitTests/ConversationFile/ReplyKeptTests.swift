@@ -4,6 +4,7 @@ import Combine
 import Foundation
 import KWWKAgent
 import KWWKAI
+import ListViewKit
 import OrderedCollections
 import os
 @testable import Storage
@@ -1280,6 +1281,50 @@ struct ReplyKeptTests {
             manager.setRichEditorObject(identifier: id, nil)
         }
     #endif
+
+    // MARK: The Notice of an Unsaved Reply
+
+    /// In the chat, on an iPhone: the red row is one line with an arrow, and a tap opens the whole reason.
+    @Test @MainActor
+    func `a tap on the notice of an unsaved reply opens its whole reason`() async throws {
+        try await S.run(script: Script([.stream(Script.text("The answer."))])) { h in
+            try await Self.withWriteFaults(h.conversation.id) { faults in
+                faults.fail(next: .max)
+                try await h.sendAndWait("Tell me.")
+                try await Self.quiet(h.store)
+                let error = try #require(h.store.unwrittenError)
+                let notice = String(localized: "This reply hasn't been saved yet: \(error.localizedDescription)")
+                #expect(notice.contains(error.localizedDescription))
+                try await withAsyncWindow(size: CGSize(width: 390, height: 844), makeKey: true) { window, controller in
+                    let chatView = ChatView()
+                    chatView.frame = controller.view.bounds
+                    controller.view.addSubview(chatView)
+                    defer { chatView.prepareForReuse() }
+                    chatView.use(conversation: h.conversation.id)
+                    func shownRow() -> ErrorMessageView? {
+                        chatView.layoutIfNeeded()
+                        return chatView.currentMessageListView?.listView.visibleRowViews.lazy.compactMap { $0 as? ErrorMessageView }.first
+                    }
+                    try await ConvTest.waitUntil(timeout: .seconds(15)) { shownRow() != nil }
+                    try await Task.sleep(for: .milliseconds(500))
+                    let row = try #require(shownRow())
+                    let button = try #require(row.contentView.subviews.first as? UIControl)
+                    let label = try #require(button.subviews.compactMap { $0 as? UILabel }.first), arrow = try #require(button.subviews.compactMap { $0 as? UIImageView }.first)
+                    #expect(label.text == ErrorMessageView.line(of: notice) && label.numberOfLines == 1)
+                    #expect(arrow.image != nil && arrow.bounds.width > 0 && button.accessibilityLabel == label.text)
+                    #expect(window.hitTest(button.convert(CGPoint(x: button.bounds.midX, y: button.bounds.midY), to: window), with: nil) === button, "something is over the row")
+
+                    button.sendActions(for: .touchUpInside)
+                    let reason = try #require(controller.presentedViewController as? ErrorDetailController)
+                    try await ConvTest.waitUntil { reason.viewIfLoaded?.window != nil && !reason.isBeingPresented }
+                    let text = try #require(reason.view.subviews.compactMap { $0 as? UITextView }.first)
+                    #expect(reason.details == notice && text.text == notice)
+                    #expect(text.isScrollEnabled || text.contentSize.height <= text.bounds.height + 1, "\(text.contentSize) in \(text.bounds)")
+                    await withCheckedContinuation { continuation in reason.dismiss(animated: false) { continuation.resume() } }
+                }
+            }
+        }
+    }
 
     // MARK: The Longest Reply
 

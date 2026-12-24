@@ -76,6 +76,15 @@ enum Indicator {
         #endif
     }
 
+    @MainActor
+    static func present(_ error: Error, on controller: UIViewController) {
+        let errorAlert = AlertViewController(title: "Error", message: "An error occurred: \(error.localizedDescription)") { context in
+            context.allowSimpleDispose()
+            context.addAction(title: "OK", attribute: .accent) { context.dispose() }
+        }
+        controller.present(errorAlert, animated: true)
+    }
+
     private static func runProgressTask(
         on controller: UIViewController, alert: AlertProgressIndicatorViewController,
         operation: @escaping @Sendable (@escaping ProgressCallback, CompletionCallback) async throws -> Void,
@@ -85,11 +94,7 @@ enum Indicator {
             await withCheckedContinuation { cont in alert.dismiss(animated: true) { cont.resume() } }
             if let error = capturedError {
                 progressErrorObserver?(error)
-                let errorAlert = AlertViewController(title: "Error", message: "An error occurred: \(error.localizedDescription)") { context in
-                    context.allowSimpleDispose()
-                    context.addAction(title: "OK", attribute: .accent) { context.dispose() }
-                }
-                controller.present(errorAlert, animated: true)
+                present(error, on: controller)
             }
             await callerCompletion()
         }

@@ -1708,7 +1708,7 @@
 
             #expect(f.store.saveChange(at: mirror) == [MappedItemID.conversationPackage(rel).parent.itemIdentifier, id])
             let entry = try f.store.entry(for: id)
-            #expect(entry.unsavedReason == "改过的文件已损坏，所以这次改动没有保存。")
+            #expect(entry.unsavedReason == "修改后的文件已损坏，因此未保存此次更改。")
             #expect(entry.metadataVersion != versionBefore)
             let item = FileProviderItem.make(entry: entry, rootName: "FlowDown") as? UnsavedFileProviderItem
             #expect(item?.isUploaded == false && item?.uploadingError?.localizedDescription == entry.unsavedReason)

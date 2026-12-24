@@ -81,7 +81,7 @@ struct DataControlLegacyDataTests {
             #expect(synced.hasPrefix("Up to date with iCloud. \(Self.adpSentence)"))
             #expect(uploading == "Uploading 3 conversations.")
             #expect(full == "iCloud storage is full.")
-            #expect(migrating == "Updating conversations 1/3.")
+            #expect(migrating == "Updating 1/3 conversations.")
             #expect(off == "Stored only on this device.")
         }
 
@@ -107,6 +107,7 @@ struct DataControlLegacyDataTests {
             "The old data on this device could not be deleted. Try again later.",
             "The old data in iCloud could not be deleted. Check your internet connection and iCloud settings, then try again.",
             "Old data can be deleted after everything from the earlier version has been moved to this version.",
+            "Some conversations are still downloading from iCloud. The update continues automatically once they are here.",
             "%@ To keep your iCloud data end-to-end encrypted, turn on Advanced Data Protection for iCloud in system Settings. Turning off sync keeps your data on this device and does not delete iCloud data.",
             "Delete",
             "Deleting...",
@@ -173,6 +174,11 @@ struct DataControlLegacyDataTests {
         var stopped = Self.completedSnapshot
         stopped.progress = MigrationProgress(phase: .stopped)
         #expect(!Self.fullyCompleted(stopped))
+
+        // "Migrate Data" is not over, whatever an earlier migration did.
+        var unfinished = Self.completedSnapshot
+        unfinished.isUnfinished = true
+        #expect(!Self.fullyCompleted(unfinished))
 
         #expect(LegacyDataCleanup.hasLegacyData(hasLegacyDatabase: true, state: nil))
         #expect(!LegacyDataCleanup.hasLegacyData(hasLegacyDatabase: false, state: MigrationState()))
@@ -241,6 +247,11 @@ struct DataControlLegacyDataTests {
         // Blocked items left over from a pull also keep deletion unavailable.
         persisted = Self.completedPersisted
         persisted.state?.legacyPullBlockedItems = ["conversation:a"]
+        #expect(!Self.fullyCompleted(Self.completedSnapshot, persisted))
+
+        // So does what is still to be downloaded from iCloud before it can be moved.
+        persisted = Self.completedPersisted
+        persisted.state?.itemsNotDownloaded = ["conversation:a"]
         #expect(!Self.fullyCompleted(Self.completedSnapshot, persisted))
 
         // Once the catch-up pulled and merged the history, deletion is offered.
@@ -565,6 +576,42 @@ struct DataControlLegacyDataTests {
         controller.persistedMigrationProvider = { Self.completedPersisted }
         controller.applyLegacyDataRows(Self.completedSnapshot)
         #expect(controller.deleteLegacyDataContainer?.isHidden == false)
+    }
+
+    /// The migration page over Settings was closed while it deleted.
+    @Test(arguments: [true, false])
+    func theRowsFollowADeletionOfTheMigrationPage(succeeds: Bool) async throws {
+        try await prepareMonitor()
+        defer { DataAreaSyncStatusMonitor.shared.resetForTesting() }
+        let fixture = try Fixture.make()
+        defer { fixture.tearDown() }
+        let coordinator = DataAreaMigrationCoordinator.shared
+        let previousSnapshot = coordinator.uiSnapshot.value
+        defer {
+            coordinator.uiSnapshot.send(previousSnapshot)
+            OldDataDeletionRun.shared.phase.send(.none)
+        }
+        coordinator.uiSnapshot.send(Self.completedSnapshot)
+        let controller = makeController(fixture: fixture)
+        #expect(controller.deleteLegacyDataContainer?.isHidden == false)
+
+        fixture.cloud.failuresRemaining = succeeds ? 0 : 1
+        let dependencies = fixture.dependencies()
+        let deletion = try #require(OldDataDeletionRun.shared.start { try await LegacyDataCleanup.deleteLegacyData(using: dependencies) })
+        // Shown on the page that "Migrate Data" opens.
+        #expect(controller.deleteLegacyDataContainer?.isHidden == true)
+        #expect(controller.reimportICloudContainer?.isHidden == false)
+        await deletion.value
+        #expect(controller.deleteLegacyDataContainer?.isHidden == succeeds)
+        // Until "Done" is tapped there, that page says that it is deleted.
+        #expect(controller.reimportICloudContainer?.isHidden == false)
+        #expect(controller.legacyDataHeaderContainer?.isHidden == false)
+        MigrationFlow(entry: .reimport).finish()
+        #expect(controller.reimportICloudContainer?.isHidden == succeeds)
+        #expect(controller.legacyDataHeaderContainer?.isHidden == succeeds)
+        if !succeeds {
+            #expect(controller.deleteLegacyDataRow?.descriptionLabel.text == String(localized: "Some old data could not be deleted. Tap to try again."))
+        }
     }
 
     @Test

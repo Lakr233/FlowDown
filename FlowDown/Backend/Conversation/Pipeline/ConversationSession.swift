@@ -42,6 +42,7 @@ final class ConversationSessionManager {
     }
 
     func cachedSession(for conversationID: Conversation.ID) -> Session? { sessions[conversationID] }
+    var cachedSessions: [Session] { Array(sessions.values) }
     /// Thread-safe snapshot of lowercased conversation IDs that currently have an open 6.0 file session in memory.
     func cachedConversationFileIDsSnapshot() -> Set<String> { cachedConversationFileIDsLock.withLock { $0 } }
     func isSessionExecuting(_ sessionID: Conversation.ID) -> Bool { executingSessionsPublisher.value.contains(sessionID) }
@@ -56,14 +57,16 @@ final class ConversationSessionManager {
 
     /// Cancels and closes every cached session's file engine and drops all cached sessions (used before switching
     /// data areas, erasing all data, deleting iCloud data, or resetting so no old-area file presenter writes after).
+    /// `keepingDrafts`: the conversations stay (`FDConvSession.close`). One opened during a switch has no file yet, and stays.
     @MainActor
-    func closeAndInvalidateAllSessions() {
-        let cached = Array(sessions.values)
-        sessions.removeAll()
-        cachedConversationFileIDsLock.withLock { $0.removeAll() }
+    func closeAndInvalidateAllSessions(keepingDrafts: Bool = false) {
+        let cached = sessions.values.filter { $0.engine?.waitsForSwitch != true }
+        for session in cached { sessions.removeValue(forKey: session.id) }
+        let left = Set(sessions.keys.map { $0.lowercased() })
+        cachedConversationFileIDsLock.withLock { $0.formIntersection(left) }
         pendingRefresh.removeAll()
         for session in cached {
-            session.engine?.close()
+            session.engine?.close(keepingDraft: keepingDrafts)
             session.cancelCurrentTask {}
             markSessionCompleted(session.id)
         }
@@ -73,7 +76,7 @@ final class ConversationSessionManager {
         if session.engine != nil, session.currentTask != nil {
             // The 6.0 path: a send still ending (stopped, not done) writes its last rows; rebuilding now would drop them.
             logger.debugFile("Defer refresh for session \(String(describing: session.id)) until its send ends")
-            pendingRefresh.insert(session.id)
+            if pendingRefresh.insert(session.id).inserted { SyncLog.info("\(session.id) change from outside waits for the reply to end") }
             return
         }
         if let task = session.currentTask, !task.isCancelled {

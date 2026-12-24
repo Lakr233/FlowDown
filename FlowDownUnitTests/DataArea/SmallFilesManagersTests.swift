@@ -428,7 +428,7 @@ struct SmallFilesManagersTests {
             ModelManager.shared.insertCloudModel(failModel)
             await ModelManager.shared.waitForPendingCloudModelWrites()
             #expect(ModelManager.shared.cloudModelSecretStatus(for: failModel.id) == .saveFailed)
-            #expect(ModelManager.shared.missingSecretMessage(forCloudModel: failModel.id) == String(localized: "Please re-enter the API key."))
+            #expect(ModelManager.shared.missingSecretMessage(forCloudModel: failModel.id) == String(localized: "Please re-enter the authorization token."))
 
             backend.forcedWriteError = nil
             ModelManager.shared.editCloudModel(identifier: failModel.id) { $0.update(\.token, to: "saved-now") }

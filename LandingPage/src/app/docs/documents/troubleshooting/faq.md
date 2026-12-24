@@ -45,11 +45,11 @@ This page collects common FlowDown questions. If you still need help, see the [I
 **How do I adjust tool availability quickly?**
 
 - Long-press the composer action bar to open the tool quick menu.
-- Full settings are under **Settings → Tools**, where you can pick the search engine and require confirmation prompts.
+- Full settings are under **Settings → Tools**, where you can require confirmation prompts.
 
 **What automation options exist?**
 
-- Built-in tools cover calendar planning, web search/scraping, location (iOS/iPadOS), URL enrichment, and memory management.
+- Built-in tools cover calendar planning, web scraping, location (iOS/iPadOS), and URL enrichment.
 - MCP servers add remote tools; test connections under **Settings → Tools → MCP Servers**.
 - Apple Shortcuts provide asking models, setting default models, summarizing notes, and image-in prompts on iOS 18/macOS 15.
 

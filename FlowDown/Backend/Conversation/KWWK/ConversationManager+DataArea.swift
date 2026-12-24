@@ -183,7 +183,7 @@ final class ConversationFileList: @unchecked Sendable {
         }
 
         init(indexEntry entry: ConversationIndexEntry, existingConversation: Conversation? = nil) {
-            id = entry.problem == nil ? entry.originalId : entry.id
+            id = entry.id
             creation = entry.creationDate
             info = entry.info
             iconData = ConversationIcon.resolvedCachedData(for: entry.icon, cachedAttachmentData: entry.iconData)
@@ -420,8 +420,7 @@ final class ConversationFileList: @unchecked Sendable {
 
     private static func matchingPendingEdit(_ pendingEdits: [PendingConversationEdit], id: String, packagePath: String?) -> PendingConversationEdit? {
         guard !pendingEdits.isEmpty else { return nil }
-        let found = pendingEdits.filter { $0.matches(conversationId: id, packagePath: packagePath) }
-        return found.first { $0.conversationId != nil && $0.conversationId == id.lowercased() } ?? found.first
+        return PendingConversationEdits.matching(conversationId: id, packagePath: packagePath, among: pendingEdits)
     }
 
     private static func applyingPendingEdit(
@@ -1296,8 +1295,9 @@ extension ConversationManager {
         return FDConvDataArea.activeArea
     }
 
-    private func normalizedLegacyOverlayRow(_ row: Conversation, normalizeId: Bool) -> Conversation {
-        guard normalizeId else { return row }
+    /// The row under the id the conversation has everywhere else, also before anything was moved: a chat opened from it goes on
+    /// under that id once it has a file. `legacyDatabaseConversationId(for:)` is the way back.
+    private func normalizedLegacyOverlayRow(_ row: Conversation) -> Conversation {
         let lower = row.id.lowercased()
         guard row.id != lower else { return row }
         let copy = row.copy()
@@ -1305,25 +1305,35 @@ extension ConversationManager {
         return copy
     }
 
+    /// Which rows of the old database lie under the files. The state of the migration says it, whenever it is asked for: the
+    /// table itself is large, and the migration reads from the same database.
+    enum LegacyOverlay: Equatable { case none, failed(Set<String>), all }
+
+    func legacyOverlay(in area: (any DataArea)?) -> LegacyOverlay {
+        guard legacyDB.hasLegacyDatabase else { return .none }
+        if DataAreaMigrationCoordinator.shared.shouldOverlayLegacyConversations(for: area) { return .all }
+        let failed = DataAreaMigrationCoordinator.shared.failedConversationIds(for: area)
+        return failed.isEmpty ? .none : .failed(failed)
+    }
+
     /// Read-only legacy database conversation rows to overlay into `ConversationFileList.merging(rows:)`.
     /// Retires normal legacy rows once Phase 2 migration completes (`conversationsCompleted == true`),
     /// keeping ONLY conversations in `failedItems` visible from read-only `Objects.db` (Ato 5817 item 2).
-    /// When migration is active, normalizes legacy overlay IDs to canonical lowercase so `UITableViewDiffableDataSource`
+    /// Normalizes legacy overlay IDs to canonical lowercase so `UITableViewDiffableDataSource`
     /// never flashes or loses selection as conversations move from read-only `Objects.db` to `.fdconv` packages.
     func legacyConversationRowsForOverlay() -> [Conversation] {
-        guard let area = activeDataAreaForConversations() else {
+        let area = activeDataAreaForConversations()
+        switch legacyOverlay(in: area) {
+        case .none:
+            return []
+        case let .failed(failedIds):
             return legacyDB.conversationList()
+                .filter { failedIds.contains($0.id.lowercased()) }
+                .map(normalizedLegacyOverlayRow)
+        case .all:
+            let rows = legacyDB.conversationList()
+            return (area.map { withoutDeletedSinceMoved(rows, in: $0) } ?? rows).map(normalizedLegacyOverlayRow)
         }
-        let normalizeId = DataAreaMigrationCoordinator.shared.hasStarted
-        if DataAreaMigrationCoordinator.shared.shouldOverlayLegacyConversations(for: area) {
-            return withoutDeletedSinceMoved(legacyDB.conversationList(), in: area)
-                .map { normalizedLegacyOverlayRow($0, normalizeId: normalizeId) }
-        }
-        let failedIds = DataAreaMigrationCoordinator.shared.failedConversationIds(for: area)
-        guard !failedIds.isEmpty else { return [] }
-        return legacyDB.conversationList()
-            .filter { failedIds.contains($0.id.lowercased()) }
-            .map { normalizedLegacyOverlayRow($0, normalizeId: normalizeId) }
     }
 
     /// Leaves out the old rows that were moved into `area` before it was opened and have no package any more: they cannot be
@@ -1343,20 +1353,18 @@ extension ConversationManager {
 
     /// Read-only fallback lookup of one legacy conversation row (respecting Phase 2 overlay retirement).
     func legacyConversationOverlayRow(identifier: Conversation.ID) -> Conversation? {
-        var normalizeId = false
         let area = activeDataAreaForConversations()
         if let area {
             let allowsOverlay = DataAreaMigrationCoordinator.shared.shouldOverlayLegacyConversations(for: area)
                 || DataAreaMigrationCoordinator.shared.isFailedConversation(identifier, for: area)
             guard allowsOverlay else { return nil }
-            normalizeId = DataAreaMigrationCoordinator.shared.hasStarted
         }
         let lower = identifier.lowercased()
         guard let row = legacyDB.conversationWith(identifier: identifier) ?? legacyDB.conversationList().first(where: { $0.id.lowercased() == lower }) else {
             return nil
         }
         if let area, withoutDeletedSinceMoved([row], in: area).isEmpty { return nil }
-        return normalizedLegacyOverlayRow(row, normalizeId: normalizeId)
+        return normalizedLegacyOverlayRow(row)
     }
 
     /// Resolves the exact conversation ID stored in the legacy database when `identifier` is allowed to read legacy rows
@@ -1505,7 +1513,7 @@ extension ConversationManager {
         let onChange: @Sendable (ConversationIndexChangeSet) -> Void = { changes in
             let pending = PendingConversationEdits.all(in: pendingFile)
             let pendingDel = readPendingDeletionState()
-            Logger.app.infoFile("[Index] delta: \(changes.summary)")
+            Logger.app.infoFile("[Index] delta: \(changes.logText)")
             DispatchQueue.main.async {
                 shared.applyIndexUpdate(changes, pendingEdits: pending, activePendingDeletionPaths: pendingDel.paths, generation: token)
             }
@@ -1655,7 +1663,10 @@ extension ConversationManager {
             }
             ChatSelection.shared.select(files.entry(for: newId)?.id ?? newId)
         }
-        publish(touched)
+        // What was only moved is in the list already, with its row of the old database.
+        let isOnlyMoved = !changes.isOwnWrite && changes.removedIds.isEmpty && changes.replacedPlaceholders.isEmpty
+            && changes.deletedMarkersAdded.isEmpty && changes.deletedMarkersRemoved.isEmpty
+        publish(touched, canWait: isOnlyMoved)
         for oldId in Set(replaced.keys).union(replacedSelectedIds) {
             if let oldSession = ConversationSessionManager.shared.cachedSession(for: oldId) {
                 oldSession.engine?.close()
@@ -1696,13 +1707,19 @@ extension ConversationManager {
         }
     }
 
-    /// Publishes the list with only the rows of `keys` looked at again.
-    private func publish(_ keys: Set<String>) {
+    /// Publishes the list with only the rows of `keys` looked at again. `canWait`: for a moment, while the old database lies
+    /// under all of it.
+    private func publish(_ keys: Set<String>, canWait: Bool = false) {
         guard !keys.isEmpty else { return }
         // Between two data areas there is no list: what is shown stays until the next one is adopted.
         guard !files.isHoldingList else { return }
         // While database rows lie under the files (a migration), which row shows depends on both.
-        guard legacyConversationRowsForOverlay().isEmpty else { return scanAll() }
+        let needsOldDatabase = switch legacyOverlay(in: activeDataAreaForConversations()) {
+        case .none: false
+        case let .failed(ids): !ids.isDisjoint(with: keys.map { $0.lowercased() })
+        case .all: true
+        }
+        guard !needsOldDatabase else { return canWait ? scanSoon(keys) : scanAll() }
         var list = conversations.value
         var changed = false
         for listed in files.listed(keys) {
@@ -1735,6 +1752,44 @@ extension ConversationManager {
         }
         guard changed else { return }
         conversations.send(list)
+    }
+
+    struct WaitingListChanges {
+        var ids: Set<String> = []
+        var timer: DispatchWorkItem?
+        /// When the whole list was made last.
+        var listedAt: DispatchTime?
+
+        mutating func takeAll() -> Set<String> {
+            defer { (ids, timer) = ([], nil) }
+            timer?.cancel()
+            return ids
+        }
+    }
+
+    /// The least time between two looks at the whole old database for what the migration moves. Tests change it.
+    static var scanInterval: TimeInterval = 1
+
+    /// `scanAll()` for `keys`, together with what else changes until `scanInterval` has passed since the last one.
+    private func scanSoon(_ keys: Set<String>) {
+        let isTime = waitingChanges.withLockUnchecked { waiting -> Bool in
+            waiting.ids.formUnion(keys)
+            guard let listedAt = waiting.listedAt, listedAt + Self.scanInterval > .now() else { return true }
+            guard waiting.timer == nil else { return false }
+            let timer = DispatchWorkItem { [weak self] in self?.showWaitingChanges() }
+            waiting.timer = timer
+            DispatchQueue.main.asyncAfter(deadline: listedAt + Self.scanInterval, execute: timer)
+            return false
+        }
+        if isTime { showWaitingChanges() }
+    }
+
+    /// Main thread. Takes what waits in `scanSoon` into the list now. By then the old database may be out of it: only these rows
+    /// are looked at again, or one whose file is not listed yet would go.
+    func showWaitingChanges() {
+        let ids = waitingChanges.withLockUnchecked { $0.takeAll() }
+        guard files.isDataAreaInUse else { return }
+        publish(ids)
     }
 
     /// The conversations of the list the app can open, newest first: not the rows of damaged or duplicate packages.
@@ -1805,23 +1860,33 @@ extension ConversationManager {
         }
     }
 
-    /// Waits, without holding the main thread, until the launch has loaded the initial conversation index.
+    /// Waits, without holding the main thread, until the launch has loaded the initial conversation index, and until a
+    /// switch of the data area is over.
     func conversationFilesListed() async {
         await withCheckedContinuation { continuation in whenConversationFilesListed { continuation.resume() } }
+        await DataAreaSwitchCoordinator.shared.chatsGoOn()
     }
 
     /// Whether the conversation list is not whole yet: the launch is opening the data area / loading the initial index.
     var isListingConversationFiles: Bool { files.isListing }
 
+    /// Between two data areas the rows shown are the ones before the switch, and what is written to a file may stay behind.
+    var isMovingConversationFiles: Bool { files.isHoldingList && DataAreaSwitchCoordinator.shared.isHoldingChats }
+
+    /// Runs `work` on the main thread once the conversations are in the data area switched to.
+    func whenConversationFilesMoved(_ work: @escaping () -> Void) {
+        FDConvSession.onMain { DataAreaSwitchCoordinator.shared.whenChatsGoOn(work) }
+    }
+
     /// A new conversation in a data area: no row (step 3). What `block` sets beyond a new conversation's
     /// defaults (a template's title and avatar) is written to its file on the conversation's queue without the main
-    /// thread waiting, and its metadata is recorded in the index asynchronously.
-    func makeConversationInDataArea(root: URL?, _ block: Storage.ConversationMakeInitDataBlock?) -> Conversation {
+    /// thread waiting, and its metadata is recorded in the index asynchronously. `made`: the conversation is known already.
+    func makeConversationInDataArea(root: URL?, made: Conversation? = nil, _ block: Storage.ConversationMakeInitDataBlock?) -> Conversation {
         let now = ConversationTimestamp.milliseconds(of: Date())
         let initialCreation = Date(timeIntervalSince1970: TimeInterval(now) / 1000)
-        let conversation = Conversation.inMemory(id: FDConvStore.newId(), creation: initialCreation)
+        let conversation = made ?? Conversation.inMemory(id: FDConvStore.newId(), creation: initialCreation)
         let defaultTitle = String(localized: "Conversation")
-        conversation.update(\.title, to: defaultTitle)
+        if made == nil { conversation.update(\.title, to: defaultTitle) }
         block?(conversation)
         let createdMs = ConversationTimestamp.milliseconds(of: conversation.creation)
         let creation = Date(timeIntervalSince1970: TimeInterval(createdMs) / 1000)
@@ -1837,6 +1902,14 @@ extension ConversationManager {
         if conversation.isFavorite { info.isFavorite = true }
         if !conversation.shouldAutoRename { info.autoRename = false }
         let relPath = ConversationPackage.relativePath(conversationId: conversation.id, creationMilliseconds: createdMs)
+        if DataAreaSwitchCoordinator.shared.isHoldingChats {
+            // Its file is made in the data area switched to.
+            files.made(conversation, info: info, packagePath: relPath, hasChatMessages: false)
+            DataAreaSwitchCoordinator.shared.whenChatsGoOn { [self] in
+                _ = makeConversationInDataArea(root: dataAreaConversationsRoot(), made: conversation, nil)
+            }
+            return conversation
+        }
         let reconciler = files.activeReconciler
         let fileList = files
         let convId = conversation.id
@@ -1886,7 +1959,11 @@ extension ConversationManager {
             Logger.app.infoFile("[Migration] refusing metadata edit on read-only failed conversation \(identifier)")
             return
         }
-        guard let current = conversation(identifier: identifier) else { return }
+        let listed = conversation(identifier: identifier)
+        guard let current = listed ?? conversationNotListed(identifier) else {
+            SyncLog.error("\(SyncLog.name(identifier)) is not in the list, what was changed is not kept")
+            return
+        }
         var edited = current.copy()
         block(&edited)
         if let chosenModelId { edited.update(\.modelId, to: chosenModelId) }
@@ -1901,8 +1978,16 @@ extension ConversationManager {
         }
         if edited.isFavorite != current.isFavorite { change.isFavorite = edited.isFavorite }
         if edited.shouldAutoRename != current.shouldAutoRename { change.autoRename = edited.shouldAutoRename }
-        guard !change.isEmpty else { return }
+        guard !change.isEmpty else {
+            if listed == nil { SyncLog.info("\(SyncLog.name(identifier)) is not in the list, nothing to keep of what was changed") }
+            return
+        }
         let conversation = edited
+        guard listed != nil else {
+            SyncLog.info("\(SyncLog.name(identifier)) is not in the list, what was changed is kept until it is")
+            keepEditOfConversationNotListed(change, iconPicture: picture, identifier: identifier, creation: conversation.creation, root: root)
+            return
+        }
         let packagePath = files.packagePath(for: identifier)
         let isNotDownloaded = files.isDownloading(identifier)
             || ConversationSessionManager.shared.cachedSession(for: identifier)?.engine?.isWaitingForDownload == true
@@ -1961,6 +2046,36 @@ extension ConversationManager {
         }
     }
 
+    /// A conversation the list lost sight of while a dialog about it was open (iCloud lists it again later), or that was not
+    /// downloaded and stayed behind when the data area was switched. Nil for a deleted one.
+    private func conversationNotListed(_ identifier: Conversation.ID) -> Conversation? {
+        let path = ConversationIndex.packagePath(fromPlaceholderId: identifier)
+        guard files.known(identifier) == .unknown, path != nil || ConversationDeletion.isValidMarkerConversationId(identifier) else { return nil }
+        // Its path or its id finds it. The time does not matter when it is not known.
+        let creation = path.flatMap(ConversationPackage.creationMilliseconds(fromRelativePath:)).map { Date(timeIntervalSince1970: TimeInterval($0) / 1000) }
+        return .inMemory(id: identifier, creation: creation ?? Date())
+    }
+
+    private func keepEditOfConversationNotListed(
+        _ change: ConversationInfo, iconPicture: Data?, identifier: Conversation.ID, creation: Date, root: URL?,
+    ) {
+        if let path = ConversationIndex.packagePath(fromPlaceholderId: identifier) {
+            return FDConvStore.describe(
+                change, iconPicture: iconPicture, conversationId: identifier, creation: creation,
+                packagePath: path, root: try root ?? FDConvSession.packageRoot(),
+            )
+        }
+        // Its file may not be in this data area at all: written once it is listed again, by its id.
+        let edit = PendingConversationEdit(
+            conversationId: identifier, packagePath: nil, creationMs: ConversationTimestamp.milliseconds(of: creation), info: change, iconPicture: iconPicture,
+        )
+        DataAreaQueue.conversation(identifier.lowercased()).enqueue {
+            do { try PendingConversationEdits.record(edit, in: PendingConversationEdits.fileURL(root: root ?? FDConvSession.packageRoot())) } catch {
+                SyncLog.error("\(SyncLog.name(identifier)) is not in the list, what was changed cannot be stored: \(error.logCode)")
+            }
+        }
+    }
+
     private func recordPendingEditForNotDownloaded(
         _ change: ConversationInfo,
         iconPicture: Data?,
@@ -1994,9 +2109,14 @@ extension ConversationManager {
             }
         } else {
             DataAreaQueue.conversation(lowerId).enqueue {
-                guard let resolvedRoot = try? FDConvSession.packageRoot() else { return }
-                let file = PendingConversationEdits.fileURL(root: resolvedRoot)
-                try? PendingConversationEdits.record(pendingEdit, in: file)
+                let resolvedRoot: URL
+                do {
+                    resolvedRoot = try FDConvSession.packageRoot()
+                    try PendingConversationEdits.record(pendingEdit, in: PendingConversationEdits.fileURL(root: resolvedRoot))
+                } catch {
+                    SyncLog.error("\(SyncLog.name(lowerId)) not downloaded, what was changed while the data area opens cannot be stored: \(error.logCode)")
+                    return
+                }
                 let package = FDConvStore.locatePackage(conversationId: lowerId, creation: edited.creation, indexedPath: resolvedPath, root: resolvedRoot)
                 try? DataAreaRegistry.area(containing: package)?.startDownloading(package)
             }
@@ -2362,6 +2482,7 @@ extension ConversationManager {
             files: files,
             areaRootPath: areaRootPath,
             forceSignal: forceSignal,
+            isPaced: DataAreaMigrationCoordinator.shared.isMovingInFront,
         )
     }
 
@@ -2384,7 +2505,11 @@ private final class FileProviderConversationBridge: @unchecked Sendable {
     private struct State {
         var containerURLProvider: @Sendable () -> URL? = { FileProviderBridgeContract.appGroupContainerURL() }
         var debounceInterval: DispatchTimeInterval = .milliseconds(250)
+        /// The least time between two writes while a migration changes title after title.
+        var pacedInterval: TimeInterval = 5
         var pendingWork: DispatchWorkItem?
+        var pendingDue: DispatchTime?
+        var lastWrite: DispatchTime?
         var pendingForceSignal = false
         var lastWrittenAreaPath: String?
         var lastWrittenEntries: [String: FileProviderConversationTitleEntry]?
@@ -2478,21 +2603,24 @@ private final class FileProviderConversationBridge: @unchecked Sendable {
         }
     }
 
-    func scheduleSnapshot(files: ConversationFileList, areaRootPath: String?, forceSignal: Bool) {
-        let delay = state.withLockUnchecked { s -> DispatchTimeInterval in
-            if forceSignal { s.pendingForceSignal = true }
-            return s.debounceInterval
-        }
+    func scheduleSnapshot(files: ConversationFileList, areaRootPath: String?, forceSignal: Bool, isPaced: Bool) {
         let work = DispatchWorkItem { [weak self] in
             self?.writeSnapshotOnQueue(files: files, areaRootPath: areaRootPath)
         }
-        let previous = state.withLockUnchecked { s -> DispatchWorkItem? in
+        let (previous, due) = state.withLockUnchecked { s -> (DispatchWorkItem?, DispatchTime) in
+            if forceSignal { s.pendingForceSignal = true }
+            var due = DispatchTime.now() + s.debounceInterval
+            if isPaced {
+                // One that waits is not put off by what follows: that goes on until the migration is over.
+                if s.pendingWork != nil, let pendingDue = s.pendingDue { due = pendingDue }
+                else if let lastWrite = s.lastWrite { due = max(due, lastWrite + s.pacedInterval) }
+            }
             let old = s.pendingWork
-            s.pendingWork = work
-            return old
+            (s.pendingWork, s.pendingDue) = (work, due)
+            return (old, due)
         }
         previous?.cancel()
-        queue.asyncAfter(deadline: .now() + delay, execute: work)
+        queue.asyncAfter(deadline: due, execute: work)
         #if !targetEnvironment(macCatalyst)
             FilesSignals.shared.expectChange()
         #endif
@@ -2501,6 +2629,7 @@ private final class FileProviderConversationBridge: @unchecked Sendable {
     private func writeSnapshotOnQueue(files: ConversationFileList, areaRootPath: String?) {
         let (provider, forceSignal) = state.withLockUnchecked { s -> (@Sendable () -> URL?, Bool) in
             s.pendingWork = nil
+            s.lastWrite = .now()
             let signal = s.pendingForceSignal
             s.pendingForceSignal = false
             return (s.containerURLProvider, signal)

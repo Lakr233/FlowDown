@@ -43,6 +43,7 @@ struct LegacyPullRunner {
     /// False when the app goes on by itself: coming back to it a few times would use up every attempt.
     var countsIncompleteAttempt = true
     var clock = LegacyPullClock.shared
+    var counter = LegacyPullCounter()
 
     func run() async -> LegacyCloudKitPullResult {
         let startedAt = clock.now
@@ -84,8 +85,10 @@ struct LegacyPullRunner {
         Logger.syncEngine.infoFile(
             "[MigrationPull] start (\(stage.isFresh ? "fresh" : "resume")), zones: \(pending.joined(separator: ", ")), saved: \(totals(stage))",
         )
+        counter.batchBegins(saved: records(stage))
         onFetching(true)
         defer {
+            counter.end(saved: records(stage))
             onFetching(false)
             try? FileManager.default.removeItem(at: LegacyPullStage.incomingFolder(in: stage.folder))
         }
@@ -108,6 +111,7 @@ struct LegacyPullRunner {
             }
 
             let token = stage.zone(name).token
+            counter.batchBegins(saved: records(stage))
             let outcome = await fetcher.fetchBatch(zone: name, token: token, policy: policy, startedAt: startedAt)
             // A token only works for its own account. Answers that do not depend on one could come from an account that was
             // switched to in the meantime.
@@ -137,7 +141,7 @@ struct LegacyPullRunner {
                 lastProgress = clock.now
                 let zone = stage.zone(name)
                 Logger.syncEngine.infoFile(
-                    "[MigrationPull] batch: zone \(name), \(batch.records.count) record(s), \(batch.deletedRecordNames.count) deletion(s), zone total \(zone.records)/\(zone.deletions)\(moreComing ? "" : ", end of zone")",
+                    "[MigrationPull] batch: zone \(name), \(batch.records.count) record(s), \(batch.deletedRecordNames.count) deletion(s), so far \(zone.records) record(s), \(zone.deletions) deletion(s)\(moreComing ? "" : ", end of zone")",
                 )
             case .zoneMissing:
                 Logger.syncEngine.infoFile("[MigrationPull] zone \(name) not found; nothing more to read from it")
@@ -159,9 +163,13 @@ struct LegacyPullRunner {
         return nil
     }
 
+    private func records(_ stage: LegacyPullStage) -> Int {
+        zoneNames.reduce(0) { $0 + stage.zone($1).records }
+    }
+
     private func totals(_ stage: LegacyPullStage) -> String {
         let zones = zoneNames.map { stage.zone($0) }
-        return "\(zones.reduce(0) { $0 + $1.records }) record(s), \(zones.reduce(0) { $0 + $1.deletions }) deletion(s) in \(zones.reduce(0) { $0 + $1.batches }) batch(es)"
+        return "\(records(stage)) record(s), \(zones.reduce(0) { $0 + $1.deletions }) deletion(s) in \(zones.reduce(0) { $0 + $1.batches }) batch(es)"
     }
 
     private func logEnd(_ how: String, stage: LegacyPullStage, startedAt: Date) {

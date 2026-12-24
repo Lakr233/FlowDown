@@ -57,12 +57,12 @@
                 await settle()
             }
 
-            /// `launch()`, up to where something in Files could be carried out.
-            func openData() async throws {
+            /// `launch()`, up to where something in Files could be carried out. `versions` are there from the start.
+            func openData(versions: FakeVersionProvider? = nil) async throws {
                 let (sandbox, group, token) = (sandbox, group, token)
                 FDConvDataArea.resetForTesting()
                 FDConvDataArea.directoriesProvider = { sandbox.directories }
-                FDConvDataArea.versionProviderFactory = { FakeVersionProvider() }
+                FDConvDataArea.versionProviderFactory = { versions ?? FakeVersionProvider() }
                 FDConvDataArea.fileProviderContainerURLProvider = { group }
                 ConversationManager.fileProviderContainerURLProvider = { group }
                 FDConvDataArea.environmentProvider = { syncEnabled in
@@ -922,8 +922,15 @@
         private func holding(_ item: Item, while work: @Sendable () async throws -> Void) async throws -> (wasHeldUp: Bool, isFree: Bool) {
             let file = ConversationPackage.jsonlURL(package: item.url)
             let isHeld = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+            let hasBegun = OSAllocatedUnfairLock(initialState: false)
             FilesRequestRunner.shared.setStepHookForTesting { step, _ in
                 guard step == .begun else { return }
+                // A check of the account starts the round again, and only one holder is let go.
+                let isFirst = hasBegun.withLock { begun in
+                    defer { begun = true }
+                    return !begun
+                }
+                guard isFirst else { return }
                 DataAreaFiles.accessProbe = { url in
                     guard url.lastPathComponent == file.lastPathComponent else { return }
                     DataAreaFiles.accessProbe = nil

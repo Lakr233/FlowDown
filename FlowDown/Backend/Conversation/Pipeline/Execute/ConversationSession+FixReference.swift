@@ -26,7 +26,7 @@ extension ConversationSession {
                     continue
                 }
                 let replacement = replacedLinks.joined(separator: " ")
-                Logger.model.debugFile("replacing \(source) with \(replacement) at range \(range)")
+                Logger.model.debugFile("replacing references: \(replacedLinks.count)")
                 content.replaceSubrange(range, with: replacement)
                 didModify = true
             }

@@ -35,6 +35,15 @@ public extension Logger {
     }
 }
 
+public extension Error {
+    /// Domain and code, also of the error under it. What an error says of itself may hold a text, a title or an address.
+    var logCode: String {
+        let error = self as NSError
+        let underlying = (error.userInfo[NSUnderlyingErrorKey] as? NSError).map { " (\($0.domain) \($0.code))" } ?? ""
+        return "\(error.domain) \(error.code)\(underlying)"
+    }
+}
+
 public final class LogStore: @unchecked Sendable {
     public static let shared = LogStore()
 
@@ -55,16 +64,26 @@ public final class LogStore: @unchecked Sendable {
         self.maxFiles = maxFiles
         logDirectory = Self.logDirectory(baseDirectory: directory ?? Self.defaultBaseDirectory())
         try? fileManager.createDirectory(at: logDirectory, withIntermediateDirectories: true)
+        queue.async { [self] in removeLogsWithContent() }
     }
 
     var logFileURL: URL { rotatedFileURL(index: 0) }
-    func rotatedFileURL(index: Int) -> URL { logDirectory.appendingPathComponent(index == 0 ? "FlowDown.log" : "FlowDown.log.\(index)") }
+    func rotatedFileURL(index: Int) -> URL { logDirectory.appendingPathComponent(index == 0 ? "Events.log" : "Events.log.\(index)") }
+
+    /// `FlowDown.log` and what rotated away from it are of versions that logged messages, replies and headers with keys. Looked for at
+    /// every start: such a version may have been used once more, and nothing can be removed while the device is locked.
+    private func removeLogsWithContent() {
+        for name in ["FlowDown.log"] + (1 ... 5).map({ "FlowDown.log.\($0)" }) {
+            try? fileManager.removeItem(at: logDirectory.appendingPathComponent(name))
+        }
+    }
 
     public func append(level: LogLevel, category: String, message: String) {
         let now = Date()
         queue.async { [weak self] in
             guard let self else { return }
-            let line = Data("\(timestampFormatter.string(from: now)) [\(level.rawValue)] [\(category)] \(message)\n".utf8)
+            let text = Self.userFolder.map { message.replacingOccurrences(of: $0, with: "~") } ?? message
+            let line = Data("\(timestampFormatter.string(from: now)) [\(level.rawValue)] [\(category)] \(text)\n".utf8)
             do {
                 if !fileManager.fileExists(atPath: logFileURL.path) {
                     try fileManager.createDirectory(at: logDirectory, withIntermediateDirectories: true)
@@ -93,7 +112,33 @@ public final class LogStore: @unchecked Sendable {
         }
     }
 
-    public func clear() { queue.sync { for index in 0 ... maxFiles { try? fileManager.removeItem(at: rotatedFileURL(index: index)) } } }
+    /// The end of the log, at most `maxBytes`, from the start of a line on: what rotated away and what is written now.
+    public func readRecent(maxBytes: Int = 5 * 1024 * 1024) -> Data {
+        queue.sync {
+            var parts: [Data] = []
+            var left = maxBytes
+            for index in 0 ... maxFiles where left > 0 {
+                guard let handle = try? FileHandle(forReadingFrom: rotatedFileURL(index: index)) else { continue }
+                defer { try? handle.close() }
+                let size = Int((try? handle.seekToEnd()) ?? 0), offset = max(0, size - left)
+                // From the byte before, to see whether a line starts at the cut.
+                try? handle.seek(toOffset: UInt64(max(0, offset - 1)))
+                var part = (try? handle.readToEnd()) ?? Data()
+                if offset > 0 { part = part.firstIndex(of: 0x0A).map { part[($0 + 1)...] } ?? Data() }
+                parts.append(part)
+                left -= size
+            }
+            return parts.reversed().reduce(into: Data()) { $0.append($1) }
+        }
+    }
+
+    public func clear() {
+        queue.sync {
+            removeLogsWithContent()
+            for index in 0 ... maxFiles { try? fileManager.removeItem(at: rotatedFileURL(index: index)) }
+        }
+    }
+
     public func flush() { queue.sync {} }
 
     public func clearLegacyCacheDirectory() {
@@ -114,6 +159,12 @@ public final class LogStore: @unchecked Sendable {
         }
         fileManager.createFile(atPath: logFileURL.path, contents: nil)
     }
+
+    /// `/Users/<name>` on a Mac: paths in messages would tell who it is.
+    static let userFolder: String? = {
+        let parts = NSHomeDirectory().split(separator: "/")
+        return parts.count >= 2 && parts[0] == "Users" ? "/Users/\(parts[1])" : nil
+    }()
 
     static func defaultBaseDirectory() -> URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first ?? URL(fileURLWithPath: NSTemporaryDirectory())
