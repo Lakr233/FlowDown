@@ -726,6 +726,8 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
     public let onLegacyPullEnded: (@Sendable (LegacyPullEndOutcome) -> Void)?
     /// Called once a run with `restoresLostConversations` went through all of them and could tell which are gone.
     public let onLookedForLostConversations: (@Sendable () async -> Void)?
+    /// Called before the next conversation, with the time the last one took. Not after one there was nothing to do for.
+    public let betweenConversations: (@Sendable (Duration) async -> Void)?
     /// Injectable fault hook invoked before item `index` (0-based across models, MCP, templates, conversations).
     /// Throwing simulates a process crash/abort: checkpoint flushes immediately without marking the item failed, and the error rethrows.
     public let beforeItem: (@Sendable (MigrationItemKey, Int) throws -> Void)?
@@ -748,6 +750,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         onConversationMigrated: (@Sendable (String, URL?) -> Void)? = nil,
         onLegacyPullEnded: (@Sendable (LegacyPullEndOutcome) -> Void)? = nil,
         onLookedForLostConversations: (@Sendable () async -> Void)? = nil,
+        betweenConversations: (@Sendable (Duration) async -> Void)? = nil,
         beforeItem: (@Sendable (MigrationItemKey, Int) throws -> Void)? = nil,
         itemFailureHook: (@Sendable (MigrationItemKey) throws -> Void)? = nil,
         shortIdsNotDownloaded: @escaping @Sendable () -> Set<String>? = { [] },
@@ -767,6 +770,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         self.onConversationMigrated = onConversationMigrated
         self.onLegacyPullEnded = onLegacyPullEnded
         self.onLookedForLostConversations = onLookedForLostConversations
+        self.betweenConversations = betweenConversations
         self.beforeItem = beforeItem
         self.itemFailureHook = itemFailureHook
     }
@@ -1125,7 +1129,12 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             ))
         }
 
+        var lastTook: Duration?
         for summary in summaries {
+            if let took = lastTook {
+                lastTook = nil
+                await betweenConversations?(took)
+            }
             if let reason = checkStopReason() {
                 result.stoppedEarly = true
                 result.stoppedReason = reason
@@ -1162,6 +1171,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 continue
             }
 
+            let started = ContinuousClock.now
             let outcome = try await migrateConversation(
                 summary: summary,
                 source: source,
@@ -1182,12 +1192,14 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             case .migrated:
                 written.insert(lower)
                 result.conversationsMigrated += 1
+                lastTook = started.duration(to: .now)
             case .skipped:
                 result.conversationsSkipped += 1
             case .deferredNotDownloaded:
                 result.conversationsDeferredNotDownloaded += 1
             case .failed:
                 result.conversationsFailed += 1
+                lastTook = started.duration(to: .now)
             case let .stopped(reason):
                 result.stoppedEarly = true
                 result.stoppedReason = reason

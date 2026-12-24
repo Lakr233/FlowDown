@@ -37,6 +37,11 @@ final class AsyncSerialGate: @unchecked Sendable {
         state.withLock { $0.locked }
     }
 
+    /// Whether somebody waits for the one that holds the gate.
+    var hasWaiting: Bool {
+        state.withLock { !$0.waiters.isEmpty }
+    }
+
     /// Whether the one that holds the gate may replace the data area in use.
     var isReplacingArea: Bool {
         state.withLock { $0.locked && !$0.keepsArea }
@@ -200,6 +205,9 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
         }
         for work in waiting { work() }
     }
+
+    /// Whether a switch, an erase or the like waits for the one that runs.
+    var hasWaiting: Bool { gate.hasWaiting }
 
     /// Runs `operation` mutually exclusively with all sync toggles, live account switches, and maintenance actions.
     func runSerializedOperation<T: Sendable>(_ operation: @Sendable () async throws -> T) async rethrows -> T {

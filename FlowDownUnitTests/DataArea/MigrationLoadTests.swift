@@ -7,7 +7,8 @@ import os
 import Testing
 import UIKit
 
-/// What the migration puts off to go easy on the device, a look at the whole old database, may leave nothing out of the list.
+/// What the migration puts off to go easy on the device: a look at the whole old database, and the next conversation while the
+/// device is hot. Neither may leave anything out of the list, or keep anybody waiting.
 @Suite(.serialized, .globalAppState)
 struct MigrationLoadTests {
     typealias F = DataAreaFixtures
@@ -249,5 +250,116 @@ struct MigrationLoadTests {
             $0.upserted = [entry]
             configure(&$0)
         })
+    }
+
+    // MARK: A Hot Device
+
+    private struct Moves: Sendable {
+        var begun: [ContinuousClock.Instant] = []
+        var looksAtHeat = 0
+    }
+
+    /// Each of the three conversations takes `took`.
+    @MainActor
+    private static func onDevice(
+        _ label: String, heat: ProcessInfo.ThermalState, savesPower: Bool = false, took: TimeInterval,
+        _ body: (SyncedDevice, OSAllocatedUnfairLock<Moves>) async throws -> Void,
+    ) async throws {
+        try await SyncedDevice.with(label, oldDatabase: { try ManyOldConversations.seed(3, messages: 1, into: $0) }) { device in
+            let moves = OSAllocatedUnfairLock(initialState: Moves())
+            coordinator.heatProvider = {
+                moves.withLock { $0.looksAtHeat += 1 }
+                return (heat, savesPower)
+            }
+            coordinator.beforeItemHook = { key, _ in if key.kind == .conversation { moves.withLock { $0.begun.append(.now) } } }
+            coordinator.itemFailureHook = { key in if key.kind == .conversation { Thread.sleep(forTimeInterval: took) } }
+            try await body(device, moves)
+        }
+    }
+
+    enum Heat: CaseIterable, Sendable {
+        case cool, savesPower, serious, critical
+
+        var state: ProcessInfo.ThermalState {
+            switch self {
+            case .cool, .savesPower: .nominal
+            case .serious: .serious
+            case .critical: .critical
+            }
+        }
+
+        var times: Double {
+            switch self {
+            case .cool: 0
+            case .savesPower, .serious: 1
+            case .critical: 3
+            }
+        }
+    }
+
+    @Test(arguments: Heat.allCases) @MainActor
+    func `a hot device rests between two conversations, for as long as one takes`(heat: Heat) async throws {
+        let took = 0.4
+        try await Self.onDevice("load-heat-\(heat)", heat: heat.state, savesPower: heat == .savesPower, took: took) { device, moves in
+            var numbers: [Int] = []
+            let subscription = Self.coordinator.progress.sink { if $0.phase == .conversations, numbers.last != $0.completed { numbers.append($0.completed) } }
+            defer { subscription.cancel() }
+            let area = try await device.launch()
+            #expect(device.conversationIds(in: area).count == 3)
+            #expect(numbers == [0, 1, 2, 3])
+            let (begun, looks) = moves.withLock { ($0.begun, $0.looksAtHeat) }
+            try #require(begun.count == 3)
+            for (one, next) in zip(begun, begun.dropFirst()) {
+                #expect(one.duration(to: next) >= .seconds(took * (1 + heat.times)))
+            }
+            // Nothing is looked at after the last one, nor more than once when there is nothing to rest for.
+            if heat == .cool { #expect(looks == 2) }
+        }
+    }
+
+    enum Interruption: CaseIterable, Sendable { case background, stopped, somebodyWaits }
+
+    /// Without it the rest is five seconds long.
+    @Test(arguments: Interruption.allCases) @MainActor
+    func `the rest is over as soon as somebody waits or time is short`(interruption: Interruption) async throws {
+        try await Self.onDevice("load-rest-\(interruption)", heat: .critical, took: 2) { device, moves in
+            if interruption == .somebodyWaits {
+                // "Try Again" keeps a switch waiting until it is over.
+                Self.coordinator.heatProvider = { (.nominal, false) }
+                let slow = Self.coordinator.itemFailureHook
+                Self.coordinator.itemFailureHook = { if $0.kind == .conversation { throw CocoaError(.fileReadCorruptFile) } }
+                _ = try await device.launch()
+                try #require(Self.coordinator.failedItems.value.count == 3)
+                Self.coordinator.itemFailureHook = slow
+                Self.coordinator.heatProvider = {
+                    moves.withLock { $0.looksAtHeat += 1 }
+                    return (.critical, false)
+                }
+                moves.withLock { $0 = Moves() }
+            }
+            let run = Task {
+                if interruption == .somebodyWaits { _ = try? await Self.coordinator.retryFailedItems() } else { Self.coordinator.startAtLaunch() }
+            }
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { moves.withLock { $0.looksAtHeat > 0 } }
+            #expect(moves.withLock { $0.begun.count } == 1)
+            let start = ContinuousClock.now
+            switch interruption {
+            case .background:
+                Self.coordinator.appDidEnterBackground()
+                try await ConvTest.waitUntil(timeout: .seconds(20)) { moves.withLock { $0.begun.count } == 2 }
+            case .stopped:
+                await Self.coordinator.stopAndWait()
+                #expect(moves.withLock { $0.begun.count } == 1)
+            case .somebodyWaits:
+                let waiting = Task { await DataAreaSwitchCoordinator.shared.runSerializedOperation {} }
+                try await ConvTest.waitUntil(timeout: .seconds(20)) { moves.withLock { $0.begun.count } == 2 }
+                #expect(start.duration(to: .now) < .seconds(3))
+                await waiting.value
+            }
+            if interruption != .somebodyWaits { #expect(start.duration(to: .now) < .seconds(3)) }
+            await run.value
+            await device.settle()
+            if let area = FDConvDataArea.activeArea { device.sandbox.track(area) }
+        }
     }
 }
