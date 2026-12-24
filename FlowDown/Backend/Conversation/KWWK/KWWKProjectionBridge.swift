@@ -388,7 +388,10 @@ extension KWWKProjectionBridge {
     /// The files a call returned, rendered for the model as today renders them (`ConversationAttachmentRenderer`) and split
     /// for kwwk: the images and audio, which kwwk sends in its carrier after the results (PM decision 1), and the text today
     /// sends with them (an audio clip's caption, a note that a file was skipped), which that carrier has no room for.
+    /// Never a text file the model wrote for the user: the model sent its text in the call, and would pay for it again
+    /// with every request.
     static func toolResultFiles(_ attachments: [RichEditorView.Object.Attachment], capabilities: Set<ModelCapabilities>) async -> (media: [KWWKAI.ToolResultBlock], notes: [String]) {
+        let attachments = attachments.filter { $0.type != .text }
         guard !attachments.isEmpty else { return ([], []) }
         var media: [KWWKAI.ToolResultBlock] = []
         var notes: [String] = []

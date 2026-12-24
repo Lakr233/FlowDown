@@ -199,7 +199,7 @@ extension AttachmentsBar: UICollectionViewDelegate, UICollectionViewDelegateFlow
         assert(Thread.isMainThread)
         let presenter = view.parentViewController
         if item.type == .text {
-            presenter?.present(TextEditorController(text: item.textRepresentation, readOnly: true), animated: true)
+            presenter?.present(textPreview(for: item), animated: true)
             return nil
         }
         if let previewDataSource = makeQuickLookDataSource(for: item, storage: storage) {
@@ -213,6 +213,16 @@ extension AttachmentsBar: UICollectionViewDelegate, UICollectionViewDelegateFlow
             presenter?.present(TextEditorController(text: item.textRepresentation, readOnly: true), animated: true)
         }
         return nil
+    }
+
+    /// A web page opens as the page, its scripts running, with a button to share the file; Quick Look may leave them out,
+    /// and a page can be nothing without them. Any other text opens as text, under the file's name.
+    static func textPreview(for item: Item) -> UIViewController {
+        if ["html", "htm"].contains(URL(fileURLWithPath: item.name).pathExtension.lowercased()) {
+            let page = HTMLPreviewController(content: item.textRepresentation, file: MessageMenuExecutor.exportFile(for: item))
+            return MessageListView.modalHolder(for: page, fixedSize: true)
+        }
+        return TextEditorController(text: item.textRepresentation, readOnly: true, title: item.name.nilIfEmpty)
     }
 
     private static func makeQuickLookDataSource(for item: Item, storage: TemporaryStorage?) -> SingleItemDataSource? {
@@ -325,7 +335,8 @@ private final class AttachmentCell: UICollectionViewCell {
         } else {
             nameLabel.text = item.name
             textLabel.text = item.type == .text
-                ? String(item.textRepresentation.replacingOccurrences(of: "\n", with: " ").prefix(500))
+                // Cut first: the file can be a million characters long, and this runs for every card that comes into view.
+                ? String(item.textRepresentation.prefix(500)).replacingOccurrences(of: "\n", with: " ")
                 : item.textRepresentation
         }
     }

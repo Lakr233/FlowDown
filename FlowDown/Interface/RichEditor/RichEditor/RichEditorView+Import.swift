@@ -409,7 +409,7 @@ extension RichEditorView {
             delegate?.onRichEditorError(NSLocalizedString("Unsupported format.", comment: ""))
             return
         }
-        guard attachment.textRepresentation.count <= 1_000_000 else {
+        guard attachment.textRepresentation.count <= Object.Attachment.maxTextCharacters else {
             try? FileManager.default.removeItem(at: target.absoluteURL(attachment.storageSuffix))
             delegate?.onRichEditorError(NSLocalizedString("Text too long.", comment: ""))
             return

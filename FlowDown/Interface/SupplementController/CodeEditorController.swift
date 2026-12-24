@@ -202,13 +202,16 @@ class JsonStringMapEditorController: CodeEditorController {
 
 class HTMLPreviewController: UIViewController {
     private let content: String
+    private let file: (data: Data, name: String, pathExtension: String)?
     let indicator = UIActivityIndicatorView(style: .medium)
     var webView: WKWebView?
 
-    init(content: String) {
+    /// `file` is the file the page comes from, which the page is then named after and can be shared as.
+    init(content: String, file: (data: Data, name: String, pathExtension: String)? = nil) {
         self.content = content
+        self.file = file
         super.init(nibName: nil, bundle: nil)
-        title = String(localized: "Preview")
+        title = file?.name ?? String(localized: "Preview")
     }
 
     @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
@@ -224,7 +227,11 @@ class HTMLPreviewController: UIViewController {
         config.websiteDataStore = .nonPersistent()
         let webView = WKWebView(frame: .zero, configuration: config)
         view.addSubview(webView)
-        webView.snp.makeConstraints { $0.edges.equalToSuperview() }
+        // Below the bar, which is clear: the title could not be read on a dark page.
+        webView.snp.makeConstraints {
+            $0.top.equalTo(view.safeAreaLayoutGuide)
+            $0.left.right.bottom.equalToSuperview()
+        }
         webView.loadHTMLString(content, baseURL: nil)
         webView.alpha = 0
         self.webView = webView
@@ -237,6 +244,19 @@ class HTMLPreviewController: UIViewController {
         doneItem.target = self
         doneItem.action = #selector(dismissOrPop)
         navigationItem.rightBarButtonItems = [doneItem]
+        if file != nil {
+            navigationItem.leftBarButtonItem = UIBarButtonItem.duoItem(
+                title: String(localized: "Share"),
+                symbol: "square.and.arrow.up",
+                priority: .high,
+                primaryAction: UIAction { [weak self] _ in self?.shareFile() },
+            )
+        }
+    }
+
+    private func shareFile() {
+        guard let file, let item = navigationItem.leftBarButtonItem else { return }
+        DisposableExporter.make(files: [file], title: "Share")?.run(anchor: item, presenter: self, mode: .text)
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -257,7 +277,7 @@ class HTMLPreviewController: UIViewController {
 class TextEditorController: ContentHolderController {
     let rootController = TextEditorContentController()
 
-    init(text: String, readOnly: Bool = false, onSave: ((String) -> Void)? = nil) {
+    init(text: String, readOnly: Bool = false, title: String? = nil, onSave: ((String) -> Void)? = nil) {
         #if targetEnvironment(macCatalyst)
             super.init(rootViewController: UINavigationController(rootViewController: rootController), preferredWidth: 555, preferredHeight: 555)
         #else
@@ -270,7 +290,9 @@ class TextEditorController: ContentHolderController {
         rootController.text = text
         if let onSave { rootController.callback = onSave }
         if readOnly {
-            rootController.title = String(localized: "Text Viewer")
+            rootController.title = title ?? String(localized: "Text Viewer")
+            // Nothing typed here would be kept.
+            rootController.textView.isEditable = false
             #if targetEnvironment(macCatalyst)
                 shouldDismissWhenTappedAround = true
                 shouldDismissWhenEscapeKeyPressed = true

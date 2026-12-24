@@ -229,13 +229,14 @@ final class KWWKToolBridge: @unchecked Sendable {
         let toolContext = context
         do {
             let output = try await Self.cancellable(cancellation) { try await tool.execute(arguments, context: toolContext) }
-            var attachments: [RichEditorView.Object.Attachment] = []
+            var attachments = ConversationSession.fileAttachments(output.files)
             var files: (media: [KWWKAI.ToolResultBlock], notes: [String]) = ([], [])
             var attachmentCount: Int?
             if !output.images.isEmpty || !output.audio.isEmpty {
-                attachments = await ConversationSession.toolOutputAttachments(output, toolName: tool.interfaceName, progress: progress)
-                attachmentCount = attachments.count
-                files = await KWWKProjectionBridge.toolResultFiles(attachments, capabilities: capabilities)
+                let media = await ConversationSession.toolOutputAttachments(output, toolName: tool.interfaceName, progress: progress)
+                attachmentCount = media.count
+                files = await KWWKProjectionBridge.toolResultFiles(media, capabilities: capabilities)
+                attachments = media + attachments
             }
             let texts = ConversationSession.succeededToolCallTexts(output, attachmentCount: attachmentCount, interfaceName: tool.interfaceName, calledName: request.name)
             return Outcome(
@@ -243,20 +244,24 @@ final class KWWKToolBridge: @unchecked Sendable {
                 modelText: texts.modelText, media: files.media, attachments: attachments, notes: files.notes,
             )
         } catch {
-            if error is CancellationError || error is InferenceUserCancellationError || Task.isCancelled || Self.isCancelled(cancellation) {
-                return cancelled(request, tool: tool)
+            let kept = error as? ModelToolFilesKept
+            let reason = kept?.reason ?? error
+            if reason is CancellationError || reason is InferenceUserCancellationError || Task.isCancelled || Self.isCancelled(cancellation) {
+                return cancelled(request, tool: tool, kept: kept)
             }
             return Outcome(
                 toolCallId: request.id, toolName: request.name, interfaceName: tool.interfaceName, kind: .failed, message: error.localizedDescription,
-                modelText: ConversationSession.failedToolCallModelText(error), media: [], attachments: [],
+                modelText: ConversationSession.failedToolCallModelText(error), media: [], attachments: ConversationSession.fileAttachments(kept?.files ?? []),
             )
         }
     }
 
-    private func cancelled(_ request: ToolRequest, tool: any ModelTool) -> Outcome {
+    /// `kept` holds the files the tool had written for the user before it was stopped.
+    private func cancelled(_ request: ToolRequest, tool: any ModelTool, kept: ModelToolFilesKept? = nil) -> Outcome {
         Outcome(
             toolCallId: request.id, toolName: request.name, interfaceName: tool.interfaceName, kind: .cancelled,
-            message: ConversationSession.cancelledToolCallMessage, modelText: ConversationSession.cancelledToolCallModelText, media: [], attachments: [],
+            message: ConversationSession.cancelledToolCallMessage,
+            modelText: ConversationSession.cancelledToolCallText(kept: kept), media: [], attachments: ConversationSession.fileAttachments(kept?.files ?? []),
         )
     }
 

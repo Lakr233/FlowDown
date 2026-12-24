@@ -347,6 +347,10 @@ extension MessageListView {
             )
             controller.navigationItem.leftBarButtonItem = close
         }
+        parentViewController?.presentOnTop(Self.modalHolder(for: controller, fixedSize: fixedSize), animated: true)
+    }
+
+    static func modalHolder(for controller: UIViewController, fixedSize: Bool) -> UIViewController {
         #if targetEnvironment(macCatalyst)
             let nav = UINavigationController(rootViewController: controller)
             if fixedSize { nav.view.backgroundColor = .background }
@@ -362,7 +366,7 @@ extension MessageListView {
             }
             holder.modalPresentationStyle = .formSheet
         #endif
-        parentViewController?.presentOnTop(holder, animated: true)
+        return holder
     }
 
     @discardableResult

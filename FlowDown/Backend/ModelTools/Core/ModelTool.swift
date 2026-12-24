@@ -21,15 +21,30 @@ enum ModelToolError {
 
 struct ModelToolDenial: Error {}
 
+/// What a tool throws when it failed, or was stopped, after it had written files for the user (`ModelToolOutput.files`):
+/// they stay in the conversation all the same, and `note` tells the model so.
+struct ModelToolFilesKept: LocalizedError {
+    let reason: Error
+    let files: [ModelToolOutput.TextFile]
+    let note: String
+    var errorDescription: String? { "\(reason.localizedDescription)\n\n\(note)" }
+}
+
 struct ModelToolOutput: Sendable {
     struct Attachment: Sendable {
         let name: String
         let data: Data
         let mimeType: String?
     }
+    struct TextFile: Sendable, Equatable {
+        let name: String
+        let text: String
+    }
     var text: String
     var images: [Attachment] = []
     var audio: [Attachment] = []
+    /// Text files written for the user: they show as cards below the answer, and the model never gets them back.
+    var files: [TextFile] = []
     private static let textLimit = 64 * 1024
 
     var truncatedText: String {

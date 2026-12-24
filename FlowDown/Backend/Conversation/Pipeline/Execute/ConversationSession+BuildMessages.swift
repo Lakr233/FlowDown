@@ -271,7 +271,9 @@ extension ConversationSession {
         var replay: [ChatRequestBody.Message] = [.assistant(content: content, toolCalls: calls, reasoning: owner?.reasoningContent.nilIfEmpty)]
         replay.append(contentsOf: results)
         for holder in rows.holders {
-            replay.append(contentsOf: await makeMessageFromAttachments(attachments(for: holder.objectId).compactMap(\.editorAttachment), modelCapabilities: modelCapabilities))
+            // Not the text files the model wrote for the user: their text is in the call.
+            let returned = attachments(for: holder.objectId).compactMap(\.editorAttachment).filter { $0.type != .text }
+            replay.append(contentsOf: await makeMessageFromAttachments(returned, modelCapabilities: modelCapabilities))
         }
         return replay
     }

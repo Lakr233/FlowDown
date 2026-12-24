@@ -1771,7 +1771,7 @@ final class FDConvSession: @unchecked Sendable {
         // of the retry the same way when that then shows nothing: a reply with only an unanswered call, and the system
         // record above it (PM msgs 5466, 5468 and 5480).
         do {
-            let left = try store.erase(deleting: ids)
+            let left = try store.erase(deleting: ids, fileSteps: fileSteps(deletedWith: [messageIdentifier]))
             ids.formUnion(left)
         } catch {
             Logger.app.errorFile("[KWWK] cannot erase \(messageIdentifier): \(error)")
@@ -1818,7 +1818,8 @@ final class FDConvSession: @unchecked Sendable {
         }
         do {
             // One write: the hints go by the same rules as the record (review of commit 17, msg 5468).
-            try store.eraseSubtree(from: messageIdentifier, with: before)
+            let after = allRows.drop { $0.objectId != messageIdentifier }.map(\.objectId)
+            try store.eraseSubtree(from: messageIdentifier, with: before, fileSteps: fileSteps(deletedWith: Set(after)))
         } catch {
             Logger.app.errorFile("[KWWK] cannot erase from \(messageIdentifier): \(error)")
         }
@@ -1826,6 +1827,19 @@ final class FDConvSession: @unchecked Sendable {
         for row in tail where pending[row.objectId] != nil { pending[row.objectId] = nil }
         Logger.app.infoFile("[KWWK] erased from \(messageIdentifier) in \(conversationId)")
         rebuild()
+    }
+
+    /// What goes with the replies in `deleted` besides them: the files the model wrote for the user in their turn, with their
+    /// steps, when the turn's last reply is among them, since their cards show below that one. An error row is no reply: the
+    /// cards stay when only that goes.
+    private func fileSteps(deletedWith deleted: Set<Row.ID>) -> Set<String> {
+        let rows = baseRows + tail
+        guard let first = rows.firstIndex(where: { deleted.contains($0.objectId) }), rows[first].role != .user else { return [] }
+        let turn = rows[first...].prefix { $0.role != .user }
+        guard let last = turn.last(where: { $0.role == .assistant && ReplyErrorDocument.description(in: $0.document) == nil }),
+              deleted.contains(last.objectId), store.tree.entry(id: last.objectId) != nil
+        else { return [] }
+        return store.fileSteps(inTurnOf: last.objectId)
     }
 
     /// `discard` on this path: as today, the row goes at once, with nothing else; a row already written is erased.

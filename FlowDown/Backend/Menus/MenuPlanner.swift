@@ -285,6 +285,9 @@ enum MenuPlanner {
             group1.append(.item(MenuLayout.item(.copyAttachmentImage)))
         }
         group1.append(.item(MenuLayout.item(.shareAttachment)))
+        if ref.canExport {
+            group1.append(.item(MenuLayout.item(.exportAttachment)))
+        }
         if !readOnly {
             group1.append(.item(MenuLayout.item(.addAttachmentToInput)))
         }

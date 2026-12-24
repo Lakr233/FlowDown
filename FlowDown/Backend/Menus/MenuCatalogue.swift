@@ -80,6 +80,7 @@ enum MenuActionID: String, CaseIterable, Hashable, Sendable {
     case quickLookAttachment
     case copyAttachmentImage
     case shareAttachment
+    case exportAttachment
     case addAttachmentToInput
 
     // Trace search sources
@@ -439,6 +440,12 @@ enum MenuCatalogue {
                 id: .shareAttachment,
                 title: String(localized: "Share"),
                 symbol: "square.and.arrow.up",
+            )
+        case .exportAttachment:
+            MenuActionDefinition(
+                id: .exportAttachment,
+                title: String(localized: "Export Document"),
+                symbol: "square.and.arrow.down",
             )
         case .addAttachmentToInput:
             MenuActionDefinition(

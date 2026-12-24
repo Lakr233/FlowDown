@@ -404,6 +404,10 @@ enum MessageMenuExecutor {
             DisposableExporter.make(files: [file], title: "Share")?
                 .run(anchor: anchor, mode: .text)
 
+        case .exportAttachment:
+            guard let anchor = anchorView ?? context.viewControllerProvider()?.view else { return }
+            exporter(for: attachment)?.run(anchor: anchor, mode: .file)
+
         case .addAttachmentToInput:
             guard !context.isFailedMigrationReadOnly else { return }
             context.onAddToInput?(attachment)
@@ -411,6 +415,11 @@ enum MessageMenuExecutor {
         default:
             break
         }
+    }
+
+    /// Saves the file where the user picks, and nowhere else: no copy in Exports.
+    static func exporter(for attachment: AttachmentsBar.Item) -> DisposableExporter? {
+        exportFile(for: attachment).flatMap { DisposableExporter.make(files: [$0], title: "Export Document", keepsPublicCopy: false) }
     }
 
     // MARK: - Trace Search Source Actions
@@ -667,6 +676,22 @@ final class MessageAttachmentsFileBarMenuCoordinator {
         self.onPreview = onPreview
     }
 
+    private static func ref(for item: AttachmentsBar.Item, in context: MessageAttachmentMenuContext) -> MenuAttachmentRef {
+        var ref = MenuAttachmentRef(
+            id: item.id.uuidString,
+            messageID: context.messageID,
+            conversationID: context.conversationID,
+            kind: item.type == .image ? .image : .file,
+            fileName: item.name,
+            isFailedMigrationReadOnly: context.isFailedMigrationReadOnly,
+        )
+        #if targetEnvironment(macCatalyst)
+            // The share sheet of an iPhone or iPad saves a file elsewhere (Save to Files); a Mac's does not.
+            ref.canExport = item.type == .text
+        #endif
+        return ref
+    }
+
     func configure(
         bar: AttachmentsBar,
         context: MessageAttachmentMenuContext?,
@@ -722,14 +747,7 @@ final class MessageAttachmentsFileBarMenuCoordinator {
 
         bar.contextMenuConfigurationProvider = { [weak self, weak host] item, _ in
             guard let self, let host, let context = self.context else { return nil }
-            let ref = MenuAttachmentRef(
-                id: item.id.uuidString,
-                messageID: context.messageID,
-                conversationID: context.conversationID,
-                kind: item.type == .image ? .image : .file,
-                fileName: item.name,
-                isFailedMigrationReadOnly: context.isFailedMigrationReadOnly,
-            )
+            let ref = Self.ref(for: item, in: context)
             return host.contextMenuConfiguration(
                 for: .messageAttachment(ref),
                 id: MenuItemID.attachment(item.id.uuidString),
@@ -739,14 +757,7 @@ final class MessageAttachmentsFileBarMenuCoordinator {
 
         bar.accessibilityCustomActionsProvider = { [weak self, weak host] item in
             guard let self, let host, let context = self.context else { return [] }
-            let ref = MenuAttachmentRef(
-                id: item.id.uuidString,
-                messageID: context.messageID,
-                conversationID: context.conversationID,
-                kind: item.type == .image ? .image : .file,
-                fileName: item.name,
-                isFailedMigrationReadOnly: context.isFailedMigrationReadOnly,
-            )
+            let ref = Self.ref(for: item, in: context)
             return host.accessibilityCustomActions(
                 for: .messageAttachment(ref),
                 facts: MenuFacts(isFailedMigrationReadOnly: context.isFailedMigrationReadOnly),
