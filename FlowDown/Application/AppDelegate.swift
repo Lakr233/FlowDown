@@ -16,14 +16,13 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         private var filePresenterLifecycleObservers: [NSObjectProtocol] = []
     #endif
 
-    static func shouldAwaitFirstUpgradeConfirmation(
-        isRunningTests: Bool,
-        applicationState: UIApplication.State,
-    ) -> Bool {
-        !isRunningTests && applicationState != .background
+    /// A first upgrade always waits for "Continue", whatever the state of the app: with scenes it is `.background` here even when
+    /// the app was opened by its icon.
+    static func startMigration(isRunningTests: Bool) {
+        DataAreaMigrationCoordinator.shared.startAtLaunch(awaitUserConfirmationOnFirstUpgrade: !isRunningTests)
     }
 
-    func application(_ application: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+    func application(_: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         guard !RecoveryMode.isActivated else { return true }
         // Download failures of conversation packages, for the list's red dots (before the first request can fail).
         ConversationDownloadFailures.shared.install()
@@ -68,14 +67,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         #else
             let isMigrationPreview = false
         #endif
-        if !isMigrationPreview {
-            DataAreaMigrationCoordinator.shared.startAtLaunch(
-                awaitUserConfirmationOnFirstUpgrade: Self.shouldAwaitFirstUpgradeConfirmation(
-                    isRunningTests: isRunningTests,
-                    applicationState: application.applicationState,
-                ),
-            )
-        }
+        if !isMigrationPreview { Self.startMigration(isRunningTests: isRunningTests) }
         #if DEBUG
             if isMigrationPreview { ConversationManager.listConversationFilesAtLaunch() }
         #endif

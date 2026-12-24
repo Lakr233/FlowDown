@@ -64,6 +64,7 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func sceneDidDisconnect(_: UIScene) {
+        if !RecoveryMode.isActivated { MigrationFlow.windowClosed(of: mainController) }
         #if targetEnvironment(macCatalyst)
             guard !RecoveryMode.isActivated else { return }
             Task { @MainActor in

@@ -279,6 +279,77 @@ struct MigrationSessionTests {
         }
     }
 
+    /// Where the next launch, or the next run, comes in while one still ends.
+    enum Overtaken: CaseIterable, Sendable {
+        case atItsEnd
+        case byAnError
+        case whileItReadsTheHistory
+    }
+
+    @Test(arguments: Overtaken.allCases) @MainActor
+    func `what an earlier launch still has to say never reaches the page of the next one`(overtaken: Overtaken) async throws {
+        let readsHistory = overtaken == .whileItReadsTheHistory
+        try await SyncedDevice.with("overtaken-\(overtaken)", puller: readsHistory ? History.first : nil, oldDatabase: OldAppData.seed) { device in
+            let history = try History.reset(chats: Self.chats)
+            let opensNext = DispatchSemaphore(value: 0)
+            var pages: [MigrationFlowSnapshot] = [], steps: [MigrationProgress] = [], hasNext = false
+            /// The next launch waits before it says anything itself. Its page is open.
+            let startNext: @MainActor () -> Void = {
+                guard !hasNext else { return }
+                hasNext = true
+                ConversationManager.prepareDataAreaAtLaunch = {
+                    opensNext.wait()
+                    _ = try FDConvDataArea.prepare()
+                }
+                Self.coordinator.startAtLaunch()
+                Self.coordinator.prepareForReimport()
+            }
+            var watching = Set<AnyCancellable>()
+            Self.coordinator.uiSnapshot.dropFirst().sink { if hasNext { pages.append($0) } }.store(in: &watching)
+            Self.coordinator.progress.dropFirst().sink { if hasNext { steps.append($0) } }.store(in: &watching)
+
+            Self.coordinator.pausesBeforePhase2ForTesting = true
+            Self.coordinator.startAtLaunch()
+            await Self.coordinator.waitForLaunchReady()
+            let first = Task { await Self.coordinator.waitForBackgroundMigration() }
+            try await Task.sleep(for: .milliseconds(100))
+            switch overtaken {
+            case .atItsEnd:
+                // Everything is moved, and the list looks once more before the launch says so.
+                ConversationManager.shared.conversations.dropFirst().sink { _ in
+                    if Self.coordinator.uiSnapshot.value.conversationsCompleted { startNext() }
+                }.store(in: &watching)
+            case .byAnError:
+                Self.coordinator.beforeItemHook = { _, _ in
+                    DispatchQueue.main.sync { MainActor.assumeIsolated { startNext() } }
+                    throw CocoaError(.fileWriteOutOfSpace)
+                }
+            case .whileItReadsTheHistory:
+                history.hold("t1")
+            }
+            Self.coordinator.resumePausedPhase2ForTesting()
+            if readsHistory {
+                try await history.waitUntilHeld("t1")
+                startNext()
+                history.answer("t1")
+            }
+            await first.value
+            await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+
+            #expect(hasNext)
+            let page = try #require(pages.firstIndex { $0.isReimportMode })
+            #expect(pages[page].progress == .init(phase: .smallFiles))
+            #expect(pages[page...].allSatisfy { $0 == pages[page] }, "\(pages[page...].map(\.progress))")
+            #expect(steps.isEmpty, "\(steps)")
+
+            watching = []
+            Self.coordinator.beforeItemHook = nil
+            opensNext.signal()
+            await device.settle()
+            #expect(Self.old(in: try #require(FDConvDataArea.activeArea), device).count == OldAppData.chatIds.count + (readsHistory ? Self.chats : 0))
+        }
+    }
+
     // MARK: Its End
 
     enum Ending: CaseIterable, Sendable {

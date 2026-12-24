@@ -29,8 +29,14 @@ final class MigrationFlow {
         }
     #endif
 
-    static var isPresenting: Bool {
-        activeFlow?.container?.presentingViewController != nil
+    /// What the page that is shown was opened for.
+    static var presentedEntry: Entry? {
+        activeFlow.flatMap { $0.container?.presentingViewController == nil ? nil : $0.entry }
+    }
+
+    /// The window is gone, and its page with it: the next one shows it again.
+    static func windowClosed(of presenter: UIViewController) {
+        if activeFlow?.container?.presentingViewController === presenter { activeFlow = nil }
     }
 
     @discardableResult

@@ -558,14 +558,8 @@ struct MigrationFlowTests {
     }
 
     @Test @MainActor
-    func `background launch skips confirmation gate, obstructed MainController retries presentation, and retryFailedItems clears isReimportMode`() async throws {
+    func `obstructed MainController retries presentation, one without a window never answers for the person, and retryFailedItems clears isReimportMode`() async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
-
-        // 1. AppDelegate launch gate policy: background launches and test runs never block on confirmation gate.
-        #expect(!AppDelegate.shouldAwaitFirstUpgradeConfirmation(isRunningTests: false, applicationState: .background))
-        #expect(!AppDelegate.shouldAwaitFirstUpgradeConfirmation(isRunningTests: true, applicationState: .active))
-        #expect(AppDelegate.shouldAwaitFirstUpgradeConfirmation(isRunningTests: false, applicationState: .active))
-        #expect(AppDelegate.shouldAwaitFirstUpgradeConfirmation(isRunningTests: false, applicationState: .inactive))
 
         try await Sandbox.withAsync("mig-flow-gate-safety") { sandbox in
             let legacyDir = sandbox.folder.appendingPathComponent("LegacySafetyDB", isDirectory: true)
@@ -592,9 +586,8 @@ struct MigrationFlowTests {
                 let secretStore = SecretStore(backend: FakeKeychainBackend())
                 harness.configure(sandbox, secretStore: secretStore, hasLegacyDB: true)
 
-                // Background launch passes awaitUserConfirmationOnFirstUpgrade == false -> finishes without pausing!
-                let bgAwait = AppDelegate.shouldAwaitFirstUpgradeConfirmation(isRunningTests: false, applicationState: .background)
-                DataAreaMigrationCoordinator.shared.startAtLaunch(awaitUserConfirmationOnFirstUpgrade: bgAwait)
+                // 1. In tests a first upgrade goes on by itself.
+                AppDelegate.startMigration(isRunningTests: true)
                 await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
                 await DataAreaQueue.drainAllQueues()
                 let area = try #require(FDConvDataArea.activeArea)
@@ -655,7 +648,8 @@ struct MigrationFlowTests {
                 }
                 #expect(controller.pendingLaunchMigrationEntry == nil)
 
-                // 4. Detached (unpresentable) MainController releases first-upgrade confirmation gate after timeout.
+                // 4. A MainController without a window neither shows the page nor lets the upgrade begin, also when it goes away
+                // (a scene the system closed). The one of the next window shows it.
                 try MigrationStateStore.update(at: MigrationStateStore.fileURL(for: area)) {
                     $0.smallFilesCompleted = false
                     $0.conversationsCompleted = false
@@ -665,24 +659,43 @@ struct MigrationFlowTests {
                     $0.pendingLegacyCloudPull = false
                     $0.legacyPullCompletedOnce = false
                 }
-                DataAreaMigrationCoordinator.shared.startAtLaunch(awaitUserConfirmationOnFirstUpgrade: true)
+                AppDelegate.startMigration(isRunningTests: false)
                 try await ConvTest.waitUntil(timeout: .seconds(5)) {
                     DataAreaMigrationCoordinator.shared.isAwaitingFirstUpgradeConfirmation
                 }
-                let detached = MainController()
-                defer { detached.chatView.cancellables.removeAll() }
-                detached.hasScheduledLaunchExperience = true
-                detached.hasScheduledWelcome = true
-                detached.launchMigrationPresentationDelay = 0.02
-                detached.launchMigrationRetryInterval = 0.02
-                detached.launchMigrationDetachedTimeout = 0.08
-                detached.handleLaunchMigrationDecision(.intro)
-                #expect(detached.pendingLaunchMigrationEntry == .intro)
-
-                try await ConvTest.waitUntil(timeout: .seconds(5)) {
-                    !DataAreaMigrationCoordinator.shared.isAwaitingFirstUpgradeConfirmation
-                        && detached.pendingLaunchMigrationEntry == nil
+                weak var gone: MainController?
+                do {
+                    let detached = MainController()
+                    detached.hasScheduledWelcome = true
+                    detached.launchMigrationPresentationDelay = 0.02
+                    detached.launchMigrationRetryInterval = 0.02
+                    detached.launchMigrationPresenter = { _, _ in
+                        Issue.record("shown without a window")
+                        return true
+                    }
+                    detached.handleLaunchMigrationDecision(.intro)
+                    try await Task.sleep(for: .milliseconds(200))
+                    #expect(detached.pendingLaunchMigrationEntry == .intro)
+                    detached.chatView.cancellables.removeAll()
+                    gone = detached
                 }
+                try await ConvTest.waitUntil(timeout: .seconds(5)) { gone == nil }
+                #expect(DataAreaMigrationCoordinator.shared.isAwaitingFirstUpgradeConfirmation)
+                #expect(MigrationStateStore.read(from: MigrationStateStore.fileURL(for: area)).completedConversations.isEmpty)
+
+                let next = MainController()
+                next.hasScheduledWelcome = true
+                next.launchMigrationPresentationDelay = 0.02
+                var shownNext: [MigrationFlow.Entry] = []
+                next.launchMigrationPresenter = { _, entry in
+                    shownNext.append(entry)
+                    return true
+                }
+                window.rootViewController = next
+                next.view.layoutIfNeeded()
+                defer { next.chatView.cancellables.removeAll() }
+                try await ConvTest.waitUntil(timeout: .seconds(5)) { shownNext == [.intro] }
+                DataAreaMigrationCoordinator.shared.confirmFirstUpgradeMigration()
                 await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
                 await DataAreaQueue.drainAllQueues()
             } catch {

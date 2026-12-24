@@ -487,6 +487,14 @@ final class FDConvSession: @unchecked Sendable {
     }
 
     private func startOpening(creation: Date, packageRelativePath: String?) {
+        guard !DataAreaMigrationCoordinator.shared.holdsOldData else {
+            // Opening would move it out of the old data.
+            isOpening = true
+            return DataAreaMigrationCoordinator.shared.whenOldDataMayMove { [weak self] in
+                guard let self, !isDeleted, !closedState.withLock({ $0 }) else { return }
+                startOpening(creation: creation, packageRelativePath: packageRelativePath)
+            }
+        }
         let id = conversationId
         let models = Self.localModelNames()
         let reader = LegacyReaderBox(AppEnvironment.current.legacyDatabase)
