@@ -25,8 +25,8 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
     var toolName: String { "flowdown_script" }
     var toolDescription: String {
         """
-        Run a short JavaScript snippet inside this app and get back the value of its last expression (a top-level return also works) plus anything it printed. Use it to look through the user's other conversations in this app, to read and change files in the user's shared folder, or to read or change device and app state through Objective-C when no other tool can. Every run is shown to the user, who may be asked to approve it, so do what you need in one run.
-        Globals: FlowDown, ObjC, console.log, print. JavaScript itself has no file, network, process or timer API, but Objective-C calls reach whatever the app can, including its files, settings and the network.
+        Run a short JavaScript snippet inside this app and get back the value of its last expression (a top-level return also works) plus anything it printed. Use it to look through the user's other conversations in this app, to give the user a file in this chat, to read and change files in the user's shared folder, or to read or change device and app state through Objective-C when no other tool can. Every run is shown to the user, who may be asked to approve it, so do what you need in one run.
+        Globals: FlowDown, Chat, ObjC, console.log, print. JavaScript itself has no file, network, process or timer API, but Objective-C calls reach whatever the app can, including its files, settings and the network.
         \(Self.sharedFolderSentence)
 
         Conversations: FlowDown functions return plain objects and arrays right away, so one script can chain them; bad arguments throw. Deleted conversations never appear.
@@ -40,7 +40,9 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
         var chat = FlowDown.readConversation(next.id);
         return next.link + ' (last active ' + next.lastActive + ')\\n' + chat.text;
 
-        Files: these FlowDown functions work in the shared folder only, with paths relative to it such as notes/a.txt ('' is the folder itself). Absolute paths, .. parts and links that lead out of the folder are refused, and so is a new name that differs from an existing one only in letter case. Like the conversation functions they return plain objects right away and throw on failure; on a Mac every one of them throws.
+        Files for the user: Chat.addFile(name, text) puts a text file such as page.html in this chat, where the user can open, share and save it. Use it whenever the user wants a file. A web page opens on its own, so put its CSS and JavaScript inside the .html file. It works on every device, returns {name, size}, and takes text only: up to \(ScriptChatFiles.maxCharacters) characters per file and \(ScriptChatFiles.maxFilesPerRun) files per run. It cannot make a PDF, an Office document or an archive, so say so when the user asks for one. To change a file you added before, add the whole new text again; the earlier card stays as it is.
+
+        Files: these FlowDown functions work in the shared folder only, with paths relative to it such as notes/a.txt ('' is the folder itself). Write there only when the user asks for it or the file is already there. Absolute paths, .. parts and links that lead out of the folder are refused, and so is a new name that differs from an existing one only in letter case. Like the conversation functions they return plain objects right away and throw on failure; on a Mac every one of them throws.
         - FlowDown.listFolder(path) returns [{name, path, type, size, modified}] for the files and folders in path, type being "file", "folder" or "link" (a link that leads out of the folder or nowhere); hidden files are left out.
         - FlowDown.readText(path, {startLine, lineCount}) returns {path, text, startLine, endLine, totalLines, nextStartLine}: lineCount lines (default all) from startLine (default 1, the first line). A long file comes back in parts: while nextStartLine is not null, call again with it as startLine. It reads UTF-8 and UTF-16 text up to \(ScriptFileAPI.maxTextBytes / 1024 / 1024) MB.
         - FlowDown.writeText(path, text) creates or overwrites a UTF-8 text file, and any missing folders above it, and returns {path, created, size}.
@@ -139,15 +141,30 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
         await ConversationManager.shared.conversationFilesListed()
         let conversations = ScriptConversationAPI(currentID: ConversationToolsShared.currentConversationID(context))
         let files = ScriptFileAPI(root: sharedFolder)
-        let outcome = await Self.run(request, globals: [ScriptConversationAPI.globalName: Self.flowDownFunctions(conversations, files: files)])
+        let chatFiles = ScriptChatFiles()
+        let outcome = await Self.run(request, globals: [
+            ScriptConversationAPI.globalName: Self.flowDownFunctions(conversations, files: files),
+            ScriptChatFiles.globalName: chatFiles.functions,
+        ])
         // Whatever became of the run, Files hears once about each folder it changed.
         let changedFolders = files.changedFolders
         if !changedFolders.isEmpty { filesDidChange(changedFolders) }
-        try Task.checkCancellation()
-        var output = try Self.output(for: outcome, timeout: request.timeout, citesConversations: conversations.returnedConversations, notes: files.notes)
-        // Pictures the run read go with its result; the conversation compresses and stores them once, as tool images.
-        output.images = files.images
-        return output
+        let (written, lost) = await chatFiles.stored(by: context)
+        let writtenNote = ScriptChatFiles.note(for: written, lost: lost)
+        do {
+            try Task.checkCancellation()
+            var output = try Self.output(
+                for: outcome, timeout: request.timeout, citesConversations: conversations.returnedConversations,
+                notes: files.notes + [writtenNote].compactMap(\.self),
+            )
+            // Pictures the run read go with its result; the conversation compresses and stores them once, as tool images.
+            output.images = files.images
+            output.files = written
+            return output
+        } catch {
+            guard let writtenNote else { throw error }
+            throw ModelToolFilesKept(reason: error, files: written, note: writtenNote)
+        }
     }
 
     static func parse(_ arguments: ModelToolArguments) throws -> Request {

@@ -366,6 +366,8 @@ final class DataEraser: @unchecked Sendable {
             PendingConversationEdits.forgetUnstored(in: edits)
             Logger.app.errorFile("[Erase] cannot remove pending edits: \(error.logCode)")
         }
+        // A conversation that stays is noted in it again when it is read.
+        try? manager.removeItem(at: folder.appendingPathComponent(AttachmentCleanup.fileName))
         let deletions = FDConvStore.pendingDeletionsURL(root: root)
         if FDConvStore.pendingDeletions(in: deletions).isEmpty { try? manager.removeItem(at: deletions) }
         let ids = Set(run.record.conversations.compactMap(\.id))

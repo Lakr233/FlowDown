@@ -394,9 +394,9 @@ extension ConversationSession {
             let output = try await tool.execute(call.arguments, context: .init(session: self, row: row))
             var attachmentCount: Int?
             var attachmentMessages: [ChatRequestBody.Message] = []
-            if !output.images.isEmpty || !output.audio.isEmpty {
-                let attachments = await collectAttachments(of: output, from: tool, group: group)
-                attachmentCount = attachments.count
+            if !output.images.isEmpty || !output.audio.isEmpty || !output.files.isEmpty {
+                let attachments = await collectAttachments(of: output, from: tool, group: group).filter { $0.type != .text }
+                if !output.images.isEmpty || !output.audio.isEmpty { attachmentCount = attachments.count }
                 attachmentMessages = await makeMessageFromAttachments(attachments, modelCapabilities: ModelManager.shared.modelCapabilities(identifier: modelID))
             }
             let texts = Self.succeededToolCallTexts(output, attachmentCount: attachmentCount, interfaceName: tool.interfaceName, calledName: request.name)
@@ -409,8 +409,11 @@ extension ConversationSession {
             await requestUpdate()
             return (sent, [])
         } catch {
-            let cancelled = error is CancellationError || error is InferenceUserCancellationError || Task.isCancelled
-            let sent = cancelled ? Self.cancelledToolCallModelText : Self.failedToolCallModelText(error)
+            let kept = error as? ModelToolFilesKept
+            if let kept { _ = await collectAttachments(of: .init(text: "", files: kept.files), from: tool, group: group) }
+            let reason = kept?.reason ?? error
+            let cancelled = reason is CancellationError || reason is InferenceUserCancellationError || Task.isCancelled
+            let sent = cancelled ? Self.cancelledToolCallText(kept: kept) : Self.failedToolCallModelText(error)
             settleToolRow(row, state: ToolCallState.failed, message: cancelled ? Self.cancelledToolCallMessage : error.localizedDescription, modelText: sent)
             save()
             await requestUpdate()
@@ -421,6 +424,10 @@ extension ConversationSession {
 
     /// What later turns replay for a call the user cancelled; fixed English so the app language never changes it.
     static let cancelledToolCallModelText = "Cancelled by user."
+    /// The same for a call stopped after it had written files for the user (`kept`), which stay in the conversation.
+    static func cancelledToolCallText(kept: ModelToolFilesKept?) -> String {
+        [cancelledToolCallModelText, kept?.note].compactMap(\.self).joined(separator: "\n")
+    }
     /// What the row of a cancelled call shows.
     static var cancelledToolCallMessage: String { String(localized: "Cancelled by user.") }
     /// What the model reads for a call the user denied.
@@ -483,7 +490,8 @@ extension ConversationSession {
         let collectorMessage = appendNewMessage(role: .user)
         markAsAttachmentHolder(collectorMessage)
         markToolCallGroup(group, on: collectorMessage)
-        let objects = await Self.toolOutputAttachments(output, toolName: tool.interfaceName) { [self] in showActivity($0) }
+        let media = await Self.toolOutputAttachments(output, toolName: tool.interfaceName) { [self] in showActivity($0) }
+        let objects = media + Self.fileAttachments(output.files)
         collectorMessage.update(\.document, to: Self.collectedAttachmentsSummary(objects.count, tool: tool.interfaceName))
         addAttachments(objects, to: collectorMessage)
         updateAttachments(objects, for: collectorMessage)
@@ -491,8 +499,13 @@ extension ConversationSession {
         return objects
     }
 
-    /// The files a call returned, as its holder row keeps them: images processed for storage, audio transcoded (a clip that
-    /// fails is left out and logged). `progress` gets the text shown while each clip is transcoded.
+    /// The text files a call wrote for the user, as the conversation keeps them.
+    static func fileAttachments(_ files: [ModelToolOutput.TextFile]) -> [RichEditorView.Object.Attachment] {
+        files.map { .init(type: .text, name: $0.name, textRepresentation: $0.text, storageSuffix: "") }
+    }
+
+    /// The images and audio a call returned, as its holder row keeps them: images processed for storage, audio transcoded
+    /// (a clip that fails is left out and logged). `progress` gets the text shown while each clip is transcoded.
     static func toolOutputAttachments(_ output: ModelToolOutput, toolName interfaceName: String, progress: (String) -> Void) async -> [RichEditorView.Object.Attachment] {
         var objects: [RichEditorView.Object.Attachment] = output.images.map { image in
             let stored = ImageAttachmentProcessor.process(data: image.data)?.data ?? image.data

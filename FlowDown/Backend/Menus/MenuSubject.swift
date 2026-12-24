@@ -105,6 +105,8 @@ struct MenuAttachmentRef: Hashable, Sendable {
     var kind: Kind
     var fileName: String
     var isFailedMigrationReadOnly: Bool
+    /// Whether the menu saves the file itself, where Share cannot.
+    var canExport = false
 
     init(
         id: String,

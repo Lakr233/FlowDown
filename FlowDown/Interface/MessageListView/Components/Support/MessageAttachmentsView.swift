@@ -208,11 +208,11 @@ final class MessageAttachmentsView: UIView {
             grid.menuContext = menuContext
             if let menuContext, oldValue?.hasSameScope(as: menuContext) == true {
                 fileMenuCoordinator.updateContext(menuContext) { [weak self] item in
-                    self?.onPreview?(item)
+                    self?.open(item)
                 }
             } else {
                 fileMenuCoordinator.configure(bar: filesBar, context: menuContext) { [weak self] item in
-                    self?.onPreview?(item)
+                    self?.open(item)
                 }
             }
         }
@@ -233,10 +233,19 @@ final class MessageAttachmentsView: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        grid.onPreview = { [weak self] in self?.onPreview?($0) }
+        grid.onPreview = { [weak self] in self?.open($0) }
+        filesBar.onOpen = { [weak self] in self?.open($0) }
         [grid, filesBar].forEach(addSubview)
     }
     @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
+
+    private func open(_ item: Item) {
+        if let menuContext {
+            menuContext.withFile(of: item) { [weak self] in self?.onPreview?($0) }
+        } else {
+            onPreview?(item)
+        }
+    }
 
     func show(_ items: [Item], animated: Bool) {
         guard self.items.map(Self.signature) != items.map(Self.signature) else { return }

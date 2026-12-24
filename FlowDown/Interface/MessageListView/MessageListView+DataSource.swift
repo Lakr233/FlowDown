@@ -74,6 +74,8 @@ extension MessageListView {
         var summary: ActivitySummary?
         var newestCall: Message?
         var pendingToolAttachments: [(Message.ID, [Attachments.Item])] = []
+        // The files the model wrote for the user in this turn: they show below its answer, not above it.
+        var writtenFiles: [(Message.ID, [Attachments.Item])] = []
         func attachmentItems(for messageID: Message.ID) -> [Attachments.Item] {
             session.attachments(for: messageID).compactMap { UUID(uuidString: $0.id) != nil ? $0.editorAttachment : nil }
         }
@@ -102,11 +104,28 @@ extension MessageListView {
             }
             pendingToolAttachments.removeAll()
         }
+        func keepToolAttachments(of message: Message) {
+            let items = attachmentItems(for: message.objectId)
+            guard !items.isEmpty else { return }
+            if items.contains(where: { $0.type == .text }) {
+                writtenFiles.append((message.objectId, items))
+            } else {
+                pendingToolAttachments.append((message.objectId, items))
+            }
+        }
+        /// Above the hints a turn ends with, such as the one a stop leaves.
+        func endTurn() {
+            endSummary()
+            var end = entries.count
+            while end > 0, case let .hint(id, _) = entries[end - 1], id.hasPrefix("message.") { end -= 1 }
+            entries.insert(contentsOf: writtenFiles.map { .toolAttachments($0, .init(items: $1)) }, at: end)
+            writtenFiles.removeAll()
+        }
 
         for message in messages {
             switch message.role {
             case .user:
-                endSummary()
+                endTurn()
                 let items = attachmentItems(for: message.objectId)
                 if !items.isEmpty || !message.document.isEmpty {
                     checkAddDateHint(message.creation)
@@ -134,8 +153,7 @@ extension MessageListView {
                 }
             case .webSearch:
                 fold(.webSearch(message.objectId, status: message.webSearchStatus, isInterrupted: false), of: message)
-                let items = attachmentItems(for: message.objectId)
-                if !items.isEmpty { pendingToolAttachments.append((message.objectId, items)) }
+                keepToolAttachments(of: message)
             case .hint:
                 endSummary()
                 checkAddDateHint(message.creation)
@@ -143,8 +161,7 @@ extension MessageListView {
             case .toolHint:
                 fold(.tool(message.objectId, status: message.toolStatus), of: message)
                 newestCall = message
-                let items = attachmentItems(for: message.objectId)
-                if !items.isEmpty { pendingToolAttachments.append((message.objectId, items)) }
+                keepToolAttachments(of: message)
                 if showsSteps {
                     if let reason = decodeReason(for: message) { summary?.reasons[message.objectId] = reason }
                 } else if message.toolStatus.state == ToolCallState.running,
@@ -160,7 +177,7 @@ extension MessageListView {
             summary?.reasons[call.objectId] = reason
         }
         summary?.isRunning = isExecuting
-        endSummary()
+        endTurn()
         return entries
     }
 

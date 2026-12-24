@@ -75,7 +75,8 @@ class ChatSelection {
         ConversationManager.shared.conversations
             .receive(on: DispatchQueue.main)
             .sink { [weak self] dict in
-                guard let self, dict.isEmpty else { return }
+                // What arrives here is a moment old: the first conversation may have been made since.
+                guard let self, dict.isEmpty, ConversationManager.shared.conversations.value.isEmpty else { return }
                 guard !ConversationManager.shared.isListingConversationFiles,
                       MainActor.assumeIsolated({ ConversationSelectionView.autoCreatesInitialConversationWhenEmpty }) else { return }
                 if case .none = subject.value { return }

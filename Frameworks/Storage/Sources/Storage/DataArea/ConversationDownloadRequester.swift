@@ -205,10 +205,10 @@ public struct DataAreaPackageDownloads: UbiquitousDownloading {
 /// Lightweight shared `NWPathMonitor` that notifies active `ConversationDownloadRequester` instances whenever
 /// connectivity recovers (offline -> online, or cellular/constrained -> Wi-Fi/wired/unconstrained) so backed-off
 /// downloads retry immediately without polling.
-private final class DownloadNetworkMonitor: @unchecked Sendable {
+final class DownloadNetworkMonitor: @unchecked Sendable {
     static let shared = DownloadNetworkMonitor()
 
-    private struct PathSnapshot: Equatable {
+    struct PathSnapshot: Equatable {
         var isSatisfied: Bool
         var isExpensiveOrConstrained: Bool
         var hasUnmeteredInterface: Bool
@@ -221,9 +221,31 @@ private final class DownloadNetworkMonitor: @unchecked Sendable {
         var started = false
         var monitor: NWPathMonitor?
         var previous: PathSnapshot?
+        var waiting: [Waiting] = []
     }
 
-    private init() {}
+    private struct Waiting {
+        var online: @Sendable () -> Void
+        /// Nil once it was called.
+        var offline: (@Sendable () -> Void)?
+    }
+
+    /// `isStarted`: a test says what the network does (`take`).
+    init(isStarted: Bool = false) { lock.withLock { $0.started = isStarted } }
+
+    /// False until the system has said so.
+    var isOnline: Bool { lock.withLock { $0.previous?.isSatisfied ?? false } }
+
+    /// Runs `online` once, as soon as there is a network, and `offline` before that if the system says that there is none.
+    func whenOnline(_ online: @escaping @Sendable () -> Void, offline: @escaping @Sendable () -> Void) {
+        let isOnline = lock.withLock { s -> Bool? in
+            guard s.previous?.isSatisfied != true else { return true }
+            s.waiting.append(Waiting(online: online, offline: s.previous == nil ? offline : nil))
+            return s.previous?.isSatisfied
+        }
+        if isOnline == true { online() } else if isOnline == false { offline() }
+        startIfNeeded()
+    }
 
     func startIfNeeded() {
         let shouldStart = lock.withLock { s -> Bool in
@@ -241,11 +263,14 @@ private final class DownloadNetworkMonitor: @unchecked Sendable {
     }
 
     private func handle(_ path: NWPath) {
-        let current = PathSnapshot(
+        take(PathSnapshot(
             isSatisfied: path.status == .satisfied,
             isExpensiveOrConstrained: path.isExpensive || path.isConstrained,
             hasUnmeteredInterface: path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet),
-        )
+        ))
+    }
+
+    func take(_ current: PathSnapshot) {
         let recovered = lock.withLock { s -> Bool in
             defer { s.previous = current }
             guard let previous = s.previous, current.isSatisfied else { return false }
@@ -254,6 +279,15 @@ private final class DownloadNetworkMonitor: @unchecked Sendable {
             if !previous.hasUnmeteredInterface, current.hasUnmeteredInterface { return true }
             return false
         }
+        let told = lock.withLock { s -> [@Sendable () -> Void] in
+            if current.isSatisfied {
+                defer { s.waiting = [] }
+                return s.waiting.map(\.online)
+            }
+            defer { for index in s.waiting.indices { s.waiting[index].offline = nil } }
+            return s.waiting.compactMap(\.offline)
+        }
+        told.forEach { $0() }
         if recovered {
             Logger.database.infoFile("[Downloads] network recovered; resetting download backoff and retrying")
             ConversationDownloadRequester.notifyAllNetworkAvailable()

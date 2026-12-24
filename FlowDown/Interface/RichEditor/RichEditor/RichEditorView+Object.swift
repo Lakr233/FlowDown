@@ -62,6 +62,8 @@ extension RichEditorView {
 
         struct Attachment: Codable, Identifiable, Hashable {
             enum AttachmentType: String, Codable { case image, text, audio }
+            /// The longest text file a conversation takes, from the user or from the model.
+            static let maxTextCharacters = 1_000_000
 
             let id: UUID
             let type: AttachmentType

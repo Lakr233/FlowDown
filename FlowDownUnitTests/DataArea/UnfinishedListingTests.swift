@@ -205,7 +205,8 @@ struct UnfinishedListingTests {
                 let packages = disk(d.area).packages.count
                 FDConv.report("opened before iCloud listed, after \(before.rawValue): says it is loading \(isLoading); list \(titles); conversations on disk \(packages)")
                 if before == .finishedBuild {
-                    #expect(titles == ["Here"] && !isLoading, "\(titles), loading: \(isLoading)")
+                    // The list opens it, and it is named after its first message then.
+                    #expect(manager.conversations.value.values.map(\.id) == [id] && !isLoading, "\(titles), loading: \(isLoading)")
                 } else {
                     #expect(isLoading, "the list is given as whole: \(titles)")
                 }

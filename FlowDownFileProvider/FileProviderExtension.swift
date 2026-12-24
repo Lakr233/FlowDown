@@ -38,7 +38,9 @@ final class FileProviderExtension: NSFileProviderExtension {
     }
 
     override func urlForItem(withPersistentIdentifier identifier: NSFileProviderItemIdentifier) -> URL? {
-        store.urlForItem(withPersistentIdentifier: identifier)
+        let url = store.urlForItem(withPersistentIdentifier: identifier)
+        if let url { store.holdPlace(of: identifier, at: url) }
+        return url
     }
 
     override func persistentIdentifierForItem(at url: URL) -> NSFileProviderItemIdentifier? {
@@ -295,6 +297,10 @@ final class FileProviderExtension: NSFileProviderExtension {
     private static func signalChanges(in identifiers: [NSFileProviderItemIdentifier], manager: NSFileProviderManager) {
         for identifier in Set(identifiers) {
             manager.signalEnumerator(for: identifier) { _ in }
+            // The folder that shows what is in the conversation.
+            if case let .conversationPackage(path) = MappedItemID.parse(identifier) {
+                manager.signalEnumerator(for: MappedItemID.conversationFolder(path).itemIdentifier) { _ in }
+            }
         }
         manager.signalEnumerator(for: .workingSet) { _ in }
     }

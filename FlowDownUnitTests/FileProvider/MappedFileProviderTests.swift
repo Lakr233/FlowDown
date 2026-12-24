@@ -325,7 +325,7 @@
             #expect(days.map(\.name) == ["2025-12-22"])
 
             let packages = try f.store.children(of: NSFileProviderItemIdentifier("convdir:2025-12/2025-12-22"))
-            #expect(packages.count == 5)
+            #expect(packages.count == 10)
             let byId = Dictionary(uniqueKeysWithValues: packages.map { ($0.identifier, $0) })
 
             let e1 = try #require(byId["convpkg:\(rel1)"])
@@ -376,7 +376,7 @@
 
             let folder = NSFileProviderItemIdentifier("convdir:\((relPath as NSString).deletingLastPathComponent)")
             let entries = try f.store.children(of: folder)
-            #expect(entries.count == 1)
+            #expect(entries.count == 2)
             let evicted = try #require(entries.first)
             #expect(evicted.identifier == "convpkg:\(relPath)")
             #expect(evicted.name == "Cloud Evicted Chat.fdconv")
@@ -1648,9 +1648,9 @@
             let cause = FilesErrorCause(domain: NSPOSIXErrorDomain, code: Int(EACCES))
 
             let conversations = try f.store.children(of: NSFileProviderItemIdentifier("convdir:\(day)"))
-            #expect(Set(conversations.map(\.identifier)) == ["convpkg:\(rel)", "convpkg:\(lost)"])
+            #expect(Set(conversations.map(\.identifier)) == ["convpkg:\(rel)", "convpkg:\(lost)", "convfold:\(rel)", "convfold:\(lost)"])
             // Not as something iCloud still has to bring.
-            #expect(conversations.allSatisfy { $0.isDownloaded == true })
+            #expect(conversations.allSatisfy { $0.isDirectory || $0.isDownloaded == true })
             #expect(throws: MappedFileProviderError.unavailable(.dataUnreadable(cause))) { try open("convpkg:\(lost)", f) }
 
             let models = try f.store.children(of: MappedRootKind.cloudModels.itemIdentifier)

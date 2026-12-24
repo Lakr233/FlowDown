@@ -271,8 +271,7 @@ final class MessageListView: UIView, UIScrollViewDelegate {
         for case let .aiContent(_, message, _) in entries where !message.content.isEmpty {
             _ = markdownPackageCache.package(for: message, theme: theme)
         }
-        let endsInRunningSummary = if case let .activity(summary)? = entries.last { summary.isRunning } else { false }
-        if let isLoading, !endsInRunningSummary { entries.append(.activityReporting(isLoading)) }
+        if let isLoading, !Self.endsInRunningSummary(entries) { entries.append(.activityReporting(isLoading)) }
         if let notice = Self.loadNotice(for: latestLoadState) { entries.append(notice) }
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -294,6 +293,12 @@ final class MessageListView: UIView, UIScrollViewDelegate {
                 }
             }
         }
+    }
+
+    /// Whether the list already says at its end what the reply is at. The cards of files a call returned may follow.
+    static func endsInRunningSummary(_ entries: [Entry]) -> Bool {
+        let last = entries.last { if case .toolAttachments = $0 { false } else { true } }
+        return if case let .activity(summary)? = last { summary.isRunning } else { false }
     }
 
     private func scheduleThoughtFlush(after wait: TimeInterval) {

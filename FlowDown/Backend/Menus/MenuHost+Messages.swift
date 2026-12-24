@@ -12,7 +12,25 @@ struct MessageAttachmentMenuContext {
     var conversationID: Conversation.ID
     var isFailedMigrationReadOnly: Bool
     var onAddToInput: (@MainActor (AttachmentsBar.Item) -> Void)?
+    var findFile: (@MainActor (AttachmentsBar.Item) async -> FDConvSession.LateAttachment)?
     var viewControllerProvider: @MainActor () -> UIViewController?
+
+    /// Gives `body` the attachment with its file. One the rows show without its file is looked for first; while that is in
+    /// iCloud, the user is told so and nothing opens: an empty page would look like an empty file.
+    @MainActor
+    func withFile(of item: AttachmentsBar.Item, _ body: @escaping @MainActor (AttachmentsBar.Item) -> Void) {
+        let hasFile = item.type == .text ? !item.textRepresentation.isEmpty : !item.imageRepresentation.isEmpty
+        guard !hasFile, let findFile else { return body(item) }
+        Task { @MainActor in
+            switch await findFile(item) {
+            case let .here(found): body(found ?? item)
+            case .inICloud:
+                viewControllerProvider()?.presentSimpleAlert(
+                    title: "Downloading Conversation", message: "This conversation is downloading from iCloud. Please try again shortly.",
+                )
+            }
+        }
+    }
 
     func hasSameScope(as other: MessageAttachmentMenuContext?) -> Bool {
         guard let other else { return false }
@@ -386,6 +404,16 @@ enum MessageMenuExecutor {
         anchorView: UIView?,
         onPreview: @escaping @MainActor (AttachmentsBar.Item) -> Void,
     ) {
+        context.withFile(of: attachment) { perform(item, attachment: $0, context: context, anchorView: anchorView, onPreview: onPreview) }
+    }
+
+    private static func perform(
+        _ item: MenuPlanItem,
+        attachment: AttachmentsBar.Item,
+        context: MessageAttachmentMenuContext,
+        anchorView: UIView?,
+        onPreview: @escaping @MainActor (AttachmentsBar.Item) -> Void,
+    ) {
         switch item.action {
         case .quickLookAttachment:
             onPreview(attachment)
@@ -404,6 +432,10 @@ enum MessageMenuExecutor {
             DisposableExporter.make(files: [file], title: "Share")?
                 .run(anchor: anchor, mode: .text)
 
+        case .exportAttachment:
+            guard let anchor = anchorView ?? context.viewControllerProvider()?.view else { return }
+            exporter(for: attachment)?.run(anchor: anchor, mode: .file)
+
         case .addAttachmentToInput:
             guard !context.isFailedMigrationReadOnly else { return }
             context.onAddToInput?(attachment)
@@ -411,6 +443,11 @@ enum MessageMenuExecutor {
         default:
             break
         }
+    }
+
+    /// Saves the file where the user picks, and nowhere else: no copy in Exports.
+    static func exporter(for attachment: AttachmentsBar.Item) -> DisposableExporter? {
+        exportFile(for: attachment).flatMap { DisposableExporter.make(files: [$0], title: "Export Document", keepsPublicCopy: false) }
     }
 
     // MARK: - Trace Search Source Actions
@@ -466,7 +503,8 @@ enum MessageMenuExecutor {
             let data = Data(item.textRepresentation.utf8)
             let nameExt = URL(fileURLWithPath: item.name).pathExtension
             let suffixExt = URL(fileURLWithPath: item.storageSuffix).pathExtension
-            let ext = !nameExt.isEmpty ? nameExt : (!suffixExt.isEmpty ? suffixExt : "txt")
+            // A file the model wrote (no suffix of its own) keeps its name, such as Makefile.
+            let ext = !nameExt.isEmpty || item.storageSuffix.isEmpty ? nameExt : (!suffixExt.isEmpty ? suffixExt : "txt")
             let name = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
             return (data, name.isEmpty ? "Attachment" : name, ext)
         }
@@ -667,6 +705,22 @@ final class MessageAttachmentsFileBarMenuCoordinator {
         self.onPreview = onPreview
     }
 
+    private static func ref(for item: AttachmentsBar.Item, in context: MessageAttachmentMenuContext) -> MenuAttachmentRef {
+        var ref = MenuAttachmentRef(
+            id: item.id.uuidString,
+            messageID: context.messageID,
+            conversationID: context.conversationID,
+            kind: item.type == .image ? .image : .file,
+            fileName: item.name,
+            isFailedMigrationReadOnly: context.isFailedMigrationReadOnly,
+        )
+        #if targetEnvironment(macCatalyst)
+            // The share sheet of an iPhone or iPad saves a file elsewhere (Save to Files); a Mac's does not.
+            ref.canExport = item.type == .text
+        #endif
+        return ref
+    }
+
     func configure(
         bar: AttachmentsBar,
         context: MessageAttachmentMenuContext?,
@@ -722,14 +776,7 @@ final class MessageAttachmentsFileBarMenuCoordinator {
 
         bar.contextMenuConfigurationProvider = { [weak self, weak host] item, _ in
             guard let self, let host, let context = self.context else { return nil }
-            let ref = MenuAttachmentRef(
-                id: item.id.uuidString,
-                messageID: context.messageID,
-                conversationID: context.conversationID,
-                kind: item.type == .image ? .image : .file,
-                fileName: item.name,
-                isFailedMigrationReadOnly: context.isFailedMigrationReadOnly,
-            )
+            let ref = Self.ref(for: item, in: context)
             return host.contextMenuConfiguration(
                 for: .messageAttachment(ref),
                 id: MenuItemID.attachment(item.id.uuidString),
@@ -739,14 +786,7 @@ final class MessageAttachmentsFileBarMenuCoordinator {
 
         bar.accessibilityCustomActionsProvider = { [weak self, weak host] item in
             guard let self, let host, let context = self.context else { return [] }
-            let ref = MenuAttachmentRef(
-                id: item.id.uuidString,
-                messageID: context.messageID,
-                conversationID: context.conversationID,
-                kind: item.type == .image ? .image : .file,
-                fileName: item.name,
-                isFailedMigrationReadOnly: context.isFailedMigrationReadOnly,
-            )
+            let ref = Self.ref(for: item, in: context)
             return host.accessibilityCustomActions(
                 for: .messageAttachment(ref),
                 facts: MenuFacts(isFailedMigrationReadOnly: context.isFailedMigrationReadOnly),

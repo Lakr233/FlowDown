@@ -10,7 +10,8 @@ private final class GroundedTableView: UITableView {
 }
 
 class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDelegate, UITableViewDropDelegate {
-    /// When true (production default), an empty conversation list automatically creates an initial conversation.
+    /// When true (production default), an empty conversation list automatically creates an initial conversation, and the first
+    /// one is opened when none is selected.
     /// Unit tests may temporarily set this to false so the host app's background sidebar does not spawn chats
     /// asynchronously after `eraseAllData()`.
     @MainActor static var autoCreatesInitialConversationWhenEmpty = true
@@ -239,7 +240,8 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
             let first = IndexPath(row: 0, section: 0)
             let visible = tableView.indexPathsForVisibleRows?.contains(first) ?? false
             selectOnly(first, scrollPosition: visible ? .none : .middle)
-            if let replacement = Self.replacementSelection(
+            // Also with none selected: the row is highlighted, and no chat would be open next to it.
+            if identifier != nil || Self.autoCreatesInitialConversationWhenEmpty, let replacement = Self.replacementSelection(
                 for: identifier,
                 displayed: dataSource.snapshot().itemIdentifiers,
                 isAvailable: { ConversationManager.shared.conversation(identifier: $0) != nil },
@@ -389,7 +391,8 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
     }
 
     static func replacementSelection(for selected: Conversation.ID?, displayed: [Conversation.ID], isAvailable: (Conversation.ID) -> Bool) -> Conversation.ID? {
-        guard let selected, !isAvailable(selected), let first = displayed.first, isAvailable(first) else { return nil }
+        if let selected, isAvailable(selected) { return nil }
+        guard let first = displayed.first, isAvailable(first) else { return nil }
         return first
     }
 

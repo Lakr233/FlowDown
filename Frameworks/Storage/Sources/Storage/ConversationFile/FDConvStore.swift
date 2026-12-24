@@ -588,17 +588,61 @@ public final class FDConvStore {
     /// else the newest; review of commit 15, Low B), with the edits the messages above showed (review of commit 14,
     /// Medium 2: an edit made while the version deleted showed hangs on its branch, which no longer opens). A version
     /// deleted ends at its turn's message, then the version rule; when nothing of the branch shown is left, where the
-    /// tree opens. Returns the records erased besides `ids`.
+    /// tree opens. `fileSteps` (`fileSteps(inTurnOf:)`) go with a turn's last reply, their calls included. Returns the
+    /// records erased besides `ids`.
     @discardableResult
-    public func erase(deleting ids: Set<String>) throws -> Set<String> {
+    public func erase(deleting ids: Set<String>, fileSteps: Set<String> = []) throws -> Set<String> {
+        let ids = ids.union(fileSteps)
         let left = leftBehind(erasing: ids)
         let erased = ids.union(left.records)
         let shown = tree.activePath
         let edits = editsShown(on: shown, erasing: erased)
-        try eraseInFile(erased.union(pointersLeft(erasing: erased)), dropToolCalls: left.records.union(left.replies))
+        try eraseInFile(erased.union(pointersLeft(erasing: erased)), dropToolCalls: left.records.union(left.replies).union(fileSteps))
         let leaf = deepestShown(on: shown).map { tree.leafId(below: $0) ?? $0 } ?? tree.activeLeafId
         try settle(at: leaf, leaving: shown, edits: edits)
-        return left.records
+        return left.records.union(fileSteps)
+    }
+
+    /// The records behind the file cards of the turn `replyId` is in, on the branch shown through it: the tool results that
+    /// hold a file the model wrote for the user, and each reply that only made those calls, thinking before them included:
+    /// their arguments hold the file's text again. The cards show below the turn's last reply, so deleting that one takes
+    /// these too.
+    public func fileSteps(inTurnOf replyId: String) -> Set<String> {
+        let path = shownPath(through: replyId)
+        guard let index = path.firstIndex(where: { $0.id == replyId }) else { return [] }
+        let start = path[..<index].lastIndex(where: FDConvDisplayRows.isUserMessage) ?? path.startIndex
+        let end = path[index...].dropFirst().firstIndex(where: FDConvDisplayRows.isUserMessage) ?? path.endIndex
+        var steps: Set<String> = []
+        // The reply whose results follow, while all of them hold files.
+        var caller: String?
+        var files: [String] = []
+        var holdsOthers = false
+        func endCaller() {
+            guard !files.isEmpty else { return }
+            steps.formUnion(files)
+            if let caller, !holdsOthers { steps.insert(caller) }
+        }
+        for entry in path[start ..< end] where ConversationTree.isInContext(entry) {
+            switch entry.body {
+            case let .message(.assistant(reply)):
+                endCaller()
+                let saysMore = reply.content.contains { block in
+                    switch block {
+                    case .toolCall, .thinking: false
+                    case let .text(text): !text.text.isEmpty || text.fd?.kind != nil
+                    default: true
+                    }
+                }
+                (caller, files, holdsOthers) = (saysMore && entry.id != replyId ? nil : entry.id, [], false)
+            case let .message(.toolResult(result)):
+                let holdsFile = result.content.contains { if case let .text(text) = $0 { text.fd?.kind == "document" } else { false } }
+                if holdsFile { files.append(entry.id) } else { holdsOthers = true }
+            default:
+                break
+            }
+        }
+        endCaller()
+        return steps
     }
 
     /// The deepest record of `path` the conversation can end at now (`endsConversation`): after an erase, the record of
@@ -884,12 +928,14 @@ public final class FDConvStore {
     /// record's row, one run; review of commit 18, Low 2). Any other id is left alone (`ignoresBefore`: an error in the
     /// log in every build, Release included, and a DEBUG assert besides): a message, a record of another branch or a hint
     /// further up would be erased without what hangs below it.
-    public func eraseSubtree(from recordId: String, with before: Set<String> = []) throws {
+    ///
+    /// `fileSteps` (`fileSteps(inTurnOf:)`) go too, as with Delete, when the turn's last reply is among the records erased.
+    public func eraseSubtree(from recordId: String, with before: Set<String> = [], fileSteps: Set<String> = []) throws {
         guard tree.entry(id: recordId) != nil else { throw StoreError.unknownEntry(recordId) }
         let below = subtree(of: recordId).filter { $0.id == recordId || !Self.describesConversation($0) }.map(\.id)
         let rows = before.isEmpty ? [] : before.intersection(supplementRows(before: recordId))
         if rows.count < before.count { ignoresBefore(before.subtracting(rows)) }
-        let ids = Set(below).union(rows)
+        let ids = Set(below).union(rows).union(fileSteps)
         let left = leftBehind(erasing: ids)
         let erased = ids.union(left.records)
         let shown = shownPath(through: recordId)
@@ -1083,6 +1129,14 @@ public final class FDConvStore {
         let files = (try? FileManager.default.contentsOfDirectory(at: draft.deletingLastPathComponent(), includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
         func kept(_ url: URL) -> Date { (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast }
         return files.filter { $0.lastPathComponent.hasPrefix(prefix) && $0.lastPathComponent != draft.lastPathComponent }.sorted { kept($0) < kept($1) }
+    }
+
+    /// Every draft of a conversation; throws when they cannot be told.
+    static func replyDraftURLs(conversationId: String, root: URL) throws -> [URL] {
+        let folder = replyDraftURL(conversationId: conversationId, root: root).deletingLastPathComponent()
+        guard FileManager.default.fileExists(atPath: folder.path) else { return [] }
+        return try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix(conversationId + ".") }
     }
 
     /// Removes everything kept beside the file of a conversation that is deleted.
@@ -1300,6 +1354,7 @@ public final class FDConvStore {
         let name = ConversationAttachmentFile.fileName(for: data, type: type)
         let location = location
         try DataAreaRegistry.checkWritable(location.url)
+        AttachmentCleanup.noteStored([name], of: conversationId, at: nextMilliseconds(after: latestMilliseconds))
         let storeRef = StoreBox(self)
         try fileWork("store an attachment of conversation \(conversationId)") {
             try location.withPackage { try Self.writeAttachment(data, named: name, in: $0, filePresenter: storeRef.store?.ownFilePresenter) }
@@ -1317,6 +1372,7 @@ public final class FDConvStore {
         let name = ConversationAttachmentFile.fileName(for: data, type: type)
         let location = location
         try DataAreaRegistry.checkWritable(location.url)
+        AttachmentCleanup.noteStored([name], of: conversationId, at: nextMilliseconds(after: latestMilliseconds))
         let storeRef = StoreBox(self)
         try await queue.perform {
             try location.withPackage { try Self.writeAttachment(data, named: name, in: $0, filePresenter: storeRef.store?.ownFilePresenter) }
@@ -1455,7 +1511,7 @@ public final class FDConvStore {
     // MARK: The Package
 
     /// Writes a copy of the conversation as the package of another one (Duplicate): the same lines under a header with
-    /// the copy's id and creation time, and the same attachment files. Returns the copy's package. Waits for the
+    /// the copy's id and creation time, and the attachment files they name. Returns the copy's package. Waits for the
     /// conversation's queue: off the main thread only; the app's Duplicate uses `duplicate(conversationId:…)`.
     @discardableResult
     public func duplicate(as copyId: String, creation: Date, root: URL) throws -> URL {
@@ -1476,7 +1532,7 @@ public final class FDConvStore {
     /// Duplicate without the caller waiting (step 3, commit 3.5; the conversation list's Duplicate): on the copy's queue,
     /// which first waits for the original's (`run`, off the main thread), so the copy is of the file with every write
     /// handed over before, and a session of the copy opened next opens the copy. The original's package is read there:
-    /// the same lines under a header with the copy's id and creation time, and the same attachment files
+    /// the same lines under a header with the copy's id and creation time, and the attachment files they name
     /// (`duplicate(as:creation:root:)`). Then `wanted` (what the copy says about itself, its title "… Copy") is written
     /// to it as records, where its lines say otherwise. `completion` runs on the copy's queue with the copy's package, nil
     /// when the original has no package, or the error. `root` is resolved there too: while the data area is being opened
@@ -1546,18 +1602,32 @@ public final class FDConvStore {
         return copy
     }
 
-    /// The package `source` copied to `package` with `jsonl` as its file, in one coordinated access (the package read,
-    /// the copy written). A copy that fails leaves nothing behind (review item 7 of commit 7): the folder is removed when
-    /// this made it.
-    private static func copyPackage(_ source: URL, to package: URL, jsonl data: Data) throws {
+    private static func wholeLines(of jsonl: Data) throws -> Data {
+        let contents = ConversationFileContents.parse(jsonl)
+        guard contents.header != nil else { throw FilesChangeError.invalidDocument("conversation.jsonl has no header") }
+        return contents.skippedLineNumbers.isEmpty ? jsonl : contents.serialized()
+    }
+
+    /// The package `source` copied to `package` with `jsonl` as its file (nil: its own, without lines a crash left torn, which
+    /// nobody could open it with), in one coordinated access (the
+    /// package read, the copy written), without the files of deleted messages. A copy that fails leaves nothing behind (review item 7 of
+    /// commit 7): the folder is removed when this made it.
+    static func copyPackage(_ source: URL, to package: URL, jsonl: Data? = nil) throws {
         try DataAreaFiles.reading(source, writing: package) { source, package in
             let manager = FileManager.default
             let existed = manager.fileExists(atPath: package.path)
             do {
+                let data = try jsonl ?? wholeLines(of: Data(contentsOf: ConversationPackage.jsonlURL(package: source)))
                 try manager.createDirectory(at: package, withIntermediateDirectories: true)
                 let folder = source.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
                 if manager.fileExists(atPath: folder.path) {
-                    try manager.copyItem(at: folder, to: package.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true))
+                    let copy = package.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
+                    try manager.createDirectory(at: copy, withIntermediateDirectories: false)
+                    let files = try manager.contentsOfDirectory(atPath: folder.path)
+                    let unused = AttachmentCleanup.unused(files.map { DataAreaItems.placeholderTarget($0) ?? $0 }, in: .parse(data))
+                    for file in files where !unused.contains(DataAreaItems.placeholderTarget(file) ?? file) {
+                        try manager.copyItem(at: folder.appendingPathComponent(file), to: copy.appendingPathComponent(file))
+                    }
                 }
                 try DataAreaFiles.replaceItem(at: ConversationPackage.jsonlURL(package: package), with: data)
             } catch {
@@ -2050,10 +2120,13 @@ public final class FDConvStore {
 
     /// `nextTimestamp(parentId:)` with `latest` as the latest time in the file.
     func nextTimestamp(parentId: String?, after latest: Int64?) -> String {
-        var ms = ConversationTimestamp.milliseconds(of: now())
-        if let latest { ms = max(ms, latest + 1) }
+        var ms = nextMilliseconds(after: latest)
         if let parentId, let parentMs = tree.line(id: parentId)?.timestampMilliseconds { ms = max(ms, parentMs + 1) }
         return ConversationTimestamp.string(milliseconds: ms)
+    }
+
+    private func nextMilliseconds(after latest: Int64?) -> Int64 {
+        max(ConversationTimestamp.milliseconds(of: now()), latest.map { $0 + 1 } ?? .min)
     }
 
     private func timestamp(of record: Record) -> String {

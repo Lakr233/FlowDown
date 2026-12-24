@@ -324,6 +324,7 @@ enum MenuCommands {
             makeKeyCommand(for: .duplicateConversation, action: #selector(AppDelegate.duplicateConversationFromMenu(_:))),
             makeKeyCommand(for: .exportConversationMarkdown, action: #selector(AppDelegate.exportConversationMarkdownFromMenu(_:))),
             makeCommand(for: .exportConversationPlainText, action: #selector(AppDelegate.exportConversationPlainTextFromMenu(_:))),
+            makeCommand(for: .exportConversationFile, action: #selector(AppDelegate.exportConversationFileFromMenu(_:))),
             UIMenu(
                 title: MenuCatalogue.definition(for: .saveConversationImage).title,
                 children: buildCapturePresetElements(presets: resolvedPresets),
@@ -458,6 +459,8 @@ enum MenuCommands {
             .exportConversationMarkdown
         case #selector(AppDelegate.exportConversationPlainTextFromMenu(_:)):
             .exportConversationPlainText
+        case #selector(AppDelegate.exportConversationFileFromMenu(_:)):
+            .exportConversationFile
         case #selector(AppDelegate.saveConversationImageFromMenu(_:)):
             .saveConversationImage
         case #selector(AppDelegate.deleteConversationFromMenu(_:)):
@@ -530,7 +533,7 @@ enum MenuCommands {
             return CommandValidation(isEnabled: true)
         case .newChatWithTemplate:
             return CommandValidation(isEnabled: state.hasTemplates)
-        case .duplicateConversation:
+        case .duplicateConversation, .exportConversationFile:
             return CommandValidation(
                 isEnabled: state.hasActiveConversation && !state.isConversationEmpty && !state.isFailedMigrationReadOnly,
             )

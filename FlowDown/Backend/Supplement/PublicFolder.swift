@@ -61,12 +61,7 @@ enum PublicFolder {
 
     /// `2026-12-22 02-44-10.png`: a generated image's name, its date and time in the current time zone.
     static func imageFileName(date: Date, pathExtension: String, timeZone: TimeZone = .current) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.timeZone = timeZone
-        formatter.dateFormat = "yyyy-MM-dd HH-mm-ss"
-        return "\(formatter.string(from: date)).\(pathExtension)"
+        ConversationAttachmentFile.dateFileName(date: date, pathExtension: pathExtension, timeZone: timeZone)
     }
 
     /// `name` in `folder`, or `name 2`, `name 3`, ... (before the extension) when something is already there.

@@ -58,6 +58,7 @@ enum MenuActionID: String, CaseIterable, Hashable, Sendable {
     case exportConversationDocument
     case exportConversationMarkdown
     case exportConversationPlainText
+    case exportConversationFile
     case compressConversation
     case generateChatTemplate
     case duplicateConversation
@@ -79,6 +80,7 @@ enum MenuActionID: String, CaseIterable, Hashable, Sendable {
     case quickLookAttachment
     case copyAttachmentImage
     case shareAttachment
+    case exportAttachment
     case addAttachmentToInput
 
     // Trace search sources
@@ -283,6 +285,12 @@ enum MenuCatalogue {
                 title: String(localized: "Export Plain Text"),
                 symbol: "doc.plaintext",
             )
+        case .exportConversationFile:
+            MenuActionDefinition(
+                id: .exportConversationFile,
+                title: String(localized: "Export Conversation File"),
+                symbol: "doc.zipper",
+            )
         case .compressConversation:
             MenuActionDefinition(
                 id: .compressConversation,
@@ -432,6 +440,12 @@ enum MenuCatalogue {
                 id: .shareAttachment,
                 title: String(localized: "Share"),
                 symbol: "square.and.arrow.up",
+            )
+        case .exportAttachment:
+            MenuActionDefinition(
+                id: .exportAttachment,
+                title: String(localized: "Export Document"),
+                symbol: "square.and.arrow.down",
             )
         case .addAttachmentToInput:
             MenuActionDefinition(

@@ -22,11 +22,11 @@ final class DisposableExporter: NSObject {
         super.init()
     }
 
-    init(deletableItems: [URL], cleanupURLs: [URL]? = nil, title: String.LocalizationValue? = nil) {
+    init(deletableItems: [URL], cleanupURLs: [URL]? = nil, title: String.LocalizationValue? = nil, keepsPublicCopy: Bool = true) {
         items = deletableItems
         cleanupTargets = cleanupURLs ?? deletableItems
         self.title = title.map { String(localized: $0) }
-        keepsPublicCopy = true
+        self.keepsPublicCopy = keepsPublicCopy
         super.init()
     }
 
@@ -46,6 +46,7 @@ final class DisposableExporter: NSObject {
     static func make(
         files: [(data: Data, name: String, pathExtension: String)],
         title: String.LocalizationValue? = nil,
+        keepsPublicCopy: Bool = true,
     ) -> DisposableExporter? {
         guard !files.isEmpty else { return nil }
         let stagingDir = disposableResourcesDir.appendingPathComponent(UUID().uuidString)
@@ -77,7 +78,7 @@ final class DisposableExporter: NSObject {
             try? FileManager.default.removeItem(at: stagingDir)
             return nil
         }
-        return DisposableExporter(deletableItems: stagedURLs, cleanupURLs: [stagingDir], title: title)
+        return DisposableExporter(deletableItems: stagedURLs, cleanupURLs: [stagingDir], title: title, keepsPublicCopy: keepsPublicCopy)
     }
 
     private enum Anchor {

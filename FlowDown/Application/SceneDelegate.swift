@@ -8,6 +8,7 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
     var cancellables = Set<AnyCancellable>()
     lazy var mainController = MainController()
+    private static var lookedInInbox = false
 
     func scene(_ scene: UIScene, willConnectTo _: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
         guard let windowScene = scene as? UIWindowScene else { return }
@@ -32,6 +33,10 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             confirmClosureWhileConversationsRun(in: windowScene)
         #endif
         for urlContext in connectionOptions.urlContexts { handleIncomingURL(urlContext.url, sourceApplication: urlContext.options.sourceApplication) }
+        guard !Self.lookedInInbox else { return }
+        Self.lookedInInbox = true
+        // Behind the files this launch opens.
+        Task { @MainActor in await ConversationManager.shared.importConversationFilesLeftInInbox() }
     }
 
     func scene(_: UIScene, openURLContexts contexts: Set<UIOpenURLContext>) {
@@ -99,10 +104,11 @@ private extension SceneDelegate {
     func handleIncomingURL(_ url: URL, sourceApplication: String?) {
         if url.scheme == "flowdown" { return handleFlowDownURL(url, sourceApplication: sourceApplication) }
         guard url.scheme == "file" else { return }
-        switch url.pathExtension {
+        switch url.pathExtension.lowercased() {
         case "fdmodel", "plist": importModel(from: url)
         case "fdtemplate": importTemplate(from: url)
         case "fdmcp": importMCPServer(from: url)
+        case "fdconv": importConversation(from: url)
         default: break
         }
     }
@@ -186,6 +192,18 @@ private extension SceneDelegate {
 }
 
 extension SceneDelegate {
+    @discardableResult
+    func importConversation(from url: URL) -> Task<Void, Never> {
+        Task { @MainActor in
+            do {
+                let id = try await ConversationManager.shared.openConversationFile(at: url)
+                FlowDownLinkRouter.open(ConversationLink.Target(conversationID: id), referencingView: window)
+            } catch {
+                mainController.queueBootMessage(text: "Failed to import conversation: \(error.localizedDescription)")
+            }
+        }
+    }
+
     /// Decodes the raw path of `flowdown://new/<message>` once so bare "%" and "/" survive intact.
     static func newConversationMessage(from url: URL) -> String? {
         guard url.pathComponents.count >= 2 else { return nil }

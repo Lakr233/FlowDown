@@ -283,6 +283,7 @@ extension MessageListView {
                     Indicator.present(title: "Added", preset: .done, referencingView: self)
                 }
             },
+            findFile: { [weak self] in await self?.session?.engine?.lookAgain(for: $0, of: messageID) ?? .here(nil) },
             viewControllerProvider: { [weak self] in self?.parentViewController },
         )
     }
@@ -347,6 +348,10 @@ extension MessageListView {
             )
             controller.navigationItem.leftBarButtonItem = close
         }
+        parentViewController?.presentOnTop(Self.modalHolder(for: controller, fixedSize: fixedSize), animated: true)
+    }
+
+    static func modalHolder(for controller: UIViewController, fixedSize: Bool) -> UIViewController {
         #if targetEnvironment(macCatalyst)
             let nav = UINavigationController(rootViewController: controller)
             if fixedSize { nav.view.backgroundColor = .background }
@@ -362,7 +367,7 @@ extension MessageListView {
             }
             holder.modalPresentationStyle = .formSheet
         #endif
-        parentViewController?.presentOnTop(holder, animated: true)
+        return holder
     }
 
     @discardableResult

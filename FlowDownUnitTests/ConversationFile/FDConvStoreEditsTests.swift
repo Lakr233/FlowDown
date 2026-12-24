@@ -194,7 +194,7 @@ struct FDConvStoreEditsTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let store = try S.open(root)
         let name = try #require(try store.storeAttachment(Data("notes".utf8), type: ConversationAttachmentFile.text))
-        try store.append([S.record(M.message("u1", parent: nil, ms: 0, text: "q")), S.record(T.assistant("a1", parent: "u1", ms: 0, text: "one"))])
+        try store.append([S.record(M.message("u1", parent: nil, ms: 0, text: name)), S.record(T.assistant("a1", parent: "u1", ms: 0, text: "one"))])
         let original = try Data(contentsOf: store.jsonlURL)
         let creation = Date(timeIntervalSince1970: 1_765_800_000.5)
         let package = try store.duplicate(as: "COPY-0001", creation: creation, root: root)
