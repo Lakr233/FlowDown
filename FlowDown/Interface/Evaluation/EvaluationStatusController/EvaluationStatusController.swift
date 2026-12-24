@@ -410,7 +410,6 @@ private final class EvaluationSuiteHeaderView: UICollectionReusableView {
         $0.font = .preferredFont(forTextStyle: .body)
         $0.textColor = .accent
         $0.textAlignment = .right
-        $0.clipsToBounds = true
         $0.setContentHuggingPriority(.required, for: .horizontal)
         $0.setContentCompressionResistancePriority(.required, for: .horizontal)
     }
