@@ -16404,52 +16404,6 @@
         }
       }
     },
-    "Export Database" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Datenbank exportieren"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Export Database"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Exportar base de datos"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Exporter la base de données"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "データベースをエクスポート"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "데이터베이스 내보내기"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "导出数据库"
-          }
-        }
-      }
-    },
     "Export Document" : {
       "localizations" : {
         "de" : {
@@ -16860,52 +16814,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "导出模板"
-          }
-        }
-      }
-    },
-    "Export the database file." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Datenbankdatei exportieren."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Export the database file."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Exporta el archivo de base de datos."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Exporter le fichier de base de données."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "データベースファイルをエクスポートします。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "데이터베이스 파일을 내보냅니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "导出数据库文件。"
           }
         }
       }
@@ -19932,48 +19840,48 @@
         }
       }
     },
-    "Get control of your data, configure cloud sync, export database or reset the app." : {
+    "Get control of your data, configure cloud sync, or reset the app." : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Behalte die Kontrolle über deine Daten, konfiguriere Cloud-Sync, exportiere die Datenbank oder setze die App zurück."
+            "value" : "Behalte die Kontrolle über deine Daten, konfiguriere Cloud-Sync oder setze die App zurück."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Get control of your data, configure cloud sync, export database or reset the app."
+            "value" : "Get control of your data, configure cloud sync, or reset the app."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Toma el control de tus datos, configura la sincronización en la nube, exporta la base de datos o restablece la app."
+            "value" : "Toma el control de tus datos, configura la sincronización en la nube o restablece la app."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Prenez le contrôle de vos données, configurez la synchronisation cloud, exportez la base de données ou réinitialisez l’app."
+            "value" : "Prenez le contrôle de vos données, configurez la synchronisation cloud ou réinitialisez l’app."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "データを管理し、クラウド同期を設定、データベースをエクスポート、またはアプリをリセットします。"
+            "value" : "データを管理し、クラウド同期を設定、またはアプリをリセットします。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "데이터를 제어하고 클라우드 동기화를 구성하며 데이터베이스를 내보내거나 앱을 초기화하세요."
+            "value" : "데이터를 제어하고 클라우드 동기화를 구성하거나 앱을 초기화하세요."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "管理你的数据，配置云同步，导出数据库，重置软件。"
+            "value" : "管理你的数据，配置云同步，重置软件。"
           }
         }
       }
