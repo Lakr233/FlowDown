@@ -112,7 +112,7 @@ struct ScriptChatFilesTests {
         #expect(description == MTFlowDownScriptTool(sharedFolder: { nil }).toolDescription)
         #expect(description.contains("to give the user a file in this chat, to read and change files in the user's shared folder"))
         #expect(description.contains("Globals: FlowDown, Chat, ObjC, console.log, print."))
-        #expect(description.contains("Chat.addFile(name, text) puts a text file such as page.html in this chat, where the user can open, share and save it. Use it whenever the user wants a file."))
+        #expect(description.contains("Chat.addFile(name, text) puts a text file such as page.html in this chat, where the user can open, share and save it. Use it whenever the user wants a file. A web page opens on its own, so put its CSS and JavaScript inside the .html file."))
         #expect(description.contains("Write there only when the user asks for it or the file is already there."))
         #expect(description.contains("up to 1000000 characters per file and 10 files per run") && description.contains("It cannot make a PDF, an Office document or an archive, so say so when the user asks for one."))
     }

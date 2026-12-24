@@ -503,7 +503,8 @@ enum MessageMenuExecutor {
             let data = Data(item.textRepresentation.utf8)
             let nameExt = URL(fileURLWithPath: item.name).pathExtension
             let suffixExt = URL(fileURLWithPath: item.storageSuffix).pathExtension
-            let ext = !nameExt.isEmpty ? nameExt : (!suffixExt.isEmpty ? suffixExt : "txt")
+            // A file the model wrote (no suffix of its own) keeps its name, such as Makefile.
+            let ext = !nameExt.isEmpty || item.storageSuffix.isEmpty ? nameExt : (!suffixExt.isEmpty ? suffixExt : "txt")
             let name = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
             return (data, name.isEmpty ? "Attachment" : name, ext)
         }
