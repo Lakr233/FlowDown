@@ -220,6 +220,8 @@ final class MessageListView: UIView, UIScrollViewDelegate {
 
     private func scroll(to position: (row: Entry.ID, above: CGFloat)) -> Bool {
         guard let index = entries.firstIndex(where: { $0.id == position.row }) else { return false }
+        // A list that was laid out before its rows came counts as being at its end.
+        isAutoScrollingToBottom = false
         layoutIfNeeded()
         // Measures the rows around it first.
         listView.scrollToRow(at: index, at: .top, animated: false)
