@@ -103,6 +103,26 @@ public final class LogStore: @unchecked Sendable {
         }
     }
 
+    /// The end of the log, at most `maxBytes`, from the start of a line on: what rotated away and what is written now.
+    public func readRecent(maxBytes: Int = 5 * 1024 * 1024) -> Data {
+        queue.sync {
+            var parts: [Data] = []
+            var left = maxBytes
+            for index in 0 ... maxFiles where left > 0 {
+                guard let handle = try? FileHandle(forReadingFrom: rotatedFileURL(index: index)) else { continue }
+                defer { try? handle.close() }
+                let size = Int((try? handle.seekToEnd()) ?? 0), offset = max(0, size - left)
+                // From the byte before, to see whether a line starts at the cut.
+                try? handle.seek(toOffset: UInt64(max(0, offset - 1)))
+                var part = (try? handle.readToEnd()) ?? Data()
+                if offset > 0 { part = part.firstIndex(of: 0x0A).map { part[($0 + 1)...] } ?? Data() }
+                parts.append(part)
+                left -= size
+            }
+            return parts.reversed().reduce(into: Data()) { $0.append($1) }
+        }
+    }
+
     public func clear() { queue.sync { for index in 0 ... maxFiles { try? fileManager.removeItem(at: rotatedFileURL(index: index)) } } }
     public func flush() { queue.sync {} }
 

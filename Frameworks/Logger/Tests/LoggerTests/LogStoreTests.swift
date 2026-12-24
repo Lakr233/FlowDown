@@ -30,6 +30,21 @@ struct LogStoreTests {
         }
     }
 
+    @Test func readRecent_goesAcrossRotatedFiles_fromTheStartOfALine() throws {
+        try withStore(maxFileSize: 200, maxFiles: 4) { store in
+            for index in 10 ..< 30 { store.append(level: .info, category: "Rotate", message: "中 \(index)") }
+            store.flush()
+            let whole = String(decoding: store.readRecent(), as: UTF8.self)
+            let lines = whole.split(separator: "\n").map(String.init)
+            #expect(lines.map { String($0.suffix(2)) } == (30 - lines.count ..< 30).map(String.init) && lines.count > 10)
+            let length = lines[0].utf8.count + 1
+            for maxBytes in length * 7 ..< length * 8 {
+                #expect(String(decoding: store.readRecent(maxBytes: maxBytes), as: UTF8.self) == lines.suffix(7).map { $0 + "\n" }.joined())
+            }
+            #expect(store.readRecent(maxBytes: length - 1).isEmpty && store.readRecent(maxBytes: 0).isEmpty)
+        }
+    }
+
     @Test func errorsAreLoggedWithoutWhatTheySay_andPathsWithoutTheUser() throws {
         let room = NSError(domain: NSPOSIXErrorDomain, code: 28)
         let error = NSError(domain: NSCocoaErrorDomain, code: 640, userInfo: [NSLocalizedDescriptionKey: "Secret", NSUnderlyingErrorKey: room])
