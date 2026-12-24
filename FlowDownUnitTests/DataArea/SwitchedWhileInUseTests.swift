@@ -175,12 +175,13 @@ struct SwitchedWhileInUseTests {
             defer { try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: package.path) }
             try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: package.path)
             await #expect(throws: (any Error).self) { try await DataMaintenance.eraseAllData() }
-            try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: package.path)
             #expect(!reply.finished.value, "it still runs")
             if endsBefore { try await end() }
             #expect(ConversationManager.shared.getRichEditorObject(identifier: id)?.text == "First behind it\n\nSecond behind it\n\nTyped since")
             #expect(DataAreaFixtures.exists(draft))
 
+            // Not before: the conversation is marked as deleted by now, and goes with its draft as soon as it can.
+            try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: package.path)
             try await DataMaintenance.eraseAllData()
             if !endsBefore { try await end() }
             #expect(ConversationManager.shared.getRichEditorObject(identifier: id) == nil)
