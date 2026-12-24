@@ -430,6 +430,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         replacingPlaceholderId: String? = nil,
         onResult: @escaping @Sendable (PackageReconcileResult) -> Void,
     ) {
+        let times = MigrationTimes.current
         enqueueOnQueue { [weak self] in
             var result = PackageReconcileResult.unreadable
             defer { onResult(result) }
@@ -439,7 +440,9 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                 return
             }
             do {
-                result = try reconcileSinglePackage(path: relPath, replacing: replacingPlaceholderId?.lowercased())
+                result = try MigrationTimes.time(.index, in: times) {
+                    try self.reconcileSinglePackage(path: relPath, replacing: replacingPlaceholderId?.lowercased())
+                }
             } catch {
                 Logger.database.errorFile("[Index] cannot refresh single package \(relPath): \(error)")
             }

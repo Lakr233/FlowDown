@@ -2,6 +2,7 @@ import Combine
 import ConfigurableKit
 import Foundation
 import OrderedCollections
+import os
 import Storage
 import UIKit
 
@@ -36,6 +37,8 @@ class ConversationManager: NSObject {
     let conversations: CurrentValueSubject<OrderedDictionary<Conversation.ID, Conversation>, Never> = .init([:])
     /// The conversations of a data area as their files describe them (`ConversationFileList`).
     let files = ConversationFileList()
+    /// What the migration moved and the list takes over with the next look at the old database (`scanSoon`).
+    let waitingChanges = OSAllocatedUnfairLock(uncheckedState: WaitingListChanges())
     /// The shortest time between two looks for missed changes of an app that stays in front.
     private static let missedChangesInterval: Duration = .seconds(60)
     /// Goes on while the device sleeps, and does not follow a clock that is set back. Tests move it.
@@ -66,7 +69,12 @@ class ConversationManager: NSObject {
         checkForMissedConversationChanges()
     }
 
-    @objc private func applicationDidEnterBackground() { wasInBackground = true }
+    @objc private func applicationDidEnterBackground() {
+        wasInBackground = true
+        // The app may be suspended before their time comes.
+        showWaitingChanges()
+        Task { await Self.finishFileProviderTitles() }
+    }
 
     /// 5.x and the first 6.0 builds stored the draft of an old conversation under its id in capitals. One stored under the id in
     /// lowercase is the newer one: it stays, after what only the older one has.
@@ -208,9 +216,13 @@ class ConversationManager: NSObject {
     func scanAll() {
         // Between two data areas there is no list: what is shown stays until the next one is adopted.
         guard !files.isHoldingList else { return }
+        // Whatever waits is in what is read now.
+        waitingChanges.withLockUnchecked { _ = $0.takeAll() }
         let items = files.merging(rows: legacyConversationRowsForOverlay())
         Logger.database.infoFile("scanned \(items.count) conversations")
         conversations.send(OrderedDictionary(uniqueKeysWithValues: items.map { ($0.id, $0) }))
+        // From the end of it: on a slow device, too, most of the time is for the person.
+        waitingChanges.withLockUnchecked { $0.listedAt = .now() }
     }
 
     func initialConversation() -> Conversation {

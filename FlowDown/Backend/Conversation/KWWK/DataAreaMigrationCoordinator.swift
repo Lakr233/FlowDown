@@ -246,6 +246,9 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         /// How many records of the old iCloud history the unfinished pull had saved when it was last looked at.
         var savedRecords = 0
         var isInBackground = false
+        var heatProvider: @Sendable () -> (heat: ProcessInfo.ThermalState, savesPower: Bool) = {
+            (ProcessInfo.processInfo.thermalState, ProcessInfo.processInfo.isLowPowerModeEnabled)
+        }
 
         var isRunning: Bool {
             isStarting || launchingGeneration != nil || activeRun != nil || isBackgroundLegacyCatchUpRunning
@@ -511,6 +514,11 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     var itemFailureHook: (@Sendable (MigrationItemKey) throws -> Void)? {
         get { state.withLock { $0.itemFailureHook } }
         set { state.withLock { $0.itemFailureHook = newValue } }
+    }
+
+    var heatProvider: @Sendable () -> (heat: ProcessInfo.ThermalState, savesPower: Bool) {
+        get { state.withLock { $0.heatProvider } }
+        set { state.withLock { $0.heatProvider = newValue } }
     }
 
     var phase1DidCompleteObserver: (@Sendable (MigrationState) -> Void)? {
@@ -1033,6 +1041,40 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
 
     private func endRun(_ run: Int) {
         finish { if $0.activeRun == run { $0.activeRun = nil } }
+        // What waits for its turn while conversations are moved.
+        Task.detached(priority: .utility) { await ConversationManager.finishFileProviderTitles() }
+    }
+
+    /// Whether conversation after conversation may change now, with the app in front: once it is not, nothing can be left for later.
+    var isMovingInFront: Bool { state.withLock { $0.activeRun != nil && !$0.isInBackground } }
+
+    // MARK: Rest
+
+    /// The longest rest between two conversations.
+    private static let longestRest: Duration = .seconds(5)
+
+    /// Between two conversations of a migration, on a device that is hot or saves power: as long as the last one `took`, or
+    /// three times as long when it is about to protect itself. That makes the whole of it two or four times as long, so
+    /// minutes stay minutes. It ends as soon as somebody waits for the migration, or time is short.
+    private func rest(after took: Duration) async {
+        var rested: Duration = .zero
+        while let times = restTimes {
+            let slice = min(.milliseconds(250), min(took * times, Self.longestRest) - rested)
+            guard slice > .zero, (try? await Task.sleep(for: slice)) != nil else { return }
+            rested += slice
+        }
+    }
+
+    /// Nil: it goes on.
+    private var restTimes: Int? {
+        let (mayRest, provider) = state.withLock { (!$0.isInBackground && !$0.isBackgroundLegacyCatchUpRunning, $0.heatProvider) }
+        guard mayRest, !DataAreaSwitchCoordinator.shared.hasWaiting else { return nil }
+        let (heat, savesPower) = provider()
+        return switch heat {
+        case .critical: 3
+        case .serious: 1
+        default: savesPower ? 1 : nil
+        }
     }
 
     /// Ends something that ran, and with it starts what was asked for meanwhile: in between the session would look stopped.
@@ -2436,6 +2478,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             onConversationMigrated: onConversationMigrated,
             onLegacyPullEnded: onLegacyPullEnded,
             onLookedForLostConversations: { [weak self] in await self?.noteLookedForLostConversations() },
+            betweenConversations: { [weak self] in await self?.rest(after: $0) },
             beforeItem: beforeItem,
             itemFailureHook: itemFailure,
             shortIdsNotDownloaded: {
