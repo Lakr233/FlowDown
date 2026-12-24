@@ -68,6 +68,7 @@ final class CloudModelDataAreaBox: @unchecked Sendable {
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
+    private let syncLog = SmallFileSyncLog()
 
     var secretStore: SecretStore {
         get { state.withLock { $0.secretStore } }
@@ -149,6 +150,7 @@ final class CloudModelDataAreaBox: @unchecked Sendable {
     }
 
     func adoptLoad(_ result: SmallFileLoadResult<CloudModelFile>, areaRootPath: String) {
+        syncLog.note(result, areaRootPath: areaRootPath)
         state.withLock { s in
             if s.areaRootPath != areaRootPath {
                 s.areaRootPath = areaRootPath

@@ -40,6 +40,7 @@ final class MCPDataAreaBox: @unchecked Sendable {
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
+    private let syncLog = SmallFileSyncLog()
 
     var secretStore: SecretStore {
         get { state.withLock { $0.secretStore } }
@@ -102,6 +103,7 @@ final class MCPDataAreaBox: @unchecked Sendable {
     }
 
     func adoptLoad(_ result: SmallFileLoadResult<MCPServerFile>, areaRootPath: String) {
+        syncLog.note(result, areaRootPath: areaRootPath)
         state.withLock { s in
             if s.areaRootPath != areaRootPath {
                 s.areaRootPath = areaRootPath

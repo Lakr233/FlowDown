@@ -1502,7 +1502,7 @@ extension ConversationManager {
         let onChange: @Sendable (ConversationIndexChangeSet) -> Void = { changes in
             let pending = PendingConversationEdits.all(in: pendingFile)
             let pendingDel = readPendingDeletionState()
-            Logger.app.infoFile("[Index] delta: \(changes.summary)")
+            Logger.app.infoFile("[Index] delta: \(changes.logText)")
             DispatchQueue.main.async {
                 shared.applyIndexUpdate(changes, pendingEdits: pending, activePendingDeletionPaths: pendingDel.paths, generation: token)
             }

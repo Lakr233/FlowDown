@@ -703,6 +703,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         contents: ConversationFileContents,
         effectiveDeletedIds: inout Set<String>,
         resurrectedIds: inout Set<String>,
+        markerTimes: inout [String: Int64],
     ) -> Bool {
         guard effectiveDeletedIds.contains(id) else { return false }
         let markerURL = ConversationDeletion.markerURL(root: area.conversationsURL, conversationId: id)
@@ -731,6 +732,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                 resurrectedIds.insert(id)
                 return false
             }
+            markerTimes[id] = deletedAt
             return true
         }
     }
@@ -748,6 +750,9 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         var markersFound: Set<String> = []
         var markersGone: Set<String> = []
         var resurrectedIds: Set<String> = []
+        /// What the markers met say, and the rows that went and why, for the log.
+        var markerTimes: [String: Int64] = [:]
+        var removals: [String] = []
         let pendingFile: URL
         let pendingEdits: [PendingConversationEdit]
         let pendingPlaceholders: [String: FDConvStore.PendingDeletion]
@@ -991,7 +996,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         }
         var deleted = false
         if pass.deletedIds.contains(id) {
-            deleted = resolveDeletionMarker(id: id, contents: contents, effectiveDeletedIds: &pass.deletedIds, resurrectedIds: &pass.resurrectedIds)
+            deleted = resolveDeletionMarker(id: id, contents: contents, effectiveDeletedIds: &pass.deletedIds, resurrectedIds: &pass.resurrectedIds, markerTimes: &pass.markerTimes)
             if deleted { pass.markersFound.insert(id) } else { pass.markersGone.insert(id) }
         }
         if !deleted, pass.deletingIds.contains(id) { removeOvertakenPendingDeletion(id, contents: contents) }
@@ -1165,6 +1170,9 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             pass.noteReadable(path)
             PendingConversationEdits.discardIfDeleted(conversationId: id, packagePath: path, root: area.conversationsURL)
             pass.stats.skippedMarkedCount += 1
+            if try current != nil || editor.entry(id: id) != nil {
+                pass.removals.append("\(id) removed: marker deletedAt=\(SyncLog.time(pass.markerTimes[id])) deletedHere=\(pass.deletingIds.contains(id) ? "yes" : "no")")
+            }
             try removeCurrent()
             if try editor.entry(id: id) != nil { try editor.remove(id: id) }
             return .deleted(id)
@@ -1339,6 +1347,11 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         guard let row = try pass.editor.entry(path: path) else { return }
         try pass.editor.remove(id: row.id)
         pass.stats.removedCount += 1
+        let isConversation = row.problem == nil && !row.isPlaceholderId
+        pass.removals.append(
+            "\(isConversation ? row.id : SyncLog.name(row.id)) removed from list: package gone, "
+                + "marker=\(pass.deletedIds.contains(row.id) ? "yes" : "no") deletedHere=\(pass.deletingIds.contains(row.id) ? "yes" : "no")",
+        )
         if row.problem == nil, !row.isPlaceholderId { try settle(row.id, in: pass) }
     }
 
@@ -1346,6 +1359,8 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
 
     /// Writes what the pass changed and publishes it. `isLast` settles what only the end of a full pass knows.
     private func commit(_ pass: Pass, isLast: Bool, publish: Bool = true) throws {
+        SyncLog.info(each: pass.removals) { "\($0) conversations removed from list" }
+        pass.removals.removeAll()
         if try pass.editor.flush() { pass.stats.changed = true }
         if isLast || publish { try writeDeletedIds(of: pass) }
 

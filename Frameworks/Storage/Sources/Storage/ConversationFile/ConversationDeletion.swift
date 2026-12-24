@@ -215,7 +215,8 @@ public enum ConversationDeletion {
             throw DeletionError.invalidConversationId(conversationId)
         }
         let list = FDConvStore.pendingDeletionsURL(root: root)
-        try writeMarker(at: markerURL(root: root, conversationId: id), deletedAt: deletedAt)
+        let isWritten = try writeMarker(at: markerURL(root: root, conversationId: id), deletedAt: deletedAt)
+        SyncLog.deleted(id, deletedAt: deletedAt, isWritten: isWritten)
         let listed = FDConvStore.pendingDeletions(in: list).filter { $0.conversationId == id }
         listedWithMarker.withLock { $0.formUnion(listed) }
         // The package where it is now (renamed or moved, say), never one at its path that names another conversation. A header
@@ -353,7 +354,8 @@ public enum ConversationDeletion {
                         try FDConvStore.removePendingDeletion(entry, in: list)
                         return .resurrected(realId: realId)
                     }
-                    try writeMarker(at: markerPath, deletedAt: deletedAt)
+                    let isWritten = try writeMarker(at: markerPath, deletedAt: deletedAt)
+                    SyncLog.deleted(realId, deletedAt: deletedAt, isWritten: isWritten)
                     try? PendingConversationEdits.remove(
                         conversationId: realId,
                         packagePath: entry.package,
@@ -468,7 +470,8 @@ public enum ConversationDeletion {
             }
             if marker == nil {
                 do {
-                    try writeMarker(at: url, deletedAt: entry.deletedAt ?? nowMs)
+                    let isWritten = try writeMarker(at: url, deletedAt: entry.deletedAt ?? nowMs)
+                    SyncLog.deleted(id, deletedAt: entry.deletedAt ?? nowMs, isWritten: isWritten)
                     result.markersWritten.append(id)
                 } catch {
                     Logger.database.errorFile("[KWWK] cannot write the deletion marker of conversation \(id): \(error)")
@@ -480,6 +483,7 @@ public enum ConversationDeletion {
             finishing.append(entry)
         }
 
+        var removals: [String] = []
         let markers = markers(in: markersFolder(root: root))
         if !markers.isEmpty {
             for package in FDConvStore.packages(root: root) {
@@ -517,10 +521,15 @@ public enum ConversationDeletion {
                         return (nil, nil)
                     }
                 }) ?? (nil, nil)
-                if let removed = outcome.removed { result.removed.append(removed) }
+                if let removed = outcome.removed {
+                    result.removed.append(removed)
+                    if case let .deletedAt(deletedAt)? = markers[id] { removals.append("\(id) file removed, marker deletedAt=\(SyncLog.time(deletedAt))") }
+                }
                 if let cameBack = outcome.cameBack { result.cameBack.append(cameBack) }
             }
         }
+
+        SyncLog.info(each: removals) { "\($0) files removed, their conversations have markers" }
 
         for entry in finishing {
             let id = entry.conversationId

@@ -22,6 +22,8 @@ struct UbiquitousPackageListing {
     private var downloadFailures: [String: String] = [:]
     private var awaitingUpload: Set<String> = []
     private var downloadedMarkers: Set<String> = []
+    /// Handed on from one listing to the next (`reset`), so that what changed between them is told.
+    var log = UbiquitousListingLog()
 
     var hasStorageQuotaError: Bool { !quotaPaths.isEmpty }
     var pendingUploadCount: Int { awaitingUpload.count }
@@ -37,12 +39,15 @@ struct UbiquitousPackageListing {
 
     /// Starts over from every item.
     mutating func reset(to all: [Item]) -> DataAreaDiscovery {
+        let log = log
         self = UbiquitousPackageListing(conversationsURL: conversationsURL, deletedURL: deletedURL)
+        self.log = log
         for item in all { store(item, at: Self.path(of: item.url)) }
         let discovery = UbiquitousMetadataPackageScanner.discovery(from: all, conversationsURL: conversationsURL, deletedURL: deletedURL)
         downloadFailures = discovery.downloadFailures ?? [:]
         downloadedMarkers = discovery.deletedIds
         awaitingUpload = UbiquitousMetadataPackageScanner.pendingUploadPackagePaths(from: all, conversationsURL: conversationsURL)
+        writeLog(of: Set(items.keys), isWhole: true)
         return discovery
     }
 
@@ -126,7 +131,43 @@ struct UbiquitousPackageListing {
         }
         delta.hasStorageQuotaError = hasStorageQuotaError
         delta.downloadFailures = downloadFailures
+        writeLog(of: touched, isWhole: false)
         return delta
+    }
+
+    private mutating func writeLog(of subjects: Set<Subject>, isWhole: Bool) {
+        var listed: [String: UbiquitousListingLog.Package?] = [:]
+        var hasMarkers = isWhole
+        for subject in subjects {
+            switch subject {
+            case let .package(path): listed[path] = .some(items[subject].map(Self.logged))
+            case .marker: hasMarkers = true
+            }
+        }
+        if hasMarkers { log.take(markers: downloadedMarkers) }
+        guard isWhole || !listed.isEmpty else { return }
+        let all = items.keys
+        log.take(
+            listed, isWhole: isWhole,
+            packageCount: { all.count { if case .package = $0 { true } else { false } } }, markerCount: downloadedMarkers.count,
+        )
+    }
+
+    /// What is said of a package is said of its jsonl, or of the package itself where iCloud lists only that.
+    private static func logged(_ items: [String: Item]) -> UbiquitousListingLog.Package {
+        let main = items.first { $0.key.hasSuffix(ConversationFileFormat.jsonlFileName) || $0.key.contains(ConversationFileFormat.jsonlFileName + ".") }
+            ?? items.min { $0.key.utf8.count < $1.key.utf8.count }
+        var package = UbiquitousListingLog.Package()
+        if items.values.contains(where: \.hasUnresolvedConflicts) {
+            package.state = .conflict
+        } else if main?.value.downloadingStatus == NSMetadataUbiquitousItemDownloadingStatusNotDownloaded {
+            package.state = .notDownloaded
+        } else if main?.value.downloadingStatus == NSMetadataUbiquitousItemDownloadingStatusDownloaded {
+            package.state = .newer
+        }
+        package.upload = if items.values.contains(where: \.isAwaitingUpload) { .waiting } else { main?.value.isUploaded == true ? .uploaded : .unknown }
+        package.uploadError = items.values.compactMap(\.uploadingError).min()
+        return package
     }
 
     private static func counterpartPath(of path: String) -> String {
