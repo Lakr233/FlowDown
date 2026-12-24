@@ -10,7 +10,7 @@ We prioritize feedback submitted through the following channels. Remove keys and
   - Steps to reproduce
   - Expected behavior and actual result
   - Logs collected right after reproducing: **Settings → Support → View Logs → Share** (please redact sensitive information)
-  - If sync is involved, describe the iCloud Sync toggle status and scope under **Settings → Data**
+  - If sync is involved, describe the iCloud Sync toggle status under **Settings → Data**
 - Add a label (bug/request/question) if possible.
 
 ## 2. Discord Community
@@ -28,7 +28,7 @@ We prioritize feedback submitted through the following channels. Remove keys and
 
 - Restart the app, disable VPN/proxy tools, and try again.
 - After reproducing, immediately collect the latest logs via **Settings → Support → View Logs → Share**.
-- If it is a sync issue, confirm iCloud Sync status and scope under **Settings → Data**.
+- If it is a sync issue, confirm iCloud Sync status under **Settings → Data**.
 - If you are on TestFlight, include the version number shown at the bottom of Settings.
 
 ![Support menu (docs, GitHub, Discord, logs)](../../../res/screenshots/imgs/flowdown-support-and-documentation-menu.png)

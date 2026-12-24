@@ -35,7 +35,7 @@ export default function PricingPage() {
             "Native chat workspace for iOS, iPadOS, and macOS.",
             "OpenAI-compatible cloud model profiles.",
             "Local MLX and Apple Intelligence model workflows.",
-            "MCP client integration, web search, attachments, memory, and Shortcuts automation.",
+            "MCP client integration, attachments, and Shortcuts automation.",
             "Local-first storage with optional iCloud sync.",
           ],
         },

@@ -20,7 +20,6 @@ Docs home: https://flowdown.ai/docs
 
 - Tools and automation: https://flowdown.ai/docs/documents/capabilities/tools_automation
 - MCP tools: https://flowdown.ai/docs/documents/capabilities/mcp_integration
-- Web search: https://flowdown.ai/docs/documents/capabilities/web_search
 - Attachments: https://flowdown.ai/docs/documents/capabilities/attachments
 - Apple Shortcuts: https://flowdown.ai/docs/documents/guides/apple_shortcuts
 - Calendar workflow: https://flowdown.ai/docs/documents/guides/calendar_workflow

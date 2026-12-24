@@ -19,7 +19,7 @@ export default function AboutPage() {
       sections={[
         {
           title: "What FlowDown is",
-          body: "FlowDown combines local-first conversations, OpenAI-compatible cloud providers, on-device model options, rich Markdown rendering, attachments, web search, memory, MCP client support, and Shortcuts automation in one native iPhone, iPad, and Mac app.",
+          body: "FlowDown combines local-first conversations, OpenAI-compatible cloud providers, on-device model options, rich Markdown rendering, attachments, MCP client support, and Shortcuts automation in one native iPhone, iPad, and Mac app.",
         },
         {
           title: "Project principles",

@@ -29,7 +29,7 @@ export default function PrivacyPage() {
         },
         {
           title: "External providers",
-          body: "When a user chooses cloud models, web search, MCP tools, or iCloud sync, data may be sent to the selected provider or Apple service according to that provider's policy. Users control which providers and tools are enabled.",
+          body: "When a user chooses cloud models, MCP tools, or iCloud sync, data may be sent to the selected provider or Apple service according to that provider's policy. Users control which providers and tools are enabled.",
         },
         {
           title: "Full policy",
