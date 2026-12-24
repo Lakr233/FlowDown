@@ -422,7 +422,7 @@ struct DataAreaMigrationAppTests {
                     !statusView.isHidden && statusView.display?.tapAction == .showMigrationProgress
                 }
                 #expect(sidebar.conversationSelectionView.tableView.tableHeaderView == nil)
-                #expect(statusView.progressView.isHidden == false)
+                #expect(!statusView.progressBar.isHidden)
                 let bannerText = statusView.label.text ?? ""
                 #expect(bannerText.contains("1/3"))
                 #expect(!bannerText.contains(" · "))

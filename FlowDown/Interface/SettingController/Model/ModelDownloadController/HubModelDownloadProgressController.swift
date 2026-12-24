@@ -14,7 +14,7 @@ class HubModelDownloadProgressController: UIViewController {
     private let bottomStackView = makeStack(.vertical, spacing: 32, alignment: .center)
     private let progressContentStackView = makeStack(.vertical, spacing: 16)
     private let statusImageView = UIImageView().with { $0.contentMode = .scaleAspectFit }
-    private let progressBar = HubDownloadProgressBar()
+    private let progressBar = CapsuleProgressBar(color: .tintColor, track: .systemGray).with { $0.accessibilityLabel = String(localized: "Downloading Model") }
     private let percentageLabel = makeLabel()
     private let speedLabel = makeLabel(alignment: .right)
     private let bytesLabel = makeLabel(color: .secondaryLabel)
@@ -233,56 +233,5 @@ class HubModelDownloadProgressController: UIViewController {
             $0.numberOfLines = lines
             $0.textAlignment = alignment
         }
-    }
-}
-
-/// The bar of a download. While its size is not known, a light runs along the bar instead of a share being filled.
-final class HubDownloadProgressBar: UIView {
-    /// The share that is done, nil while the size is not known.
-    var fraction: Double? {
-        didSet {
-            guard fraction != oldValue else { return }
-            // The light has the whole bar to run in; the share grows from the start.
-            if oldValue == nil { fill.frame = directionalFrame(CGRect(x: 0, y: 0, width: 0, height: bounds.height)) }
-            update()
-        }
-    }
-
-    private let fill = UIView().with { $0.backgroundColor = .tintColor }
-    private let light = ShimmerLayer().with { $0.colors = [UIColor.clear, .white, .clear].map(\.cgColor) }
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        backgroundColor = .systemGray
-        layer.cornerRadius = 2
-        clipsToBounds = true
-        addSubview(fill)
-        isAccessibilityElement = true
-        accessibilityTraits = .updatesFrequently
-        accessibilityLabel = String(localized: "Downloading Model")
-        NotificationCenter.default.addObserver(self, selector: #selector(update), name: UIAccessibility.reduceMotionStatusDidChangeNotification, object: nil)
-        update()
-    }
-
-    @available(*, unavailable)
-    required init?(coder _: NSCoder) { fatalError() }
-
-    override func didMoveToWindow() {
-        super.didMoveToWindow()
-        update()
-    }
-
-    @objc private func update() {
-        light.stop()
-        if fraction == nil, window != nil, !UIAccessibility.isReduceMotionEnabled { light.start() }
-        fill.layer.mask = fraction == nil ? light : nil
-        accessibilityValue = fraction?.formatted(.percent.precision(.fractionLength(0)).rounded(rule: .down)) ?? String(localized: "Loading...")
-        setNeedsLayout()
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        fill.frame = directionalFrame(CGRect(x: 0, y: 0, width: bounds.width * (fraction ?? 1), height: bounds.height))
-        light.fit(width: fill.bounds.width, in: fill.bounds, rightToLeft: laysOutRightToLeft)
     }
 }

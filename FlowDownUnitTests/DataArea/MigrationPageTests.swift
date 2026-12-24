@@ -439,7 +439,7 @@ struct MigrationPageTests {
     @MainActor
     private static func indicators(in view: UIView) -> [UIView] {
         guard !view.isHidden, view.alpha > 0 else { return [] }
-        let isOne = view is UIActivityIndicatorView || view is UIProgressView
+        let isOne = view is UIActivityIndicatorView || view is UIProgressView || view is CapsuleProgressBar
             || (view as? UIButton)?.configuration?.showsActivityIndicator == true
         return (isOne ? [view] : []) + view.subviews.flatMap(indicators)
     }

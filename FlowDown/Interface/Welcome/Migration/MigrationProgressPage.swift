@@ -409,12 +409,7 @@ final class MigrationStepCell: UITableViewCell {
         $0.adjustsFontSizeToFitWidth = true
         $0.minimumScaleFactor = 0.6
     }
-    let bar = UIProgressView(progressViewStyle: .default).with {
-        $0.tintColor = .accent
-        $0.trackTintColor = .tertiarySystemFill
-        $0.layer.cornerRadius = 3
-        $0.clipsToBounds = true
-    }
+    let bar = CapsuleProgressBar(color: .accent)
     let spinner = UIActivityIndicatorView(style: .medium)
     let icon = MigrationStepCell.makeCheckmark()
     private let line = UIStackView()
@@ -492,9 +487,9 @@ final class MigrationStepCell: UITableViewCell {
             icon.tintColor = item.status == .completed ? .accent : .systemOrange
         }
 
-        let isMoving = !bar.isHidden && item.fraction != nil && window != nil && !UIAccessibility.isReduceMotionEnabled
+        // The share before the bar is shown: one that appears has nowhere to slide from.
+        bar.fraction = item.fraction
         bar.isHidden = item.fraction == nil
-        bar.setProgress(Float(item.fraction ?? 0), animated: isMoving)
 
         accessibilityLabel = nameLabel.text
         accessibilityValue = [detailLabel.text, item.status == .completed ? String(localized: "Done") : nil]

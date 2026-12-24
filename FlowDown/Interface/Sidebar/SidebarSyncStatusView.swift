@@ -17,12 +17,7 @@ final class SidebarSyncStatusView: UIView {
         $0.setContentHuggingPriority(.defaultLow, for: .horizontal)
     }
 
-    let progressView = UIProgressView(progressViewStyle: .bar).with {
-        $0.progressTintColor = .accent
-        $0.trackTintColor = .tertiarySystemFill
-        $0.layer.cornerRadius = 1
-        $0.clipsToBounds = true
-    }
+    let progressBar = CapsuleProgressBar(color: .accent).with { $0.isHidden = true }
 
     private(set) var display: SidebarSyncStatusDisplay?
     /// Called when the row is tapped with the action of the state currently shown.
@@ -37,7 +32,7 @@ final class SidebarSyncStatusView: UIView {
         isAccessibilityElement = true
         accessibilityTraits = .button
 
-        let stack = UIStackView(arrangedSubviews: [label, progressView]).with {
+        let stack = UIStackView(arrangedSubviews: [label, progressBar]).with {
             $0.axis = .vertical
             $0.alignment = .fill
             $0.spacing = 4
@@ -49,9 +44,7 @@ final class SidebarSyncStatusView: UIView {
             make.top.greaterThanOrEqualToSuperview()
             make.bottom.lessThanOrEqualToSuperview()
         }
-        progressView.snp.makeConstraints { make in
-            make.height.equalTo(2)
-        }
+        progressBar.snp.makeConstraints { $0.height.equalTo(4) }
         addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(handleTap)))
     }
 
@@ -97,6 +90,7 @@ final class SidebarSyncStatusView: UIView {
         self.display = display
         guard let display else {
             isHidden = true
+            progressBar.isHidden = true
             label.text = nil
             accessibilityLabel = nil
             return
@@ -105,12 +99,9 @@ final class SidebarSyncStatusView: UIView {
         label.text = display.text
         label.textColor = display.isWarning ? .systemOrange : .secondaryLabel
         accessibilityLabel = display.text
-        if let progress = display.progress {
-            progressView.isHidden = false
-            progressView.setProgress(Float(progress), animated: false)
-        } else {
-            progressView.isHidden = true
-        }
+        // The share before the bar is shown: one that appears has nowhere to slide from.
+        progressBar.fraction = display.progress
+        progressBar.isHidden = display.progress == nil
     }
 
     @objc func handleTap() {
