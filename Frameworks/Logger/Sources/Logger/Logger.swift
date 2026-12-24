@@ -35,6 +35,15 @@ public extension Logger {
     }
 }
 
+public extension Error {
+    /// Domain and code, also of the error under it. What an error says of itself may hold a text, a title or an address.
+    var logCode: String {
+        let error = self as NSError
+        let underlying = (error.userInfo[NSUnderlyingErrorKey] as? NSError).map { " (\($0.domain) \($0.code))" } ?? ""
+        return "\(error.domain) \(error.code)\(underlying)"
+    }
+}
+
 public final class LogStore: @unchecked Sendable {
     public static let shared = LogStore()
 
@@ -64,7 +73,8 @@ public final class LogStore: @unchecked Sendable {
         let now = Date()
         queue.async { [weak self] in
             guard let self else { return }
-            let line = Data("\(timestampFormatter.string(from: now)) [\(level.rawValue)] [\(category)] \(message)\n".utf8)
+            let text = Self.userFolder.map { message.replacingOccurrences(of: $0, with: "~") } ?? message
+            let line = Data("\(timestampFormatter.string(from: now)) [\(level.rawValue)] [\(category)] \(text)\n".utf8)
             do {
                 if !fileManager.fileExists(atPath: logFileURL.path) {
                     try fileManager.createDirectory(at: logDirectory, withIntermediateDirectories: true)
@@ -114,6 +124,12 @@ public final class LogStore: @unchecked Sendable {
         }
         fileManager.createFile(atPath: logFileURL.path, contents: nil)
     }
+
+    /// `/Users/<name>` on a Mac: paths in messages would tell who it is.
+    static let userFolder: String? = {
+        let parts = NSHomeDirectory().split(separator: "/")
+        return parts.count >= 2 && parts[0] == "Users" ? "/Users/\(parts[1])" : nil
+    }()
 
     static func defaultBaseDirectory() -> URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first ?? URL(fileURLWithPath: NSTemporaryDirectory())

@@ -121,7 +121,7 @@ extension ConversationSession {
         do {
             try await doInfereExecuteCore(inputObject, modelCapabilities, &requestMessages, modelID, historyCount: historyCount, resending: resending, turnUserMessageID: &turnUserMessageID)
         } catch {
-            logger.errorFile("\(error.localizedDescription)")
+            logger.errorFile("send failed in conversation \(id): \(error.logCode)")
             finalizeInterruptedReasoning()
             let cloudFailureText = modelID == PrivateCloudComputeCenter.modelIdentifier ? PrivateCloudComputeCenter.shared.failureText(from: error) : nil
             let sanitized = cloudFailureText ?? error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -149,7 +149,7 @@ extension ConversationSession {
         assert(!Thread.isMainThread)
         let index = linkedContents.count + 1
         linkedContents[index] = url
-        Logger.app.infoFile("request link content index: \(index) for url: \(url)")
+        Logger.app.infoFile("request link content index: \(index)")
         return index
     }
 
@@ -309,7 +309,7 @@ extension ConversationSession {
         await requestUpdate()
 
         if !message.document.isEmpty {
-            logger.infoFile("\(message.document)")
+            logger.infoFile("reply \(message.objectId) received: \(message.document.count) characters")
             message.update(\.document, to: Self.resolveReferences(in: message.document, with: linkedContents.mapValues(\.absoluteString)))
         }
         if message.document.isEmpty, !generatedImages.isEmpty {

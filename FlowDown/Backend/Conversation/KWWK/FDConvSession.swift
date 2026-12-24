@@ -2128,7 +2128,7 @@ final class FDConvSession: @unchecked Sendable {
         do {
             return try storedAttachmentBlock(attachment)
         } catch {
-            Logger.app.errorFile("[KWWK] cannot store attachment \(attachment.name): \(error)")
+            Logger.app.errorFile("[KWWK] cannot store an attachment: \(error.logCode)")
             return nil
         }
     }
@@ -2400,10 +2400,10 @@ final class FDConvSession: @unchecked Sendable {
         } catch is CancellationError {
             turn.cancelled = true
         } catch let error as UnsavedMessage {
-            Logger.app.errorFile("[KWWK] the message was not sent, it could not be written: \(error.underlying)")
+            Logger.app.errorFile("[KWWK] the message was not sent, it could not be written: \(error.underlying.logCode)")
             unsaved = error
         } catch {
-            Logger.app.errorFile("[KWWK] send failed: \(error)")
+            Logger.app.errorFile("[KWWK] send failed: \(error.logCode)")
             turn.failed = true
             // What arrived of the reply first, then the error, as for an error the model sends (`endReply`).
             if let live = turn.live {

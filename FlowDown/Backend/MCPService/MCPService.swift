@@ -153,7 +153,7 @@ class MCPService {
             for await (name, error) in group {
                 done += 1
                 if let error {
-                    Logger.network.errorFile("failed to prepare server \(name): \(error.localizedDescription)")
+                    Logger.network.errorFile("failed to prepare a server: \(error.logCode)")
                     errors.append(error)
                 }
                 progress?(String(localized: "Connecting to \(name) (\(done)/\(total))"))
@@ -294,7 +294,7 @@ class MCPService {
             do {
                 try await connect(connection, to: server)
             } catch {
-                Logger.network.errorFile("failed to connect to server \(serverID): \(error.localizedDescription)")
+                Logger.network.errorFile("failed to connect to server \(serverID): \(error.logCode)")
                 await MainActor.run {
                     if self.connectionFlights[serverID]?.generation == generation { self.connectionFlights[serverID] = nil }
                     if self.connections[serverID] == nil { self.updateServerStatus(serverID, status: .disconnected) }
@@ -434,7 +434,7 @@ class MCPService {
                 await MainActor.run { self.toolInfoCache[serverID] = toolInfos }
                 allTools.append(contentsOf: toolInfos)
             } catch {
-                Logger.network.errorFile("failed to acquire tools from \(serverID): \(error.localizedDescription)")
+                Logger.network.errorFile("failed to acquire tools from \(serverID): \(error.logCode)")
                 await replaceConnectionIfSessionLost(connection, for: serverID, after: error)
             }
         }

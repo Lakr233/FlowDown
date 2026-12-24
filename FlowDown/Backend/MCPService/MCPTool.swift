@@ -44,7 +44,7 @@ final class MCPTool: ModelTool, @unchecked Sendable {
         let result = try await mcpService.callTool(name: toolInfo.name, arguments: callArguments(from: arguments.json), from: toolInfo.serverID)
         let output = MCPToolContent.output(from: result.content)
         if result.isError == true {
-            Logger.network.errorFile("MCP Tool \(toolInfo.name) returned error: \(output.text)")
+            Logger.network.errorFile("MCP Tool \(toolInfo.name) returned an error: \(output.text.count) characters")
             throw ModelToolError.failure(output.text.isEmpty ? String(localized: "The MCP server reported an error.") : output.text)
         }
         return output

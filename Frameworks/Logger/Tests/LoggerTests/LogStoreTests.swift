@@ -30,6 +30,18 @@ struct LogStoreTests {
         }
     }
 
+    @Test func errorsAreLoggedWithoutWhatTheySay_andPathsWithoutTheUser() throws {
+        let room = NSError(domain: NSPOSIXErrorDomain, code: 28)
+        let error = NSError(domain: NSCocoaErrorDomain, code: 640, userInfo: [NSLocalizedDescriptionKey: "Secret", NSUnderlyingErrorKey: room])
+        #expect(error.logCode == "NSCocoaErrorDomain 640 (NSPOSIXErrorDomain 28)")
+        guard let user = LogStore.userFolder else { return }
+        try withStore { store in
+            store.append(level: .info, category: "Tests", message: "cannot write \(user)/Documents/a")
+            store.flush()
+            #expect(store.readTail().hasSuffix("cannot write ~/Documents/a\n"))
+        }
+    }
+
     @Test func rotationRollsOverAndClearRemovesAllFiles() throws {
         try withStore(maxFileSize: 128, maxFiles: 2) { store in
             let fm = FileManager.default

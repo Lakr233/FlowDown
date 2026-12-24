@@ -164,7 +164,7 @@ extension ConversationSession {
             }
             return metadata
         } catch {
-            Logger.model.errorFile("failed to generate conversation metadata: \(error)")
+            Logger.model.errorFile("failed to generate conversation metadata: \(error.logCode)")
             return nil
         }
     }
