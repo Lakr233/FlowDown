@@ -7,6 +7,16 @@ enum DataAreaSwitchOutcome: Sendable {
     case switched(area: any DataArea, report: DataAreaMergeReport)
     case stayedLocal(area: (any DataArea)?, status: DataAreaSyncStatus)
     case alreadyActive(area: (any DataArea)?)
+
+    /// In the log.
+    var logText: String {
+        switch self {
+        case let .switched(area, report):
+            "switched area=\(area.kind.rawValue) waiting=\(report.waitingForDownload.count) failed=\(report.failedItems.count)"
+        case let .stayedLocal(_, status): "stayedLocal status=\(status.logName)"
+        case let .alreadyActive(area): "alreadyActive area=\(area?.kind.rawValue ?? "none")"
+        }
+    }
 }
 
 /// Non-reentrant async FIFO gate serializing data-area switches, live account changes, erase, delete, and reset so
@@ -202,7 +212,8 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
     /// turning ON, or non-destructive iCloud -> Local copy when turning OFF).
     @discardableResult
     func setSyncEnabled(_ enabled: Bool) async throws -> DataAreaSwitchOutcome {
-        try await gate.withLock {
+        SyncLog.info("switch requested \(enabled ? "on" : "off")")
+        return try await gate.withLock {
             await DataAreaSyncStatusMonitor.shared.setSwitching(true)
             do {
                 let outcome: DataAreaSwitchOutcome = if enabled {
@@ -210,6 +221,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
                 } else {
                     try await disableSyncLocked()
                 }
+                SyncLog.info("switch \(enabled ? "on" : "off"): \(outcome.logText)")
                 await MainActor.run {
                     DataAreaSyncStatusMonitor.shared.setSwitching(false, triggerRefresh: false)
                 }
@@ -217,6 +229,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
                 continueMoveAfterDownloads()
                 return outcome
             } catch {
+                SyncLog.error("switch \(enabled ? "on" : "off") failed: \(error.logCode)")
                 await MainActor.run {
                     DataAreaSyncStatusMonitor.shared.setSwitching(false, triggerRefresh: false)
                 }

@@ -114,7 +114,7 @@ final class MCPOAuthManager: @unchecked Sendable {
             setState(hasClient || discovery.registrationEndpoint != nil ? .signInRequired : .clientIDRequired, for: serverID)
         } catch is CancellationError { return }
         catch {
-            Logger.network.errorFile("mcp oauth discovery failed for \(serverID): \(error.localizedDescription)")
+            Logger.network.errorFile("mcp oauth discovery failed for \(serverID): \(error.logCode)")
             setState(.unsupported(error.localizedDescription), for: serverID)
         }
     }
@@ -256,7 +256,7 @@ final class MCPOAuthAuthorizer: HTTPClientAuthorizer, @unchecked Sendable {
                 } catch let rejected as MCPOAuthHTTPClient.TokenRejected where rejected.endsSignIn {
                     manager.store.setTokens(nil, for: serverID)
                 } catch {
-                    Logger.network.errorFile("mcp oauth refresh failed for \(serverID): \(error.localizedDescription)")
+                    Logger.network.errorFile("mcp oauth refresh failed for \(serverID): \(error.logCode)")
                     manager.setState(.signInRequired, for: serverID)
                     return false
                 }

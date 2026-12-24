@@ -335,7 +335,7 @@ extension MenuHost {
         do {
             data = try encode()
         } catch {
-            Logger.app.errorFile("failed to encode item for drag: \(error)")
+            Logger.app.errorFile("failed to encode item for drag: \(error.logCode)")
             return nil
         }
         let provider = NSItemProvider()
@@ -367,7 +367,7 @@ extension MenuHost {
                     try onData(data)
                     imported += 1
                 } catch {
-                    Logger.app.errorFile("failed to import dropped \(label): \(error)")
+                    Logger.app.errorFile("failed to import dropped \(label): \(error.logCode)")
                     errors.append(error)
                 }
             }

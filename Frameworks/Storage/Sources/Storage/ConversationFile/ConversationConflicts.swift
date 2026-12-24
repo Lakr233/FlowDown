@@ -21,6 +21,8 @@ public enum ConversationConflicts {
     public static func resolve(package: URL, versions: any DataAreaVersionProvider) throws -> Bool {
         let jsonl = ConversationPackage.jsonlURL(package: package)
         guard !versions.conflictVersions(of: jsonl).isEmpty || !versions.conflictVersions(of: package).isEmpty else { return false }
+        var log: (inputs: [ConversationFileContents], result: ConversationMerge.Result)?
+        var unreadCount = 0
         let (count, unread) = try DataAreaFiles.writing(package, options: .forMerging) { actual -> (Int, (any Error)?) in
             let current = ConversationPackage.jsonlURL(package: actual)
             // Listed again: the write may have waited long, and what came meanwhile is merged too.
@@ -36,7 +38,7 @@ public enum ConversationConflicts {
                 do {
                     try files.append(Data(contentsOf: version.url))
                     mergedFiles.append(version)
-                } catch { unread = unread ?? error }
+                } catch { (unread, unreadCount) = (unread ?? error, unreadCount + 1) }
             }
             for version in packageVersions {
                 do {
@@ -44,19 +46,39 @@ public enum ConversationConflicts {
                     try copyMissingAttachments(from: version.url, into: actual)
                     files.append(theirs)
                     mergedPackages.append(version)
-                } catch { unread = unread ?? error }
+                } catch { (unread, unreadCount) = (unread ?? error, unreadCount + 1) }
             }
             let count = mergedFiles.count + mergedPackages.count
             guard count > 0 else { return (0, unread) }
-            let merged = try ConversationMerge.merge(files).data
+            let inputs = files.map(ConversationFileContents.parse)
+            let result = try ConversationMerge.merge(contents: inputs)
+            let merged = result.data
             if merged != existing { try DataAreaFiles.replaceItem(at: current, with: merged) }
+            log = (inputs, result)
             if !mergedFiles.isEmpty { try versions.removeConflictVersions(mergedFiles, of: current) }
             if !mergedPackages.isEmpty { try versions.removeConflictVersions(mergedPackages, of: actual) }
             return (count, unread)
         }
-        if count > 0 { Logger.database.infoFile("[KWWK] merged \(count) conflict versions of \(package.lastPathComponent)") }
+        if count > 0, let log { note(log.result, of: log.inputs, versions: count, unread: unreadCount, package: package) }
         if let unread { throw unread }
         return count > 0
+    }
+
+    /// Whether anything was lost is seen from the counts: `result` is what was here and what only the others had.
+    private static func note(
+        _ result: ConversationMerge.Result, of inputs: [ConversationFileContents], versions: Int, unread: Int, package: URL,
+    ) {
+        func byId(_ lines: [ConversationLine]) -> [String: Set<Data>] {
+            lines.reduce(into: [:]) { found, line in if let id = line.id { found[id, default: []].insert(line.raw) } }
+        }
+        let here = byId(inputs[0].lines), others = byId(inputs.dropFirst().flatMap(\.lines))
+        SyncLog.info(
+            "conflict \(SyncLog.package(package)) versions=\(versions) here=\(here.count) others=\(others.count) "
+                + "onlyHere=\(here.keys.count { others[$0] == nil }) onlyOthers=\(others.keys.count { here[$0] == nil }) "
+                + "sameIdDiffers=\(here.count { mine in others[mine.key].map { $0 != mine.value } ?? false }) "
+                + "result=\(result.contents.lines.count) droppedLines=\(result.droppedLineCount) unread=\(unread) "
+                + "last=\(SyncLog.record(result.contents.lines.last))",
+        )
     }
 
     /// `resolve` for a package of a data area, with the versions that area has. Nothing outside every data area.

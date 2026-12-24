@@ -125,7 +125,7 @@ private extension SceneDelegate {
 
     func importFileData(from url: URL, kind: String, onFailure: @escaping @MainActor (Error) -> Void, handle: @escaping @MainActor (Data) throws -> Void) {
         let fail: @MainActor (Error) -> Void = { error in
-            Logger.app.errorFile("failed to import \(kind) from URL: \(url), error: \(error)")
+            Logger.app.errorFile("failed to import \(kind): \(error.logCode)")
             onFailure(error)
         }
         do {
@@ -158,7 +158,7 @@ private extension SceneDelegate {
     func handleFlowDownURL(_ url: URL, sourceApplication: String?) {
         // OAuth redirects belong to ASWebAuthenticationSession; never read or log stray callbacks.
         guard url.host()?.lowercased() != MCPOAuthManager.callbackHost else { return }
-        Logger.app.infoFile("handling incoming message: \(url) from: \(sourceApplication ?? "unknown")")
+        Logger.app.infoFile("handling incoming message from: \(sourceApplication ?? "unknown")")
         let source = FlowDownURLSource(sourceApplication: sourceApplication)
         #if DEBUG
             if DebugExternalPackageOps.handleIfEnabled(url, source: source) { return }

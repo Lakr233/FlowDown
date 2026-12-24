@@ -747,12 +747,12 @@ struct IncrementalConversationListTests {
             ConversationManager.listConversationFilesAtLaunch()
             await manager.conversationFilesListed()
             try await ConvTest.waitUntil(timeout: .seconds(15)) { manager.conversations.value.count == 2 }
-            #expect(manager.conversations.value[removedId] != nil)
-            #expect(manager.conversations.value[keptId] != nil)
+            #expect(manager.conversations.value[removedId.lowercased()] != nil)
+            #expect(manager.conversations.value[keptId.lowercased()] != nil)
 
             try FileManager.default.removeItem(at: removedPackage)
-            try await ConvTest.waitUntil(timeout: .seconds(15)) { manager.conversations.value[removedId] == nil }
-            #expect(Array(manager.conversations.value.keys) == [keptId])
+            try await ConvTest.waitUntil(timeout: .seconds(15)) { manager.conversations.value[removedId.lowercased()] == nil }
+            #expect(Array(manager.conversations.value.keys) == [keptId.lowercased()])
         }
     }
 

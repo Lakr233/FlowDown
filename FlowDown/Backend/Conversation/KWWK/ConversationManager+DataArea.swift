@@ -183,7 +183,7 @@ final class ConversationFileList: @unchecked Sendable {
         }
 
         init(indexEntry entry: ConversationIndexEntry, existingConversation: Conversation? = nil) {
-            id = entry.problem == nil ? entry.originalId : entry.id
+            id = entry.id
             creation = entry.creationDate
             info = entry.info
             iconData = ConversationIcon.resolvedCachedData(for: entry.icon, cachedAttachmentData: entry.iconData)
@@ -1502,7 +1502,7 @@ extension ConversationManager {
         let onChange: @Sendable (ConversationIndexChangeSet) -> Void = { changes in
             let pending = PendingConversationEdits.all(in: pendingFile)
             let pendingDel = readPendingDeletionState()
-            Logger.app.infoFile("[Index] delta: \(changes.summary)")
+            Logger.app.infoFile("[Index] delta: \(changes.logText)")
             DispatchQueue.main.async {
                 shared.applyIndexUpdate(changes, pendingEdits: pending, activePendingDeletionPaths: pendingDel.paths, generation: token)
             }

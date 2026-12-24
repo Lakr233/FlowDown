@@ -201,7 +201,7 @@ enum ChatTemplateMenuExecutor {
                 title: "Export Template",
             ).run(anchor: barItem, fallback: controller.view, presenter: controller)
         } catch {
-            Logger.app.errorFile("failed to export chat template: \(error)")
+            Logger.app.errorFile("failed to export chat template: \(error.logCode)")
         }
     }
 
@@ -313,7 +313,7 @@ enum MCPServerMenuExecutor {
                 keepsPublicCopy: false,
             ).run(anchor: barItem, fallback: controller.view, presenter: controller)
         } catch {
-            Logger.app.errorFile("failed to export MCP server: \(error)")
+            Logger.app.errorFile("failed to export MCP server: \(error.logCode)")
         }
     }
 

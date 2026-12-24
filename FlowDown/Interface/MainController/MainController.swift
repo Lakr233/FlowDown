@@ -587,7 +587,7 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
     @objc func searchConversationsFromMenu(_: Any? = nil) { sidebar.searchButton.delegate?.searchButtonDidTap() }
 
     func sendMessageToCurrentConversation(_ message: String) {
-        Logger.app.infoFile("attempting to send message: \(message)")
+        Logger.app.infoFile("attempting to send message: \(message.count) characters")
         guard let conversationID = chatView.conversationIdentifier else { return }
         guard ConversationManager.shared.conversationExists(conversationID) else {
             showErrorAlert(title: "Conversation Missing", message: "The selected conversation could not be found. Please choose another conversation or create a new one.")

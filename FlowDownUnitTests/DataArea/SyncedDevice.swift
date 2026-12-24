@@ -129,6 +129,8 @@ final class SyncedDevice {
         let sandbox = try DataAreaSandbox(label)
         defer { sandbox.finish() }
         let device = try SyncedDevice(sandbox, keychain: keychain, puller: puller, oldDatabase: oldDatabase)
+        // The app starts with an empty list; the test host's may hold a conversation its sidebar made a moment ago.
+        await ConversationManager.shared.files.resetAndStopReconciler()
         do {
             try await body(device)
         } catch {

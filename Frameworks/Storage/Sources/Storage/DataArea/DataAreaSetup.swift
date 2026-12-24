@@ -377,7 +377,7 @@ public enum DataAreaSetup {
             }
             if previous != state, isMoveRecorded { try state.write(to: directories.state) }
             let change = previous.flatMap { $0.sameAccount(as: state) ? nil : DataAreaRootChange(previous: $0, current: state) }
-            Logger.database.infoFile("[DataArea] using the \(area.kind.rawValue) data area (\(area.identity))\(change.map { ", was \($0.previous.identity)" } ?? "")")
+            SyncLog.started(area: area, environment: environment, was: change?.previous)
             if post {
                 // Posted from a queue of their own: an observer on the main queue must not wait for a main thread that
                 // waits for this setup.

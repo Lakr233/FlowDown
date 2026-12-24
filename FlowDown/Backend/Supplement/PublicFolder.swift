@@ -211,12 +211,12 @@ enum PublicFolder {
             let exports = try folder(.exports, in: root, fileManager: fileManager)
             return allowedItems.compactMap { item in
                 do { return try copy(item, named: item.lastPathComponent, into: exports, fileManager: fileManager) } catch {
-                    Logger.app.errorFile("[PublicFolder] cannot keep a copy of an export: \(error)")
+                    Logger.app.errorFile("[PublicFolder] cannot keep a copy of an export: \(error.logCode)")
                     return nil
                 }
             }
         } catch {
-            Logger.app.errorFile("[PublicFolder] cannot make the exports folder: \(error)")
+            Logger.app.errorFile("[PublicFolder] cannot make the exports folder: \(error.logCode)")
             return []
         }
     }
@@ -238,7 +238,7 @@ enum PublicFolder {
             let images = try folder(.generatedImages, in: root, fileManager: fileManager)
             return try write(bytes, named: imageFileName(date: date, pathExtension: ext), into: images, fileManager: fileManager)
         } catch {
-            Logger.app.errorFile("[PublicFolder] cannot keep a copy of a generated image: \(error)")
+            Logger.app.errorFile("[PublicFolder] cannot keep a copy of a generated image: \(error.logCode)")
             return nil
         }
     }
@@ -327,11 +327,11 @@ enum PublicFolder {
         Kind.allCases.compactMap { kind in
             if renaming {
                 do { try renameToAppLanguage(kind, in: root) } catch {
-                    Logger.app.errorFile("[PublicFolder] cannot rename a folder to the app's language: \(error)")
+                    Logger.app.errorFile("[PublicFolder] cannot rename a folder to the app's language: \(error.logCode)")
                 }
             }
             do { return try folder(kind, in: root) } catch {
-                Logger.app.errorFile("[PublicFolder] cannot make a folder: \(error)")
+                Logger.app.errorFile("[PublicFolder] cannot make a folder: \(error.logCode)")
                 return nil
             }
         }
@@ -356,7 +356,7 @@ enum PublicFolder {
                 staged.append(target)
             }
         } catch {
-            Logger.app.errorFile("[PublicFolder] cannot stage an export: \(error)")
+            Logger.app.errorFile("[PublicFolder] cannot stage an export: \(error.logCode)")
         }
         queue.async {
             defer { try? fileManager.removeItem(at: staging) }

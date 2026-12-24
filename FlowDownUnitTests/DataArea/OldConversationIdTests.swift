@@ -35,6 +35,27 @@ struct OldConversationIdTests {
         }
     }
 
+    /// Drafts are stored under ids without capitals; a file can still have its own id with them (one a person put there).
+    @Test @MainActor
+    func `what is typed in a conversation whose file has its id in capitals is there after a restart`() async throws {
+        try await Self.withFirstLaunch("capitals") { screen in
+            let root = try #require(FDConvDataArea.activeArea).conversationsURL
+            let id = Self.bread.lowercased()
+            let package = try #require(FDConvStore.existingPackage(conversationId: id, root: root))
+            let file = ConversationPackage.jsonlURL(package: package)
+            let text = try String(contentsOf: file, encoding: .utf8)
+            try text.replacingOccurrences(of: "\"\(id)\"", with: "\"\(Self.bread)\"").write(to: file, atomically: true, encoding: .utf8)
+            try await Self.start(screen)
+            try #require(String(contentsOf: file, encoding: .utf8).contains("\"\(Self.bread)\""))
+
+            screen.type("Not sent yet")
+            await ConversationManager.shared.saveRichEditorObjectsNow()
+            try await Self.start(screen)
+            #expect(screen.composer == "Not sent yet")
+            #expect(Self.sessions(of: Self.bread) == 1)
+        }
+    }
+
     struct Stored: Sendable, CustomTestStringConvertible {
         let old: String
         let newer: String?

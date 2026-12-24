@@ -437,9 +437,13 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
         public let modificationDate: Date?
         /// Whether `NSMetadataUbiquitousItemUploadingErrorKey` indicates an iCloud storage quota error.
         public let isQuotaError: Bool
-        /// True when `NSMetadataUbiquitousItemIsUploadedKey` reports the item has local changes not yet in iCloud.
+        /// `NSMetadataUbiquitousItemIsUploadedKey`, or nil if unavailable.
+        public let isUploaded: Bool?
+        /// True when `isUploaded` reports the item has local changes not yet in iCloud.
         /// Display only: feeds the sidebar "Uploading N conversations" count, never sync decisions.
-        public let isAwaitingUpload: Bool
+        public var isAwaitingUpload: Bool { isUploaded == false }
+        /// `NSMetadataUbiquitousItemUploadingErrorKey`: domain and code, for the log.
+        public let uploadingError: String?
         /// `NSMetadataUbiquitousItemDownloadingErrorKey`: why iCloud could not download the item.
         public let downloadingError: String?
         /// `NSMetadataUbiquitousItemHasUnresolvedConflictsKey`.
@@ -462,7 +466,8 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
             self.fileSize = fileSize
             self.modificationDate = modificationDate
             self.isQuotaError = isQuotaError || DataAreaStorageQuotaError.isQuotaError(uploadingError)
-            isAwaitingUpload = isUploaded == false
+            self.isUploaded = isUploaded
+            self.uploadingError = uploadingError?.logCode
             self.downloadingError = downloadingError?.localizedDescription
         }
     }
@@ -608,6 +613,7 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
         let snapshots = (query.results as? [NSMetadataItem] ?? []).compactMap(Self.snapshot(of:))
         query.enableUpdates()
         var listing = UbiquitousPackageListing(conversationsURL: conversationsURL, deletedURL: deletedURL)
+        if let previous = self.listing { listing.log = previous.log }
         let discovery = listing.reset(to: snapshots)
         self.listing = listing
         noteAreaState(of: listing)

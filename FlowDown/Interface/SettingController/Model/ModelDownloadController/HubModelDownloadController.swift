@@ -162,7 +162,7 @@ class HubModelDownloadController: UIViewController {
             let models: [HubModelSummary]
             do { models = try await hub.search(query, transport: transport) } catch {
                 if Task.isCancelled { return }
-                Logger.model.errorFile("model search failed on \(hub.source.rawValue): \(error)")
+                Logger.model.errorFile("model search failed on \(hub.source.rawValue): \(error.logCode)")
                 models = []
             }
             guard !Task.isCancelled, let self else { return }

@@ -2368,6 +2368,17 @@ public final class FDConvStore {
         return true
     }
 
+    /// How many records there are now and which is the last, for the log (`SyncLog`). What it returns is called on the
+    /// conversation's queue, once the writes handed to it before are done, and adds the size of the file.
+    public func logMark() -> @Sendable () -> String {
+        let mark = "records=\(contents.lines.count) last=\(SyncLog.record(contents.lines.last))"
+        return { [unwritten, location] in
+            let missing = unwritten.lines.count
+            let size = LocalDirectoryPackageScanner.jsonlStat(of: ConversationPackage.jsonlURL(package: location.url)).size
+            return "\(mark) bytes=\(size)\(missing > 0 ? " unwritten=\(missing)" : "")"
+        }
+    }
+
     /// Replaces in-memory contents with what was read from disk after an async write failed (`contents(at:with:)`; Ato
     /// 5738 item 1).
     public func replaceContentsFromFile(_ file: ConversationFileContents) {

@@ -76,7 +76,7 @@ final class ConversationSessionManager {
         if session.engine != nil, session.currentTask != nil {
             // The 6.0 path: a send still ending (stopped, not done) writes its last rows; rebuilding now would drop them.
             logger.debugFile("Defer refresh for session \(String(describing: session.id)) until its send ends")
-            pendingRefresh.insert(session.id)
+            if pendingRefresh.insert(session.id).inserted { SyncLog.info("\(session.id) change from outside waits for the reply to end") }
             return
         }
         if let task = session.currentTask, !task.isCancelled {

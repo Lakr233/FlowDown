@@ -1408,17 +1408,28 @@ final class FDConvSession: @unchecked Sendable {
     func reload() {
         if let incoming {
             self.incoming = nil
+            let before = store.contents.lines
             if !store.isClosed, store.isChanged(by: incoming), store.adopt(incoming) {
                 foreignReloads += 1
                 // Another device's records may name files that were not here when they were looked for.
                 missingAttachments.removeAll()
-                Logger.app.infoFile("[KWWK] conversation \(conversationId): took what another device wrote to its file")
+                noteAdopted(incoming.lines, before: before, count: store.contents.lines.count)
                 ConversationManager.shared.conversationFileDescribed(conversationId, info: store.info)
                 ConversationManager.shared.conversationFileWritten(conversationId, packageURL: store.packageURL)
             }
         }
         session?.linkedContents.removeAll()
         rebuild()
+    }
+
+    /// Off the main thread: every record is compared.
+    private func noteAdopted(_ lines: [ConversationLine], before: [ConversationLine], count: Int) {
+        let id = conversationId
+        DispatchQueue.global(qos: .utility).async {
+            let known = Dictionary(before.map { ($0.id, $0.raw) }, uniquingKeysWith: { _, last in last })
+            let changed = lines.count { line in known[line.id].map { $0 != line.raw } ?? false }
+            SyncLog.info("\(id) took another device's change records=\(before.count)->\(count) changed=\(changed) last=\(SyncLog.record(lines.last))")
+        }
     }
 
     private func rebuild() {
@@ -1556,11 +1567,18 @@ final class FDConvSession: @unchecked Sendable {
                 guard let self else { return }
                 loadingAttachments.subtract(names)
                 attachmentCache.merge(box.found) { known, _ in known }
-                missingAttachments.formUnion(names.subtracting(box.found.keys))
+                let missing = names.subtracting(box.found.keys)
+                missingAttachments.formUnion(missing)
+                if !missing.isEmpty { noteMissingAttachments(missing, asked: names.count) }
                 guard !isDeleted, !box.found.isEmpty else { return }
                 rebuild()
             }
         }
+    }
+
+    private func noteMissingAttachments(_ names: Set<String>, asked: Int) {
+        let listed = names.count <= SyncLog.namedLimit ? names.map(SyncLog.attachment).sorted().map { " " + $0 }.joined() : ""
+        SyncLog.info("\(conversationId) attachments asked=\(asked) found=\(asked - names.count) missing=\(names.count)\(listed)")
     }
 
     private final class AttachmentsBox: @unchecked Sendable {
@@ -2128,7 +2146,7 @@ final class FDConvSession: @unchecked Sendable {
         do {
             return try storedAttachmentBlock(attachment)
         } catch {
-            Logger.app.errorFile("[KWWK] cannot store attachment \(attachment.name): \(error)")
+            Logger.app.errorFile("[KWWK] cannot store an attachment: \(error.logCode)")
             return nil
         }
     }
@@ -2400,10 +2418,10 @@ final class FDConvSession: @unchecked Sendable {
         } catch is CancellationError {
             turn.cancelled = true
         } catch let error as UnsavedMessage {
-            Logger.app.errorFile("[KWWK] the message was not sent, it could not be written: \(error.underlying)")
+            Logger.app.errorFile("[KWWK] the message was not sent, it could not be written: \(error.underlying.logCode)")
             unsaved = error
         } catch {
-            Logger.app.errorFile("[KWWK] send failed: \(error)")
+            Logger.app.errorFile("[KWWK] send failed: \(error.logCode)")
             turn.failed = true
             // What arrived of the reply first, then the error, as for an error the model sends (`endReply`).
             if let live = turn.live {
@@ -2455,7 +2473,9 @@ final class FDConvSession: @unchecked Sendable {
         if ran, !turn.cancelled, !turn.failed, !Task.isCancelled, session.shouldAutoRename { await session.updateTitleAndIcon() }
         session.endActivity()
         // Once the last writes of the run are done.
+        let id = conversationId, mark = turn.written.isEmpty || isDeleted ? nil : store.logMark()
         DataAreaQueue.conversation(conversationId).enqueue { [weak self] in
+            if let mark { SyncLog.info("wrote \(id) \(mark())") }
             DispatchQueue.main.async { self?.runEnded() }
         }
     }
