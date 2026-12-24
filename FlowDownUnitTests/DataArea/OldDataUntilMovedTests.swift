@@ -72,9 +72,10 @@ struct OldDataUntilMovedTests {
             try #require(coordinator.failedItems.value.map(\.id) == [chat])
             coordinator.itemFailureHook = nil
 
-            let mayDelete = try await DataAreaSwitchCoordinator.shared.runSerializedOperation { try await coordinator.moveOldDataBeforeDeletion() }
+            await #expect(throws: LegacyDataCleanupError.migrationNotFinished) {
+                try await DataAreaSwitchCoordinator.shared.runSerializedOperation { try await coordinator.moveOldDataBeforeDeletion() }
+            }
             await device.settle()
-            #expect(!mayDelete)
             #expect(coordinator.failedItems.value.map(\.id) == [chat])
 
             try await coordinator.retryFailedItems()
@@ -126,7 +127,7 @@ struct OldDataUntilMovedTests {
                 try FileManager.default.removeItem(at: package)
                 try DataAreaFixtures.placeholder(for: package)
             }
-            await #expect(throws: LegacyDataCleanupError.localDeleteFailed) { try await page.performLegacyDataDeletion() }
+            await #expect(throws: LegacyDataCleanupError.migrationNotFinished) { try await page.performLegacyDataDeletion() }
             await device.settle()
             #expect(FileManager.default.fileExists(atPath: database.path))
             #expect(zoneDeletions.withLock { $0 } == 0)

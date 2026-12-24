@@ -154,10 +154,12 @@ final class HubModelDownloader {
     private nonisolated(unsafe) static var runningStagingPaths: [String] = []
 
     /// Removes what stopped downloads left in `directory`. A download that is running keeps its files, and none can start
-    /// meanwhile.
-    static func removeUnfinishedDownloads(in directory: URL) {
+    /// meanwhile. `notNewerThan`: nor does it remove one that went on since.
+    static func removeUnfinishedDownloads(in directory: URL, notNewerThan time: Int64? = nil) {
         runningLock.withLock {
-            DataMaintenance.removeContents(of: directory, keeping: runningStagingPaths.map { URL(fileURLWithPath: $0, isDirectory: true) })
+            DataMaintenance.removeContents(
+                of: directory, keeping: runningStagingPaths.map { URL(fileURLWithPath: $0, isDirectory: true) }, notNewerThan: time,
+            )
         }
     }
 

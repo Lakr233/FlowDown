@@ -151,7 +151,7 @@ struct DataAreaMigrationReviewFixesTests {
             DataMaintenance.secretStore = secretStore
             DataMaintenance.localModelDirProvider = { localModelsDir }
             DataMaintenance.appGroupCloudModelsURL = { nil }
-            DataMaintenance.evaluationDeleteHandler = {}
+            DataMaintenance.evaluationDeleteHandler = { _ in }
             SyncSettings.setSyncEnabled(syncEnabled)
 
             DataAreaMigrationCoordinator.shared.configurationProvider = {

@@ -282,6 +282,83 @@ public enum ConversationDeletion {
         return hasRecords(after: deletedAt, in: merged)
     }
 
+    // MARK: Erase All Data
+
+    public enum ErasedConversation: Sendable {
+        case erased
+        /// It was gone already, or never here.
+        case notHere
+        /// It stays: something was written in it since, on another device or before the erase went on.
+        case wentOn
+    }
+
+    /// Deletes one conversation of an erase, on its queue. Without a marker (`writesMarker`, sync off) it goes from this device
+    /// only. When this throws, the conversation is still there.
+    public static func erase(
+        _ conversation: EraseRecord.Conversation, erasedAt: Int64, root: URL, writesMarker: Bool,
+    ) throws -> ErasedConversation {
+        let package = packageToErase(conversation, root: root)
+        let isDownloaded = package.map { FDConvStore.packageStatus(of: $0) != .notDownloaded } ?? false
+        if let package, isDownloaded, try wasWritten(package, after: erasedAt, not: conversation.fileDate) { return .wentOn }
+        var isErased = package != nil
+        var marker: URL?
+        if writesMarker, let id = conversation.id {
+            let url = markerURL(root: root, conversationId: id)
+            let isNew = DataAreaItems.status(of: url) == .missing
+            let isWritten = try writeMarker(at: url, deletedAt: erasedAt)
+            SyncLog.deleted(id, deletedAt: erasedAt, isWritten: isWritten)
+            if isNew { marker = url }
+            isErased = isErased || isWritten
+        }
+        if let package {
+            do {
+                if isDownloaded {
+                    try DataAreaFiles.remove(package)
+                } else if let path = FDConvStore.relativePath(ofPackage: package, root: root) {
+                    // Once it is downloaded it says whose it is, and goes (`completePendingPlaceholderDeletion`).
+                    try FDConvStore.addPendingDeletion(.placeholder(package: path, deletedAt: erasedAt), in: FDConvStore.pendingDeletionsURL(root: root))
+                    try? DataAreaRegistry.area(containing: package)?.startDownloading(package)
+                }
+            } catch {
+                if let marker { try? DataAreaFiles.remove(marker) }
+                throw error
+            }
+        }
+        do {
+            try PendingConversationEdits.remove(
+                conversationId: conversation.id, packagePath: conversation.package, in: PendingConversationEdits.fileURL(root: root),
+            )
+        } catch {
+            Logger.database.errorFile("[Erase] cannot drop a pending edit of an erased conversation: \(error)")
+        }
+        if let id = conversation.id { FDConvStore.removeReplyDrafts(conversationId: id, root: root) }
+        return isErased ? .erased : .notHere
+    }
+
+    /// Where the package is now, also one that was moved since. Never one that names another conversation.
+    private static func packageToErase(_ conversation: EraseRecord.Conversation, root: URL) -> URL? {
+        guard let path = conversation.package else { return nil }
+        let package = root.appendingPathComponent(path, isDirectory: true)
+        switch FDConvStore.packageStatus(of: package) {
+        case .notDownloaded: return package
+        case .downloaded:
+            guard let id = conversation.id, let found = FDConvStore.conversationId(ofPackage: package), found != id, UUID(uuidString: found) != nil else { return package }
+        case .missing:
+            // Without its file.
+            if FileManager.default.fileExists(atPath: package.path) { return package }
+        }
+        return conversation.id.flatMap { FDConvStore.existingPackage(conversationId: $0, root: root) }
+    }
+
+    /// Only a file that changed since is read.
+    private static func wasWritten(_ package: URL, after erasedAt: Int64, not fileDate: Int64?) throws -> Bool {
+        if DataAreaRegistry.area(containing: package)?.kind == .iCloud, try hasNewerConflictVersion(package, than: erasedAt) { return true }
+        let jsonl = ConversationPackage.jsonlURL(package: package)
+        let written = LocalDirectoryPackageScanner.jsonlStat(of: jsonl).mtimeMs
+        guard written > erasedAt, written != fileDate else { return false }
+        return try hasRecords(after: erasedAt, in: .parse(DataAreaFiles.read(jsonl)))
+    }
+
     /// Finishes deleting a placeholder conversation (`fdconv-pending:<path>`) whose `package` and original `deletedAt`
     /// were recorded in `Local/pending-deletions.json`: requests download while `.notDownloaded`, and once `.downloaded`
     /// reads the real UUID from the package header, writes `Deleted/<realUUID>` with the original `deletedAt`, removes

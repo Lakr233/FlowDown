@@ -64,6 +64,7 @@ extension SettingController.SettingContent {
         }
 
         func setSync(_ enabled: Bool) {
+            guard !showsRunningDeletion() else { return }
             Indicator.progress(title: "Updating iCloud Sync...", controller: self) { [weak self] completion in
                 do {
                     let outcome = try await DataAreaSwitchCoordinator.shared.setSyncEnabled(enabled)
@@ -79,6 +80,13 @@ extension SettingController.SettingContent {
             }
         }
 
+        /// The switch goes back to where it was.
+        private func showsRunningDeletion() -> Bool {
+            guard MigrationFlow.showsRunningDeletion(from: self) else { return false }
+            syncToggleRow?.boolValue = DataAreaSwitchCoordinator.shared.showsSyncOn
+            return true
+        }
+
         private func setupDataAreaSyncSection() {
             DataAreaSyncStatusMonitor.shared.start()
 
@@ -90,7 +98,7 @@ extension SettingController.SettingContent {
             )
             syncToggleRow = syncToggle
             syncToggle.actionBlock = { [weak self, weak syncToggle] value in
-                guard let self else { return }
+                guard let self, !showsRunningDeletion() else { return }
                 if value {
                     setSync(true)
                 } else {
@@ -324,6 +332,7 @@ extension SettingController.SettingContent {
         weak var reimportICloudContainer: UIView?
         weak var reimportICloudSeparator: UIView?
         weak var deleteLegacyDataRow: ConfigurableActionView?
+        weak var eraseAllDataRow: ConfigurableActionView?
         weak var deleteLegacyDataContainer: UIView?
         weak var deleteLegacyDataSeparator: UIView?
 
@@ -358,19 +367,33 @@ extension SettingController.SettingContent {
                         },
                     )
                 }),
-                ConfigurableObject(icon: "trash", title: "Erase All Data", explain: "Delete all conversations, models, and other data, but keep settings.", ephemeralAnnotation: .action { controller in
-                    controller.presentSettingAlert(
-                        title: "Erase All Data?", message: "This can't be undone. If iCloud Sync is on, the data is also deleted on your other devices.",
-                        confirmTitle: "Erase All", cancelTitle: "Cancel",
-                        onConfirm: {
-                            Indicator.progress(title: "Deleting...", controller: controller) { completion in
-                                try await DataMaintenance.eraseAllData()
-                                await completion { Indicator.present(title: "Deleted", referencingView: controller.view) }
-                            }
-                        },
-                    )
-                }),
+            ])
+            let eraseRow = addActionRow(
+                icon: "trash", title: "Erase All Data", description: "Delete all conversations, models, and other data, but keep settings.",
+            ) { controller in
+                guard !MigrationFlow.showsRunningDeletion(from: controller) else { return }
+                controller.presentSettingAlert(
+                    title: "Erase All Data?", message: "This can't be undone. If iCloud Sync is on, the data is also deleted on your other devices.",
+                    confirmTitle: "Erase All", cancelTitle: "Cancel",
+                    onConfirm: {
+                        guard !MigrationFlow.showsRunningDeletion(from: controller) else { return }
+                        DataEraser.shared.start()
+                        MigrationFlow.present(from: controller, entry: .deletion(.everything))
+                    },
+                )
+            }
+            eraseAllDataRow = eraseRow
+            // Its page may have been closed while it goes on.
+            DataEraser.shared.progress
+                .map { $0?.isRunning == true }
+                .removeDuplicates()
+                .sink { [weak eraseRow] isRunning in
+                    eraseRow?.configure(description: isRunning ? "Deleting…" : "Delete all conversations, models, and other data, but keep settings.")
+                }
+                .store(in: &cancellables)
+            addRows([
                 ConfigurableObject(icon: "arrow.counterclockwise", title: "Reset", explain: "Delete all data and restore default settings, like a fresh install.", ephemeralAnnotation: .action { controller in
+                    guard !MigrationFlow.showsRunningDeletion(from: controller) else { return }
                     let canDeleteICloudData = Self.canDeleteICloudDataOnReset()
                     let alert = AlertViewController(
                         title: "Reset Everything?",
@@ -379,14 +402,18 @@ extension SettingController.SettingContent {
                         let addCancel = { context.addAction(title: "Cancel") { context.dispose() } }
                         // Two buttons sit side by side with Cancel first; three stack with Cancel last.
                         if !canDeleteICloudData { addCancel() }
-                        context.addAction(title: "Reset", attribute: .accent) { context.dispose { await DataMaintenance.reset() } }
+                        context.addAction(title: "Reset", attribute: .accent) {
+                            context.dispose {
+                                guard !MigrationFlow.showsRunningDeletion(from: controller) else { return }
+                                await DataMaintenance.reset()
+                            }
+                        }
                         if canDeleteICloudData {
                             context.addAction(title: "Reset and Delete iCloud Data", attribute: .accent) {
                                 context.dispose {
-                                    Indicator.progress(title: "Deleting...", controller: controller) { completion in
-                                        try await DataMaintenance.deleteICloudData(willReset: true)
-                                        await completion { await DataMaintenance.reset() }
-                                    }
+                                    guard !MigrationFlow.showsRunningDeletion(from: controller) else { return }
+                                    ICloudResetRun.shared.start()
+                                    MigrationFlow.present(from: controller, entry: .deletion(.reset))
                                 }
                             }
                             addCancel()
@@ -425,15 +452,11 @@ extension SettingController.SettingContent {
                 title: "Delete Old Data",
                 description: "Remove the data an earlier version of FlowDown kept on this device and in iCloud.",
             ) { [weak self] _ in
-                guard let self else { return }
+                guard let self, !MigrationFlow.showsRunningDeletion(from: self) else { return }
                 Self.presentDeleteLegacyDataConfirmation(from: self) { [weak self] in
-                    guard let self else { return }
-                    Indicator.progress(title: "Deleting...", controller: self) { completion in
-                        try await self.performLegacyDataDeletion()
-                        await completion { [weak self] in
-                            Indicator.present(title: "Deleted", referencingView: self?.view)
-                        }
-                    }
+                    guard let self, !MigrationFlow.showsRunningDeletion(from: self) else { return }
+                    OldDataDeletionRun.shared.start(onOwnPage: true) { try await self.performLegacyDataDeletion() }
+                    MigrationFlow.present(from: self, entry: .deletion(.oldData))
                 }
             }
             deleteLegacyDataRow = deleteRow
@@ -448,18 +471,20 @@ extension SettingController.SettingContent {
                 .store(in: &cancellables)
             // The migration page may have been closed while it deletes.
             OldDataDeletionRun.shared.phase
+                .combineLatest(OldDataDeletionRun.shared.progress.map(\.step).removeDuplicates())
                 .dropFirst()
                 .sink { [weak self] _ in self?.applyLegacyDataRows(migration.uiSnapshot.value) }
                 .store(in: &cancellables)
         }
 
         private func performPreviousICloudReimport(from controller: UIViewController) {
+            guard !MigrationFlow.showsRunningDeletion(from: controller) else { return }
             MigrationFlow.present(from: controller, entry: .reimport)
         }
 
         /// Shows "Migrate Data" until old data has been deleted, and "Delete Old Data" only once the upgrade has
-        /// fully finished with nothing failed. While the migration page deletes, and until it was ended after that, it is behind
-        /// "Migrate Data".
+        /// fully finished with nothing failed. While it is deleted, the row it began with opens the page about that: "Migrate Data"
+        /// for the migration page, also until that was ended.
         func applyLegacyDataRows(_ snapshot: MigrationFlowSnapshot) {
             let deleted = LegacyDataCleanup.isDeleted(defaults: currentCleanupDependencies.defaults)
             var showMigrate = !deleted || OldDataDeletionRun.shared.isOnPage
@@ -468,7 +493,7 @@ extension SettingController.SettingContent {
                 snapshot, persisted: persisted, hasLegacyDatabase: hasLegacyDatabaseProvider(),
                 defaults: currentCleanupDependencies.defaults,
             )
-            if OldDataDeletionRun.shared.isRunning { showDelete = false }
+            if OldDataDeletionRun.shared.isRunning { showDelete = OldDataDeletionRun.shared.hasOwnPage }
             #if DEBUG
                 if legacyCleanupDependencies == nil, let preview = DataControlPreview.legacyRows {
                     showMigrate = preview.showMigrate
@@ -481,9 +506,12 @@ extension SettingController.SettingContent {
             deleteLegacyDataSeparator?.isHidden = !showDelete
             legacyDataHeaderContainer?.isHidden = !(showMigrate || showDelete)
             legacyDataHeaderSeparator?.isHidden = !(showMigrate || showDelete)
-            deleteLegacyDataRow?.descriptionLabel.text = legacyDeletionFailed || OldDataDeletionRun.shared.hasFailed
-                ? String(localized: "Some old data could not be deleted. Tap to try again.")
-                : String(localized: "Remove the data an earlier version of FlowDown kept on this device and in iCloud.")
+            deleteLegacyDataRow?.configure(
+                description: OldDataDeletionRun.shared.isChecking ? "Checking…"
+                    : OldDataDeletionRun.shared.isRunning ? "Deleting…"
+                    : legacyDeletionFailed || OldDataDeletionRun.shared.hasFailed ? "Not all old data has been deleted. Tap to try again."
+                    : "Remove the data an earlier version of FlowDown kept on this device and in iCloud.",
+            )
         }
 
         private var currentCleanupDependencies: LegacyDataCleanup.Dependencies {
@@ -538,7 +566,9 @@ extension SettingController.SettingContent {
             persisted persistedProvider: @escaping @Sendable () -> LegacyDataCleanup.PersistedMigration = { .live },
             skipsEligibilityCheck skipCheck: Bool = false,
         ) async throws {
-            try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
+            // The app is used meanwhile, and its list follows.
+            try await DataAreaSwitchCoordinator.shared.runSerializedOperation(keepsArea: true) {
+                DataAreaSwitchCoordinator.shared.leaveAreaInUse()
                 // Re-check under the data-area gate so a migration or re-import started meanwhile blocks deletion.
                 // A pending previous-iCloud-history catch-up also blocks it.
                 let (snapshot, persisted) = await MainActor.run {
@@ -547,26 +577,27 @@ extension SettingController.SettingContent {
                 guard skipCheck || LegacyDataCleanup.isMigrationFullyCompleted(snapshot, persisted: persisted) else {
                     throw LegacyDataCleanupError.migrationNotFinished
                 }
+                // Another one's old data was not checked.
+                let account = FDConvDataArea.accountToken
                 // Deletes the only copy of what 5.x wrote since, unless that is moved first.
                 if !skipCheck {
-                    let isMoved: Bool
                     do {
-                        isMoved = try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion()
-                    } catch let error as LegacyDataCleanupError {
-                        throw error
+                        try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion { count in
+                            DispatchQueue.main.async { OldDataDeletionRun.shared.progress.value.itemsRead = count }
+                        }
                     } catch {
-                        Logger.app.errorFile("[LegacyDataCleanup] the old data cannot be moved: \(error)")
+                        Logger.app.errorFile("[LegacyDataCleanup] the old data stays: \(error)")
                         if let file = error as? UnreadableConversationFile {
                             throw LegacyDataCleanupError.unreadableFile(name: (file.name as NSString).deletingPathExtension)
                         }
-                        isMoved = false
-                    }
-                    guard isMoved else {
-                        Logger.app.errorFile("[LegacyDataCleanup] not everything was moved, the old data stays")
-                        throw LegacyDataCleanupError.localDeleteFailed
+                        throw error as? LegacyDataCleanupError ?? .notChecked
                     }
                 }
-                try await LegacyDataCleanup.deleteLegacyData(using: dependencies)
+                try await LegacyDataCleanup.deleteLegacyData(
+                    using: dependencies, isSameAccount: { DataAreaAccountIdentity.tokensEqual(account, FDConvDataArea.accountToken) },
+                ) { step in
+                    await MainActor.run { OldDataDeletionRun.shared.progress.value.step = step }
+                }
             }
         }
     }

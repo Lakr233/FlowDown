@@ -10,7 +10,7 @@ struct EraseInterruptedTests {
     // MARK: Erase All Data With Sync Off
 
     @Test @MainActor
-    func `what was erased before the app was closed does not come back into iCloud when sync is turned on`() async throws {
+    func `what was to be erased when the app was closed is erased at the next launch, and does not come back into iCloud`() async throws {
         try await SyncedDevice.with("erase-closed", oldDatabase: OldAppData.seed) { device in
             let packages = try await Self.packagesWithSyncOff(on: device)
             let support = device.sandbox.directories.applicationSupport
@@ -19,7 +19,7 @@ struct EraseInterruptedTests {
             defer { DataAreaFiles.accessProbe = nil }
             try await DataMaintenance.eraseAllData()
             DataAreaFiles.accessProbe = nil
-            let id = try #require(try left(), "the app was closed after the first conversation was erased")
+            _ = try #require(try left(), "the app was closed after the first conversation was erased")
 
             var failure: Error?
             await device.startAgain {
@@ -31,12 +31,13 @@ struct EraseInterruptedTests {
             if let failure { throw failure }
             let local = try #require(FDConvDataArea.activeArea)
             try #require(local.kind == .local)
-            #expect(device.conversationIds(in: local) == [id])
+            await device.settle()
+            #expect(Set(device.conversationIds(in: local)).isDisjoint(with: OldAppData.chatIds))
 
             let iCloud = try await device.setSync(true)
             try #require(iCloud.kind == .iCloud)
-            #expect(device.conversationIds(in: iCloud) == [id], "erased before the app was closed: \(OldAppData.chatIds.filter { $0 != id })")
-            #expect(device.titlesInApp.count == 1)
+            #expect(Set(device.conversationIds(in: iCloud)).isDisjoint(with: OldAppData.chatIds))
+            #expect(Set(device.titlesInApp).isDisjoint(with: OldAppData.chatTitles))
         }
     }
 

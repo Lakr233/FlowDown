@@ -113,7 +113,11 @@ class Sidebar: UIView, NewChatButton.Delegate, SearchControllerOpenButton.Delega
         guard let presenter = parentViewController else { return }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         switch action {
+        case .showDeletion:
+            MigrationFlow.present(from: presenter, entry: .deletion(.everything))
         case .showMigrationProgress:
+            // "Delete Old Data" reads the old iCloud history too, before anything is deleted.
+            guard !MigrationFlow.showsRunningDeletion(from: presenter) else { return }
             MigrationFlow.present(from: presenter, entry: .progress)
         case .openDataSettings:
             SettingController.setNextEntryPage(.dataControl)

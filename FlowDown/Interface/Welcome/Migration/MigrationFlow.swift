@@ -8,6 +8,8 @@ final class MigrationFlow {
         case intro
         case progress
         case reimport
+        /// Not a migration, but shown the same way.
+        case deletion(DeletionKind)
     }
 
     private static weak var activeFlow: MigrationFlow?
@@ -52,6 +54,20 @@ final class MigrationFlow {
         return flow
     }
 
+    /// While something is deleted nothing else begins: its page is shown instead, and this returns true.
+    static func showsRunningDeletion(from presenter: UIViewController) -> Bool {
+        if DataEraser.shared.isRunning {
+            present(from: presenter, entry: .deletion(.everything))
+        } else if OldDataDeletionRun.shared.isRunning {
+            present(from: presenter, entry: OldDataDeletionRun.shared.hasOwnPage ? .deletion(.oldData) : .reimport)
+        } else if ICloudResetRun.shared.isRunning {
+            present(from: presenter, entry: .deletion(.reset))
+        } else {
+            return false
+        }
+        return true
+    }
+
     #if DEBUG
         @discardableResult
         static func presentPreview(from presenter: UIViewController, scenario: MigrationFlowPreviewScenario) -> MigrationFlow {
@@ -74,6 +90,8 @@ final class MigrationFlow {
             #else
                 return MigrationProgressPage(flow: self, isReimport: entry == .reimport)
             #endif
+        case let .deletion(kind):
+            return DeletionPage(flow: self, kind: kind)
         }
     }
 
@@ -129,11 +147,20 @@ final class MigrationFlow {
         navigation.pushViewController(page, animated: animated)
     }
 
-    func dismiss() {
+    func dismiss(completion: (() -> Void)? = nil) {
         guard !finished else { return }
         finished = true
         if Self.activeFlow === self { Self.activeFlow = nil }
-        container?.dismiss(animated: !UIAccessibility.isReduceMotionEnabled)
+        container?.dismiss(animated: !UIAccessibility.isReduceMotionEnabled, completion: completion)
+    }
+
+    /// What is to be deleted has to be moved first: its page takes the place of this one.
+    func migrateInstead() {
+        guard let presenter = container?.presentingViewController else { return dismiss() }
+        dismiss {
+            DataAreaMigrationCoordinator.shared.endSessionOverBeforeCheck()
+            Self.present(from: presenter, entry: .reimport)
+        }
     }
 
     /// The finishing button of the completed page. Every other way out only closes the page, and so does this one while

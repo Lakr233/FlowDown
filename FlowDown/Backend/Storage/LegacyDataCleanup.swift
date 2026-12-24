@@ -164,7 +164,17 @@ enum LegacyDataCleanup {
 
     /// Deletes the local 5.x database folders, then the 5.x CloudKit zone, and records success.
     /// Throws without setting the flag when either step fails; calling it again retries both steps.
-    static func deleteLegacyData(using dependencies: Dependencies = .live) async throws {
+    /// `willDelete` ends before the first thing of a step is deleted. `isSameAccount`: whether the iCloud account is still the one
+    /// whose old data was checked. Nothing of another one is deleted.
+    static func deleteLegacyData(
+        using dependencies: Dependencies = .live, isSameAccount: () -> Bool = { true },
+        willDelete: (OldDataDeletionRun.Progress.Step) async -> Void = { _ in },
+    ) async throws {
+        guard isSameAccount() else {
+            Logger.app.errorFile("[LegacyDataCleanup] the iCloud account changed since the old data was checked, nothing is deleted")
+            throw LegacyDataCleanupError.notChecked
+        }
+        await willDelete(.device)
         do {
             try deleteLocalDatabase(using: dependencies)
         } catch {
@@ -173,6 +183,12 @@ enum LegacyDataCleanup {
         }
         Logger.app.infoFile("[LegacyDataCleanup] legacy database folders removed")
 
+        await willDelete(.cloud)
+        guard isSameAccount() else {
+            // What was on this device is gone, so it is not `notChecked`.
+            Logger.app.errorFile("[LegacyDataCleanup] the iCloud account changed since the old data was checked, its old iCloud data stays")
+            throw LegacyDataCleanupError.cloudDeleteFailed
+        }
         do {
             try await dependencies.deleteCloudZone()
         } catch {
@@ -200,7 +216,13 @@ enum LegacyDataCleanupError: LocalizedError, Equatable {
     case localDeleteFailed
     case cloudDeleteFailed
     case iCloudUnavailable
+    // Before anything is deleted, the old data is checked. It stays when:
+    /// the old iCloud data could not be read,
+    case oldICloudNotRead
+    /// something in it is still to be moved,
     case migrationNotFinished
+    /// or anything else is in the way.
+    case notChecked
     /// It may be an old conversation. `name` is the one Files shows, without the extension.
     case unreadableFile(name: String)
 
@@ -212,8 +234,12 @@ enum LegacyDataCleanupError: LocalizedError, Equatable {
             String(localized: "The old data in iCloud could not be deleted. Check your internet connection and iCloud settings, then try again.")
         case .iCloudUnavailable:
             String(localized: "iCloud data cannot be accessed right now. Check your iCloud settings and try again.")
+        case .oldICloudNotRead:
+            String(localized: "The old data in iCloud could not be read, so nothing was deleted this time. Check your internet connection and iCloud settings, then try again.")
         case .migrationNotFinished:
-            String(localized: "Old data can be deleted after everything from the earlier version has been moved to this version.")
+            String(localized: "Some of the old data has not been moved yet, so nothing was deleted this time. Finish moving it, then delete the old data.")
+        case .notChecked:
+            String(localized: "The old data could not be checked, so nothing was deleted this time. Try again later.")
         case let .unreadableFile(name):
             #if targetEnvironment(macCatalyst)
                 String(localized: "“\(name)” can't be read and may be one of your old conversations, so the old data was not deleted. Try again later.")
@@ -229,9 +255,12 @@ enum LegacyDataCleanupError: LocalizedError, Equatable {
 enum LegacyCloudKitZoneDeleter {
     static func deleteZone(containerIdentifier: String, timeout: Duration = .seconds(60)) async throws {
         guard SyncSettings.isCloudSyncSupported else { throw LegacyDataCleanupError.iCloudUnavailable }
+        let account = FDConvDataArea.accountToken
         let container = CKContainer(identifier: containerIdentifier)
         let status = try await withTimeout(timeout) { try await container.accountStatus() }
         guard status == .available else { throw LegacyDataCleanupError.iCloudUnavailable }
+        // The answer may have taken a while.
+        guard DataAreaAccountIdentity.tokensEqual(account, FDConvDataArea.accountToken) else { throw LegacyDataCleanupError.cloudDeleteFailed }
 
         let zoneID = LegacyCloudKitPuller.zoneID
         let database = container.privateCloudDatabase

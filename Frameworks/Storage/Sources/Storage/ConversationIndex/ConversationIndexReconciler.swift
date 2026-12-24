@@ -346,7 +346,8 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
     /// package is there. A row that is not downloaded stays: only iCloud may have its package.
     public func entriesWithPackage() -> [ConversationIndexEntry] {
         queue.sync {
-            let rows = (try? index.allEntries()) ?? []
+            let erased = ConversationsBeingErased.packages(root: area.conversationsURL)
+            let rows = ((try? index.allEntries()) ?? []).filter { !erased.contains($0.packagePath) }
             let gone = DataAreaItems.withoutMaterializing {
                 rows.filter { row in
                     guard row.isDownloaded else { return false }
@@ -357,7 +358,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             guard !gone.isEmpty else { return rows }
             Logger.database.infoFile("[Index] \(gone.count) of \(rows.count) conversations have no package any more")
             _ = performDelta(DataAreaDelta(packages: movedPackages(of: gone, known: rows), removedPaths: Set(gone.map(\.packagePath))))
-            return (try? index.allEntries()) ?? []
+            return ((try? index.allEntries()) ?? []).filter { !erased.contains($0.packagePath) }
         }
     }
 
@@ -762,6 +763,8 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         /// Conversations this device is deleting, and their packages: marked, the files not removed yet.
         let deletingIds: Set<String>
         let deletingPaths: Set<String>
+        /// Packages "Erase All Data" is still to remove (`ConversationsBeingErased`).
+        let erasedPaths: Set<String>
         /// False when a package missing from the disk may still be known to iCloud only (`reconcileDisk`).
         var dropsAbsent = true
         /// False during bounded background passes so no delayed `scheduleRecheck` timers outlive the pass.
@@ -788,12 +791,13 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
 
         init(
             editor: ConversationIndexEditor, discoveredPaths: Set<String>?, deletedIds: Set<String>, pendingFile: URL,
-            pendingDeletions: [FDConvStore.PendingDeletion],
+            pendingDeletions: [FDConvStore.PendingDeletion], erasedPaths: Set<String>,
         ) {
             self.editor = editor
             self.discoveredPaths = discoveredPaths
             self.deletedIds = deletedIds
             self.pendingFile = pendingFile
+            self.erasedPaths = erasedPaths
             pendingEdits = PendingConversationEdits.all(in: pendingFile)
             pendingPlaceholders = Dictionary(
                 pendingDeletions.filter { $0.isPlaceholder && !$0.package.isEmpty }.map { ($0.package, $0) }, uniquingKeysWith: { _, new in new },
@@ -844,6 +848,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             deletedIds: deletedIds,
             pendingFile: PendingConversationEdits.fileURL(root: area.conversationsURL),
             pendingDeletions: pendingDeletions,
+            erasedPaths: ConversationsBeingErased.packages(root: area.conversationsURL),
         )
     }
 
@@ -1026,6 +1031,11 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             guard let current else { return }
             try editor.remove(id: current.id)
             pass.stats.removedCount += 1
+        }
+
+        if pass.erasedPaths.contains(path) {
+            try removeCurrent()
+            return .waiting
         }
 
         // Pending deletion of a placeholder conversation (Ato 5768 H1): keep hidden while not downloaded,

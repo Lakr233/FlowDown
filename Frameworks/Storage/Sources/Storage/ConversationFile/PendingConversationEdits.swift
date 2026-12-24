@@ -221,6 +221,16 @@ public enum PendingConversationEdits {
         lock.withLock { unstored[file.path] = nil }
     }
 
+    /// For "Erase All Data": only the edits of `conversations` stay, each until its conversation is erased.
+    public static func removeAll(exceptOf conversations: [EraseRecord.Conversation], in file: URL) throws {
+        try lock.withLock {
+            let kept = try read(file).filter { edit in
+                conversations.contains { edit.matches(conversationId: $0.id, packagePath: $0.package) }
+            }
+            try write(kept, to: file)
+        }
+    }
+
     /// Removes any pending edit for `conversationId` or `packagePath`: only for a conversation deleted here, once its marker
     /// is written (`ConversationDeletion.delete`). Anywhere else, `discardIfDeleted` looks at the marker first.
     public static func remove(conversationId: String?, packagePath: String?, in file: URL) throws {

@@ -10,12 +10,16 @@ struct DataAreaReimportOutcome: Equatable, Sendable {
 
     /// Read to the end, the old iCloud history included, and nothing failed, was unreadable or waits for a download.
     var isEverythingMoved: Bool {
-        !deferred && !result.stoppedEarly && result.legacyPullCompleted
-            && result.smallFilesFailed + result.smallFilesDeferredNotDownloaded == 0
-            && result.conversationsFailed + result.conversationsDeferredNotDownloaded == 0
-            && result.state.failedItems.isEmpty
-            && result.state.legacyPullBlockedItems?.isEmpty != false
-            && (result.state.legacyPullSkippedRecords ?? 0) == 0
+        !deferred && !result.stoppedEarly && result.legacyPullCompleted && !hasItemsLeft
+    }
+
+    /// Something failed, waits for a download or was left out.
+    var hasItemsLeft: Bool {
+        result.smallFilesFailed + result.smallFilesDeferredNotDownloaded > 0
+            || result.conversationsFailed + result.conversationsDeferredNotDownloaded > 0
+            || !result.state.failedItems.isEmpty
+            || result.state.legacyPullBlockedItems?.isEmpty == false
+            || (result.state.legacyPullSkippedRecords ?? 0) > 0
     }
 }
 
@@ -220,6 +224,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         /// That the old iCloud history was read already is noted, but could not be taken over.
         var holdsLegacyPull = false
         var clock = LegacyPullClock.shared
+        var isCloudSyncSupported: @Sendable () -> Bool = { SyncSettings.isCloudSyncSupported }
         var session: MigrationSessionRecord?
         /// Where `session` is kept; nil until a data area is known.
         var sessionURL: URL?
@@ -439,16 +444,20 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     }
 
     /// `DataMaintenance.eraseAllData()` erased everything: what the old database still holds comes back nowhere, although
-    /// only the deletion markers of an iCloud data area say what was deleted. Returns what takes that back.
+    /// only the deletion markers of an iCloud data area say what was deleted. The same goes for the old iCloud history, also
+    /// without a database, or with the one of another account. Returns what takes that back.
     func markOldDatabaseErasedOnQueue(for area: any DataArea) throws -> () -> Void {
-        guard AppEnvironment.current.legacyDatabase.hasLegacyDatabase else { return {} }
         // One that cannot be read counts as finished, and once it can be read what is erased would come back.
         _ = try oldDatabaseRecord(for: area)
-        guard !isOldDatabaseFinished(for: area) else { return {} }
-        let fingerprint = OldDatabaseFingerprint(databaseAt: AppEnvironment.current.legacyDatabase.databaseLocation)
+        let database = AppEnvironment.current.legacyDatabase
+        let isDatabaseErased = database.hasLegacyDatabase && !isOldDatabaseFinished(for: area)
+        let fingerprint = isDatabaseErased ? OldDatabaseFingerprint(databaseAt: database.databaseLocation) : nil
+        let token = FDConvDataArea.accountToken
         var found = OldDatabaseRecord()
         try updateOldDatabaseRecord(for: area) { record in
             found = record
+            record.noteErasedHistory(token: token)
+            guard isDatabaseErased else { return }
             record.isErased = true
             record.erasedArea = area.identity
             record.moved = fingerprint
@@ -499,6 +508,12 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     var configurationProvider: @Sendable () -> DataAreaMigrationOrchestrator.Configuration {
         get { state.withLock { $0.configurationProvider } }
         set { state.withLock { $0.configurationProvider = newValue } }
+    }
+
+    /// The simulator has no iCloud.
+    var isCloudSyncSupported: @Sendable () -> Bool {
+        get { state.withLock { $0.isCloudSyncSupported } }
+        set { state.withLock { $0.isCloudSyncSupported = newValue } }
     }
 
     var legacyDatabaseExistsProvider: @Sendable () -> Bool {
@@ -956,6 +971,15 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     func endFinishedSession() {
         guard state.withLock({ $0.session?.isFinished != false }) else { return }
         endSession()
+    }
+
+    /// The check of "Delete Old Data" found something that is not moved, and "Migrate Data" would only show a session that was
+    /// over before that. One that runs or stopped halfway stays, and so does one with failed items: it can try them again.
+    func endSessionOverBeforeCheck() {
+        let isOver = state.withLock { s in
+            s.session?.isFinished == true && !s.isRunning && s.activeMigrationState?.failedItems.isEmpty != false
+        }
+        if isOver { endSession() }
     }
 
     /// "Migrate Data" starts a new session after it.
@@ -1977,30 +2001,31 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     }
 
     /// For "Delete Old Data", inside `runSerializedOperation`: does what "Migrate Data" does once more, because 5.x may have
-    /// been used since, here or on another device. False when something may be left that exists only in the old data;
-    /// `UnreadableConversationFile` when that is for a file the person can do something about.
-    func moveOldDataBeforeDeletion() async throws -> Bool {
+    /// been used since, here or on another device. Throws when something may be left that exists only in the old data:
+    /// `UnreadableConversationFile` when that is for a file the person can do something about. `didRead` gets how many items of
+    /// the old iCloud history are read so far, also when no page is to see the run.
+    func moveOldDataBeforeDeletion(didRead: (@Sendable (Int) -> Void)? = nil) async throws {
         // What the person asked to bring back may be in the old data only.
         let isUnfinished = state.withLock { $0.session.map { $0.isRequested && !$0.isFinished } ?? false }
         guard !isUnfinished else { throw LegacyDataCleanupError.migrationNotFinished }
         let database = AppEnvironment.current.legacyDatabase
         // Not `hasLegacyDatabase`: the folder is gone when only the old iCloud data could not be deleted the last time.
         let hasDatabase = FileManager.default.fileExists(atPath: database.databaseLocation.path)
-        guard hasDatabase || SyncSettings.isCloudSyncSupported else { return true }
+        guard hasDatabase || isCloudSyncSupported() else { return }
         let area = try await resolveActiveAreaForAction()
         let recordURL = OldDatabaseRecordStore.fileURL(for: area)
         let record = try OldDatabaseRecordStore.read(from: recordURL)
         // After "Erase All Data" the old iCloud history would bring back what was erased, also into the data on this device: the
         // history is that of the account signed in now.
-        let account = FDConvDataArea.accountToken.map(DataAreaChooser.identity(token:))
-        let erasedArea = record?.isErased == true ? record?.erasedArea : nil
-        if erasedArea == nil || ![area.identity, account].contains(erasedArea) {
+        if record?.isHistoryErased(area: area.identity, token: FDConvDataArea.accountToken) != true {
             let stateURL = MigrationStateStore.fileURL(for: area)
             let wasPending = MigrationStateStore.read(from: stateURL).pendingLegacyCloudPull
             // It may still be open as it was before 5.x wrote to it.
             database.close()
             // A page that shows what came out stays as it is.
-            let outcome = try await reimportSerialized(isQuiet: state.withLock { $0.session?.isFinished == true }, repairsDamagedConversations: true)
+            let outcome = try await reimportSerialized(
+                isQuiet: state.withLock { $0.session?.isFinished == true }, repairsDamagedConversations: true, didRead: didRead,
+            )
             if outcome.deferred, !wasPending {
                 // Offline: nothing is due that was not before, and the next attempt reads the history again.
                 let restored = try MigrationStateStore.update(at: stateURL) { $0.pendingLegacyCloudPull = false }
@@ -2008,17 +2033,22 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                 applyStateSnapshot(restored, for: area)
             }
             if let name = outcome.result.unreadablePackage { throw UnreadableConversationFile(name: name) }
-            guard outcome.isEverythingMoved,
-                  LocalSecretFailures.all(in: LocalSecretFailures.fileURL(for: area)).isEmpty
-            else { return false }
+            guard !outcome.deferred else { throw LegacyDataCleanupError.oldICloudNotRead }
+            guard outcome.result.stoppedEarly || !outcome.hasItemsLeft else { throw LegacyDataCleanupError.migrationNotFinished }
+            guard outcome.isEverythingMoved, LocalSecretFailures.all(in: LocalSecretFailures.fileURL(for: area)).isEmpty else {
+                throw LegacyDataCleanupError.notChecked
+            }
         }
-        guard hasDatabase else { return true }
+        guard hasDatabase else { return }
         // Of another iCloud account's database nothing was moved just now: it must be as it was when that one had everything.
-        guard let fingerprint = OldDatabaseFingerprint(databaseAt: database.databaseLocation) else { return false }
-        return try OldDatabaseRecordStore.read(from: recordURL)?.moved == fingerprint
+        guard let fingerprint = OldDatabaseFingerprint(databaseAt: database.databaseLocation),
+              try OldDatabaseRecordStore.read(from: recordURL)?.moved == fingerprint
+        else { throw LegacyDataCleanupError.notChecked }
     }
 
-    private func reimportSerialized(isQuiet: Bool = false, repairsDamagedConversations: Bool = false) async throws -> DataAreaReimportOutcome {
+    private func reimportSerialized(
+        isQuiet: Bool = false, repairsDamagedConversations: Bool = false, didRead: (@Sendable (Int) -> Void)? = nil,
+    ) async throws -> DataAreaReimportOutcome {
         await stopAndWait(isQuiet: isQuiet)
         letOldDataMove(.notNeeded)
         let run = beginRun()
@@ -2057,6 +2087,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             reconciler: reconciler,
             publishProgress: true,
             isQuiet: isQuiet,
+            didRead: didRead,
             generation: gen,
         )
         let result: MigrationRunResult
@@ -2418,6 +2449,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         reconciler: ConversationIndexReconciler?,
         publishProgress shouldPublishProgress: Bool,
         isQuiet: Bool = false,
+        didRead: (@Sendable (Int) -> Void)? = nil,
         generation: Int,
     ) -> DataAreaMigrationOrchestrator {
         let puller = state.withLock { $0.cloudPullerFactory() }
@@ -2455,10 +2487,12 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             handleLegacyPullEnded(outcome, in: generation)
         }
         let onProgress: (@Sendable (MigrationProgress) -> Void)?
-        if shouldPublishProgress, !isQuiet {
+        let publishes = shouldPublishProgress && !isQuiet
+        if publishes || didRead != nil {
             onProgress = { [weak self] update in
+                if update.phase == .pullingLegacyCloud, update.completed > 0 { didRead?(update.completed) }
                 // It is over only when its result is in place: whoever runs it says so then.
-                guard let self, update.phase != .completed else { return }
+                guard let self, publishes, update.phase != .completed else { return }
                 publishProgress(update, in: generation)
             }
         } else {

@@ -1,5 +1,6 @@
 import Foundation
 import OSLog
+import Storage
 
 final class EvaluationSessionManager {
     private enum StorageError: Error { case applicationSupportUnavailable }
@@ -20,7 +21,10 @@ final class EvaluationSessionManager {
     }()
     private let plistDecoder = PropertyListDecoder()
 
-    private init() {}
+    private let directory: URL?
+
+    /// `directory`: another one than the app's, for tests.
+    init(directory: URL? = nil) { self.directory = directory }
 
     @discardableResult
     func save(_ session: EvaluationSession) throws -> URL {
@@ -39,8 +43,9 @@ final class EvaluationSessionManager {
         logger.info("deleted evaluation session \(id.uuidString, privacy: .public)")
     }
 
-    func deleteAll() throws {
-        let urls = try sessionFileURLs()
+    /// `notNewerThan`: only those that were there at that time, and were not stored again since.
+    func deleteAll(notNewerThan time: Int64? = nil) throws {
+        let urls = try sessionFileURLs().filter { url in time.map { !EraseRecord.isNewer(url, than: $0) } ?? true }
         for url in urls { try FileManager.default.removeItem(at: url) }
         logger.info("deleted all evaluation sessions (\(urls.count, privacy: .public))")
     }
@@ -69,6 +74,7 @@ final class EvaluationSessionManager {
     }
 
     private func sessionsDirectoryURL() throws -> URL {
+        if let directory { return directory }
         guard let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
             throw StorageError.applicationSupportUnavailable
         }

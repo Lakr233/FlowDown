@@ -92,16 +92,17 @@ public enum ICloudMoveStore {
         }
     }
 
-    /// Takes what is moved out of the record after a merge, and the account once nothing is left. Returns its entry.
+    /// Takes what is moved out of the record after a merge, and the account once nothing is left. `staying`: what goes nowhere,
+    /// because it is to be erased. Returns its entry.
     @discardableResult
     public static func finish(
-        _ report: DataAreaMergeReport, from local: any DataArea, to identity: String, token: Data?, at url: URL,
+        _ report: DataAreaMergeReport, from local: any DataArea, staying: Set<String> = [], to identity: String, token: Data?, at url: URL,
     ) throws -> ICloudMoveRecord.Account? {
         try lock.withLock {
             guard var record = try readLocked(from: url), let key = record.key(of: identity, token: token),
                   var account = record.accounts[key]
             else { return nil }
-            account.items = itemPaths(in: local).subtracting(record.itemsOfOthers(than: identity, token: token))
+            account.items = itemPaths(in: local).subtracting(record.itemsOfOthers(than: identity, token: token)).subtracting(staying)
             if !report.destinationReadOnly, !report.waitingForDownload.contains(where: { $0.hasPrefix("Deleted/") }) {
                 account.hasMergedMarkers = true
             }
@@ -136,6 +137,19 @@ public enum ICloudMoveStore {
         }
     }
 
+    /// What waits for the account in `local`, for `EraseRecord`: when the app is closed now, the next launch puts it into iCloud.
+    public static func waiting(
+        for identity: String, token: Data?, in local: any DataArea, at url: URL,
+    ) throws -> (conversations: [EraseRecord.Conversation], smallFiles: [String]) {
+        guard let account = try read(from: url)?.account(of: identity, token: token) else { return ([], []) }
+        let paths = account.items.sorted()
+        let conversations = paths.filter { kind(of: $0) == nil }.map { path in
+            let id = FDConvStore.conversationId(ofPackage: self.url(of: path, in: local))
+            return EraseRecord.Conversation(id: id.flatMap { ConversationDeletion.isValidMarkerConversationId($0) ? $0 : nil }, package: path)
+        }
+        return (conversations, paths.filter { kind(of: $0) != nil }.map { ($0 as NSString).lastPathComponent })
+    }
+
     /// Erases what waits for the account with the rest of its data; it would be put into the erased iCloud later.
     public static func erase(_ identity: String, token: Data?, from local: any DataArea, at url: URL, didErase: () -> Void = {}) throws {
         guard let account = try read(from: url)?.account(of: identity, token: token) else { return }
@@ -144,6 +158,41 @@ public enum ICloudMoveStore {
             didErase()
         }
         try forget(identity, token: token, at: url)
+    }
+
+    /// The same when an erase goes on and something can be new since: only what is in `record`, and was not written again.
+    /// Returns the paths that could not be erased, and which of the models, servers and templates in `record` are newer.
+    public static func erase(
+        listedIn record: EraseRecord, of identity: String, token: Data?, from local: any DataArea, at url: URL, didErase: () -> Void = {},
+    ) throws -> (failed: [String: any Error], newerSmallFiles: Set<String>) {
+        let waiting = try waiting(for: identity, token: token, in: local, at: url)
+        var failed: [String: any Error] = [:], newer: Set<String> = []
+        let byId = Dictionary(record.conversations.compactMap { listed in listed.id.map { ($0, listed) } }, uniquingKeysWith: { first, _ in first })
+        let byPackage = Dictionary(record.conversations.compactMap { listed in listed.package.map { ($0, listed) } }, uniquingKeysWith: { first, _ in first })
+        for conversation in waiting.conversations {
+            guard let package = conversation.package,
+                  let listed = conversation.id.flatMap({ byId[$0] }) ?? byPackage[package],
+                  listed.id == nil || conversation.id == nil || listed.id == conversation.id
+            else { continue }
+            do {
+                let result = try ConversationDeletion.erase(
+                    .init(id: conversation.id ?? listed.id, package: package, fileDate: listed.fileDate),
+                    erasedAt: record.erasedAt, root: local.conversationsURL, writesMarker: false,
+                )
+                if result == .erased { didErase() }
+            } catch { failed[package] = error }
+        }
+        let names = Set((record.rest?.smallFiles ?? []).map { $0.lowercased() })
+        for name in waiting.smallFiles where names.contains(name.lowercased()) {
+            guard let file = SmallFileKind.parseMarkerName(name) else { continue }
+            let item = file.kind.folderURL(in: local).appendingPathComponent(name, isDirectory: false)
+            guard !EraseRecord.isNewer(item, than: record.erasedAt) else {
+                newer.insert(name.lowercased())
+                continue
+            }
+            do { try DataAreaFiles.remove(item) } catch { failed["\(file.kind.folderName)/\(name)"] = error }
+        }
+        return (failed, newer)
     }
 
     /// Nil removes the record.

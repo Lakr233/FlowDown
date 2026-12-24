@@ -111,7 +111,7 @@ final class SyncedDevice {
         let modelDownloads = sandbox.folder.appendingPathComponent("LocalModelsTemp", isDirectory: true)
         DataMaintenance.localModelDownloadTempDirProvider = { modelDownloads }
         DataMaintenance.appGroupCloudModelsURL = { sharedModels }
-        DataMaintenance.evaluationDeleteHandler = {}
+        DataMaintenance.evaluationDeleteHandler = { _ in }
 
         SyncSettings.setSyncEnabled(true)
         configureCoordinator()
@@ -149,9 +149,11 @@ final class SyncedDevice {
             return configuration
         }
         coordinator.cloudPullerFactory = { puller ?? NoHistory() }
+        coordinator.isCloudSyncSupported = { puller != nil }
     }
 
     private func restore() async {
+        await DataEraser.shared.resetForTesting()
         await DataAreaMigrationCoordinator.shared.resetForTesting()
         ChatSelection.shared.select(.none)
         ConversationSessionManager.shared.closeAndInvalidateAllSessions()
@@ -317,6 +319,7 @@ final class SyncedDevice {
     }
 
     func settle() async {
+        await DataEraser.shared.waitUntilOverForTesting()
         await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
         await DataAreaQueue.drainAllQueues()
         await ConversationManager.shared.files.activeReconciler?.waitUntilIdle()

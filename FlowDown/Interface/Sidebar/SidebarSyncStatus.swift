@@ -11,6 +11,8 @@ struct SidebarSyncStatusInput: Equatable {
         case readOnlyNewerFormat
     }
 
+    /// "Erase All Data".
+    var erase: DataEraser.Progress?
     var migration: MigrationProgress = .init()
     var uploadingConversations: Int = 0
     var downloadingConversations: Int = 0
@@ -33,6 +35,8 @@ struct SidebarSyncStatusInput: Equatable {
 /// What the sidebar status row shows: one line of text and, when a total is known, a thin progress bar.
 struct SidebarSyncStatusDisplay: Equatable {
     enum TapAction: Equatable {
+        /// Opens the page of "Erase All Data".
+        case showDeletion
         /// Opens the migration progress page (the old top banner's tap).
         case showMigrationProgress
         /// Opens Settings > Data.
@@ -48,9 +52,10 @@ struct SidebarSyncStatusDisplay: Equatable {
 
 /// Pure decision for the sidebar status row. `nil` means the row is hidden (nothing is happening).
 ///
-/// Priority: migration (previous iCloud history, then conversations), then a sync problem, then uploads/downloads.
+/// Priority: "Erase All Data", migration (previous iCloud history, then conversations), then a sync problem, then uploads/downloads.
 enum SidebarSyncStatusModel {
     static func display(for input: SidebarSyncStatusInput) -> SidebarSyncStatusDisplay? {
+        if let display = input.erase.flatMap(eraseDisplay) { return display }
         let migration = input.migration
         if migration.phase == .pullingLegacyCloud {
             // Reading the previous (5.x) iCloud history; its conversations are migrated right after, with a count.
@@ -96,6 +101,25 @@ enum SidebarSyncStatusModel {
             isWarning: false,
             tapAction: .openDataSettings,
         )
+    }
+
+    private static func eraseDisplay(_ erase: DataEraser.Progress) -> SidebarSyncStatusDisplay? {
+        let text: String
+        var progress: Double?
+        var isWarning = false
+        switch erase.step {
+        case .conversations where erase.total > 0:
+            text = String(localized: "Deleting \(erase.erased)/\(erase.total) conversations")
+            progress = Double(erase.erased) / Double(erase.total)
+        case .models, .conversations:
+            text = String(localized: "Deleting Your Data")
+        case .failed:
+            text = String(localized: "Deletion Not Finished")
+            isWarning = true
+        case .finished:
+            return nil
+        }
+        return SidebarSyncStatusDisplay(text: text, progress: progress, isWarning: isWarning, tapAction: .showDeletion)
     }
 
     /// "Uploading 3 conversations", "Downloading 12 conversations", or "Syncing 15 conversations" when both

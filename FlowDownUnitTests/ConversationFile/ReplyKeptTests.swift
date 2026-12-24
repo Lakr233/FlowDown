@@ -991,7 +991,7 @@ struct ReplyKeptTests {
         DataMaintenance.secretStore = SecretStore(backend: FakeKeychainBackend())
         DataMaintenance.appGroupCloudModelsURL = { folder.appendingPathComponent("AppGroup", isDirectory: true) }
         DataMaintenance.localModelDirProvider = { folder.appendingPathComponent("LocalModels", isDirectory: true) }
-        DataMaintenance.evaluationDeleteHandler = {}
+        DataMaintenance.evaluationDeleteHandler = { _ in }
         let began = ConvTest.Flag()
         let (storing, storingBegan) = AsyncStream.makeStream(of: Void.self)
         DataAreaFiles.accessProbe = { url in

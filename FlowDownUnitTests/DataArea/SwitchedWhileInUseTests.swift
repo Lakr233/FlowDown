@@ -191,6 +191,61 @@ struct SwitchedWhileInUseTests {
         }
     }
 
+    /// When the rest of a reply arrives that ran when the person asked to erase everything.
+    enum Rest: CaseIterable, Sendable { case onceItIsStopped, whileItsConversationGoes, whenAllIsGone }
+
+    @Test(arguments: [Switch.off, .on], Rest.allCases) @MainActor
+    func `everything is erased while a reply arrives in the open conversation, and nothing of it comes back`(_ inUse: Switch, rest: Rest) async throws {
+        try await Self.withUnstoppableReply("erase-streaming-\(rest)", before: inUse) { device, session, reply in
+            let id = session.id
+            let area = try #require(FDConvDataArea.activeArea)
+            let draft = try #require(session.engine).store.replyDraftURL
+            try await ConvTest.waitUntil(timeout: .seconds(15)) { DataAreaFixtures.exists(draft) }
+            let package = try #require(FDConvStore.existingPackage(conversationId: id, root: area.conversationsURL)).standardizedFileURL.path
+            ChatSelection.shared.select(id)
+            let task = try #require(session.currentTask)
+
+            let hold = rest == .whileItsConversationGoes
+                ? Hold { $0.standardizedFileURL.path == package && DataEraser.shared.latest?.step == .conversations } : nil
+            defer { hold?.end() }
+            let erase = Task { try await DataMaintenance.eraseAllData() }
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { task.isCancelled }
+            switch rest {
+            case .onceItIsStopped:
+                reply.door.open()
+            case .whileItsConversationGoes:
+                try await hold?.reached()
+                #expect(!reply.finished.value && device.titlesInApp.isEmpty && ChatSelection.shared.latestSelection.identifier == nil)
+                reply.door.open()
+                // It may end only once its conversation is gone.
+                try? await ConvTest.waitUntil(timeout: .seconds(2)) { reply.finished.value }
+                hold?.end()
+            case .whenAllIsGone: break
+            }
+            try await erase.value
+            if rest == .whenAllIsGone {
+                #expect(!reply.finished.value, "it still runs")
+                reply.door.open()
+            }
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { reply.finished.value }
+            await device.settle()
+
+            // Instead of the introduction, which the first chat after an erase is.
+            ConversationManager.shouldShowGuideMessage = false
+            let new = await Self.makeChat("New", on: device).id
+            @MainActor func expectOnlyNew(_ comment: Comment) {
+                #expect(device.titlesInApp == ["New"], comment)
+                #expect(device.conversationIds(in: area) == [new.lowercased()], comment)
+                #expect(!DataAreaFixtures.exists(draft), comment)
+                #expect(ConversationManager.shared.getRichEditorObject(identifier: id) == nil, comment)
+            }
+            #expect(DataEraser.shared.latest == .init(step: .finished, erased: 1, total: 1, isSynced: inUse == .off))
+            expectOnlyNew("once it is erased")
+            await device.startAgain()
+            expectOnlyNew("at the next launch")
+        }
+    }
+
     @Test @MainActor
     func `control, nothing is kept of a reply that does not stop when its conversation is deleted`() async throws {
         try await Self.withUnstoppableReply("deleted", before: .off) { device, session, reply in

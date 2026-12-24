@@ -322,8 +322,14 @@ struct MigrationPageTests {
             page.apply(snapshot: snapshot)
             page.view.layoutIfNeeded()
             #expect(page.titleLabel.text == String(localized: "All Moved"))
-            #expect(Self.texts(in: page.tableView).contains(String(localized: "Deleting…")))
+            #expect(Self.texts(in: page.tableView).contains(String(localized: "Checking…")))
             #expect(page.performDeletion() == nil)
+        }
+        #expect(page.currentViewState.actionBar.primaryAction == .continueInBackground)
+        for step in [OldDataDeletionRun.Progress.Step.device, .cloud] {
+            OldDataDeletionRun.shared.progress.value.step = step
+            page.view.layoutIfNeeded()
+            #expect(Self.texts(in: page.tableView).contains(String(localized: "Deleting…")))
         }
         #expect(page.actionBar.primaryButton.isEnabled)
         #expect(page.currentViewState.actionBar.primaryAction == .continueInBackground)
@@ -354,6 +360,9 @@ struct MigrationPageTests {
         let (goesOn, goOn) = AsyncStream.makeStream(of: Void.self)
         page.deleteOldData = { for await _ in goesOn {} }
         let deletion = try #require(page.performDeletion())
+        #expect(try shown().row == [String(localized: "Checking…")])
+        #expect(try shown().footer.isEmpty)
+        OldDataDeletionRun.shared.progress.value.step = .device
         #expect(try shown().row == [String(localized: "Deleting…")])
         #expect(try shown().footer.isEmpty)
         goOn.finish()
@@ -389,6 +398,7 @@ struct MigrationPageTests {
             }
             return try #require(closed.performDeletion())
         }()
+        OldDataDeletionRun.shared.progress.value.step = .cloud
 
         var page: MigrationProgressPage?
         if reopened == .whileItRuns {
@@ -480,13 +490,18 @@ struct MigrationPageTests {
         let name: String
         let snapshot: MigrationFlowSnapshot
         let deletion: OldDataDeletionRun.Phase
+        let step: OldDataDeletionRun.Progress.Step
         /// The title of the only row with a spinner or a bar.
         let working: String?
 
-        init(_ name: String, _ snapshot: MigrationFlowSnapshot, deletion: OldDataDeletionRun.Phase = .none, working: String?) {
+        init(
+            _ name: String, _ snapshot: MigrationFlowSnapshot,
+            deletion: OldDataDeletionRun.Phase = .none, step: OldDataDeletionRun.Progress.Step = .checking, working: String?,
+        ) {
             self.name = name
             self.snapshot = snapshot
             self.deletion = deletion
+            self.step = step
             self.working = working
         }
     }
@@ -539,13 +554,15 @@ struct MigrationPageTests {
             Shown("Migrate Data", snapshot(.smallFiles, 0, of: 0) { $0.isReimportMode = true }, working: models),
             Shown("finished", finished(), working: nil),
 
-            Shown("deleting", finished(), deletion: .running, working: String(localized: "Deleting…")),
-            Shown("deleting while models are moved", snapshot(.smallFiles, 1, of: 4), deletion: .running, working: models),
-            Shown("deleting while conversations are moved", snapshot(.conversations, 128, of: 312), deletion: .running, working: conversations),
-            Shown("deleting while it is read", snapshot(.pullingLegacyCloud, 40), deletion: .running, working: history),
-            Shown("deleting while the history is moved", snapshot(.conversations, 12, of: 46, moving), deletion: .running, working: history),
-            Shown("deleting, stopped", snapshot(.stopped), deletion: .running, working: nil),
-            Shown("deleted", finished(), deletion: .done, working: nil),
+            Shown("checking", finished(), deletion: .running, working: String(localized: "Checking…")),
+            Shown("checking while models are moved", snapshot(.smallFiles, 1, of: 4), deletion: .running, working: models),
+            Shown("checking while conversations are moved", snapshot(.conversations, 128, of: 312), deletion: .running, working: conversations),
+            Shown("checking while it is read", snapshot(.pullingLegacyCloud, 40), deletion: .running, working: history),
+            Shown("checking while the history is moved", snapshot(.conversations, 12, of: 46, moving), deletion: .running, working: history),
+            Shown("checking, stopped", snapshot(.stopped), deletion: .running, working: nil),
+            Shown("deleting on this device", finished(), deletion: .running, step: .device, working: String(localized: "Deleting…")),
+            Shown("deleting in iCloud", finished(), deletion: .running, step: .cloud, working: String(localized: "Deleting…")),
+            Shown("deleted", finished(), deletion: .done, step: .cloud, working: nil),
         ]
     }
 
@@ -579,6 +596,7 @@ struct MigrationPageTests {
         }
         for shown in Self.everyPage {
             coordinator.uiSnapshot.send(shown.snapshot)
+            OldDataDeletionRun.shared.progress.send(.init(step: shown.step))
             OldDataDeletionRun.shared.phase.send(shown.deletion)
             let page = MigrationProgressPage(flow: MigrationFlow(entry: .progress))
             page.canDeleteOldData = { $0.progress.phase == .completed }
@@ -605,9 +623,11 @@ struct MigrationPageTests {
             for bits in 0 ..< 1 << flags.count {
                 var snapshot = Self.snapshot(phase, 1, of: 2)
                 for (bit, flag) in flags.enumerated() { snapshot[keyPath: flag] = bits & 1 << bit != 0 }
-                let state = MigrationProgressViewState.make(from: snapshot, deletion: .running)
-                let working = state.steps.filter { if case .running = $0.status { true } else { $0.fraction != nil } }
-                if working.count + (state.deletion == .running ? 1 : 0) > 1 { wrong.append("\(phase) \(bits)") }
+                for deletion in [OldDataDeletion.checking, .running] {
+                    let state = MigrationProgressViewState.make(from: snapshot, deletion: deletion)
+                    let working = state.steps.filter { if case .running = $0.status { true } else { $0.fraction != nil } }
+                    if working.count + (state.deletion.isUnderWay ? 1 : 0) > 1 { wrong.append("\(phase) \(bits) \(deletion)") }
+                }
             }
         }
         #expect(wrong.isEmpty)

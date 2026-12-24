@@ -79,7 +79,7 @@ struct EmptyOldRecordTests {
             try #require(state.legacyPullCompletedOnce && cloud.reads == 1)
             #expect(state.legacyPullSkippedRecords == nil)
             #expect(Self.canDelete())
-            #expect(try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion())
+            try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion()
         }
     }
 
@@ -92,7 +92,9 @@ struct EmptyOldRecordTests {
             try #require(state.legacyPullCompletedOnce)
             #expect(state.legacyPullSkippedRecords == 1)
             #expect(!Self.canDelete())
-            #expect(try await !DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion())
+            await #expect(throws: LegacyDataCleanupError.migrationNotFinished) {
+                try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion()
+            }
         }
     }
 

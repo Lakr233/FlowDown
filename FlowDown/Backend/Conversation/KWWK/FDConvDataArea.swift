@@ -159,10 +159,12 @@ enum FDConvDataArea {
                     throw error
                 }
                 DataAreaMigrationCoordinator.shared.willOpen(result.area)
+                let goesOnErasing = DataEraser.shared.willOpen(result.area, token: result.state.ubiquityIdentityToken)
                 state.withLock { s in
                     s.opened = result
                     s.failed = false
                 }
+                if goesOnErasing { DataEraser.shared.goOnAfterOpening() }
                 DataAreaSwitchCoordinator.shared.loadWaitingMove(for: result, directories: directories)
                 publishFileProviderActiveAreaState(for: result, environment: environment, directories: directories)
                 observeAccountChanges()
@@ -210,10 +212,12 @@ enum FDConvDataArea {
                     DataAreaRegistry.unregisterIndexDirectory(forConversationsRoot: previousArea.conversationsURL)
                 }
                 DataAreaMigrationCoordinator.shared.willOpen(result.area)
+                let goesOnErasing = DataEraser.shared.willOpen(result.area, token: result.state.ubiquityIdentityToken)
                 state.withLock { s in
                     s.opened = result
                     s.failed = false
                 }
+                if goesOnErasing { DataEraser.shared.goOnAfterOpening() }
                 DataAreaSwitchCoordinator.shared.loadWaitingMove(for: result, directories: resolvedDirectories)
                 publishFileProviderActiveAreaState(for: result, environment: resolvedEnvironment, directories: resolvedDirectories)
                 observeAccountChanges()

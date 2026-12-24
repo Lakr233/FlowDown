@@ -99,6 +99,12 @@ class ConversationManager: NSObject {
         unwrittenMessages.removeAll()
     }
 
+    /// Drops what was written and not sent in these conversations.
+    func forgetUnsent(in isIncluded: (Conversation.ID) -> Bool) {
+        temporaryEditorObjects = temporaryEditorObjects.filter { !isIncluded($0.key) }
+        unwrittenMessages.removeAll { isIncluded($0.conversation) }
+    }
+
     /// Until `forgetUnwrittenMessage` is called with what this returns. On the main thread.
     func keepUntilWritten(_ object: RichEditorView.Object, to conversation: Conversation.ID) -> UUID {
         let message = UnwrittenMessage(conversation: conversation, object: object, metSwitch: DataAreaSwitchCoordinator.shared.isHoldingChats)
@@ -357,8 +363,7 @@ class ConversationManager: NSObject {
     }
 
     @MainActor
-    func didEraseAllData(erasedConversations: [Conversation.ID], keepsUnsent: Bool = false) {
-        if !keepsUnsent { clearRichEditorObject() }
+    func didEraseAllData(erasedConversations: [Conversation.ID]) {
         ConversationManager.shouldShowGuideMessage = true
         scanAll()
         for identifier in erasedConversations {
