@@ -412,10 +412,8 @@ extension SettingController.SettingContent {
                             context.addAction(title: "Reset and Delete iCloud Data", attribute: .accent) {
                                 context.dispose {
                                     guard !MigrationFlow.showsRunningDeletion(from: controller) else { return }
-                                    Indicator.progress(title: "Deleting...", controller: controller) { completion in
-                                        try await DataMaintenance.deleteICloudData(willReset: true)
-                                        await completion { await DataMaintenance.reset() }
-                                    }
+                                    ICloudResetRun.shared.start()
+                                    MigrationFlow.present(from: controller, entry: .deletion(.reset))
                                 }
                             }
                             addCancel()

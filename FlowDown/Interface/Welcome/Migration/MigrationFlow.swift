@@ -60,6 +60,8 @@ final class MigrationFlow {
             present(from: presenter, entry: .deletion(.everything))
         } else if OldDataDeletionRun.shared.isRunning {
             present(from: presenter, entry: OldDataDeletionRun.shared.hasOwnPage ? .deletion(.oldData) : .reimport)
+        } else if ICloudResetRun.shared.isRunning {
+            present(from: presenter, entry: .deletion(.reset))
         } else {
             return false
         }

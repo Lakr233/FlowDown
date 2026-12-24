@@ -7,6 +7,8 @@ enum DeletionKind: Equatable {
     case everything
     /// "Delete Old Data", without a migration page.
     case oldData
+    /// "Reset and Delete iCloud Data".
+    case reset
 
     /// How far it is. Nil once there is nothing to tell any more. On the main thread.
     @MainActor
@@ -17,6 +19,8 @@ enum DeletionKind: Equatable {
             OldDataDeletionRun.shared.phase
                 .combineLatest(OldDataDeletionRun.shared.isDeviceDone) { DeletionViewState.makeOldData($0, isDeviceDone: $1) }
                 .eraseToAnyPublisher()
+        case .reset:
+            ICloudResetRun.shared.phase.map(DeletionViewState.makeReset).eraseToAnyPublisher()
         }
     }
 
@@ -29,6 +33,8 @@ enum DeletionKind: Equatable {
             }
         case .oldData:
             OldDataDeletionRun.shared.startAgain()
+        case .reset:
+            ICloudResetRun.shared.start()
         }
     }
 
@@ -38,6 +44,8 @@ enum DeletionKind: Equatable {
         switch self {
         case .everything: DataEraser.shared.forgetFinished()
         case .oldData: OldDataDeletionRun.shared.endFinished()
+        // The app is closed.
+        case .reset: break
         }
     }
 }
@@ -122,6 +130,24 @@ struct DeletionViewState: Equatable {
                 ?? String(localized: "The data an earlier version of FlowDown kept on this device and in iCloud is being deleted. Your data in this version is not affected."),
             rows: steps(.device, .previousCloud, done: isDeviceDone ? 1 : 0, isFailed: failure != nil),
             actionBar: failure == nil ? .deletingInBackground : .deletionFailed,
+        )
+    }
+
+    static func makeReset(_ phase: ICloudResetRun.Phase) -> DeletionViewState? {
+        let failure: (any Error)?, done: Int
+        switch phase {
+        case .none: return nil
+        case .iCloud: (failure, done) = (nil, 0)
+        case .device: (failure, done) = (nil, 1)
+        case let .failed(error): (failure, done) = (error, 0)
+        }
+        return DeletionViewState(
+            title: failure == nil ? String(localized: "Resetting") : String(localized: "Deletion Not Finished"),
+            subtitle: failure == nil
+                ? String(localized: "The data in iCloud and on this device is being deleted, and settings return to their defaults. The app will close afterward.")
+                : (failure as? DataMaintenanceError)?.errorDescription ?? String(localized: "Some data was not deleted. You can try again now."),
+            rows: steps(.iCloudData, .deviceData, done: done, isFailed: failure != nil),
+            actionBar: failure == nil ? .deleting : .deletionFailed,
         )
     }
 
@@ -254,6 +280,8 @@ final class DeletionPage: StepsPage, UITableViewDelegate {
         case oldData = "old-data"
         case oldDataFinished = "old-data-finished"
         case oldDataFailed = "old-data-failed"
+        case reset
+        case resetFailed = "reset-failed"
 
         static var current: DeletionPreview? {
             ProcessInfo.processInfo.environment[environmentKey].flatMap(DeletionPreview.init)
@@ -268,6 +296,8 @@ final class DeletionPage: StepsPage, UITableViewDelegate {
             case .oldData: .makeOldData(.running, isDeviceDone: true)
             case .oldDataFinished: .makeOldData(.done, isDeviceDone: true)
             case .oldDataFailed: .makeOldData(.failed(LegacyDataCleanupError.cloudDeleteFailed), isDeviceDone: true)
+            case .reset: .makeReset(.iCloud)
+            case .resetFailed: .makeReset(.failed(DataMaintenanceError.iCloudUnavailable))
             }
         }
     }

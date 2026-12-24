@@ -262,6 +262,42 @@ struct DeletionPageTests {
         await deletion?.value
     }
 
+    // MARK: Reset and Delete iCloud Data
+
+    @Test
+    func `a reset cannot be left, and nothing on this device goes when iCloud fails`() async throws {
+        let run = ICloudResetRun.shared
+        let (deleteICloudData, reset) = (run.deleteICloudData, run.reset)
+        defer {
+            (run.deleteICloudData, run.reset) = (deleteICloudData, reset)
+            run.phase.send(.none)
+        }
+        var done: [String] = []
+        run.deleteICloudData = {
+            done.append("iCloud")
+            if done.count == 1 { throw DataMaintenanceError.iCloudUnavailable }
+        }
+        run.reset = { done.append("device") }
+        let presenter = UIViewController()
+        try await withAsyncWindow(size: CGSize(width: 390, height: 844), root: presenter) { _, _ in
+            let first = try #require(run.start())
+            #expect(run.start() == nil, "one at a time")
+            let page = try Self.page(over: presenter) { MigrationFlow.present(from: presenter, entry: .deletion(.reset)) }
+            #expect(page.viewState?.actionBar == .deleting && !page.actionBar.primaryButton.isEnabled)
+            #expect(page.viewState?.rows.map(\.status) == [.running(detail: nil), .pending])
+            #expect(page.navigationController?.isModalInPresentation == true)
+            await first.value
+            #expect(done == ["iCloud"])
+            #expect(page.subtitleLabel.text == DataMaintenanceError.iCloudUnavailable.errorDescription)
+            #expect(page.viewState?.actionBar == .deletionFailed)
+
+            page.actionBar.primaryButton.sendActions(for: .touchUpInside)
+            try await ConvTest.waitUntil { done == ["iCloud", "iCloud", "device"] }
+            #expect(page.viewState?.rows.map(\.status) == [.completed, .running(detail: nil)])
+            #expect(page.viewState?.actionBar == .deleting && !page.actionBar.primaryButton.isEnabled)
+        }
+    }
+
     private static func page(over presenter: UIViewController, _ present: () -> Void) throws -> DeletionPage {
         present()
         let navigation = try #require(presenter.presentedViewController as? UINavigationController)
