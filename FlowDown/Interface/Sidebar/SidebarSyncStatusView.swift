@@ -13,6 +13,9 @@ final class SidebarSyncStatusView: UIView {
         $0.textAlignment = .center
         $0.numberOfLines = 1
         $0.lineBreakMode = .byTruncatingTail
+        // The sidebar of an iPad is narrow, and the number stands at the end.
+        $0.adjustsFontSizeToFitWidth = true
+        $0.minimumScaleFactor = 0.75
         $0.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         $0.setContentHuggingPriority(.defaultLow, for: .horizontal)
     }

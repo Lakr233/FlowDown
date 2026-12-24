@@ -81,7 +81,7 @@ struct DataControlLegacyDataTests {
             #expect(synced.hasPrefix("Up to date with iCloud. \(Self.adpSentence)"))
             #expect(uploading == "Uploading 3 conversations.")
             #expect(full == "iCloud storage is full.")
-            #expect(migrating == "Updating conversations 1/3.")
+            #expect(migrating == "Updating 1/3 conversations.")
             #expect(off == "Stored only on this device.")
         }
 
