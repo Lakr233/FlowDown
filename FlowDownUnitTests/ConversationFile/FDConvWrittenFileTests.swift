@@ -5,6 +5,7 @@ import KWWKAI
 import os
 @testable import Storage
 import Testing
+import UIKit
 
 /// Text files the model writes for the user (`Chat.addFile`): stored on the call's result, shown below the answer, never
 /// sent back to the model, and deleted with the answer.
@@ -242,6 +243,56 @@ struct FDConvWrittenFileTests {
         read = []
         let shown = KWWKProjectionBridge.editorAttachments(of: message, data: data)
         #expect(shown.map(\.name) == ["photo", "page.html"] && read == ["photo.png", "page.txt"])
+    }
+
+    // MARK: Files Still in iCloud
+
+    @Test @MainActor
+    func `a file still in iCloud is asked for by a tap, which opens nothing, and opens once it is here`() async throws {
+        let script = try Script([.stream(Self.running(Self.adding("notes.md", "# Notes"))), .stream(Script.text("Here."))])
+        try await S.run(tools: [Self.tool], script: script) { h in
+            try await h.sendAndWait("Write notes.", tools: true)
+            try await h.settle()
+            let file = ConversationPackage.attachmentURL(package: h.store.packageURL, fileName: Self.fileName("# Notes"))
+            let placeholder = file.deletingLastPathComponent().appendingPathComponent(DataAreaItems.placeholderName(for: file.lastPathComponent))
+            try FileManager.default.moveItem(at: file, to: placeholder)
+            let local = try #require(DataAreaRegistry.area(containing: file))
+            let asked = DataAreaNotes<String>()
+            let iCloud = ICloudDataArea(rootURL: local.rootURL, identity: "icloud-test", versions: FakeVersionProvider(), download: { asked.add($0.lastPathComponent) })
+            DataAreaRegistry.register(iCloud)
+            defer { DataAreaRegistry.register(local) }
+            await h.reopen()
+
+            let row = try #require(h.session.messages.first { $0.role == .toolHint })
+            @MainActor func card() throws -> AttachmentsBar.Item { try #require(h.session.attachments(for: row.objectId).first?.editorAttachment) }
+            let empty = try card()
+            #expect(empty.name == "notes.md" && empty.textRepresentation.isEmpty)
+            @MainActor func tap(in controller: UIViewController) async throws -> [String] {
+                let context = MessageAttachmentMenuContext(
+                    messageID: row.objectId, conversationID: h.conversation.id, isFailedMigrationReadOnly: false,
+                    findFile: { [engine = h.engine] in await engine.lookAgain(for: $0, of: row.objectId) },
+                    viewControllerProvider: { controller },
+                )
+                var opened: [String] = []
+                let item = try card()
+                context.withFile(of: item) { opened.append($0.textRepresentation) }
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { !opened.isEmpty || controller.presentedViewController != nil }
+                return opened
+            }
+            try await withAsyncWindow { _, controller in
+                let opened = try await tap(in: controller)
+                #expect(opened.isEmpty && asked.all.contains(file.lastPathComponent), "\(asked.all)")
+                controller.dismiss(animated: false)
+            }
+            // Here now: the card has it, and the tap opens it.
+            try FileManager.default.moveItem(at: placeholder, to: file)
+            try await withAsyncWindow { _, controller in
+                let opened = try await tap(in: controller)
+                #expect(opened == ["# Notes"] && controller.presentedViewController == nil)
+            }
+            let filled = try card()
+            #expect(filled.textRepresentation == "# Notes")
+        }
     }
 
     // MARK: Deleting

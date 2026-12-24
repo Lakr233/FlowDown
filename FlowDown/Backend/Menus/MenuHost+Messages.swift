@@ -12,7 +12,25 @@ struct MessageAttachmentMenuContext {
     var conversationID: Conversation.ID
     var isFailedMigrationReadOnly: Bool
     var onAddToInput: (@MainActor (AttachmentsBar.Item) -> Void)?
+    var findFile: (@MainActor (AttachmentsBar.Item) async -> FDConvSession.LateAttachment)?
     var viewControllerProvider: @MainActor () -> UIViewController?
+
+    /// Gives `body` the attachment with its file. One the rows show without its file is looked for first; while that is in
+    /// iCloud, the user is told so and nothing opens: an empty page would look like an empty file.
+    @MainActor
+    func withFile(of item: AttachmentsBar.Item, _ body: @escaping @MainActor (AttachmentsBar.Item) -> Void) {
+        let hasFile = item.type == .text ? !item.textRepresentation.isEmpty : !item.imageRepresentation.isEmpty
+        guard !hasFile, let findFile else { return body(item) }
+        Task { @MainActor in
+            switch await findFile(item) {
+            case let .here(found): body(found ?? item)
+            case .inICloud:
+                viewControllerProvider()?.presentSimpleAlert(
+                    title: "Downloading Conversation", message: "This conversation is downloading from iCloud. Please try again shortly.",
+                )
+            }
+        }
+    }
 
     func hasSameScope(as other: MessageAttachmentMenuContext?) -> Bool {
         guard let other else { return false }
@@ -380,6 +398,16 @@ enum MessageMenuExecutor {
     // MARK: - Single Attachment Actions
 
     static func performAttachmentAction(
+        _ item: MenuPlanItem,
+        attachment: AttachmentsBar.Item,
+        context: MessageAttachmentMenuContext,
+        anchorView: UIView?,
+        onPreview: @escaping @MainActor (AttachmentsBar.Item) -> Void,
+    ) {
+        context.withFile(of: attachment) { perform(item, attachment: $0, context: context, anchorView: anchorView, onPreview: onPreview) }
+    }
+
+    private static func perform(
         _ item: MenuPlanItem,
         attachment: AttachmentsBar.Item,
         context: MessageAttachmentMenuContext,

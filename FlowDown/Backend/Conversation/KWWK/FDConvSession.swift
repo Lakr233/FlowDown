@@ -1577,6 +1577,35 @@ final class FDConvSession: @unchecked Sendable {
         }
     }
 
+    enum LateAttachment {
+        case inICloud
+        case here(AttachmentsBar.Item?)
+    }
+
+    /// Looks again for the file of an attachment the rows show without one: it may have come since they were built, or still
+    /// be in iCloud, which is then asked for it. Not on the conversation's queue, which may be waiting for that download.
+    @MainActor
+    func lookAgain(for item: AttachmentsBar.Item, of messageID: Row.ID) async -> LateAttachment {
+        let blocks = store.tree.shownMessage(of: messageID)?["content"]?.arrayValue ?? []
+        guard let fd = blocks.lazy.compactMap({ $0["fd"] }).first(where: { $0["id"]?.stringValue.flatMap(UUID.init(uuidString:)) == item.id }),
+              let name = fd["file"]?.stringValue
+        else { return .here(nil) }
+        let file = ConversationPackage.attachmentURL(package: store.packageURL, fileName: name)
+        let (isInICloud, data) = await Task.detached { () -> (Bool, Data?) in
+            guard DataAreaItems.withoutMaterializing({ DataAreaItems.status(of: file) }) == .notDownloaded else {
+                return (false, try? DataAreaFiles.readIfPresent(file))
+            }
+            try? DataAreaRegistry.area(containing: file)?.startDownloading(file)
+            return (true, nil)
+        }.value
+        guard !isInICloud else { return .inICloud }
+        guard let data, !isDeleted else { return .here(nil) }
+        attachmentCache[name] = data
+        missingAttachments.remove(name)
+        rebuild()
+        return .here(session?.attachments(for: messageID).lazy.compactMap(\.editorAttachment).first { $0.id == item.id })
+    }
+
     private func noteMissingAttachments(_ names: Set<String>, asked: Int) {
         let listed = names.count <= SyncLog.namedLimit ? names.map(SyncLog.attachment).sorted().map { " " + $0 }.joined() : ""
         SyncLog.info("\(conversationId) attachments asked=\(asked) found=\(asked - names.count) missing=\(names.count)\(listed)")

@@ -203,6 +203,9 @@ class JsonStringMapEditorController: CodeEditorController {
 class HTMLPreviewController: UIViewController {
     private let content: String
     private let file: (data: Data, name: String, pathExtension: String)?
+    /// The page's own origin, at an address that leads nowhere: without one `localStorage` throws, which stops many games. Not
+    /// https, which would let the page ask for the camera and more.
+    private static let address = URL(string: "http://page.invalid/")
     let indicator = UIActivityIndicatorView(style: .medium)
     var webView: WKWebView?
 
@@ -232,7 +235,7 @@ class HTMLPreviewController: UIViewController {
             $0.top.equalTo(view.safeAreaLayoutGuide)
             $0.left.right.bottom.equalToSuperview()
         }
-        webView.loadHTMLString(content, baseURL: nil)
+        webView.loadHTMLString(content, baseURL: Self.address)
         webView.alpha = 0
         self.webView = webView
         let doneItem = UIBarButtonItem.duoItem(

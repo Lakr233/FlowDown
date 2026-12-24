@@ -308,7 +308,7 @@ final class ToolAttachmentsView: MessageListRowView {
 
     override func setup() {
         attachmentsView.onPreview = { [weak self] item in
-            if let self { previewDataSource = AttachmentsBar.presentReadOnlyPreview(for: item, from: self) }
+            if let self { previewDataSource = AttachmentsBar.presentReadOnlyPreview(for: item, from: self, runsPage: true) }
         }
         contentView.addSubview(attachmentsView)
     }
