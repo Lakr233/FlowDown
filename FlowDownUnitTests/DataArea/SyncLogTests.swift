@@ -458,7 +458,8 @@ struct SyncLogTests {
         #expect(shared.count <= limit && shared.count > limit - 60)
         let lines = String(decoding: shared, as: UTF8.self).split(separator: "\n")
         #expect(lines.allSatisfy { $0.hasPrefix("20") })
-        #expect(lines.map { String($0.suffix(3)) } == (160 - lines.count ..< 160).map(String.init))
+        let numbers = lines.compactMap { Int($0.suffix(3)) }
+        #expect(numbers == Array(160 - lines.count ..< 160))
         #expect(String(decoding: store.readRecent(), as: UTF8.self).split(separator: "\n").count == 60)
         #expect(store.readTail(maxBytes: limit).utf8.count < 1000, "the viewer reads what is written now only")
     }
