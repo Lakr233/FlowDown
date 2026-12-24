@@ -1556,7 +1556,14 @@ public final class FDConvStore {
         return copy
     }
 
-    /// The package `source` copied to `package` with `jsonl` as its file (nil: its own), in one coordinated access (the
+    private static func wholeLines(of jsonl: Data) throws -> Data {
+        let contents = ConversationFileContents.parse(jsonl)
+        guard contents.header != nil else { throw FilesChangeError.invalidDocument("conversation.jsonl has no header") }
+        return contents.skippedLineNumbers.isEmpty ? jsonl : contents.serialized()
+    }
+
+    /// The package `source` copied to `package` with `jsonl` as its file (nil: its own, without lines a crash left torn, which
+    /// nobody could open it with), in one coordinated access (the
     /// package read, the copy written), without the files of deleted messages. A copy that fails leaves nothing behind (review item 7 of
     /// commit 7): the folder is removed when this made it.
     static func copyPackage(_ source: URL, to package: URL, jsonl: Data? = nil) throws {
@@ -1564,7 +1571,7 @@ public final class FDConvStore {
             let manager = FileManager.default
             let existed = manager.fileExists(atPath: package.path)
             do {
-                let data = try jsonl ?? Data(contentsOf: ConversationPackage.jsonlURL(package: source))
+                let data = try jsonl ?? wholeLines(of: Data(contentsOf: ConversationPackage.jsonlURL(package: source)))
                 try manager.createDirectory(at: package, withIntermediateDirectories: true)
                 let folder = source.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
                 if manager.fileExists(atPath: folder.path) {

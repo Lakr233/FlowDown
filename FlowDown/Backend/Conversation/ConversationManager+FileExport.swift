@@ -11,7 +11,7 @@ extension ConversationManager {
     // MARK: Export
 
     /// A zip with the conversation's `.fdconv` in it, in a folder of its own that the caller removes. Throws rather than leave
-    /// anything out. `report` gets what it waits for.
+    /// out anything there is of it. `report` gets what it waits for.
     func exportConversationFile(identifier: Conversation.ID, report: @escaping @MainActor (String) -> Void = { _ in }) async throws -> URL {
         await conversationFilesListed()
         guard let conversation = conversation(identifier: identifier), let area = FDConvDataArea.activeArea,
@@ -37,6 +37,9 @@ extension ConversationManager {
                 throw NSError.localized(String(localized: "This reply hasn't been saved yet: \(error.localizedDescription)"), domain: "ConversationManager", code: 500)
             }
             report(String(localized: "Exporting..."))
+            guard FDConvDataArea.activeArea === area else {
+                throw NSError.localized(String(localized: "Conversation Not Found"), domain: "ConversationManager", code: 404)
+            }
             let name = Self.conversationFileName(title: self.conversation(identifier: identifier)?.title ?? title)
             return try await Task.detached(priority: .userInitiated) {
                 let folder = disposableResourcesDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -78,9 +81,30 @@ extension ConversationManager {
 
     // MARK: Open
 
+    /// Where iOS puts a file shared from another app, for the app to remove. Tests replace it.
+    static var inboxURL = URL.documentsDirectory.appendingPathComponent("Inbox", isDirectory: true)
+    private static var filesBeingOpened: Set<String> = []
+
+    /// Takes in what could not be when it was shared, while something was still in iCloud: nobody else can reach it there. After
+    /// the files this launch opens.
+    func importConversationFilesLeftInInbox() async {
+        #if !targetEnvironment(macCatalyst)
+            await conversationFilesListed()
+            let inbox = Self.inboxURL
+            let files = await Task.detached { (try? FileManager.default.contentsOfDirectory(at: inbox, includingPropertiesForKeys: nil)) ?? [] }.value
+            for file in files where file.pathExtension.lowercased() == ConversationFileFormat.packageExtension && !Self.filesBeingOpened.contains(file.lastPathComponent) {
+                do { _ = try await importConversationFile(at: file) } catch {
+                    Logger.app.errorFile("a conversation file left in the inbox cannot be taken in: \(error.logCode)")
+                }
+            }
+        #endif
+    }
+
     /// Takes the conversation of a `.fdconv` in, and gives its id: what is new of one that is here, one that was deleted here as
     /// a new one.
     func importConversationFile(at url: URL) async throws -> Conversation.ID {
+        Self.filesBeingOpened.insert(url.lastPathComponent)
+        defer { Self.filesBeingOpened.remove(url.lastPathComponent) }
         do {
             let copy = try await Task.detached(priority: .userInitiated) { try Self.takeCopy(of: url) }.value
             defer { Task.detached { try? FileManager.default.removeItem(at: copy.deletingLastPathComponent()) } }
@@ -94,7 +118,7 @@ extension ConversationManager {
                         throw NSError.localized(String(localized: "Unknown Error"), domain: "ConversationManager", code: 500)
                     }
                     return try await Task.detached(priority: .userInitiated) {
-                        try (area, FilesConversationChange.importPackage(copy, into: area, nowMs: ConversationTimestamp.milliseconds(of: Date())))
+                        try (area, FilesConversationChange.importPackage(copy, into: area))
                     }.value
                 }
                 switch step {
@@ -107,14 +131,28 @@ extension ConversationManager {
                         conversationFileWritten(imported.conversationId, packageURL: imported.package) { listed.resume() }
                     }
                     ConversationSessionManager.shared.cachedSession(for: imported.conversationId)?.engine?.watcher?.check()
+                    await Self.removeFromInbox(url)
                     return imported.conversationId
                 }
             }
-        } catch { throw Self.explained(error) }
+        } catch {
+            if error is FilesChangeError || error is ConversationMerge.MergeError { await Self.removeFromInbox(url) }
+            throw Self.explained(error)
+        }
     }
 
-    /// The package copied out of reach of whoever handed it over. iOS puts one shared from another app into `Documents/Inbox`,
-    /// for the app to remove.
+    /// Only once it is in, or never can be: whoever shared it may have no other.
+    private static func removeFromInbox(_ url: URL) async {
+        #if !targetEnvironment(macCatalyst)
+            let inbox = inboxURL
+            await Task.detached {
+                guard url.deletingLastPathComponent().resolvingSymlinksInPath().path == inbox.resolvingSymlinksInPath().path else { return }
+                try? FileManager.default.removeItem(at: url)
+            }.value
+        #endif
+    }
+
+    /// The package copied out of reach of whoever handed it over.
     private nonisolated static func takeCopy(of url: URL) throws -> URL {
         let isScoped = url.startAccessingSecurityScopedResource()
         defer { if isScoped { url.stopAccessingSecurityScopedResource() } }
@@ -125,10 +163,6 @@ extension ConversationManager {
             try? FileManager.default.removeItem(at: folder)
             throw error
         }
-        #if !targetEnvironment(macCatalyst)
-            let inbox = URL.documentsDirectory.appendingPathComponent("Inbox", isDirectory: true).resolvingSymlinksInPath()
-            if url.deletingLastPathComponent().resolvingSymlinksInPath().path == inbox.path { try? FileManager.default.removeItem(at: url) }
-        #endif
         return copy
     }
 

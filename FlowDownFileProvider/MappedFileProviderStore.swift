@@ -2316,17 +2316,15 @@
             defer { try? FileManager.default.removeItem(at: staged) }
             try DataAreaFiles.reading(sourceURL) { try FileManager.default.copyItem(at: $0, to: staged) }
             let (_, contents, id) = try Self.checked { try FilesConversationChange.contents(ofPackage: staged) }
-            guard let header = contents.headerValue(), ConversationDeletion.isValidMarkerConversationId(header.id) else {
-                throw MappedFileProviderError.invalidDocument("Imported conversation.jsonl lacks a valid session header")
-            }
+            let creationMs = try Self.checked { try FilesConversationChange.creationMs(ofConversationFromOutside: contents) }
             let nowMs = ConversationTimestamp.milliseconds(of: config.now())
             var target = DataAreaItems.withoutMaterializing { FDConvStore.existingPackage(conversationId: id, root: convRoot) }
                 ?? ConversationPackage.packageURL(
-                    root: convRoot, conversationId: id, creationMilliseconds: ConversationTimestamp.milliseconds(of: header.timestamp) ?? nowMs,
+                    root: convRoot, conversationId: id, creationMilliseconds: creationMs,
                 )
             var imported: FilesConversationChange.Import?
             func importPackage(_ source: URL) throws {
-                let step = try FilesConversationChange.importPackage(source, root: convRoot, nowMs: nowMs) { target, write in
+                let step = try FilesConversationChange.importPackage(source, root: convRoot) { target, write in
                     try DataAreaFiles.writing(target, options: .forMerging, write)
                 }
                 guard case let .imported(result) = step else { return }

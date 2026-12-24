@@ -135,6 +135,83 @@
             }
         }
 
+        @Test @MainActor
+        func `nothing is exported from a data area the app has left meanwhile`() async throws {
+            try await Self.with("transfer-switched") { d in
+                let item = try await Self.add("Here", to: d)
+                do {
+                    _ = try await ConversationManager.shared.exportConversationFile(identifier: item.id) { _ in FDConvDataArea.resetForTesting() }
+                    Issue.record("it was exported")
+                } catch { #expect((error as NSError).code == 404, "\(error)") }
+            }
+        }
+
+        /// A file as iOS puts it down when it is shared, and the folder.
+        @MainActor
+        private static func share(_ item: FilesRequestTests.Item, _ d: Device) throws -> URL {
+            let inbox = d.sandbox.folder.appendingPathComponent("Inbox", isDirectory: true)
+            ConversationManager.inboxURL = inbox
+            try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+            let file = inbox.appendingPathComponent("Shared.fdconv", isDirectory: true)
+            try FileManager.default.copyItem(at: item.url, to: file)
+            return file
+        }
+
+        @Test @MainActor
+        func `a shared file stays until it is taken in, which the next launch tries again`() async throws {
+            let saved = (ConversationManager.inboxURL, ConversationManager.conversationDownloadLimit)
+            defer { (ConversationManager.inboxURL, ConversationManager.conversationDownloadLimit) = saved }
+            ConversationManager.conversationDownloadLimit = 0.1
+            try await Self.with("transfer-inbox") { d in
+                let manager = ConversationManager.shared
+                let item = try await Self.add("Shared", to: d)
+                let file = try Self.share(item, d)
+                try FileManager.default.removeItem(at: item.url)
+                let marker = ConversationDeletion.markerURL(root: d.area.conversationsURL, conversationId: item.id)
+                try FileManager.default.createDirectory(at: marker.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let placeholder = try DataAreaFixtures.placeholder(for: marker)
+                await #expect(throws: Error.self) { try await manager.importConversationFile(at: file) }
+                #expect(DataAreaFixtures.exists(file), "nobody may have another")
+
+                try FileManager.default.removeItem(at: placeholder)
+                await manager.importConversationFilesLeftInInbox()
+                #expect(manager.conversation(identifier: item.id)?.title == "Shared")
+                #expect(!DataAreaFixtures.exists(file))
+
+                // One this launch opens is not taken twice.
+                let again = try Self.share(item, d)
+                let opened = Task { @MainActor in try await manager.importConversationFile(at: again) }
+                let left = Task { @MainActor in await manager.importConversationFilesLeftInInbox() }
+                await left.value
+                #expect(try await opened.value == item.id)
+                #expect(!DataAreaFixtures.exists(again))
+
+                let broken = try Self.share(item, d)
+                try Data("nothing".utf8).write(to: ConversationPackage.jsonlURL(package: broken))
+                await manager.importConversationFilesLeftInInbox()
+                #expect(!DataAreaFixtures.exists(broken), "it can never be taken in")
+            }
+        }
+
+        @Test
+        func `a launch clears what earlier ones left, not what is put there while it does`() async throws {
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("clears-\(UUID().uuidString)/Resources", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: folder.deletingLastPathComponent()) }
+            func put(_ name: String, in folder: URL) throws -> URL {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                try Data("x".utf8).write(to: folder.appendingPathComponent(name))
+                return folder.appendingPathComponent(name)
+            }
+            let old = try put("old", in: folder)
+            let interrupted = try put("older", in: folder.deletingLastPathComponent().appendingPathComponent("Resources-1", isDirectory: true))
+            let cleared = clearDisposableResources(in: folder)
+            #expect(!DataAreaFixtures.exists(old), "out of the way before anything new comes")
+            let new = try put("new", in: folder)
+            await cleared.value
+            #expect(DataAreaFixtures.exists(new) && !DataAreaFixtures.exists(interrupted))
+            #expect(try FileManager.default.contentsOfDirectory(atPath: folder.deletingLastPathComponent().path) == ["Resources"])
+        }
+
         @Test
         func `a title becomes a file name every system takes`() {
             #expect(ConversationManager.conversationFileName(title: "  ..a/b:c?.\n") == "a_b_c_")

@@ -46,7 +46,8 @@ public enum FilesRequestArchive {
                 let (data, contents, _) = try FilesConversationChange.contents(ofPackageFromOutside: payload)
                 _ = try ConversationMerge.merge([data])
                 guard request.action == .importConversation else { return false }
-                return contents.headerValue().map { !ConversationDeletion.isValidMarkerConversationId($0.id) } ?? true
+                _ = try FilesConversationChange.creationMs(ofConversationFromOutside: contents)
+                return false
             case .editModel, .importModel:
                 let data = try Data(contentsOf: payload)
                 return CloudModelSecretSanitizer.hasPlaintextSecrets(in: data) || (try? FilesModelPayload(data: data)) == nil
@@ -156,7 +157,7 @@ public enum FilesRequestArchive {
     private static func importConversation(
         _ request: FilesRequest, payload: URL, in area: any DataArea, _ mayWrite: () throws -> Void,
     ) throws -> Outcome {
-        switch try FilesConversationChange.importPackage(payload, into: area, nowMs: request.createdMs, mayWrite: mayWrite) {
+        switch try FilesConversationChange.importPackage(payload, into: area, mayWrite: mayWrite) {
         case let .notDownloaded(url): return .waiting(url)
         case let .imported(imported): return done(imported.package, id: imported.conversationId, request, in: area)
         }

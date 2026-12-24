@@ -11,6 +11,19 @@ let logger = Logger.app
 _ = LogStore.shared
 let disposableResourcesDir = FileManager.default.temporaryDirectory.appendingPathComponent("DisposableResources")
 
+/// Removes what earlier launches left in `folder`. It is moved away at once: what this one puts there from now on, as a file
+/// that is being opened, stays however late the rest is removed.
+@discardableResult
+nonisolated func clearDisposableResources(in folder: URL) -> Task<Void, Never> {
+    let parent = folder.deletingLastPathComponent(), prefix = folder.lastPathComponent + "-"
+    try? FileManager.default.moveItem(at: folder, to: parent.appendingPathComponent(prefix + UUID().uuidString))
+    return Task.detached(priority: .background) {
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: parent.path)) ?? [] where name.hasPrefix(prefix) {
+            try? FileManager.default.removeItem(at: parent.appendingPathComponent(name))
+        }
+    }
+}
+
 private func boot() throws -> Never {
     #if !targetEnvironment(simulator)
         RecoveryMode.assertSandboxed()
@@ -36,9 +49,7 @@ private func boot() throws -> Never {
     _ = ConversationManager.shared
     _ = MCPService.shared
 
-    Task.detached(priority: .background) {
-        try? FileManager.default.removeItem(at: disposableResourcesDir)
-    }
+    clearDisposableResources(in: disposableResourcesDir)
 
     #if targetEnvironment(macCatalyst)
         _ = UpdateManager.shared

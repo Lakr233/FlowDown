@@ -135,13 +135,12 @@ public enum ConversationPackage {
     /// The ones that are not there yet, but for those `jsonls` together have done without for long enough.
     static func writeAttachments(_ attachments: [String: Data], merging jsonls: [Data], to package: URL) throws {
         guard !attachments.isEmpty else { return }
-        let manager = FileManager.default
         let folder = package.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
-        try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let expired = AttachmentCleanup.expired(merging: jsonls, in: package)
         for (name, data) in attachments.sorted(by: { $0.key < $1.key }) where !expired.contains(name) {
             let fileURL = folder.appendingPathComponent(name, isDirectory: false)
-            if !manager.fileExists(atPath: fileURL.path) { try data.write(to: fileURL, options: .atomic) }
+            if DataAreaItems.status(of: fileURL) == .missing { try data.write(to: fileURL, options: .atomic) }
         }
     }
 

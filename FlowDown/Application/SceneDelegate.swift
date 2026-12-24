@@ -8,6 +8,7 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
     var cancellables = Set<AnyCancellable>()
     lazy var mainController = MainController()
+    private static var lookedInInbox = false
 
     func scene(_ scene: UIScene, willConnectTo _: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
         guard let windowScene = scene as? UIWindowScene else { return }
@@ -32,6 +33,10 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             confirmClosureWhileConversationsRun(in: windowScene)
         #endif
         for urlContext in connectionOptions.urlContexts { handleIncomingURL(urlContext.url, sourceApplication: urlContext.options.sourceApplication) }
+        guard !Self.lookedInInbox else { return }
+        Self.lookedInInbox = true
+        // Behind the files this launch opens.
+        Task { @MainActor in await ConversationManager.shared.importConversationFilesLeftInInbox() }
     }
 
     func scene(_: UIScene, openURLContexts contexts: Set<UIOpenURLContext>) {
