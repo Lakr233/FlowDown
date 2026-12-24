@@ -149,8 +149,8 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
         // Whatever became of the run, Files hears once about each folder it changed.
         let changedFolders = files.changedFolders
         if !changedFolders.isEmpty { filesDidChange(changedFolders) }
-        let written = chatFiles.files
-        let writtenNote = ScriptChatFiles.note(for: written)
+        let (written, lost) = await chatFiles.stored(by: context)
+        let writtenNote = ScriptChatFiles.note(for: written, lost: lost)
         do {
             try Task.checkCancellation()
             var output = try Self.output(

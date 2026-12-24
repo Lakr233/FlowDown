@@ -2186,6 +2186,13 @@ final class FDConvSession: @unchecked Sendable {
         return Self.block(of: attachment)
     }
 
+    /// Stores a file a tool wrote for the user while the tool waits, so that the model is not told it is in the chat when it
+    /// could not be stored. The call's result, written later, names it (`endToolResult`) and finds it stored.
+    @MainActor
+    private func storeWrittenFile(_ file: ModelToolOutput.TextFile) async throws {
+        for attachment in ConversationSession.fileAttachments([file]) { _ = try await storedAttachmentBlockWaitingForFile(attachment) }
+    }
+
     /// The bytes just stored, in the cache the rows read: they show without being read back.
     private func cache(_ data: Data, type: ConversationAttachmentFile.FileType) {
         guard !data.isEmpty else { return }
@@ -2615,7 +2622,8 @@ final class FDConvSession: @unchecked Sendable {
 
         let toolSet: ModelToolSet = modelWillExecuteTools ? await ModelToolsManager.shared.makeToolSet() : .empty
         let bridge = KWWKToolBridge(
-            toolSet: toolSet, context: ModelToolContext(session: session, row: nil), capabilities: capabilities, gate: session.toolApprovalGate,
+            toolSet: toolSet, context: ModelToolContext(session: session, row: nil, storeFile: { [weak self] in try await self?.storeWrittenFile($0) }),
+            capabilities: capabilities, gate: session.toolApprovalGate,
             progress: { [weak session] in session?.showActivity($0) },
         )
         turn.bridge = bridge
