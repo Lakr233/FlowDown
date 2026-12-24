@@ -7,7 +7,6 @@ class HubModelDownloadProgressController: UIViewController {
     private var modelIsDownloaded = false
     private var task: Task<Void, Never>?
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
-    private var progressBarFillWidthConstraint: NSLayoutConstraint?
 
     var onDismiss: () -> Void = {}
 
@@ -15,14 +14,7 @@ class HubModelDownloadProgressController: UIViewController {
     private let bottomStackView = makeStack(.vertical, spacing: 32, alignment: .center)
     private let progressContentStackView = makeStack(.vertical, spacing: 16)
     private let statusImageView = UIImageView().with { $0.contentMode = .scaleAspectFit }
-    private let activityIndicator = UIActivityIndicatorView(style: .large).with { $0.hidesWhenStopped = true }
-    private let progressBarContainer = UIView().with {
-        $0.backgroundColor = .systemGray
-        $0.layer.cornerRadius = 2
-        $0.clipsToBounds = true
-    }
-    private let progressBarFill = UIView().with { $0.backgroundColor = .tintColor }
-
+    private let progressBar = HubDownloadProgressBar()
     private let percentageLabel = makeLabel()
     private let speedLabel = makeLabel(alignment: .right)
     private let bytesLabel = makeLabel(color: .secondaryLabel)
@@ -99,17 +91,13 @@ class HubModelDownloadProgressController: UIViewController {
     }
 
     private func setupUI() {
-        progressBarContainer.addSubview(progressBarFill)
-        progressBarFill.snp.makeConstraints { $0.leading.top.bottom.equalToSuperview() }
-        progressBarFillWidthConstraint = progressBarFill.widthAnchor.constraint(equalTo: progressBarContainer.widthAnchor, multiplier: 0)
-        progressBarFillWidthConstraint?.isActive = true
-        progressBarContainer.snp.makeConstraints { $0.height.equalTo(4) }
+        progressBar.snp.makeConstraints { $0.height.equalTo(4) }
         statusImageView.snp.makeConstraints { $0.width.height.equalTo(48) }
 
         let headerStack = Self.makeStack(.horizontal, distribution: .equalSpacing)
         [percentageLabel, speedLabel].forEach(headerStack.addArrangedSubview)
         let keepRunning = Self.makeLabel(text: String(localized: "Download in progress, please keep app running in foreground."), lines: 0)
-        [headerStack, progressBarContainer, bytesLabel, currentFileLabel, keepRunning].forEach(progressContentStackView.addArrangedSubview)
+        [headerStack, progressBar, bytesLabel, currentFileLabel, keepRunning].forEach(progressContentStackView.addArrangedSubview)
         [cancelButton, modelIdLabel].forEach(bottomStackView.addArrangedSubview)
 
         view.addSubviews([contentStackView, bottomStackView, oversizeWarningLabel])
@@ -169,13 +157,11 @@ class HubModelDownloadProgressController: UIViewController {
             let completeTitle = Self.makeLabel(text: String(localized: "Model Download Complete"), font: .boldSystemFont(ofSize: 17), lines: 0, alignment: .center)
             [statusImageView, completeTitle, closeButton].forEach(contentStackView.addArrangedSubview)
         } else {
-            activityIndicator.startAnimating()
-            [activityIndicator, progressContentStackView].forEach(contentStackView.addArrangedSubview)
+            contentStackView.addArrangedSubview(progressContentStackView)
             progressContentStackView.snp.remakeConstraints { $0.width.equalTo(contentStackView) }
             cancelButton.isEnabled = isCancellable
             cancelButton.alpha = isCancellable ? 1 : 0
         }
-        if finished { activityIndicator.stopAnimating() }
         cancelButton.isHidden = finished
         updateOversizeWarning()
     }
@@ -189,15 +175,13 @@ class HubModelDownloadProgressController: UIViewController {
     }
 
     private func updateProgress() {
-        let fraction = snapshot.fractionCompleted
-        percentageLabel.text = "\(Int(fraction * 100))% " + String(localized: "Finished")
+        let fraction = snapshot.totalBytes > 0 ? snapshot.fractionCompleted : nil
+        progressBar.fraction = fraction
+        percentageLabel.text = fraction.map { "\(Int($0 * 100))% " + String(localized: "Finished") }
         speedLabel.text = snapshot.bytesPerSecond > 0 ? ByteCountFormatter.string(fromByteCount: snapshot.bytesPerSecond, countStyle: .file) + "/s" : ""
         bytesLabel.text = snapshot.totalBytes > 0
             ? String(localized: "\(HubDownloadError.bytes(snapshot.completedBytes)) of \(HubDownloadError.bytes(snapshot.totalBytes))")
             : nil
-        progressBarFillWidthConstraint?.isActive = false
-        progressBarFillWidthConstraint = progressBarFill.widthAnchor.constraint(equalTo: progressBarContainer.widthAnchor, multiplier: fraction)
-        progressBarFillWidthConstraint?.isActive = true
         switch snapshot.phase {
         case .preparing: currentFileLabel.text = String(localized: "Sending Hello...")
         case .installing: currentFileLabel.text = String(localized: "Installing Model...")
@@ -249,5 +233,56 @@ class HubModelDownloadProgressController: UIViewController {
             $0.numberOfLines = lines
             $0.textAlignment = alignment
         }
+    }
+}
+
+/// The bar of a download. While its size is not known, a light runs along the bar instead of a share being filled.
+final class HubDownloadProgressBar: UIView {
+    /// The share that is done, nil while the size is not known.
+    var fraction: Double? {
+        didSet {
+            guard fraction != oldValue else { return }
+            // The light has the whole bar to run in; the share grows from the start.
+            if oldValue == nil { fill.frame = directionalFrame(CGRect(x: 0, y: 0, width: 0, height: bounds.height)) }
+            update()
+        }
+    }
+
+    private let fill = UIView().with { $0.backgroundColor = .tintColor }
+    private let light = ShimmerLayer().with { $0.colors = [UIColor.clear, .white, .clear].map(\.cgColor) }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .systemGray
+        layer.cornerRadius = 2
+        clipsToBounds = true
+        addSubview(fill)
+        isAccessibilityElement = true
+        accessibilityTraits = .updatesFrequently
+        accessibilityLabel = String(localized: "Downloading Model")
+        NotificationCenter.default.addObserver(self, selector: #selector(update), name: UIAccessibility.reduceMotionStatusDidChangeNotification, object: nil)
+        update()
+    }
+
+    @available(*, unavailable)
+    required init?(coder _: NSCoder) { fatalError() }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        update()
+    }
+
+    @objc private func update() {
+        light.stop()
+        if fraction == nil, window != nil, !UIAccessibility.isReduceMotionEnabled { light.start() }
+        fill.layer.mask = fraction == nil ? light : nil
+        accessibilityValue = fraction?.formatted(.percent.precision(.fractionLength(0)).rounded(rule: .down)) ?? String(localized: "Loading...")
+        setNeedsLayout()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        fill.frame = directionalFrame(CGRect(x: 0, y: 0, width: bounds.width * (fraction ?? 1), height: bounds.height))
+        light.fit(width: fill.bounds.width, in: fill.bounds, rightToLeft: laysOutRightToLeft)
     }
 }
