@@ -42,6 +42,20 @@ public enum FilesConversationChange {
         return try contents(ofPackage: package)
     }
 
+    /// `contents(ofPackageFromOutside:)` of one to take in. The folder Files shows of a conversation is not one: its pictures and
+    /// files have other names there, and would be left out without a word.
+    public static func contents(ofConversationFromOutside package: URL) throws -> (data: Data, contents: ConversationFileContents, id: String) {
+        let found = try contents(ofPackageFromOutside: package)
+        let names = try FileManager.default.contentsOfDirectory(atPath: package.path), jsonl = ConversationFileFormat.jsonlFileName
+        if !names.contains(ConversationFileFormat.attachmentsDirectoryName),
+           names.contains(where: { $0 != jsonl && !$0.hasPrefix(".") && !$0.contains(".corrupt-") }),
+           !ConversationAttachmentReference.all(in: found.data).isEmpty
+        {
+            throw FilesChangeError.invalidDocument("the folder of a conversation, not its .fdconv")
+        }
+        return found
+    }
+
     /// Merges an edited package into `package`: all records of both, and the attachments `package` does not have. One that
     /// the edited package lacks stays: it may only not have been downloaded when Files got its copy. `newId`: the id the
     /// conversation came back under (`importPackage`) after this was edited.
@@ -162,7 +176,7 @@ public enum FilesConversationChange {
 
     /// `importPackage` into a data area, behind everything the app writes to the conversation. `mayWrite` is asked before.
     public static func importPackage(_ source: URL, into area: any DataArea, mayWrite: () throws -> Void = {}) throws -> ImportStep {
-        let id = try contents(ofPackageFromOutside: source).id
+        let id = try contents(ofConversationFromOutside: source).id
         return try DataAreaQueue.conversation(id).run("import a conversation") {
             try importPackage(source, root: area.conversationsURL) { target, write in
                 try DataAreaFiles.writing(target, options: .forMerging) {
@@ -180,7 +194,7 @@ public enum FilesConversationChange {
     public static func importPackage(
         _ source: URL, root: URL, coordinate: (URL, (URL) throws -> Void) throws -> Void,
     ) throws -> ImportStep {
-        let (data, contents, ownId) = try contents(ofPackageFromOutside: source)
+        let (data, contents, ownId) = try contents(ofConversationFromOutside: source)
         let creationMs = try creationMs(ofConversationFromOutside: contents)
         var id = ownId
         let beingErased = ConversationsBeingErased.deletionTimes(root: root)

@@ -51,14 +51,26 @@
                 var all = read()
                 guard all[identifier] != nil || reason != nil else { return }
                 all[identifier] = reason
-                try FileManager.default.createDirectory(at: stateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try JSONEncoder().encode(all).write(to: stateURL, options: .atomic)
+                try write(all)
+            }
+        }
+
+        /// For items that are gone.
+        func clear(where isGone: (String) -> Bool) throws {
+            try lock.withLock {
+                let all = read(), left = all.filter { !isGone($0.key) }
+                if left.count != all.count { try write(left) }
             }
         }
 
         /// Keeps a copy of what was written (`FilesUnsavedFolder`).
         func keep(_ url: URL, atMs: Int64) throws {
             try FilesUnsavedFolder.keep(url, as: url.lastPathComponent, atMs: atMs, stateFolder: stateFolder)
+        }
+
+        private func write(_ all: [String: FilesUnsavedReason]) throws {
+            try FileManager.default.createDirectory(at: stateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(all).write(to: stateURL, options: .atomic)
         }
 
         private func read() -> [String: FilesUnsavedReason] {

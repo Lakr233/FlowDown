@@ -17,6 +17,8 @@ public enum FileProviderBridgeContract {
     public static let localModelsContainerIdentifier = "__fd_local_models__"
     /// Before the path of a folder of conversations, in its identifier.
     public static let conversationFolderPrefix = "convdir:"
+    /// Before the path of a conversation's package, in its identifier.
+    public static let conversationPackagePrefix = "convpkg:"
     /// Before the path of a conversation's package, in the identifier of the folder that shows what is in it.
     public static let conversationContentsPrefix = "convfold:"
 

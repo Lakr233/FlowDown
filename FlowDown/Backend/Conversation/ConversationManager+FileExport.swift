@@ -100,26 +100,32 @@ extension ConversationManager {
         #endif
     }
 
-    /// The id to show for a `.fdconv` that was opened. FlowDown's own copy in Files only says which conversation it is: it can be
-    /// older than the conversation, or left from one deleted since, so nothing of it is taken in.
+    /// The id to show for a `.fdconv` that was opened. FlowDown's own in Files only says which conversation it is: what is in it can
+    /// be older than the conversation, or left from one deleted since, so nothing of it is read or taken in.
     func openConversationFile(at url: URL) async throws -> Conversation.ID {
         #if !targetEnvironment(macCatalyst)
-            let own = await Task.detached(priority: .userInitiated) { Self.ownCopy(at: url) }.value
-            if own.isOwn {
-                guard let id = own.id else { throw Self.explained(ConversationMerge.MergeError.missingHeader) }
+            if let path = await Task.detached(priority: .userInitiated, operation: { Self.conversationPath(ofOwnFile: url) }).value {
                 await conversationFilesListed()
-                return id
+                let index = files.activeReconciler?.index
+                let entry = await Task.detached(priority: .userInitiated) { (try? index?.entry(packagePath: path)) ?? nil }.value
+                // One that is gone is not found under this id either.
+                return entry?.id ?? ConversationIndex.placeholderId(forPackagePath: path)
             }
         #endif
         return try await importConversationFile(at: url)
     }
 
     #if !targetEnvironment(macCatalyst)
-        private nonisolated static func ownCopy(at url: URL) -> (isOwn: Bool, id: Conversation.ID?) {
-            guard let containerURL = FDConvDataArea.fileProviderContainerURLProvider() else { return (false, nil) }
-            let copies = SharedFiles.mirrorURL(folderURL: SharedFiles.folderURL(containerURL: containerURL))
-            guard SharedFilesFolder.normalizedComponents(of: url).starts(with: SharedFilesFolder.normalizedComponents(of: copies)) else { return (false, nil) }
-            return (true, FDConvStore.conversationId(ofPackage: url))
+        /// The path of the conversation FlowDown shows in Files at this address, empty when that is not known. Nil for a file from
+        /// elsewhere.
+        private nonisolated static func conversationPath(ofOwnFile url: URL) -> String? {
+            guard let containerURL = FDConvDataArea.fileProviderContainerURLProvider() else { return nil }
+            let mirror = SharedFiles.mirrorURL(folderURL: SharedFiles.folderURL(containerURL: containerURL))
+            guard SharedFilesFolder.normalizedComponents(of: url).starts(with: SharedFilesFolder.normalizedComponents(of: mirror)) else { return nil }
+            let identifier = try? String(contentsOf: url.deletingLastPathComponent().appendingPathComponent(SharedFiles.mirrorIdentifierFileName), encoding: .utf8)
+            let prefix = FileProviderBridgeContract.conversationPackagePrefix
+            guard let identifier, identifier.hasPrefix(prefix) else { return "" }
+            return String(identifier.dropFirst(prefix.count))
         }
     #endif
 
