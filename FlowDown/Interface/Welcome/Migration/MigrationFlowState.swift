@@ -157,7 +157,7 @@ struct MigrationProgressViewState: Equatable, Sendable {
         let phase = snapshot.progress.phase
         let smallFilesStatus: MigrationStepStatus = if phase == .smallFiles, !snapshot.isMovingPulledHistory {
             .running(detail: nil)
-        } else if snapshot.smallFilesCompleted || [.pullingLegacyCloud, .conversations, .completed].contains(phase) {
+        } else if snapshot.smallFilesCompleted || snapshot.isDeviceGoneThrough || [.pullingLegacyCloud, .conversations, .completed].contains(phase) {
             snapshot.smallFileFailedCount > 0 ? .warning(count: snapshot.smallFileFailedCount) : .completed
         } else if phase == .stopped, snapshot.smallFileFailedCount > 0 {
             .warning(count: snapshot.smallFileFailedCount)
@@ -268,7 +268,7 @@ struct MigrationProgressViewState: Equatable, Sendable {
         switch snapshot.progress.phase {
         case .idle, .smallFiles:
             // Before that the conversation list is not there yet.
-            guard snapshot.smallFilesCompleted else {
+            guard snapshot.smallFilesCompleted || snapshot.isDeviceGoneThrough && snapshot.isMovingPulledHistory else {
                 return MigrationActionBarState(
                     primaryTitle: String(localized: "Updating…"),
                     isPrimaryEnabled: false,
@@ -313,12 +313,13 @@ struct MigrationProgressViewState: Equatable, Sendable {
                 secondaryAction: .none,
             )
         case .stopped:
+            let canLeave = snapshot.smallFilesCompleted || snapshot.isDeviceGoneThrough
             return MigrationActionBarState(
                 primaryTitle: String(localized: "Try Again"),
                 isPrimaryEnabled: true,
                 primaryAction: .tryAgain,
-                secondaryTitle: snapshot.smallFilesCompleted ? String(localized: "Later") : nil,
-                secondaryAction: snapshot.smallFilesCompleted ? .dismissLater : .none,
+                secondaryTitle: canLeave ? String(localized: "Later") : nil,
+                secondaryAction: canLeave ? .dismissLater : .none,
             )
         }
     }

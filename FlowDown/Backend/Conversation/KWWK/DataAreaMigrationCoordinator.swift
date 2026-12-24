@@ -1606,7 +1606,11 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         _ orchestrator: DataAreaMigrationOrchestrator, configuration: DataAreaMigrationOrchestrator.Configuration,
     ) async throws -> MigrationRunResult {
         // What of this device only waits for a download is gone through again, and nothing of it is new.
-        state.withLock { $0.movesOnlyHistory = true }
+        state.withLock { s in
+            s.movesOnlyHistory = true
+            // Its numbers are not those of the history.
+            if s.latestProgress.phase == .conversations { s.latestProgress = MigrationProgress(phase: .conversations, failedCount: s.latestProgress.failedCount) }
+        }
         var configuration = configuration
         configuration.endsWhenPullIsDeferred = true
         return try await orchestrator.run(configuration: configuration)
@@ -2407,7 +2411,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             case .completed:
                 s.legacyRecordsRead = 0
                 s.legacyPullSucceededThisRun = true
-                s.hadMovedDeviceAtPull = s.activeMigrationState.map { $0.smallFilesCompleted && $0.hasGoneThroughDevice } ?? false
+                s.hadMovedDeviceAtPull = s.activeMigrationState?.hasGoneThroughDevice ?? false
                 s.legacyCloudPullDeferred = false
             case .deferred:
                 s.legacyPullSucceededThisRun = false
@@ -2462,7 +2466,8 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         // While something runs it waits for its turn, until iCloud was asked and could not be reached.
         let deferred = s.legacyCloudPullDeferred
             || isPullPending && !s.latestProgress.isMigrating && activeState?.hasUnreadLegacyHistory == true
-        let pullCompleted = s.legacyPullSucceededThisRun
+        // One that stopped has not moved what was read.
+        let pullCompleted = s.legacyPullSucceededThisRun && s.latestProgress.phase != .stopped
             || ((activeState?.legacyPullCompletedOnce ?? false) && !deferred && !isPullPending && !goesOn)
         return MigrationFlowSnapshot(
             progress: s.latestProgress,

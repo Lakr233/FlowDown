@@ -190,9 +190,10 @@ struct ConflictVersionLossTests {
             let theirs = try ConversationFileWriter.appending(
                 ConvArea.user("later", parent: "a", ms: ms, text: "written elsewhere"), to: Data(contentsOf: ConversationPackage.jsonlURL(package: item.url)),
             )
-            try await device.openData()
-            let versions = try #require(device.area.versions as? FakeVersionProvider)
+            // Before the data is opened: from then on the delete can be carried out at any moment.
+            let versions = FakeVersionProvider()
             try versions.add(ConversationConflictTests.version(device.sandbox, "theirs", jsonl: theirs, attachments: [:]), of: item.url)
+            try await device.openData(versions: versions)
             await device.settle()
             #expect(F.exists(item.url), "the conversation was deleted with the message")
             #expect(try device.contents(item).lines.contains { $0.id == "later" })
