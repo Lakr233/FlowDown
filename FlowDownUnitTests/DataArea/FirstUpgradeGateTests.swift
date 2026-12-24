@@ -71,6 +71,39 @@ struct FirstUpgradeGateTests {
         }
     }
 
+    @Test @MainActor
+    func `a link that opened the app gets its chat after Continue, and leaves the button of the page free`() async throws {
+        try await SyncedDevice.with("gate-link", oldDatabase: OldAppData.seed) { device in
+            await device.startAgain(waitsForContinue: true)
+            let main = MainController()
+            main.hasScheduledWelcome = true
+            main.launchMigrationPresentationDelay = 0.02
+            defer { main.chatView.cancellables.removeAll() }
+            try await withAsyncWindow(root: main) { _, _ in
+                defer { main.presentedViewController?.dismiss(animated: false) }
+                try await ConvTest.waitUntil(timeout: .seconds(10)) { MigrationFlow.presentedEntry == .intro && main.presentedViewController != nil }
+                let text = main.chatView.editor.inputEditor.textView
+                main.queueNewConversation(text: "")
+                try await Task.sleep(for: .milliseconds(300))
+                #expect(device.titlesInApp == OldAppData.chatTitles)
+                try Self.expectNothingMoved(device)
+
+                Self.coordinator.confirmFirstUpgradeMigration()
+                try await ConvTest.waitUntil(timeout: .seconds(20)) {
+                    main.chatView.conversationIdentifier.map { !OldAppData.chatIds.contains($0) } ?? false
+                }
+                try await Task.sleep(for: .milliseconds(300))
+                #expect(!text.isFirstResponder)
+                await device.settle()
+
+                main.presentedViewController?.dismiss(animated: false)
+                try await ConvTest.waitUntil(timeout: .seconds(10)) { MigrationFlow.presentedEntry == nil }
+                main.chatView.focusEditor()
+                #expect(text.isFirstResponder)
+            }
+        }
+    }
+
     @MainActor
     private static func expectNothingMoved(_ device: SyncedDevice, sourceLocation: SourceLocation = #_sourceLocation) throws {
         #expect(coordinator.isAwaitingFirstUpgradeConfirmation, sourceLocation: sourceLocation)

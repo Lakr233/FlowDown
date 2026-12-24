@@ -201,7 +201,8 @@ class ChatView: UIView {
     }
 
     func focusEditor() {
-        guard !isReadOnlyMigrationFallback else { return }
+        // Over the migration page the keyboard would cover its only button.
+        guard !isReadOnlyMigrationFallback, MigrationFlow.presentedEntry == nil else { return }
         editor.focus()
     }
 
