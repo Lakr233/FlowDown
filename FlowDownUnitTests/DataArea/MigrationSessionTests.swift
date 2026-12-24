@@ -1899,6 +1899,61 @@ struct MigrationSessionTests {
         }
     }
 
+    /// What is gone is only in the old data then: in the old database on this device, or in the old iCloud history.
+    @Test @MainActor
+    func `with sync turned off before it has looked for what is gone, that is there again before the old data can go`() async throws {
+        struct Broken: Error {}
+        try await Self.with("gone-sync-off") { device, _ in
+            let area = try #require(FDConvDataArea.activeArea)
+            let all = (OldAppData.chatIds + History.ids(Self.chats)).sorted()
+            let onlyInHistory = History.ids(1)[0]
+            for id in [OldAppData.chatIds[0], onlyInHistory] {
+                try FileManager.default.removeItem(at: #require(FDConvStore.existingPackage(conversationId: id, root: area.conversationsURL)))
+            }
+            Self.coordinator.beforeItemHook = { _, _ in throw Broken() }
+            Self.coordinator.openSession()
+            try await Self.waitUntilOver(device)
+            try #require(Self.coordinator.currentSession == .init(phase: .stopped, isRequested: true))
+            Self.coordinator.beforeItemHook = nil
+
+            let local = try await device.setSync(false)
+            try #require(local.kind == .local)
+            #expect(Self.old(in: local, device) == all.filter { $0 != onlyInHistory })
+            let mayDelete = try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
+                try await Self.coordinator.moveOldDataBeforeDeletion()
+            }
+            await device.settle()
+            #expect(mayDelete)
+            #expect(Self.old(in: local, device) == all)
+        }
+    }
+
+    @Test(arguments: [false, true]) @MainActor
+    func `with sync turned off an old history that was not read to its end is read on this device`(isOneDeleted: Bool) async throws {
+        try await Self.with("unread-sync-off-\(isOneDeleted)") { device, history in
+            let all = OldAppData.chatIds + History.ids(Self.chats + 1)
+            try history.add(title: "From the other device", id: all[all.count - 1])
+            history.setOffline(true)
+            let state = device.sandbox.directories.local
+            await device.startAgain { try? FileManager.default.removeItem(at: state) }
+            try await Self.waitUntilOver(device)
+            try #require(Self.coordinator.currentSession == .init(phase: .stopped, isRequested: false))
+            let area = try #require(FDConvDataArea.activeArea)
+            let deleted = isOneDeleted ? [OldAppData.chatIds[0]] : []
+            for id in deleted {
+                try FileManager.default.removeItem(at: #require(FDConvStore.existingPackage(conversationId: id, root: area.conversationsURL)))
+            }
+            history.setOffline(false)
+            try #require(history.takeRequests().isEmpty)
+
+            let local = try await device.setSync(false)
+            try #require(local.kind == .local)
+            #expect(history.takeRequests() == Self.wholeRead + ["t3"])
+            #expect(Self.old(in: local, device) == all.filter { !deleted.contains($0) }.sorted())
+            #expect(Self.coordinator.currentState?.hasUnreadLegacyHistory == false)
+        }
+    }
+
     @Test(arguments: [false, true]) @MainActor
     func `Retry brings back what failed, and nothing that was deleted in Files since`(isInHistory: Bool) async throws {
         struct Broken: Error {}
