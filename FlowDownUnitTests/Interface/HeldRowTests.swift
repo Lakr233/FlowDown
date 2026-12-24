@@ -453,6 +453,52 @@ struct HeldRowTests {
         }
     }
 
+    /// `give` hands a list to the page the way its manager does, `shown` is what the page has.
+    private func expectNewest<ID: Hashable>(
+        kept: ID,
+        newest: ID,
+        on page: UITableViewDelegate,
+        _ table: UITableView,
+        shown: () -> [ID],
+        give: ([ID]) -> Void,
+    ) async {
+        await AppDataArea.mainTurns(10)
+        let before = shown()
+        open(IndexPath(row: 0, section: 0), of: table, delegate: page)
+        give(before + [kept])
+        #expect(shown() == before)
+        close(table, delegate: page)
+        // No turn of the main queue in between: the list that was kept still waits.
+        give(before + [newest])
+        #expect(shown() == before + [newest])
+        await AppDataArea.mainTurns()
+        #expect(shown() == before + [newest])
+    }
+
+    @Test
+    func `templates that change right after the row is let go are not replaced by the ones that waited`() async throws {
+        try await withPage(of: .templates) { page, table, _ in
+            let list = try #require(page as? ChatTemplateListController)
+            await expectNewest(kept: UUID(), newest: UUID(), on: page, table) {
+                list.dataSource.snapshot().itemIdentifiers
+            } give: {
+                list.reload(items: $0, animated: false)
+            }
+        }
+    }
+
+    @Test
+    func `servers that change right after the row is let go are not replaced by the ones that waited`() async throws {
+        try await withPage(of: .servers) { page, table, _ in
+            let list = try #require(page as? SettingController.SettingContent.ToolsController)
+            await expectNewest(kept: "kept", newest: "newest", on: page, table) {
+                list.mcpDataSource.snapshot().itemIdentifiers.compactMap { if case let .server(id) = $0 { id } else { nil } }
+            } give: {
+                list.applyMCPServers($0)
+            }
+        }
+    }
+
     // MARK: The Sidebar
 
     @Test

@@ -158,6 +158,8 @@ extension SettingController.SettingContent {
                 }
                 return
             }
+            // This list is newer than the one that still waits.
+            pendingServerIDs = nil
 
             let current = Set(mcpDataSource.snapshot().itemIdentifiers)
             var snapshot = MCPSnapshot()
