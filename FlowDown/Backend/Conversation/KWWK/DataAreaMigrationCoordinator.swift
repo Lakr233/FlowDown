@@ -1978,8 +1978,9 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
 
     /// For "Delete Old Data", inside `runSerializedOperation`: does what "Migrate Data" does once more, because 5.x may have
     /// been used since, here or on another device. False when something may be left that exists only in the old data;
-    /// `UnreadableConversationFile` when that is for a file the person can do something about.
-    func moveOldDataBeforeDeletion() async throws -> Bool {
+    /// `UnreadableConversationFile` when that is for a file the person can do something about. `didRead` gets how many items of
+    /// the old iCloud history are read so far, also when no page is to see the run.
+    func moveOldDataBeforeDeletion(didRead: (@Sendable (Int) -> Void)? = nil) async throws -> Bool {
         // What the person asked to bring back may be in the old data only.
         let isUnfinished = state.withLock { $0.session.map { $0.isRequested && !$0.isFinished } ?? false }
         guard !isUnfinished else { throw LegacyDataCleanupError.migrationNotFinished }
@@ -2000,7 +2001,9 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             // It may still be open as it was before 5.x wrote to it.
             database.close()
             // A page that shows what came out stays as it is.
-            let outcome = try await reimportSerialized(isQuiet: state.withLock { $0.session?.isFinished == true }, repairsDamagedConversations: true)
+            let outcome = try await reimportSerialized(
+                isQuiet: state.withLock { $0.session?.isFinished == true }, repairsDamagedConversations: true, didRead: didRead,
+            )
             if outcome.deferred, !wasPending {
                 // Offline: nothing is due that was not before, and the next attempt reads the history again.
                 let restored = try MigrationStateStore.update(at: stateURL) { $0.pendingLegacyCloudPull = false }
@@ -2018,7 +2021,9 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         return try OldDatabaseRecordStore.read(from: recordURL)?.moved == fingerprint
     }
 
-    private func reimportSerialized(isQuiet: Bool = false, repairsDamagedConversations: Bool = false) async throws -> DataAreaReimportOutcome {
+    private func reimportSerialized(
+        isQuiet: Bool = false, repairsDamagedConversations: Bool = false, didRead: (@Sendable (Int) -> Void)? = nil,
+    ) async throws -> DataAreaReimportOutcome {
         await stopAndWait(isQuiet: isQuiet)
         letOldDataMove(.notNeeded)
         let run = beginRun()
@@ -2057,6 +2062,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             reconciler: reconciler,
             publishProgress: true,
             isQuiet: isQuiet,
+            didRead: didRead,
             generation: gen,
         )
         let result: MigrationRunResult
@@ -2418,6 +2424,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         reconciler: ConversationIndexReconciler?,
         publishProgress shouldPublishProgress: Bool,
         isQuiet: Bool = false,
+        didRead: (@Sendable (Int) -> Void)? = nil,
         generation: Int,
     ) -> DataAreaMigrationOrchestrator {
         let puller = state.withLock { $0.cloudPullerFactory() }
@@ -2455,10 +2462,12 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             handleLegacyPullEnded(outcome, in: generation)
         }
         let onProgress: (@Sendable (MigrationProgress) -> Void)?
-        if shouldPublishProgress, !isQuiet {
+        let publishes = shouldPublishProgress && !isQuiet
+        if publishes || didRead != nil {
             onProgress = { [weak self] update in
+                if update.phase == .pullingLegacyCloud, update.completed > 0 { didRead?(update.completed) }
                 // It is over only when its result is in place: whoever runs it says so then.
-                guard let self, update.phase != .completed else { return }
+                guard let self, publishes, update.phase != .completed else { return }
                 publishProgress(update, in: generation)
             }
         } else {

@@ -176,7 +176,7 @@ struct DeletionPageTests {
                 DataEraser.shared.start()
                 try await ConvTest.waitUntil(timeout: .seconds(30)) { !isHeld.all.isEmpty && DataEraser.shared.progress.value?.step == .conversations }
 
-                func expectPage(over presenter: UIViewController, _ how: String, _ tap: () async -> Void) async throws {
+                @MainActor func expectPage(over presenter: UIViewController, _ how: String, _ tap: () async -> Void) async throws {
                     await tap()
                     let page = (presenter.presentedViewController as? UINavigationController)?.viewControllers.first as? DeletionPage
                     try #require(page != nil, "\(how)")
@@ -213,7 +213,7 @@ struct DeletionPageTests {
     // MARK: Delete Old Data
 
     @Test
-    func `old data is deleted on this device, then in iCloud, and what failed is tried again`() async throws {
+    func `old data is checked, deleted on this device, then in iCloud, and what failed is tried again`() async throws {
         let run = OldDataDeletionRun.shared
         defer { run.phase.send(.none) }
         let presenter = UIViewController()
@@ -223,27 +223,46 @@ struct DeletionPageTests {
             var iterator = steps.makeAsyncIterator()
             run.start(onOwnPage: true) {
                 tries += 1
-                run.isDeviceDone.send(true)
+                await iterator.next()
+                run.progress.value.step = .device
+                await iterator.next()
+                run.progress.value.step = .cloud
                 await iterator.next()
                 if tries == 1 { throw LegacyDataCleanupError.cloudDeleteFailed }
             }
+            let (checking, deleting) = (String(localized: "Checking Old Data"), String(localized: "Deleting Old Data"))
             #expect(run.isRunning && !run.isOnPage, "not on the migration page")
             // What "Migrate Data" and all the others open meanwhile.
             let page = try Self.page(over: presenter) { #expect(MigrationFlow.showsRunningDeletion(from: presenter)) }
-            #expect(page.viewState?.rows.map(\.kind) == [.device, .previousCloud])
-            #expect(page.viewState?.rows.map(\.status) == [.running(detail: nil), .pending])
+            #expect(page.viewState?.rows.map(\.kind) == [.check, .device, .previousCloud])
+            #expect(page.viewState?.rows.map(\.status) == [.running(detail: nil), .pending, .pending])
+            #expect(page.titleLabel.text == checking)
             #expect(page.viewState?.actionBar == .deletingInBackground)
-            try await ConvTest.waitUntil { page.viewState?.rows.map(\.status) == [.completed, .running(detail: nil)] }
+            for count in [1, 40] {
+                run.progress.value.itemsRead = count
+                #expect(page.viewState?.rows[0].status == .running(detail: MigrationProgressViewState.itemsRead(count)))
+                #expect(page.titleLabel.text == checking)
+            }
+            next.yield()
+            try await ConvTest.waitUntil { page.viewState?.rows.map(\.status) == [.completed, .running(detail: nil), .pending] }
+            #expect(page.titleLabel.text == deleting)
+            #expect(page.viewState?.rows[0].result == MigrationProgressViewState.itemsRead(40))
+            #expect(page.viewState?.actionBar == .deletingInBackground)
+            next.yield()
+            try await ConvTest.waitUntil { page.viewState?.rows.map(\.status) == [.completed, .completed, .running(detail: nil)] }
+            #expect(page.titleLabel.text == deleting)
 
             next.yield()
             try await ConvTest.waitUntil { page.viewState?.actionBar == .deletionFailed }
             #expect(page.titleLabel.text == String(localized: "Deletion Not Finished"))
             #expect(page.subtitleLabel.text == LegacyDataCleanupError.cloudDeleteFailed.errorDescription)
-            #expect(page.viewState?.rows.map(\.status) == [.completed, .warning(count: 0)])
+            #expect(page.viewState?.rows.map(\.status) == [.completed, .completed, .warning(count: 0)])
             #expect(run.hasFailed)
 
-            next.yield()
             page.actionBar.primaryButton.sendActions(for: .touchUpInside)
+            #expect(page.titleLabel.text == checking, "everything once more")
+            #expect(page.viewState?.rows.map(\.status) == [.running(detail: nil), .pending, .pending])
+            for _ in 1 ... 3 { next.yield() }
             try await ConvTest.waitUntil { page.viewState?.actionBar == .deletionFinished }
             #expect(tries == 2 && !run.hasFailed)
             #expect(page.titleLabel.text == String(localized: "Old Data Deleted"))
@@ -251,6 +270,27 @@ struct DeletionPageTests {
             try await ConvTest.waitUntil(timeout: .seconds(5)) { presenter.presentedViewController == nil }
             if case .none = run.phase.value {} else { Issue.record("still told") }
         }
+    }
+
+    @Test
+    func `the row in Maintenance says what "Delete Old Data" does`() async throws {
+        let run = OldDataDeletionRun.shared
+        defer { run.phase.send(.none) }
+        let maintenance = SettingController.SettingContent.MaintenanceController()
+        maintenance.loadViewIfNeeded()
+        let row = try #require(maintenance.deleteLegacyDataRow)
+        let (goesOn, goOn) = AsyncStream.makeStream(of: Void.self)
+        let deletion = run.start(onOwnPage: true) { for await _ in goesOn {} }
+        #expect(row.descriptionLabel.text == String(localized: "Checking…"))
+        run.progress.value.itemsRead = 40
+        #expect(row.descriptionLabel.text == String(localized: "Checking…"))
+        for step in [OldDataDeletionRun.Progress.Step.device, .cloud] {
+            run.progress.value.step = step
+            #expect(row.descriptionLabel.text == String(localized: "Deleting…"))
+        }
+        goOn.finish()
+        await deletion?.value
+        #expect(![String(localized: "Checking…"), String(localized: "Deleting…")].contains(row.descriptionLabel.text))
     }
 
     @Test

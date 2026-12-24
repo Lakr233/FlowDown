@@ -68,9 +68,13 @@ final class MigrationProgressPage: StepsPage, UITableViewDelegate {
         /// Deletes nothing.
         func preview(_ scenario: MigrationFlowPreviewScenario) {
             canDeleteOldData = { _ in scenario.deletion != .unavailable }
-            deleteOldData = { try await Task.sleep(for: .seconds(scenario == .deleting ? 3600 : 4)) }
+            deleteOldData = {
+                if scenario != .deleting { try await Task.sleep(for: .seconds(scenario == .checking ? 3600 : 2)) }
+                OldDataDeletionRun.shared.progress.value.step = .device
+                try await Task.sleep(for: .seconds(scenario == .deleting ? 3600 : 2))
+            }
             previewDidLoad = { [weak self] in
-                if scenario == .deleting { self?.performDeletion() }
+                if scenario.deletion.isUnderWay { self?.performDeletion() }
                 guard scenario == .counting else { return }
                 Task {
                     for count in stride(from: 0, through: 4022, by: 7) {
@@ -115,7 +119,7 @@ final class MigrationProgressPage: StepsPage, UITableViewDelegate {
     }
 
     func apply(snapshot: MigrationFlowSnapshot) {
-        let isDeletion = deletion == .running || deletion == .done
+        let isDeletion = deletion.isUnderWay || deletion == .done
         // Before the old data is deleted everything in it is moved once more. The page stays on what is finished meanwhile.
         guard !isDeletion || shownSnapshot.progress.phase != .completed else { return }
         shownSnapshot = snapshot
@@ -218,16 +222,20 @@ final class MigrationProgressPage: StepsPage, UITableViewDelegate {
     /// Also one that began on a page closed by now.
     private func followDeletion() {
         OldDataDeletionRun.shared.phase
-            .sink { [weak self] phase in self?.show(phase) }
+            .combineLatest(OldDataDeletionRun.shared.progress.map(\.step).removeDuplicates())
+            .sink { [weak self] phase, step in self?.show(phase, step) }
             .store(in: &cancellables)
     }
 
-    private func show(_ phase: OldDataDeletionRun.Phase) {
+    private func show(_ phase: OldDataDeletionRun.Phase, _ step: OldDataDeletionRun.Progress.Step) {
         guard !OldDataDeletionRun.shared.hasOwnPage else { return }
         switch phase {
         case .none: return
-        case .running, .done:
-            deletion = if case .running = phase { .running } else { .done }
+        case .running:
+            deletion = step == .checking ? .checking : .running
+            showState()
+        case .done:
+            deletion = .done
             showState()
         case .failed:
             deletion = .unavailable
@@ -316,15 +324,15 @@ final class MigrationStepCell: UITableViewCell {
         case .unavailable, .offered:
             nameLabel.text = String(localized: "Delete Old Data…")
             nameLabel.textColor = .systemRed
-        case .running:
-            nameLabel.text = String(localized: "Deleting…")
+        case .checking, .running:
+            nameLabel.text = deletion == .checking ? String(localized: "Checking…") : String(localized: "Deleting…")
             nameLabel.textColor = .secondaryLabel
             spinner.startAnimating()
         case .done:
             nameLabel.text = String(localized: "Deleted")
             nameLabel.textColor = .label
         }
-        spinner.isHidden = deletion != .running
+        spinner.isHidden = !deletion.isUnderWay
         icon.isHidden = deletion != .done
         for view in [detailLabel, bar] { view.isHidden = true }
         selectionStyle = deletion == .offered ? .default : .none

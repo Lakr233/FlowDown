@@ -14,10 +14,25 @@ final class OldDataDeletionRun {
         case failed(any Error)
     }
 
+    /// How far it is while it runs, or was when it failed.
+    struct Progress: Equatable, Sendable {
+        enum Step: Sendable {
+            /// Everything in the old data is moved once more. Nothing is deleted yet.
+            case checking
+            /// What is on this device is deleted.
+            case device
+            /// Then what is in iCloud.
+            case cloud
+        }
+
+        var step = Step.checking
+        /// Of the old iCloud history, while it is checked.
+        var itemsRead = 0
+    }
+
     /// `failed` until a page has said so, `done` until that page was ended with its button.
     let phase = CurrentValueSubject<Phase, Never>(.none)
-    /// What was on this device is gone, and what is in iCloud is next.
-    let isDeviceDone = CurrentValueSubject<Bool, Never>(false)
+    let progress = CurrentValueSubject<Progress, Never>(Progress())
     /// The migration page does not show this one.
     private(set) var hasOwnPage = false
     private var delete: (() async throws -> Void)?
@@ -25,6 +40,7 @@ final class OldDataDeletionRun {
     private(set) var hasFailed = false
 
     var isRunning: Bool { if case .running = phase.value { true } else { false } }
+    var isChecking: Bool { isRunning && progress.value.step == .checking }
     /// Whether the page behind "Migrate Data" is about this, also when the old data is gone.
     var isOnPage: Bool {
         switch phase.value {
@@ -54,7 +70,7 @@ final class OldDataDeletionRun {
         hasFailed = false
         self.hasOwnPage = hasOwnPage
         self.delete = delete
-        isDeviceDone.send(false)
+        progress.send(Progress())
         phase.send(.running)
         return Task {
             do {

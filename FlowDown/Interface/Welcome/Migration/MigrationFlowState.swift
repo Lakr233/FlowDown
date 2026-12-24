@@ -8,6 +8,7 @@ enum MigrationStepKind: Hashable, Sendable {
     case conversations
     case legacyCloud
     /// Of `DeletionPage` only.
+    case check
     case device
     case previousCloud
     case iCloudData
@@ -21,6 +22,8 @@ enum MigrationStepKind: Hashable, Sendable {
             String(localized: "Conversations (Migration Page)", defaultValue: "Conversations")
         case .legacyCloud:
             String(localized: "History")
+        case .check:
+            String(localized: "Check Old Data")
         case .device:
             String(localized: "This Device")
         case .previousCloud:
@@ -74,8 +77,12 @@ struct MigrationStepGroup: Equatable, Sendable {
 enum OldDataDeletion: Equatable, Sendable {
     case unavailable
     case offered
+    /// Everything in it is moved once more, nothing is deleted yet.
+    case checking
     case running
     case done
+
+    var isUnderWay: Bool { self == .checking || self == .running }
 }
 
 /// Actions offered in the bottom `WelcomeActionBar` of `MigrationProgressPage`.
@@ -155,7 +162,7 @@ struct MigrationProgressViewState: Equatable, Sendable {
             subtitle: subtitle,
             groups: groups,
             deletion: phase == .completed && totalFailed == 0 && !isPaused ? deletion : .unavailable,
-            actionBar: actionBar(snapshot, totalFailed: totalFailed, isPaused: isPaused, isDeleting: deletion == .running),
+            actionBar: actionBar(snapshot, totalFailed: totalFailed, isPaused: isPaused, isDeleting: deletion.isUnderWay),
         )
     }
 
@@ -220,15 +227,7 @@ struct MigrationProgressViewState: Equatable, Sendable {
         let isMoving = snapshot.isMovingPulledHistory && (phase == .smallFiles || phase == .conversations)
         var item: MigrationStepItem
         if phase == .pullingLegacyCloud {
-            let read = snapshot.progress.completed
-            let detail: String? = if read <= 0 {
-                nil
-            } else if read == 1 {
-                String(localized: "1 item read")
-            } else {
-                String(format: String(localized: "%lld items read"), read)
-            }
-            item = MigrationStepItem(kind: .legacyCloud, status: .running(detail: detail))
+            item = MigrationStepItem(kind: .legacyCloud, status: .running(detail: itemsRead(snapshot.progress.completed)))
         } else if isMoving {
             item = phase == .conversations
                 ? counted(.legacyCloud, snapshot.progress)
@@ -259,6 +258,12 @@ struct MigrationProgressViewState: Equatable, Sendable {
                 ? String(localized: "Older conversations from your other devices are being added. How long this takes depends on your connection and how much history there is. Conversations on this device are ready, so you don't have to wait here.")
                 : nil,
         )
+    }
+
+    /// Of the old iCloud history. Nil before the first one.
+    static func itemsRead(_ count: Int) -> String? {
+        guard count > 0 else { return nil }
+        return count == 1 ? String(localized: "1 item read") : String(format: String(localized: "%lld items read"), count)
     }
 
     /// "309 / 312", or only how many failed when nobody knows of how many.
@@ -355,7 +360,7 @@ struct MigrationProgressViewState: Equatable, Sendable {
         case complete
         case nothingNew = "nothing-new"
         case deletedByYou = "deleted-by-you"
-        case deleting
+        case checking, deleting
         case partialFailure = "partial-failure"
         case paused
         case offlineComplete = "offline-complete"
@@ -392,7 +397,7 @@ struct MigrationProgressViewState: Equatable, Sendable {
                     deviceConversationCount: 312,
                     isMovingPulledHistory: true,
                 )
-            case .complete, .deleting:
+            case .complete, .checking, .deleting:
                 Self.finished(device: 312, added: 46)
             case .nothingNew:
                 Self.finished(device: 0, added: 0)
@@ -473,6 +478,7 @@ struct MigrationProgressViewState: Equatable, Sendable {
         var deletion: OldDataDeletion {
             switch self {
             case .complete, .nothingNew, .deletedByYou: .offered
+            case .checking: .checking
             case .deleting: .running
             default: .unavailable
             }

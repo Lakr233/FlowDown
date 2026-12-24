@@ -2102,6 +2102,253 @@ struct MigrationSessionTests {
         }
     }
 
+    // MARK: Delete Old Data Checks First
+
+    @Test(arguments: [false, true]) @MainActor
+    func `Delete Old Data says that it checks, until right before the first thing is deleted`(isMigrationPageOpen: Bool) async throws {
+        try await Self.with("check-first") { device, history in
+            if isMigrationPageOpen {
+                Self.coordinator.openSession()
+                try await Self.waitUntilOver(device)
+            }
+            try await Self.withDeletion(device) { settings, deleted in
+                let run = OldDataDeletionRun.shared
+                history.tellsCount()
+                history.hold("t2")
+                run.start(onOwnPage: true) { try await settings.performLegacyDataDeletion() }
+                let first = try await Self.page(over: settings) { MigrationFlow.present(from: settings, entry: .deletion(.oldData)) }
+                try await history.waitUntilHeld("t2")
+                try await ConvTest.waitUntil { run.progress.value.itemsRead == 2 }
+                let checking = [
+                    String(localized: "Checking Old Data"),
+                    Self.row(.check, String(format: String(localized: "%lld items read"), 2), "spinner"),
+                    Self.row(.device, String(localized: "Waiting")), Self.row(.previousCloud, String(localized: "Waiting")),
+                ]
+                #expect(Self.shown(on: first) == checking)
+                if !isMigrationPageOpen {
+                    let line = SidebarSyncStatusModel.display(for: .init(migration: Self.coordinator.progress.value))
+                    #expect(line?.text == String(localized: "Reading previous iCloud history"))
+                }
+
+                // Left meanwhile, and opened again with the line in the sidebar.
+                #expect(first.actionBar.primaryButton.isEnabled && first.viewState?.actionBar.primaryAction == .continueInBackground)
+                first.actionBar.primaryButton.sendActions(for: .touchUpInside)
+                try await ConvTest.waitUntil(timeout: .seconds(5)) { settings.presentedViewController == nil }
+                let sidebar = Sidebar()
+                settings.view.addSubview(sidebar)
+                let page = try await Self.page(over: settings) { sidebar.syncStatusView.onTap?(.showMigrationProgress) }
+                sidebar.removeFromSuperview()
+                #expect(Self.shown(on: page) == checking)
+                #expect(deleted.all.isEmpty && F.exists(AppEnvironment.current.legacyDatabase.databaseLocation))
+
+                deleted.look = { Self.shown(on: page) }
+                history.answer("t2")
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { page.viewState?.actionBar == .deletionFinished }
+                let (isRead, isDeleted) = (String(format: String(localized: "%lld items read"), 3), String(localized: "Deleted"))
+                #expect(deleted.all == [
+                    .init(what: "device", shown: [
+                        String(localized: "Deleting Old Data"), Self.row(.check, isRead, "checkmark"),
+                        Self.row(.device, "spinner"), Self.row(.previousCloud, String(localized: "Waiting")),
+                    ]),
+                    .init(what: "iCloud", shown: [
+                        String(localized: "Deleting Old Data"), Self.row(.check, isRead, "checkmark"),
+                        Self.row(.device, isDeleted, "checkmark"), Self.row(.previousCloud, "spinner"),
+                    ]),
+                ])
+                #expect(Self.shown(on: page) == [
+                    String(localized: "Old Data Deleted"), Self.row(.check, isRead, "checkmark"),
+                    Self.row(.device, isDeleted, "checkmark"), Self.row(.previousCloud, isDeleted, "checkmark"),
+                ])
+            }
+        }
+    }
+
+    @Test @MainActor
+    func `the finished migration page says that it checks, and that it deletes only when it does`() async throws {
+        try await Self.with("check-on-page") { device, history in
+            Self.coordinator.openSession()
+            try await Self.waitUntilOver(device)
+            try await Self.withDeletion(device) { settings, deleted in
+                let dependencies = try #require(settings.legacyCleanupDependencies)
+                let page = MigrationProgressPage(flow: MigrationFlow(entry: .reimport), isReimport: true)
+                page.canDeleteOldData = { $0.progress.phase == .completed }
+                page.deleteOldData = { try await SettingController.SettingContent.MaintenanceController.deleteLegacyData(using: dependencies) }
+                try await withAsyncWindow(size: CGSize(width: 390, height: 1200), root: page) { _, _ in
+                    let look: @MainActor () -> [String] = {
+                        page.view.layoutIfNeeded()
+                        let row = IndexPath(row: 0, section: page.tableView.numberOfSections - 1)
+                        return [(page.tableView.cellForRow(at: row) as? MigrationStepCell)?.nameLabel.text ?? "no row"]
+                    }
+                    #expect(look() == [String(localized: "Delete Old Data…")])
+                    deleted.look = look
+                    history.hold("t2")
+                    let deletion = try #require(page.performDeletion())
+                    try await history.waitUntilHeld("t2")
+                    #expect(look() == [String(localized: "Checking…")])
+                    #expect(page.currentViewState.actionBar.primaryAction == .continueInBackground)
+                    #expect(deleted.all.isEmpty && F.exists(AppEnvironment.current.legacyDatabase.databaseLocation))
+
+                    history.answer("t2")
+                    await deletion.value
+                    #expect(deleted.all == ["device", "iCloud"].map { .init(what: $0, shown: [String(localized: "Deleting…")]) })
+                    #expect(look() == [String(localized: "Deleted")])
+                }
+            }
+        }
+    }
+
+    @Test @MainActor
+    func `closed while it checks nothing is deleted, not at the next launch either, until it is asked for again`() async throws {
+        try await Self.with("check-killed") { device, history in
+            try await Self.withDeletion(device) { settings, deleted in
+                let run = OldDataDeletionRun.shared
+                let start = { run.start(onOwnPage: true) { try await settings.performLegacyDataDeletion() } }
+                history.hold("t2")
+                let closed = try #require(start())
+                try await history.waitUntilHeld("t2")
+                // The app is closed now. Only what is on the disk at this moment is left of it.
+                let files = FileManager.default
+                let folder = device.sandbox.folder, left = files.temporaryDirectory.appendingPathComponent("left-\(UUID().uuidString)")
+                try files.copyItem(at: folder, to: left)
+                defer { try? files.removeItem(at: left) }
+                history.answer("t2", fails: true)
+                await closed.value
+                run.forgetResult()
+
+                var begun = 0
+                let watching = run.phase.dropFirst().sink { _ in begun += 1 }
+                await device.startAgain {
+                    do {
+                        for name in try files.contentsOfDirectory(atPath: folder.path) { try files.removeItem(at: folder.appendingPathComponent(name)) }
+                        for name in try files.contentsOfDirectory(atPath: left.path) {
+                            try files.copyItem(at: left.appendingPathComponent(name), to: folder.appendingPathComponent(name))
+                        }
+                    } catch { Issue.record(error) }
+                }
+                await device.settle()
+                watching.cancel()
+                #expect(begun == 0 && !MigrationFlow.showsRunningDeletion(from: settings))
+                #expect(deleted.all.isEmpty && F.exists(AppEnvironment.current.legacyDatabase.databaseLocation))
+
+                #expect(try Self.canDelete(device))
+                await start()?.value
+                #expect(!run.hasFailed)
+                #expect(deleted.all.map(\.what) == ["device", "iCloud"])
+            }
+        }
+    }
+
+    @Test @MainActor
+    func `when the check fails nothing is deleted, and it can be tried again`() async throws {
+        try await Self.with("check-offline") { device, history in
+            try await Self.withDeletion(device) { settings, deleted in
+                let run = OldDataDeletionRun.shared
+                history.setOffline(true)
+                run.start(onOwnPage: true) { try await settings.performLegacyDataDeletion() }
+                let page = try await Self.page(over: settings) { MigrationFlow.present(from: settings, entry: .deletion(.oldData)) }
+                for _ in 1 ... 2 {
+                    try await ConvTest.waitUntil(timeout: .seconds(30)) { page.viewState?.actionBar == .deletionFailed }
+                    #expect(Self.shown(on: page) == [
+                        String(localized: "Deletion Not Finished"), Self.row(.check, "warning"),
+                        Self.row(.device, String(localized: "Waiting")), Self.row(.previousCloud, String(localized: "Waiting")),
+                    ])
+                    #expect(page.subtitleLabel.text == LegacyDataCleanupError.localDeleteFailed.errorDescription)
+                    #expect(deleted.all.isEmpty && F.exists(AppEnvironment.current.legacyDatabase.databaseLocation))
+                    page.actionBar.primaryButton.sendActions(for: .touchUpInside)
+                    #expect(run.isChecking && page.titleLabel.text == String(localized: "Checking Old Data"))
+                }
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { page.viewState?.actionBar == .deletionFailed }
+                history.setOffline(false)
+                page.actionBar.primaryButton.sendActions(for: .touchUpInside)
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { page.viewState?.actionBar == .deletionFinished }
+                #expect(deleted.all.map(\.what) == ["device", "iCloud"])
+            }
+        }
+    }
+
+    @Test @MainActor
+    func `when the check finds something that is not moved nothing is deleted`() async throws {
+        try await Self.with("check-not-moved") { device, history in
+            try await Self.withDeletion(device) { settings, deleted in
+                history.failToDeliver(after: "t1")
+                let run = OldDataDeletionRun.shared
+                await run.start(onOwnPage: true) { try await settings.performLegacyDataDeletion() }?.value
+                #expect(run.hasFailed && run.progress.value.step == .checking)
+                #expect(deleted.all.isEmpty && F.exists(AppEnvironment.current.legacyDatabase.databaseLocation))
+            }
+        }
+    }
+
+    /// "Delete Old Data" in Settings, on this device only.
+    @MainActor
+    private static func withDeletion(
+        _ device: SyncedDevice, _ body: (SettingController.SettingContent.MaintenanceController, Deleted) async throws -> Void,
+    ) async throws {
+        let (defaults, suite) = try StorageUnitTestSupport.makeDefaults("Deletion")
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            OldDataDeletionRun.shared.phase.send(.none)
+        }
+        let folder = device.sandbox.folder, deleted = Deleted()
+        let settings = SettingController.SettingContent.MaintenanceController()
+        settings.legacyCleanupDependencies = LegacyDataCleanup.Dependencies(
+            documentsDirectory: { folder },
+            fileManager: deleted,
+            closeLegacyReader: { AppEnvironment.current.legacyDatabase.close() },
+            deleteCloudZone: { deleted.note("iCloud") },
+            defaults: defaults,
+        )
+        try await withAsyncWindow(size: CGSize(width: 390, height: 844), root: settings) { _, _ in try await body(settings, deleted) }
+    }
+
+    /// Everything "Delete Old Data" deleted, each with what the page said right before it was gone.
+    private final class Deleted: FileManager, @unchecked Sendable {
+        struct Item: Equatable, Sendable {
+            let what: String
+            let shown: [String]
+        }
+
+        private let items = OSAllocatedUnfairLock(initialState: [Item]())
+        @MainActor var look: () -> [String] = { [] }
+        var all: [Item] { items.withLock { $0 } }
+
+        func note(_ what: String) {
+            let look: @Sendable () -> [String] = { MainActor.assumeIsolated { self.look() } }
+            let shown = Thread.isMainThread ? look() : DispatchQueue.main.sync(execute: look)
+            items.withLock { $0.append(Item(what: what, shown: shown)) }
+        }
+
+        override func removeItem(at url: URL) throws {
+            note("device")
+            try super.removeItem(at: url)
+        }
+    }
+
+    @MainActor
+    private static func page(over presenter: UIViewController, _ present: () -> Void) async throws -> DeletionPage {
+        present()
+        let page = try #require((presenter.presentedViewController as? UINavigationController)?.topViewController as? DeletionPage)
+        try await ConvTest.waitUntil(timeout: .seconds(20)) { page.viewIfLoaded?.window != nil }
+        return page
+    }
+
+    /// The title, then each row: its name, what stands beside it, and its symbol.
+    @MainActor
+    private static func shown(on page: DeletionPage) -> [String] {
+        page.view.layoutIfNeeded()
+        return [page.titleLabel.text ?? ""] + (0 ..< page.tableView.numberOfRows(inSection: 0)).map { index in
+            guard let cell = page.tableView.cellForRow(at: IndexPath(row: index, section: 0)) as? MigrationStepCell else { return "no row" }
+            let detail = cell.detailLabel.isHidden ? nil : cell.detailLabel.text
+            let symbol = cell.icon.tintColor == .systemOrange ? "warning" : "checkmark"
+            return [cell.nameLabel.text, detail, cell.spinner.isHidden ? nil : "spinner", cell.icon.isHidden ? nil : symbol]
+                .compactMap(\.self).joined(separator: ", ")
+        }
+    }
+
+    private static func row(_ kind: MigrationStepKind, _ others: String...) -> String {
+        ([kind.localizedTitle] + others).joined(separator: ", ")
+    }
+
     // MARK: Helpers
 
     /// What iCloud lists, when the test says so.
@@ -2300,6 +2547,8 @@ struct MigrationSessionTests {
             var mostAtOnce = 0
             var time = Date(timeIntervalSince1970: 1_766_000_000)
             var clock: LegacyPullClock?
+            var tellsCount = false
+            var onRecordsRead: (@Sendable (Int) -> Void)?
         }
 
         /// `SyncedDevice` wants it before its body can make one.
@@ -2350,6 +2599,8 @@ struct MigrationSessionTests {
         func pass(_ seconds: TimeInterval) { state.withLock { $0.time += seconds } }
         func setAccount(_ account: String) { state.withLock { $0.account = account } }
         func setOffline(_ isOffline: Bool) { state.withLock { $0.isOffline = isOffline } }
+        /// Says after every batch how much is read, as the real one does.
+        func tellsCount() { state.withLock { $0.tellsCount = true } }
         /// Of the batch after `token` iCloud only names its record.
         func failToDeliver(after token: String) { state.withLock { _ = $0.undelivered.insert(token) } }
 
@@ -2402,8 +2653,9 @@ struct MigrationSessionTests {
                 guard await isAnswered(name) else { return .failed("The connection was lost.") }
                 if policy.shouldGiveUp(startedAt: startedAt, lastActivity: askedAt, now: clock.now) { return .failed("Timed out waiting for iCloud.") }
             }
+            let done = Int(name.dropFirst()) ?? 0
+            state.withLock { $0.tellsCount && done < $0.batches.count ? $0.onRecordsRead : nil }?(done + 1)
             return state.withLock { s -> LegacyZoneFetchOutcome in
-                let done = Int(name.dropFirst()) ?? 0
                 guard done < s.batches.count else {
                     return .batch(LegacyFetchedBatch(), token: Data(name.utf8), moreComing: false, undelivered: [])
                 }
@@ -2424,6 +2676,7 @@ struct MigrationSessionTests {
                 s.pulls += 1
                 s.running += 1
                 s.mostAtOnce = max(s.mostAtOnce, s.running)
+                s.onRecordsRead = request.onRecordsRead
             }
             defer { state.withLock { $0.running -= 1 } }
             return await LegacyPullRunner(

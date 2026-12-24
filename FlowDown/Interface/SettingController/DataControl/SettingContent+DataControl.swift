@@ -471,6 +471,7 @@ extension SettingController.SettingContent {
                 .store(in: &cancellables)
             // The migration page may have been closed while it deletes.
             OldDataDeletionRun.shared.phase
+                .combineLatest(OldDataDeletionRun.shared.progress.map(\.step).removeDuplicates())
                 .dropFirst()
                 .sink { [weak self] _ in self?.applyLegacyDataRows(migration.uiSnapshot.value) }
                 .store(in: &cancellables)
@@ -506,7 +507,8 @@ extension SettingController.SettingContent {
             legacyDataHeaderContainer?.isHidden = !(showMigrate || showDelete)
             legacyDataHeaderSeparator?.isHidden = !(showMigrate || showDelete)
             deleteLegacyDataRow?.configure(
-                description: OldDataDeletionRun.shared.isRunning ? "Deleting…"
+                description: OldDataDeletionRun.shared.isChecking ? "Checking…"
+                    : OldDataDeletionRun.shared.isRunning ? "Deleting…"
                     : legacyDeletionFailed || OldDataDeletionRun.shared.hasFailed ? "Some old data could not be deleted. Tap to try again."
                     : "Remove the data an earlier version of FlowDown kept on this device and in iCloud.",
             )
@@ -577,7 +579,9 @@ extension SettingController.SettingContent {
                 if !skipCheck {
                     let isMoved: Bool
                     do {
-                        isMoved = try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion()
+                        isMoved = try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion { count in
+                            DispatchQueue.main.async { OldDataDeletionRun.shared.progress.value.itemsRead = count }
+                        }
                     } catch let error as LegacyDataCleanupError {
                         throw error
                     } catch {
@@ -592,8 +596,8 @@ extension SettingController.SettingContent {
                         throw LegacyDataCleanupError.localDeleteFailed
                     }
                 }
-                try await LegacyDataCleanup.deleteLegacyData(using: dependencies) {
-                    await MainActor.run { OldDataDeletionRun.shared.isDeviceDone.send(true) }
+                try await LegacyDataCleanup.deleteLegacyData(using: dependencies) { step in
+                    await MainActor.run { OldDataDeletionRun.shared.progress.value.step = step }
                 }
             }
         }
