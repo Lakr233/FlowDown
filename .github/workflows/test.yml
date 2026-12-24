@@ -61,7 +61,10 @@ jobs:
       - name: Resolve Packages
         run: make package-resolve
 
+      # xcodebuild hands TEST_RUNNER_X to the tests as X.
       - name: Run Unit Tests
+        env:
+          TEST_RUNNER_FLOWDOWN_ON_GITHUB: "1"
         run: make test-unit
 
       # Seed generation, the request parity counts and the other conversation file results (xcbeautify drops
