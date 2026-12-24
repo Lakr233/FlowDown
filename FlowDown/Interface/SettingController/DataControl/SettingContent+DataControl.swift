@@ -359,14 +359,14 @@ extension SettingController.SettingContent {
                     )
                 }),
                 ConfigurableObject(icon: "trash", title: "Erase All Data", explain: "Delete all conversations, models, and other data, but keep settings.", ephemeralAnnotation: .action { controller in
+                    guard !MigrationFlow.showsRunningDeletion(from: controller) else { return }
                     controller.presentSettingAlert(
                         title: "Erase All Data?", message: "This can't be undone. If iCloud Sync is on, the data is also deleted on your other devices.",
                         confirmTitle: "Erase All", cancelTitle: "Cancel",
                         onConfirm: {
-                            Indicator.progress(title: "Deleting...", controller: controller) { completion in
-                                try await DataMaintenance.eraseAllData()
-                                await completion { Indicator.present(title: "Deleted", referencingView: controller.view) }
-                            }
+                            guard !MigrationFlow.showsRunningDeletion(from: controller) else { return }
+                            DataEraser.shared.start()
+                            MigrationFlow.present(from: controller, entry: .deletion(.everything))
                         },
                     )
                 }),

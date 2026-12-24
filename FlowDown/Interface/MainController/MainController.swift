@@ -651,6 +651,16 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
 
     func scheduleLaunchExperienceIfNeeded() {
         #if DEBUG
+            if DeletionPreview.current != nil {
+                guard !hasScheduledLaunchExperience else { return }
+                hasScheduledLaunchExperience = true
+                hasScheduledWelcome = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                    guard let self else { return }
+                    MigrationFlow.present(from: self, entry: .deletion(.everything))
+                }
+                return
+            }
             if let preview = MigrationFlowPreviewScenario.current {
                 guard !hasScheduledLaunchExperience else { return }
                 hasScheduledLaunchExperience = true

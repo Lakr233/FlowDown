@@ -1,7 +1,8 @@
 import Foundation
 import Storage
 
-/// The rows of `MigrationProgressPage`: the first two are about this device, the last one about the previous iCloud data.
+/// The rows of `MigrationProgressPage`: the first two are about this device, the last one about the previous iCloud data. Those
+/// of `DeletionPage` have the same names.
 enum MigrationStepKind: Hashable, Sendable {
     case smallFiles
     case conversations

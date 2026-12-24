@@ -3,7 +3,7 @@ import SnapKit
 import Storage
 import UIKit
 
-final class MigrationProgressPage: UIViewController, UITableViewDelegate {
+final class MigrationProgressPage: StepsPage, UITableViewDelegate {
     nonisolated enum Section: Hashable {
         case steps(MigrationStepGroup.Place)
         case oldData
@@ -26,30 +26,6 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
     }
 
     var deleteOldData: () async throws -> Void = { try await SettingController.SettingContent.MaintenanceController.deleteLegacyData() }
-
-    let tableView = UITableView(frame: .zero, style: .insetGrouped)
-    private let headerContainer = UIView()
-    let titleLabel = UILabel().with {
-        $0.font = WelcomeFlow.titleFont
-        $0.textColor = .label
-        $0.textAlignment = .center
-        $0.numberOfLines = 0
-        $0.adjustsFontSizeToFitWidth = true
-        $0.minimumScaleFactor = 0.75
-        $0.accessibilityTraits = .header
-    }
-    let subtitleLabel = UILabel().with {
-        $0.font = .preferredFont(forTextStyle: .body)
-        $0.adjustsFontForContentSizeCategory = true
-        $0.textColor = .secondaryLabel
-        $0.textAlignment = .center
-        $0.numberOfLines = 0
-    }
-    private(set) lazy var actionBar = WelcomeActionBar(
-        title: String(localized: "Updating…"),
-        isPrimaryEnabled: false,
-        action: {},
-    )
 
     private lazy var dataSource = UITableViewDiffableDataSource<Section, Row>(tableView: tableView) { [weak self] tv, indexPath, row in
         switch row {
@@ -75,9 +51,7 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
             let initial = previewSnapshot ?? DataAreaMigrationCoordinator.shared.uiSnapshot.value
             shownSnapshot = initial
             currentViewState = MigrationProgressViewState.make(from: initial)
-            super.init(nibName: nil, bundle: nil)
-            navigationItem.largeTitleDisplayMode = .never
-            navigationItem.hidesBackButton = true
+            super.init()
         }
     #else
         init(flow: MigrationFlow, isReimport: Bool = false) {
@@ -86,14 +60,9 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
             let initial = DataAreaMigrationCoordinator.shared.uiSnapshot.value
             shownSnapshot = initial
             currentViewState = MigrationProgressViewState.make(from: initial)
-            super.init(nibName: nil, bundle: nil)
-            navigationItem.largeTitleDisplayMode = .never
-            navigationItem.hidesBackButton = true
+            super.init()
         }
     #endif
-
-    @available(*, unavailable)
-    required init?(coder _: NSCoder) { fatalError("Use init(flow:)") }
 
     #if DEBUG
         /// Deletes nothing.
@@ -115,29 +84,11 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        // A sheet is a level up, where black turns to gray.
-        traitOverrides.userInterfaceLevel = .base
-        view.backgroundColor = .systemGroupedBackground
-        buildHeaderView()
-
         tableView.with {
-            $0.backgroundColor = .systemGroupedBackground
             $0.delegate = self
-            $0.register(MigrationStepCell.self, forCellReuseIdentifier: "step")
             $0.register(MigrationStepCell.self, forCellReuseIdentifier: "delete")
-            $0.register(UITableViewHeaderFooterView.self, forHeaderFooterViewReuseIdentifier: "text")
             $0.dataSource = dataSource
-            $0.tableHeaderView = headerContainer
         }
-
-        [tableView, actionBar].forEach(view.addSubview)
-        tableView.snp.makeConstraints { make in
-            make.top.leading.trailing.equalToSuperview()
-            make.bottom.equalTo(actionBar.snp.top)
-        }
-        actionBar.snp.makeConstraints { $0.leading.trailing.bottom.equalToSuperview() }
-        // Nothing scrolls below it: it has the color of the page.
-        actionBar.blur.isHidden = true
 
         #if DEBUG
             if let previewSnapshot {
@@ -158,27 +109,9 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
         followDeletion()
     }
 
-    override func viewWillAppear(_ animated: Bool) {
-        super.viewWillAppear(animated)
-        navigationController?.setNavigationBarHidden(false, animated: animated)
-        navigationController?.view.tintColor = .accent
-        navigationController?.interactivePopGestureRecognizer?.isEnabled = false
-    }
-
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        navigationController?.interactivePopGestureRecognizer?.isEnabled = false
         noteDeletionShown()
-    }
-
-    override func viewWillDisappear(_ animated: Bool) {
-        super.viewWillDisappear(animated)
-        navigationController?.interactivePopGestureRecognizer?.isEnabled = true
-    }
-
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        layoutTableHeaderIfNeeded()
     }
 
     func apply(snapshot: MigrationFlowSnapshot) {
@@ -195,9 +128,6 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
         let nextState = MigrationProgressViewState.make(from: shownSnapshot, deletion: deletion)
         guard nextState != previous else { return }
         currentViewState = nextState
-
-        titleLabel.text = nextState.title
-        subtitleLabel.text = nextState.subtitle
 
         var tableSnapshot = NSDiffableDataSourceSnapshot<Section, Row>()
         for group in nextState.groups {
@@ -219,19 +149,10 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
         }
         dataSource.apply(tableSnapshot, animatingDifferences: false)
 
-        let bar = nextState.actionBar
-        actionBar.update(
-            title: bar.primaryTitle,
-            isPrimaryEnabled: bar.isPrimaryEnabled,
-            secondaryTitle: bar.secondaryTitle,
-            action: { [weak self] in self?.handleAction(bar.primaryAction) },
-            secondaryAction: { [weak self] in self?.handleAction(bar.secondaryAction) },
-        )
-
-        layoutTableHeaderIfNeeded()
+        show(title: nextState.title, subtitle: nextState.subtitle, actionBar: nextState.actionBar)
     }
 
-    private func handleAction(_ action: MigrationBarAction) {
+    override func handleAction(_ action: MigrationBarAction) {
         switch action {
         case .none:
             break
@@ -243,36 +164,6 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
             flow.performRetryFailedItems()
         case .tryAgain:
             flow.performTryAgain(isReimport: isReimport || shownSnapshot.isReimportMode)
-        }
-    }
-
-    private func buildHeaderView() {
-        let stack = UIStackView(arrangedSubviews: [titleLabel, subtitleLabel]).with {
-            $0.axis = .vertical
-            $0.alignment = .fill
-            $0.spacing = 12
-        }
-        headerContainer.addSubview(stack)
-        stack.snp.makeConstraints { make in
-            make.top.equalToSuperview().inset(18)
-            make.leading.trailing.equalToSuperview().inset(28)
-            make.bottom.equalToSuperview().inset(14)
-        }
-    }
-
-    private func layoutTableHeaderIfNeeded() {
-        let width = tableView.bounds.width
-        guard width > 0 else { return }
-        let target = CGSize(width: width, height: UIView.layoutFittingCompressedSize.height)
-        let fitted = headerContainer.systemLayoutSizeFitting(
-            target,
-            withHorizontalFittingPriority: .required,
-            verticalFittingPriority: .fittingSizeLevel,
-        )
-        let newFrame = CGRect(x: 0, y: 0, width: width, height: ceil(fitted.height))
-        if headerContainer.frame != newFrame {
-            headerContainer.frame = newFrame
-            tableView.tableHeaderView = headerContainer
         }
     }
 
@@ -298,21 +189,6 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
         }
         guard let footer else { return nil }
         return makeText(footer, style: .groupedFooter(), font: .footnote, bottom: 16)
-    }
-
-    private func makeText(_ text: String, style: UIListContentConfiguration, font: UIFont.TextStyle, bottom: CGFloat? = nil) -> UIView? {
-        var content = style
-        content.text = text
-        content.textProperties.font = .preferredFont(forTextStyle: font)
-        content.textProperties.color = .secondaryLabel
-        content.textProperties.transform = .none
-        content.directionalLayoutMargins.leading = MigrationStepCell.inset
-        content.directionalLayoutMargins.trailing = MigrationStepCell.inset
-        if let bottom { content.directionalLayoutMargins.bottom = bottom }
-        content.axesPreservingSuperviewLayoutMargins = []
-        let view = tableView.dequeueReusableHeaderFooterView(withIdentifier: "text")
-        view?.contentConfiguration = content
-        return view
     }
 
     func tableView(_: UITableView, shouldHighlightRowAt indexPath: IndexPath) -> Bool {

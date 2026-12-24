@@ -8,6 +8,8 @@ final class MigrationFlow {
         case intro
         case progress
         case reimport
+        /// Not a migration, but shown the same way.
+        case deletion(DeletionKind)
     }
 
     private static weak var activeFlow: MigrationFlow?
@@ -52,6 +54,18 @@ final class MigrationFlow {
         return flow
     }
 
+    /// While something is deleted nothing else begins: its page is shown instead, and this returns true.
+    static func showsRunningDeletion(from presenter: UIViewController) -> Bool {
+        if DataEraser.shared.isRunning {
+            present(from: presenter, entry: .deletion(.everything))
+        } else if OldDataDeletionRun.shared.isRunning {
+            present(from: presenter, entry: .reimport)
+        } else {
+            return false
+        }
+        return true
+    }
+
     #if DEBUG
         @discardableResult
         static func presentPreview(from presenter: UIViewController, scenario: MigrationFlowPreviewScenario) -> MigrationFlow {
@@ -74,6 +88,8 @@ final class MigrationFlow {
             #else
                 return MigrationProgressPage(flow: self, isReimport: entry == .reimport)
             #endif
+        case let .deletion(kind):
+            return DeletionPage(flow: self, kind: kind)
         }
     }
 
