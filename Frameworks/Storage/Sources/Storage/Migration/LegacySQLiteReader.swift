@@ -308,7 +308,9 @@ public final class LegacySQLiteReader: LegacyDatabaseReading, @unchecked Sendabl
     /// Returns `nil` when no backing `database.db` exists; throws when the backing database is corrupt or unreadable.
     func withConnection<T>(_ body: (OpaquePointer, SchemaInfo, inout ConnectionState) throws -> T) throws -> T? {
         guard hasBackingDatabase else { return nil }
+        let waited = MigrationTimes.wait(for: .lock)
         return try stateLock.withLock { state in
+            waited?()
             guard let (db, schema) = try ensureOpenLocked(&state) else { return nil }
             do {
                 return try body(db, schema, &state)
