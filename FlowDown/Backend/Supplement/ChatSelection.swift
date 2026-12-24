@@ -67,7 +67,7 @@ class ChatSelection {
             }
         } else {
             let initialID = ConversationManager.shared.usableConversations.first?.id
-                ?? legacyDB.conversationList().first?.id
+                ?? legacyDB.conversationList().first?.id.lowercased()
                 ?? ConversationManager.shared.createNewConversation(autoSelect: false).id
             subject.send(.conversation(id: initialID))
         }

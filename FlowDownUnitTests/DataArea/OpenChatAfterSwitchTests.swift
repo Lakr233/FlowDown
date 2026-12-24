@@ -77,7 +77,7 @@ struct OpenChatAfterSwitchTests {
     }
 
     @MainActor
-    private final class Screen {
+    final class Screen {
         let main: MainController
         let device: SyncedDevice
 
@@ -87,7 +87,7 @@ struct OpenChatAfterSwitchTests {
         }
 
         func open(_ origin: Origin, messages: [String]) async throws {
-            let id: Conversation.ID
+            var id: Conversation.ID?
             switch origin {
             case .madeHere:
                 _ = try await device.launch()
@@ -95,12 +95,19 @@ struct OpenChatAfterSwitchTests {
                 ChatSelection.shared.select(id)
             case .openSinceTheUpdate:
                 // The first screen opens it before anything is moved.
-                await device.startAgain { ChatSelection.shared.select(ConversationManager.shared.usableConversations.first?.id) }
-                id = OpenChatAfterSwitchTests.oldId
+                await device.startAgain {
+                    id = ConversationManager.shared.usableConversations.first?.id
+                    ChatSelection.shared.select(id)
+                }
             }
+            try #require(id != nil)
             try await ConvTest.waitUntil { self.main.chatView.conversationIdentifier == id && self.messages.last == messages.last }
+            type("Not sent yet")
+        }
+
+        func type(_ text: String) {
             let input = main.chatView.editor.inputEditor
-            input.textView.text = "Not sent yet"
+            input.textView.text = text
             input.textViewDidChange(input.textView)
         }
 
