@@ -104,11 +104,15 @@
         case virtualRoot(MappedRootKind)
         case conversationDir(String) // relativePath under Conversations/
         case conversationPackage(String) // relativePath under Conversations/ ending in .fdconv
+        case conversationFolder(String) // relativePath of a package: what is in it, to look at
+        case conversationFile(String, name: String) // relativePath of a package, and a name in its folder
         case cloudModel(String) // <objectId>.fdmodel under Models/
         case localModel(String) // relativePath under Models.Local/
 
         static let convDirPrefix = FileProviderBridgeContract.conversationFolderPrefix
         static let convPkgPrefix = "convpkg:"
+        static let convFolderPrefix = FileProviderBridgeContract.conversationContentsPrefix
+        static let convFilePrefix = "convfile:"
         static let cloudModelPrefix = "cmodel:"
         static let localModelPrefix = "lmodel:"
 
@@ -118,6 +122,8 @@
             case let .virtualRoot(kind): kind.rawValue
             case let .conversationDir(rel): Self.convDirPrefix + rel
             case let .conversationPackage(rel): Self.convPkgPrefix + rel
+            case let .conversationFolder(rel): Self.convFolderPrefix + rel
+            case let .conversationFile(rel, name): Self.convFilePrefix + rel + "/" + name
             case let .cloudModel(name): Self.cloudModelPrefix + name
             case let .localModel(rel): Self.localModelPrefix + rel
             }
@@ -136,12 +142,14 @@
                 return .local(SharedFilesFolder.parentIdentifier(of: path))
             case .virtualRoot:
                 return .local(SharedFilesFolder.rootIdentifier)
-            case let .conversationDir(rel), let .conversationPackage(rel):
+            case let .conversationDir(rel), let .conversationPackage(rel), let .conversationFolder(rel):
                 if let slash = rel.lastIndex(of: "/") {
                     let parentRel = String(rel[..<slash])
                     if !parentRel.isEmpty { return .conversationDir(parentRel) }
                 }
                 return .virtualRoot(.conversations)
+            case let .conversationFile(rel, _):
+                return .conversationFolder(rel)
             case .cloudModel:
                 return .virtualRoot(.cloudModels)
             case let .localModel(rel):
@@ -181,10 +189,17 @@
             }
             if raw.hasPrefix(convPkgPrefix) {
                 let rel = String(raw.dropFirst(convPkgPrefix.count))
-                guard isValidRelativePath(rel), rel.lowercased().hasSuffix(".\(ConversationFileFormat.packageExtension)") else {
-                    return nil
-                }
-                return .conversationPackage(rel)
+                return isPackagePath(rel) ? .conversationPackage(rel) : nil
+            }
+            if raw.hasPrefix(convFolderPrefix) {
+                let rel = String(raw.dropFirst(convFolderPrefix.count))
+                return isPackagePath(rel) ? .conversationFolder(rel) : nil
+            }
+            if raw.hasPrefix(convFilePrefix) {
+                let path = raw.dropFirst(convFilePrefix.count)
+                guard let slash = path.lastIndex(of: "/") else { return nil }
+                let rel = String(path[..<slash]), name = String(path[path.index(after: slash)...])
+                return isPackagePath(rel) && !name.isEmpty && !name.hasPrefix(".") ? .conversationFile(rel, name: name) : nil
             }
             if raw.hasPrefix(cloudModelPrefix) {
                 let fileName = String(raw.dropFirst(cloudModelPrefix.count))
@@ -196,6 +211,10 @@
                 return isValidRelativePath(rel) ? .localModel(rel) : nil
             }
             return nil
+        }
+
+        private static func isPackagePath(_ rel: String) -> Bool {
+            isValidRelativePath(rel) && rel.lowercased().hasSuffix(".\(ConversationFileFormat.packageExtension)")
         }
 
         static func isValidRelativePath(_ rel: String) -> Bool {
@@ -554,6 +573,60 @@
             }
             return finalByKey
         }
+
+        /// The names of the folders beside the packages `names`: the same without the extension. One that something else has
+        /// (`others`: the real folders there, or a title that ends in `.fdconv`) gets a number.
+        static func folderNames<Key: Hashable & Comparable>(besides names: [Key: String], others: [String]) -> [Key: String] {
+            var used = Set((Array(names.values) + others).map { $0.lowercased() })
+            var result: [Key: String] = [:]
+            for (key, name) in names.sorted(by: { $0.key < $1.key }) {
+                result[key] = numbered((name as NSString).deletingPathExtension, pathExtension: "", used: &used)
+            }
+            return result
+        }
+
+        /// The names of the pictures and files in a conversation's folder, in the order given: their own, a picture without
+        /// one its date and time, and a number when it is taken.
+        static func fileNames(of files: [ConversationAttachmentReference], timeZone: TimeZone = .current) -> [String] {
+            var used: Set<String> = [ConversationFileFormat.jsonlFileName]
+            return files.map { file in
+                let name = fileName(of: file, timeZone: timeZone)
+                let ext = (name as NSString).pathExtension
+                // Too long to be one: it belongs to the name.
+                let hasExtension = !ext.isEmpty && ext.utf8.count <= 20
+                return numbered(hasExtension ? (name as NSString).deletingPathExtension : name, pathExtension: hasExtension ? ext : "", used: &used)
+            }
+        }
+
+        private static func fileName(of file: ConversationAttachmentReference, timeZone: TimeZone) -> String {
+            let stored = (file.file as NSString).pathExtension
+            let name = cleanStem(file.name ?? "")
+            let ext = (name as NSString).pathExtension
+            let type = UTType(filenameExtension: ext).flatMap { $0.isDeclared ? $0 : nil }
+            // A picture made or pasted in FlowDown is only called "Image" or "Generated Image", without an extension.
+            if name.isEmpty || file.isPicture && type?.conforms(to: .image) != true {
+                let date = Date(timeIntervalSince1970: TimeInterval(file.timestampMs ?? 0) / 1000)
+                return ConversationAttachmentFile.dateFileName(date: date, pathExtension: stored, timeZone: timeZone)
+            }
+            if stored.isEmpty || stored == ConversationAttachmentFile.unknown.fileExtension { return name }
+            // Kept as text whatever it was, and a PDF without its bytes cannot be opened as one.
+            if stored == ConversationAttachmentFile.text.fileExtension {
+                return ext.isEmpty || type?.conforms(to: .compositeContent) == true ? "\(name).\(stored)" : name
+            }
+            if type == UTType(filenameExtension: stored) { return name }
+            return "\(file.isPicture ? (name as NSString).deletingPathExtension : name).\(stored)"
+        }
+
+        private static func numbered(_ stem: String, pathExtension: String, used: inout Set<String>) -> String {
+            let ext = pathExtension.isEmpty ? "" : "." + pathExtension
+            var number = 1
+            while true {
+                let end = (number == 1 ? "" : " \(number)") + ext
+                let name = truncateToUTF8Bytes(stem, limit: maxUTF8Bytes - end.utf8.count) + end
+                if used.insert(name.lowercased()).inserted { return name }
+                number += 1
+            }
+        }
     }
 
     // MARK: - Configuration & Resolved Active Area
@@ -693,6 +766,8 @@
             var slotLocks: [String: NSLock] = [:]
             var titles: (stamp: String, file: TitleBridgeFile?)?
             var scans: [String: (stamp: String, meta: ConversationScanMeta)] = [:]
+            /// What conversations hold, by the path of their file.
+            var contents: [String: (stamp: String, files: [(name: String, reference: ConversationAttachmentReference)])] = [:]
             var registeredLocalStateRoots: Set<String> = []
             /// By the folder's identifier.
             var listedNames: [String: ListedNames] = [:]
@@ -706,7 +781,7 @@
             let waiting: WaitingChanges
             /// The stamp of every folder and file that was looked at, by path. Empty for one that is not there.
             let stamps: [String: String]
-            /// By path or file name.
+            /// By path or file name. A conversation's folder by its identifier.
             let names: [String: String]
         }
 
@@ -1008,7 +1083,13 @@
                     )
                 }
 
-            case .conversationPackage:
+            case let .conversationFile(rel, name):
+                guard let found = try conversationFolderEntries(rel, area: resolveActiveArea(), only: name).first else {
+                    throw SharedFilesError.noSuchItem(id.rawIdentifier)
+                }
+                return found
+
+            case .conversationPackage, .conversationFolder:
                 let area = resolveActiveArea()
                 let parent = id.parent
                 let siblings = try children(of: parent, area: area)
@@ -1076,7 +1157,10 @@
                     return try listConversationDirectory(at: dirURL, relativeFolder: rel, area: area)
                 }
 
-            case .conversationPackage, .cloudModel:
+            case let .conversationFolder(rel):
+                return try conversationFolderEntries(rel, area: area)
+
+            case .conversationPackage, .conversationFile, .cloudModel:
                 throw SharedFilesError.notADirectory(id.rawIdentifier)
 
             case let .localModel(rel):
@@ -1123,7 +1207,10 @@
             while !pending.isEmpty {
                 let folder = pending.removeFirst()
                 do {
+                    // What is in a conversation is not looked for here: search and recents would have each one twice, and every
+                    // file would be read.
                     let kids = try autoreleasepool { try children(of: folder, area: area) }
+                        .filter { !$0.identifier.hasPrefix(MappedItemID.convFolderPrefix) }
                     result.entries.append(contentsOf: kids)
                     pending.append(contentsOf: kids.filter(\.isDirectory).compactMap { MappedItemID.parse(raw: $0.identifier) })
                 } catch MappedFileProviderError.unavailable {
@@ -1139,8 +1226,10 @@
         /// Whether Files lists the item (a folder) rather than opens it (a file). Known also while the data area cannot be used.
         func isContainer(_ identifier: NSFileProviderItemIdentifier) throws -> Bool {
             do { return try entry(for: identifier).isDirectory } catch MappedFileProviderError.unavailable {
-                if case .conversationDir = MappedItemID.parse(identifier) { return true }
-                return false
+                switch MappedItemID.parse(identifier) {
+                case .conversationDir, .conversationFolder: return true
+                default: return false
+                }
             }
         }
 
@@ -1149,7 +1238,7 @@
         func watchableURL(for identifier: NSFileProviderItemIdentifier) -> URL? {
             guard let id = MappedItemID.parse(identifier) else { return nil }
             switch id {
-            case .virtualRoot(.conversations), .virtualRoot(.cloudModels), .conversationDir, .conversationPackage, .cloudModel:
+            case .virtualRoot(.conversations), .virtualRoot(.cloudModels), .conversationDir, .conversationPackage, .conversationFolder, .conversationFile, .cloudModel:
                 if case .unavailable = resolveActiveArea().root { return config.bridgeStateURL }
             default: break
             }
@@ -1165,7 +1254,7 @@
                 }
             case let .conversationDir(rel):
                 return resolveActiveArea().conversationsURL?.appendingPathComponent(rel, isDirectory: true)
-            case let .conversationPackage(rel):
+            case let .conversationPackage(rel), let .conversationFolder(rel), let .conversationFile(rel, _):
                 return resolveActiveArea().conversationsURL?.appendingPathComponent(rel, isDirectory: true)
             case let .cloudModel(fileName):
                 return resolveActiveArea().modelsURL?.appendingPathComponent(fileName, isDirectory: false)
@@ -1221,6 +1310,18 @@
                 rememberMirrorSlot(category: "conv", hash: hash, identifier: id.rawIdentifier, slotDirectory: slot, persistSidecar: false)
                 return slot.appendingPathComponent(fileName, isDirectory: false)
 
+            case let .conversationFolder(rel):
+                let slot = mirrorSlotDirectory(category: "convfold", key: rel)
+                let name = listedName(of: id.rawIdentifier, inside: id.parent, models: false) ?? (try? entry(for: id).name)
+                    ?? ((rel as NSString).lastPathComponent as NSString).deletingPathExtension
+                rememberMirrorSlot(category: "convfold", hash: Self.sha256Hex(rel), identifier: id.rawIdentifier, slotDirectory: slot, persistSidecar: false)
+                return slot.appendingPathComponent(name, isDirectory: true)
+
+            case let .conversationFile(rel, name):
+                let slot = mirrorSlotDirectory(category: "convfile", key: rel)
+                rememberMirrorSlot(category: "convfile", hash: Self.sha256Hex(rel), identifier: id.parent.rawIdentifier, slotDirectory: slot, persistSidecar: false)
+                return slot.appendingPathComponent(name, isDirectory: false)
+
             case let .cloudModel(fileName):
                 let hash = Self.sha256Hex(fileName)
                 let slot = mirrorSlotDirectory(category: "cmodel", key: fileName)
@@ -1246,7 +1347,7 @@
             if let cached = cache.withLock({ $0.mirrorIdBySlotKey[slotKey] }),
                let parsed = MappedItemID.parse(raw: cached)
             {
-                return parsed.itemIdentifier
+                return Self.item(parsed, inSlotOf: category, at: url).itemIdentifier
             }
             let slotDir = config.mirrorRootURL
                 .appendingPathComponent(category, isDirectory: true)
@@ -1256,14 +1357,21 @@
                let parsed = MappedItemID.parse(raw: raw)
             {
                 cache.withLock { $0.mirrorIdBySlotKey[slotKey] = raw }
-                return parsed.itemIdentifier
+                return Self.item(parsed, inSlotOf: category, at: url).itemIdentifier
             }
             // Cold-start fallback: scan active area items to match sha256(key) == hash.
             if let recovered = recoverIdentifierByHash(category: category, hash: hash) {
                 cache.withLock { $0.mirrorIdBySlotKey[slotKey] = recovered.rawIdentifier }
-                return recovered.itemIdentifier
+                return Self.item(recovered, inSlotOf: category, at: url).itemIdentifier
             }
             return nil
+        }
+
+        /// The files of a conversation share the slot of their folder, each under its own name, so that the item of an address
+        /// is found again without reading a conversation.
+        private static func item(_ slot: MappedItemID, inSlotOf category: String, at url: URL) -> MappedItemID {
+            guard category == "convfile", case let .conversationFolder(rel) = slot else { return slot }
+            return .conversationFile(rel, name: url.lastPathComponent.precomposedStringWithCanonicalMapping)
         }
 
         private static let mirrorIdSidecarName = ".fp-id"
@@ -1313,7 +1421,7 @@
                     return .virtualRoot(kind)
                 }
                 return nil
-            case "conv", "convdir":
+            case "conv", "convdir", "convfold", "convfile":
                 let area = resolveActiveArea()
                 guard let convRoot = area.conversationsURL else { return nil }
                 return DataAreaItems.withoutMaterializing {
@@ -1324,8 +1432,8 @@
                         for item in DataAreaItems.list(in: dirURL) {
                             let childRel = parentRel.map { "\($0)/\(item.name)" } ?? item.name
                             if item.url.pathExtension.lowercased() == ConversationFileFormat.packageExtension {
-                                if category == "conv", Self.sha256Hex(childRel) == hash {
-                                    return .conversationPackage(childRel)
+                                if category != "convdir", Self.sha256Hex(childRel) == hash {
+                                    return category == "conv" ? .conversationPackage(childRel) : .conversationFolder(childRel)
                                 }
                             } else if item.isDirectory {
                                 if category == "convdir", Self.sha256Hex(childRel) == hash {
@@ -1378,10 +1486,12 @@
             let parentDir = mirrorURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
             if let (category, hash) = parseMirrorSlot(for: mirrorURL) {
+                var identifier = identifier.rawValue
+                if case let .conversationFile(rel, _) = MappedItemID.parse(raw: identifier) { identifier = MappedItemID.conversationFolder(rel).rawIdentifier }
                 rememberMirrorSlot(
                     category: category,
                     hash: hash,
-                    identifier: identifier.rawValue,
+                    identifier: identifier,
                     slotDirectory: parentDir,
                     persistSidecar: true,
                 )
@@ -1430,6 +1540,10 @@
                 try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
             case let .conversationPackage(rel):
                 try materializeConversation(relativePath: rel, to: url)
+            case let .conversationFolder(rel):
+                try materializeConversationFolder(rel, to: url)
+            case let .conversationFile(rel, name):
+                try materializeConversationFile(rel, name: name, to: url)
             case let .cloudModel(fileName):
                 try materializeCloudModel(fileName: fileName, to: url)
             case let .localModel(rel):
@@ -1535,6 +1649,16 @@
                 try writeBackConversationChange(relativePath: rel, mirrorURL: url)
                 postDarwinDidChangeNotification()
                 return [id.parent.itemIdentifier, id.itemIdentifier]
+            case let .conversationFile(rel, name):
+                // Only to be looked at. What an app writes here all the same is kept aside (`saveChange`).
+                if let file = try? conversationFile(rel, name: name, area: resolveActiveArea()), FileManager.default.contentsEqual(atPath: url.path, andPath: file.url.path) { return [] }
+                throw MappedFileProviderError.protectedItem(id.rawIdentifier)
+            case let .conversationFolder(rel):
+                let slot = mirrorSlotDirectory(category: "convfold", key: rel)
+                guard SharedFilesFolder.normalizedComponents(of: url).count > SharedFilesFolder.normalizedComponents(of: slot).count + 1 else { return [] }
+                // Made again when it is opened next.
+                try? FileManager.default.removeItem(at: slot.appendingPathComponent(Self.mirrorStampSidecarName, isDirectory: false))
+                throw MappedFileProviderError.protectedItem(id.rawIdentifier)
             case let .cloudModel(fileName):
                 try writeBackCloudModelChange(fileName: fileName, mirrorURL: url)
                 postDarwinDidChangeNotification()
@@ -1587,7 +1711,10 @@
                 postDarwinDidChangeNotification()
                 return (entry, [parentIdentifier])
 
-            case .conversationPackage, .cloudModel:
+            case .conversationFolder:
+                throw MappedFileProviderError.protectedItem(parentIdentifier.rawValue)
+
+            case .conversationPackage, .conversationFile, .cloudModel:
                 throw SharedFilesError.notADirectory(parentIdentifier.rawValue)
             }
         }
@@ -1621,7 +1748,10 @@
             case .virtualRoot(.conversations), .virtualRoot(.cloudModels), .conversationDir:
                 throw MappedFileProviderError.unsupportedOperation("Cannot create custom directories inside \(parentID.rawIdentifier)")
 
-            case .conversationPackage, .cloudModel:
+            case .conversationFolder:
+                throw MappedFileProviderError.protectedItem(parentIdentifier.rawValue)
+
+            case .conversationPackage, .conversationFile, .cloudModel:
                 throw SharedFilesError.notADirectory(parentIdentifier.rawValue)
             }
         }
@@ -1650,7 +1780,7 @@
                     [SharedFilesIdentifiers.itemIdentifier(for: parentPath)],
                 )
 
-            case .virtualRoot, .conversationDir:
+            case .virtualRoot, .conversationDir, .conversationFolder, .conversationFile:
                 throw MappedFileProviderError.protectedItem(id.rawIdentifier)
 
             case let .conversationPackage(rel):
@@ -1708,7 +1838,7 @@
                 postDarwinDidChangeNotification()
                 return (moved, [id.parent.itemIdentifier, parentIdentifier])
 
-            case (.virtualRoot, _), (.conversationDir, _):
+            case (.virtualRoot, _), (.conversationDir, _), (.conversationFolder, _), (.conversationFile, _):
                 throw MappedFileProviderError.protectedItem(id.rawIdentifier)
 
             default:
@@ -1730,7 +1860,7 @@
                 postDarwinDidChangeNotification()
                 return [SharedFilesIdentifiers.itemIdentifier(for: SharedFilesFolder.parentIdentifier(of: path))]
 
-            case .virtualRoot, .conversationDir:
+            case .virtualRoot, .conversationDir, .conversationFolder, .conversationFile:
                 throw MappedFileProviderError.protectedItem(id.rawIdentifier)
 
             case let .conversationPackage(rel):
@@ -1819,7 +1949,8 @@
                     if item.url.pathExtension.lowercased() == ConversationFileFormat.packageExtension {
                         guard !deleted.contains(relativeFolder.map { "\($0)/\(item.name)" } ?? item.name) else { continue }
                         if item.status == .notDownloaded || DataAreaItems.status(of: ConversationPackage.jsonlURL(package: item.url)) != .missing {
-                            count += 1
+                            // The package and its folder.
+                            count += 2
                         }
                     } else if item.isDirectory {
                         count += 1
@@ -1977,7 +2108,11 @@
                     items: pkgCandidates.map { (key: $0.relPath, title: $0.title, fallbackStem: $0.fallbackStem, shortId: $0.shortId) },
                     fileExtension: ConversationFileFormat.packageExtension,
                 )
-                if isTraceable { listed = ListedNames(root: area.root, copy: area.copy, waiting: waiting, stamps: stamps, names: displayNames) }
+                let folderNames = MappedFilenameSanitizer.folderNames(besides: displayNames, others: dirEntries.map(\.name))
+                if isTraceable {
+                    let names = folderNames.reduce(into: displayNames) { $0[MappedItemID.conversationFolder($1.key).rawIdentifier] = $1.value }
+                    listed = ListedNames(root: area.root, copy: area.copy, waiting: waiting, stamps: stamps, names: names)
+                }
 
                 let pkgEntries: [MappedFileProviderEntry] = pkgCandidates.map { pkg in
                     let name = displayNames[pkg.relPath] ?? "\(pkg.fallbackStem).\(ConversationFileFormat.packageExtension)"
@@ -1999,8 +2134,154 @@
                     )
                 }
 
-                return dirEntries + withUnsavedReasons(pkgEntries)
+                // Nothing is read for them: how many files are in one is told once it is opened.
+                let folderEntries = pkgCandidates.map { pkg in
+                    MappedFileProviderEntry(
+                        identifier: MappedItemID.conversationFolder(pkg.relPath).rawIdentifier,
+                        parentIdentifier: parentId,
+                        name: folderNames[pkg.relPath] ?? pkg.fallbackStem,
+                        isDirectory: true,
+                        typeIdentifier: UTType.folder.identifier,
+                        size: 0,
+                        creationDate: pkg.creationDate,
+                        modificationDate: pkg.modificationDate,
+                        childCount: nil,
+                        capabilities: .allowsContentEnumerating,
+                    )
+                }
+
+                return dirEntries + withUnsavedReasons(pkgEntries + folderEntries)
             }
+        }
+
+        // MARK: A Conversation's Folder
+
+        /// What a conversation's folder shows, or only the item `name` of it: its file, then the pictures and files of its
+        /// messages.
+        private func conversationFolderEntries(_ rel: String, area: ResolvedDataArea, only name: String? = nil) throws -> [MappedFileProviderEntry] {
+            let packageURL = try requireConversation(rel, in: area)
+            let entries = try DataAreaItems.withoutMaterializing {
+                try conversationFiles(of: packageURL).filter { name == nil || $0.name == name }.compactMap { file -> MappedFileProviderEntry? in
+                    let status = DataAreaItems.status(of: file.url)
+                    // One of iCloud's is still to come. One of this device's own that is not there never will.
+                    if status == .missing, !area.isUbiquitous { return nil }
+                    let values = status == .downloaded ? try? file.url.resourceValues(forKeys: [.fileSizeKey, .creationDateKey, .contentModificationDateKey]) : nil
+                    let made = file.reference?.timestampMs.map { Date(timeIntervalSince1970: TimeInterval($0) / 1000) }
+                    let isPlain = file.reference == nil || file.url.pathExtension == ConversationAttachmentFile.text.fileExtension
+                    let type = UTType(filenameExtension: (file.name as NSString).pathExtension)
+                    return MappedFileProviderEntry(
+                        identifier: MappedItemID.conversationFile(rel, name: file.name).rawIdentifier,
+                        parentIdentifier: MappedItemID.conversationFolder(rel).rawIdentifier,
+                        name: file.name,
+                        isDirectory: false,
+                        typeIdentifier: (isPlain && type?.conforms(to: .text) != true ? .plainText : type ?? .data).identifier,
+                        size: values?.fileSize.map(Int64.init) ?? file.reference?.bytes ?? 0,
+                        creationDate: made ?? values?.creationDate,
+                        modificationDate: made ?? values?.contentModificationDate,
+                        childCount: nil,
+                        isDownloaded: area.isUbiquitous ? status == .downloaded : nil,
+                        isDownloading: area.isUbiquitous ? false : nil,
+                        capabilities: .allowsReading,
+                    )
+                }
+            }
+            return withUnsavedReasons(entries)
+        }
+
+        private struct ConversationFolderFile {
+            let name: String
+            let url: URL
+            /// Nil for `conversation.jsonl`.
+            let reference: ConversationAttachmentReference?
+        }
+
+        private func conversationFiles(of package: URL) throws -> [ConversationFolderFile] {
+            let jsonlURL = ConversationPackage.jsonlURL(package: package)
+            let stamp = Self.stamp(jsonlURL)
+            var files = cache.withLock { state in state.contents[jsonlURL.path].flatMap { $0.stamp == stamp ? $0.files : nil } }
+            if files == nil {
+                let data: Data
+                do { data = try Data(contentsOf: jsonlURL, options: .mappedIfSafe) } catch {
+                    switch DataAreaItems.status(of: jsonlURL) {
+                    case .missing: throw SharedFilesError.noSuchItem(package.lastPathComponent)
+                    case .notDownloaded: throw notDownloaded(package)
+                    case .downloaded: throw MappedFileProviderError.unavailable(.dataUnreadable(FilesErrorCause(error)))
+                    }
+                }
+                let references = ConversationAttachmentReference.all(in: data)
+                let named = Array(zip(MappedFilenameSanitizer.fileNames(of: references), references)).map { (name: $0, reference: $1) }
+                files = named
+                if let stamp {
+                    cache.withLock { state in
+                        if state.contents.count >= 20 { state.contents = [:] }
+                        state.contents[jsonlURL.path] = (stamp, named)
+                    }
+                }
+            }
+            return [ConversationFolderFile(name: ConversationFileFormat.jsonlFileName, url: jsonlURL, reference: nil)]
+                + (files ?? []).map { ConversationFolderFile(name: $0.name, url: ConversationPackage.attachmentURL(package: package, fileName: $0.reference.file), reference: $0.reference) }
+        }
+
+        private func conversationFile(_ rel: String, name: String, area: ResolvedDataArea) throws -> ConversationFolderFile {
+            guard let file = try conversationFiles(of: requireConversation(rel, in: area)).first(where: { $0.name == name }) else {
+                throw SharedFilesError.noSuchItem(MappedItemID.conversationFile(rel, name: name).rawIdentifier)
+            }
+            return file
+        }
+
+        private func materializeConversationFile(_ rel: String, name: String, to mirrorURL: URL) throws {
+            let area = resolveActiveArea()
+            let file = try conversationFile(rel, name: name, area: area)
+            try requireDownloaded(file, in: area)
+            // A copy has the time of what it was made from.
+            if let known = Self.sizeAndTime(mirrorURL), known == Self.sizeAndTime(file.url) { return }
+            try copyIntoMirror(mirrorURL) { staging in
+                try DataAreaFiles.reading(file.url) { try FileManager.default.copyItem(at: $0, to: staging) }
+            }
+        }
+
+        /// The whole folder, for an app that copies it.
+        private func materializeConversationFolder(_ rel: String, to mirrorURL: URL) throws {
+            let area = resolveActiveArea()
+            let package = try requireConversation(rel, in: area)
+            let files = try conversationFiles(of: package).filter { area.isUbiquitous || DataAreaItems.status(of: $0.url) != .missing }
+            for file in files { try requireDownloaded(file, in: area) }
+            let stamp = Self.sha256Hex(files.map { "\($0.name)|\(Self.sizeAndTime($0.url) ?? "")" }.joined(separator: "\n"))
+            let stampURL = mirrorURL.deletingLastPathComponent().appendingPathComponent(Self.mirrorStampSidecarName, isDirectory: false)
+            if FileManager.default.fileExists(atPath: mirrorURL.path), (try? String(contentsOf: stampURL, encoding: .utf8)) == stamp { return }
+            try copyIntoMirror(mirrorURL) { staging in
+                try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+                try DataAreaFiles.reading(package) { package in
+                    for file in files {
+                        let source = file.reference.map { ConversationPackage.attachmentURL(package: package, fileName: $0.file) } ?? ConversationPackage.jsonlURL(package: package)
+                        try FileManager.default.copyItem(at: source, to: staging.appendingPathComponent(file.name, isDirectory: false))
+                    }
+                }
+            }
+            try? Data(stamp.utf8).write(to: stampURL, options: .atomic)
+        }
+
+        private func requireDownloaded(_ file: ConversationFolderFile, in area: ResolvedDataArea) throws {
+            switch DataAreaItems.status(of: file.url) {
+            case .downloaded: return
+            case .missing where !area.isUbiquitous: throw SharedFilesError.noSuchItem(file.name)
+            default: throw notDownloaded(file.url)
+            }
+        }
+
+        private func copyIntoMirror(_ mirrorURL: URL, _ copy: (URL) throws -> Void) throws {
+            let parent = mirrorURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+            let staging = parent.appendingPathComponent(".stage-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: staging) }
+            try copy(staging)
+            try FilesCopy.swap(staging, into: mirrorURL)
+        }
+
+        private static func sizeAndTime(_ url: URL) -> String? {
+            var info = stat()
+            guard stat(url.path, &info) == 0 else { return nil }
+            return "\(info.st_size)|\(info.st_mtimespec.tv_sec).\(info.st_mtimespec.tv_nsec)"
         }
 
         private func lightweightScanConversationJSONL(at jsonlURL: URL) -> ConversationScanMeta {
@@ -2239,6 +2520,9 @@
 
             let entry = try self.entry(for: .conversationPackage(rel))
             moveMirror(category: "conv", key: rel, toName: entry.name)
+            if let folder = urlForItem(withPersistentIdentifier: MappedItemID.conversationFolder(rel).itemIdentifier) {
+                moveMirror(category: "convfold", key: rel, toName: folder.lastPathComponent)
+            }
             return entry
         }
 
@@ -2294,7 +2578,7 @@
                 }
             }
 
-            removeMirrorSlot(category: "conv", key: rel)
+            for category in ["conv", "convfold", "convfile"] { removeMirrorSlot(category: category, key: rel) }
             try? unsaved.set(nil, for: MappedItemID.conversationPackage(rel).rawIdentifier)
             updateTitleBridge { entries in
                 entries.removeValue(forKey: rel)

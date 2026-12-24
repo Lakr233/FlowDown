@@ -295,6 +295,10 @@ final class FileProviderExtension: NSFileProviderExtension {
     private static func signalChanges(in identifiers: [NSFileProviderItemIdentifier], manager: NSFileProviderManager) {
         for identifier in Set(identifiers) {
             manager.signalEnumerator(for: identifier) { _ in }
+            // The folder that shows what is in the conversation.
+            if case let .conversationPackage(path) = MappedItemID.parse(identifier) {
+                manager.signalEnumerator(for: MappedItemID.conversationFolder(path).itemIdentifier) { _ in }
+            }
         }
         manager.signalEnumerator(for: .workingSet) { _ in }
     }
