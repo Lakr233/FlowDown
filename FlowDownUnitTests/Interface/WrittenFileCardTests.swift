@@ -201,6 +201,73 @@ struct WrittenFileCardTests {
         }
     }
 
+    /// Presses a button of the alert over `controller` once it is there; Escape without a title.
+    private static func press(_ title: String.LocalizationValue?, over controller: UIViewController) async throws {
+        try await ConvTest.waitUntil(timeout: .seconds(10)) {
+            controller.presentedViewController.map { !$0.isBeingPresented && !$0.isBeingDismissed } ?? false
+        }
+        let alert = try #require(controller.presentedViewController as? AlertViewController)
+        guard let title = title.map({ String(localized: $0) }) else { return alert.escapePressed() }
+        let button = try #require(subview(of: alert.view, UIView.self) { $0.accessibilityLabel == title && $0.accessibilityTraits.contains(.button) })
+        _ = button.accessibilityActivate()
+        try await ConvTest.waitUntil(timeout: .seconds(10)) { controller.presentedViewController !== alert }
+    }
+
+    /// Games ask at the start, before the page is on screen.
+    @Test
+    func `a page can say something, ask for a text and ask for a yes or no`() async throws {
+        let html = "<p id='p'></p><script>alert('Ready?'); const name = prompt('Name?', 'Ann'); const sure = confirm('Sure?')"
+            + "; document.getElementById('p').textContent = name + ' ' + sure</script>"
+        let answers: [([String.LocalizationValue?], String)] = [(["OK", "OK", "OK"], "Ann true"), (["OK", "Cancel", "Cancel"], "null false"), ([nil, "OK", nil], "Ann false")]
+        for (buttons, expected) in answers {
+            let preview = HTMLPreviewController(content: html)
+            try await withAsyncWindow(root: preview) { window, _ in
+                window.windowScene = try #require(UIApplication.shared.connectedScenes.first { $0 is UIWindowScene } as? UIWindowScene)
+                for button in buttons { try await Self.press(button, over: preview) }
+                #expect(try await Self.shown(in: #require(preview.webView), waitingFor: expected) == expected)
+            }
+        }
+    }
+
+    @Test
+    func `a dialog of a page goes with it, and none shows once it is closed`() async throws {
+        try await withAsyncWindow { window, controller in
+            window.windowScene = try #require(UIApplication.shared.connectedScenes.first { $0 is UIWindowScene } as? UIWindowScene)
+            let preview = HTMLPreviewController(content: "<p id='p'>page</p>")
+            controller.present(preview, animated: false)
+            let webView = try #require(preview.webView)
+            #expect(try await Self.shown(in: webView, waitingFor: "page") == "page")
+            let ask = "setTimeout(() => { const p = document.getElementById('p'); p.textContent = 'asked'; p.textContent = 'answered ' + confirm('Sure?') })"
+            _ = try await webView.evaluateJavaScript(ask)
+            try await ConvTest.waitUntil(timeout: .seconds(10)) { preview.presentedViewController is AlertViewController }
+            controller.dismiss(animated: false)
+            #expect(try await Self.shown(in: webView, waitingFor: "answered false") == "answered false")
+            try await ConvTest.waitUntil(timeout: .seconds(10)) { controller.presentedViewController == nil }
+
+            // The page still runs and asks again: nothing shows, and it hears back.
+            _ = try await webView.evaluateJavaScript("document.getElementById('p').textContent = 'page'; \(ask)")
+            #expect(try await Self.shown(in: webView, waitingFor: "answered false") == "answered false")
+            #expect(controller.presentedViewController == nil && preview.presentedViewController == nil)
+        }
+    }
+
+    /// The title is read without waiting for the page, which stands still until it hears back.
+    @Test(arguments: ["alert('Sure?')", "confirm('Sure?')", "prompt('Sure?')"])
+    func `a page whose window is closed under its dialog hears back`(_ call: String) async throws {
+        let preview = HTMLPreviewController(content: "<p id='p'>page</p>")
+        try await withAsyncWindow(root: preview) { window, _ in
+            let webView = try #require(preview.webView)
+            window.windowScene = try #require(UIApplication.shared.connectedScenes.first { $0 is UIWindowScene } as? UIWindowScene)
+            #expect(try await Self.shown(in: webView, waitingFor: "page") == "page")
+            _ = try await webView.evaluateJavaScript("setTimeout(() => { document.title = 'asked'; \(call); document.title = 'heard' })")
+            try await ConvTest.waitUntil(timeout: .seconds(10)) { preview.presentedViewController is AlertViewController }
+            // As the system does when the user closes the window.
+            window.windowScene = nil
+            NotificationCenter.default.post(name: UIScene.didDisconnectNotification, object: nil)
+            try await ConvTest.waitUntil(timeout: .seconds(10)) { webView.title == "heard" }
+        }
+    }
+
     private static func subview<T: UIView>(of view: UIView, _: T.Type, where matches: (T) -> Bool) -> T? {
         if let found = view as? T, matches(found) { return found }
         return view.subviews.compactMap { subview(of: $0, T.self, where: matches) }.first
@@ -232,5 +299,7 @@ struct WrittenFileCardTests {
         #expect(!exporter.savesPublicCopy(mode: .file) && !exporter.savesPublicCopy(mode: .text))
         let file = try #require(MessageMenuExecutor.exportFile(for: Self.file("page.html", "<p>")))
         #expect(file.data == Data("<p>".utf8) && file.name == "page.html" && file.pathExtension == "html")
+        #expect(MessageMenuExecutor.exportFile(for: Self.file("Makefile", "all:"))?.pathExtension == "", "not Makefile.txt")
+        #expect(MessageMenuExecutor.exportFile(for: Item(type: .text, name: "A web page", textRepresentation: "text"))?.pathExtension == "txt")
     }
 }

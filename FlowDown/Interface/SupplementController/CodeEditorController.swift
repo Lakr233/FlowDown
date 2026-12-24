@@ -210,6 +210,11 @@ class HTMLPreviewController: UIViewController {
     var webView: WKWebView?
     /// Whether the next load of the page's address is the one of its text.
     private var isLoadingText = false
+    /// A dialog of the page waits until the page is on screen, and gets no answer once it is closed.
+    private enum Stage { case waiting, shown, closed }
+    private var stage = Stage.waiting
+    private var waitingDialog: (() -> Void)?
+    private var endDialog: (() -> Void)?
 
     /// `file` is the file the page comes from, which the page is then named after and can be shared as.
     init(content: String, file: (data: Data, name: String, pathExtension: String)? = nil) {
@@ -238,9 +243,11 @@ class HTMLPreviewController: UIViewController {
             $0.left.right.bottom.equalToSuperview()
         }
         webView.navigationDelegate = self
+        webView.uiDelegate = self
         webView.alpha = 0
         self.webView = webView
         loadText(at: Self.address)
+        NotificationCenter.default.addObserver(self, selector: #selector(sceneDidDisconnect), name: UIScene.didDisconnectNotification, object: nil)
         let doneItem = UIBarButtonItem.duoItem(
             title: String(localized: "Done"),
             symbol: "checkmark",
@@ -276,6 +283,109 @@ class HTMLPreviewController: UIViewController {
             self.webView?.alpha = 1
             self.indicator.alpha = 0
         } completion: { _ in self.indicator.removeFromSuperview() }
+        stage = .shown
+        waitingDialog?()
+        waitingDialog = nil
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        stage = .waiting
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        endDialogs()
+    }
+
+    /// Closed with its window, the page is not told that it disappeared.
+    @objc private func sceneDidDisconnect() {
+        guard view.window?.windowScene?.activationState ?? .unattached == .unattached else { return }
+        endDialogs()
+    }
+
+    private func endDialogs() {
+        stage = .closed
+        waitingDialog = nil
+        endDialog?()
+    }
+}
+
+/// What a page asks in a dialog. The page stands still until the one reply, and WebKit ends the app when none comes: a
+/// dialog that goes without one, or never shows, replies `unanswered`.
+@MainActor
+private final class PageQuestion<Answer: Sendable> {
+    private var reply: (@MainActor (Answer) -> Void)?
+    private let unanswered: Answer
+
+    init(unanswered: Answer, reply: @escaping @MainActor (Answer) -> Void) {
+        self.unanswered = unanswered
+        self.reply = reply
+    }
+
+    func answer(_ answer: Answer) {
+        let reply = reply
+        self.reply = nil
+        reply?(answer)
+    }
+
+    func end() { answer(unanswered) }
+
+    deinit {
+        guard let reply else { return }
+        Task { @MainActor [unanswered] in reply(unanswered) }
+    }
+}
+
+extension HTMLPreviewController: WKUIDelegate {
+    func webView(
+        _: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame _: WKFrameInfo,
+        completionHandler: @escaping @MainActor () -> Void,
+    ) {
+        ask(PageQuestion(unanswered: ()) { completionHandler() }) { title, question in
+            AlertViewController(title: "\(title)", message: "\(message)") { context in
+                context.allowSimpleDispose()
+                context.addAction(title: "OK", attribute: .accent) { context.dispose { question.end() } }
+            }
+        }
+    }
+
+    func webView(
+        _: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame _: WKFrameInfo,
+        completionHandler: @escaping @MainActor (Bool) -> Void,
+    ) {
+        ask(PageQuestion(unanswered: false, reply: completionHandler)) { title, question in
+            AlertViewController(title: "\(title)", message: "\(message)") { context in
+                context.allowSimpleDispose()
+                context.addAction(title: "Cancel") { context.dispose { question.end() } }
+                context.addAction(title: "OK", attribute: .accent) { context.dispose { question.answer(true) } }
+            }
+        }
+    }
+
+    func webView(
+        _: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?, initiatedByFrame _: WKFrameInfo,
+        completionHandler: @escaping @MainActor (String?) -> Void,
+    ) {
+        ask(PageQuestion(unanswered: nil, reply: completionHandler)) { title, question in
+            AlertInputViewController(title: "\(title)", message: "\(prompt)", placeholder: "", text: defaultText ?? "", doneButtonText: "OK") {
+                question.answer($0)
+            }
+        }
+    }
+
+    /// Shows a dialog of the page over it, and over nothing else: not while something is open there, nor once it is closed.
+    private func ask<Answer>(_ question: PageQuestion<Answer>, in dialog: @escaping (String, PageQuestion<Answer>) -> AlertViewController) {
+        let show = { [weak self] in
+            guard let self, presentedViewController == nil else { return }
+            endDialog = { [weak question] in question?.end() }
+            present(dialog(title ?? "", question), animated: true)
+        }
+        switch stage {
+        case .waiting: waitingDialog = show
+        case .shown: show()
+        case .closed: break
+        }
     }
 }
 

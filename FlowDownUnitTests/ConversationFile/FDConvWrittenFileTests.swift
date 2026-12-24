@@ -358,6 +358,57 @@ struct FDConvWrittenFileTests {
         }
     }
 
+    enum End: CaseIterable { case stopped, stoppedThinking, failed }
+
+    /// A card has no Delete of its own, and here no answer it would go with.
+    @Test(arguments: End.allCases) @MainActor
+    func `stopped or failed before an answer, the message takes the files of its turn, and only those`(_ end: End) async throws {
+        let last: Script.Reply = switch end {
+        case .stopped: .held([], then: [])
+        case .stoppedThinking: .held([Script.chunk(["role": "assistant", "reasoning_content": "Now the answer."])], then: [])
+        case .failed: .status(400, #"{"error":{"message":"Bad request from the scripted model."}}"#)
+        }
+        let script = try Script([
+            .stream(Self.running(Self.adding("one.md", "same") + Self.adding("a.md", "A"))), .stream(Script.text("First.")),
+            .stream(Self.running(Self.adding("two.md", "same") + Self.adding("page.html", Self.page), id: "call_2", thinking: "Two files.")), last,
+            .stream(Script.text("Third.")),
+        ])
+        try await S.run(tools: [Self.tool], script: script) { h in
+            try await h.sendAndWait("One.", tools: true)
+            let finished = h.send("Two.", tools: true)
+            if end == .stopped || end == .stoppedThinking {
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { h.script.bodies.count == 4 }
+                if end == .stoppedThinking {
+                    try await ConvTest.waitUntil(timeout: .seconds(30)) { h.session.messages.contains { $0.reasoningContent == "Now the answer." } }
+                }
+                h.session.cancelCurrentTask {}
+            }
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
+            try await FDConvActionsTests.waitIdle(h)
+            await h.reopen()
+            #expect(Self.shown(h) == ["one.md: same", "a.md: A", "two.md: same", "page.html: \(Self.page)"], "\(Self.list(h))")
+            #expect(Self.files(h) == [Self.fileName("same"), Self.fileName("A"), Self.fileName(Self.page)])
+
+            if end == .failed {
+                let error = try #require(h.session.messages.last { ReplyErrorDocument.description(in: $0.document) != nil })
+                h.session.delete(messageIdentifier: error.objectId)
+                try await Self.cleanUp(h)
+                #expect(Self.shown(h).count == 4 && Self.files(h).count == 3, "an error takes no file with it")
+            }
+            try h.session.delete(messageIdentifier: #require(h.session.messages.last { $0.role == .user }).objectId)
+            try await Self.cleanUp(h)
+            #expect(Self.shown(h) == ["one.md: same", "a.md: A"] && Self.files(h) == [Self.fileName("same"), Self.fileName("A")], "\(Self.files(h))")
+            let list = Self.list(h)
+            #expect(list.starts(with: ["user One.", "activity", "reply First."]) && list.filter { $0.hasPrefix("files") } == ["files one.md,a.md"], "\(list)")
+            #expect(try Self.occurrences(of: Self.marker, in: Data(contentsOf: h.store.jsonlURL)) == 0, "nor is it left in the call that made it")
+
+            await h.reopen()
+            #expect(Self.list(h) == list && FDConv.orphanToolResults(h.store.tree).isEmpty)
+            try await h.sendAndWait("Three.", tools: true)
+            #expect(Self.list(h).suffix(2) == ["user Three.", "reply Third."], "\(Self.list(h))")
+        }
+    }
+
     // MARK: Versions
 
     @Test @MainActor
