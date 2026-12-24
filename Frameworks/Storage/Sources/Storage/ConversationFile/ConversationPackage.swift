@@ -107,12 +107,14 @@ public enum ConversationPackage {
     /// already in the package is never overwritten: when both have a header they must have the same session id
     /// (`WriteError.sessionMismatch` otherwise, before anything is written), and the new file is merged into it
     /// (`ConversationMerge`), so writing over a package that already synced in loses nothing. A jsonl on disk whose first
-    /// line is broken takes the new file's header; it does not block later writes.
+    /// line is broken takes the new file's header; it does not block later writes. The files of messages deleted long ago
+    /// (`AttachmentCleanup.expired`) are left out.
     public static func write(jsonl: Data, attachments: [String: Data], to package: URL) throws {
         let manager = FileManager.default
         let url = jsonlURL(package: package)
         var output = jsonl
         var existing: Data?
+        var inputs = [jsonl]
         if manager.fileExists(atPath: url.path) {
             let data = try Data(contentsOf: url)
             existing = data
@@ -121,21 +123,23 @@ public enum ConversationPackage {
                 let existingId = existingContents.header?.id
                 let writingId = ConversationFileContents.parse(jsonl).header?.id
                 if let existingId, let writingId, existingId != writingId { throw WriteError.sessionMismatch(existing: existingId, writing: writingId) }
-                output = try ConversationMerge.merge([data, jsonl]).data
+                inputs = [data, jsonl]
+                output = try ConversationMerge.merge(inputs).data
             }
         }
         try manager.createDirectory(at: package, withIntermediateDirectories: true)
-        try writeAttachments(attachments, to: package)
+        try writeAttachments(attachments, merging: inputs, to: package)
         if output != existing { try output.write(to: url, options: .atomic) }
     }
 
-    /// The ones that are not there yet.
-    static func writeAttachments(_ attachments: [String: Data], to package: URL) throws {
+    /// The ones that are not there yet, but for those `jsonls` together have done without for long enough.
+    static func writeAttachments(_ attachments: [String: Data], merging jsonls: [Data], to package: URL) throws {
         guard !attachments.isEmpty else { return }
         let manager = FileManager.default
         let folder = package.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
         try manager.createDirectory(at: folder, withIntermediateDirectories: true)
-        for (name, data) in attachments.sorted(by: { $0.key < $1.key }) {
+        let expired = AttachmentCleanup.expired(merging: jsonls)
+        for (name, data) in attachments.sorted(by: { $0.key < $1.key }) where !expired.contains(name) {
             let fileURL = folder.appendingPathComponent(name, isDirectory: false)
             if !manager.fileExists(atPath: fileURL.path) { try data.write(to: fileURL, options: .atomic) }
         }

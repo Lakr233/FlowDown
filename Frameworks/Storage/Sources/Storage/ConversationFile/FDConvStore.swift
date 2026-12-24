@@ -1085,6 +1085,14 @@ public final class FDConvStore {
         return files.filter { $0.lastPathComponent.hasPrefix(prefix) && $0.lastPathComponent != draft.lastPathComponent }.sorted { kept($0) < kept($1) }
     }
 
+    /// Every draft of a conversation; throws when they cannot be told.
+    static func replyDraftURLs(conversationId: String, root: URL) throws -> [URL] {
+        let folder = replyDraftURL(conversationId: conversationId, root: root).deletingLastPathComponent()
+        guard FileManager.default.fileExists(atPath: folder.path) else { return [] }
+        return try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix(conversationId + ".") }
+    }
+
     /// Removes everything kept beside the file of a conversation that is deleted.
     static func removeReplyDrafts(conversationId: String, root: URL) {
         let draft = replyDraftURL(conversationId: conversationId, root: root)
@@ -1300,6 +1308,7 @@ public final class FDConvStore {
         let name = ConversationAttachmentFile.fileName(for: data, type: type)
         let location = location
         try DataAreaRegistry.checkWritable(location.url)
+        AttachmentCleanup.noteStored([name], of: conversationId, at: ConversationTimestamp.milliseconds(of: now()))
         let storeRef = StoreBox(self)
         try fileWork("store an attachment of conversation \(conversationId)") {
             try location.withPackage { try Self.writeAttachment(data, named: name, in: $0, filePresenter: storeRef.store?.ownFilePresenter) }
@@ -1317,6 +1326,7 @@ public final class FDConvStore {
         let name = ConversationAttachmentFile.fileName(for: data, type: type)
         let location = location
         try DataAreaRegistry.checkWritable(location.url)
+        AttachmentCleanup.noteStored([name], of: conversationId, at: ConversationTimestamp.milliseconds(of: now()))
         let storeRef = StoreBox(self)
         try await queue.perform {
             try location.withPackage { try Self.writeAttachment(data, named: name, in: $0, filePresenter: storeRef.store?.ownFilePresenter) }
@@ -1455,7 +1465,7 @@ public final class FDConvStore {
     // MARK: The Package
 
     /// Writes a copy of the conversation as the package of another one (Duplicate): the same lines under a header with
-    /// the copy's id and creation time, and the same attachment files. Returns the copy's package. Waits for the
+    /// the copy's id and creation time, and the attachment files they name. Returns the copy's package. Waits for the
     /// conversation's queue: off the main thread only; the app's Duplicate uses `duplicate(conversationId:…)`.
     @discardableResult
     public func duplicate(as copyId: String, creation: Date, root: URL) throws -> URL {
@@ -1476,7 +1486,7 @@ public final class FDConvStore {
     /// Duplicate without the caller waiting (step 3, commit 3.5; the conversation list's Duplicate): on the copy's queue,
     /// which first waits for the original's (`run`, off the main thread), so the copy is of the file with every write
     /// handed over before, and a session of the copy opened next opens the copy. The original's package is read there:
-    /// the same lines under a header with the copy's id and creation time, and the same attachment files
+    /// the same lines under a header with the copy's id and creation time, and the attachment files they name
     /// (`duplicate(as:creation:root:)`). Then `wanted` (what the copy says about itself, its title "… Copy") is written
     /// to it as records, where its lines say otherwise. `completion` runs on the copy's queue with the copy's package, nil
     /// when the original has no package, or the error. `root` is resolved there too: while the data area is being opened
@@ -1547,8 +1557,8 @@ public final class FDConvStore {
     }
 
     /// The package `source` copied to `package` with `jsonl` as its file, in one coordinated access (the package read,
-    /// the copy written). A copy that fails leaves nothing behind (review item 7 of commit 7): the folder is removed when
-    /// this made it.
+    /// the copy written), without the files of deleted messages. A copy that fails leaves nothing behind (review item 7 of
+    /// commit 7): the folder is removed when this made it.
     private static func copyPackage(_ source: URL, to package: URL, jsonl data: Data) throws {
         try DataAreaFiles.reading(source, writing: package) { source, package in
             let manager = FileManager.default
@@ -1557,7 +1567,13 @@ public final class FDConvStore {
                 try manager.createDirectory(at: package, withIntermediateDirectories: true)
                 let folder = source.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
                 if manager.fileExists(atPath: folder.path) {
-                    try manager.copyItem(at: folder, to: package.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true))
+                    let copy = package.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
+                    try manager.createDirectory(at: copy, withIntermediateDirectories: false)
+                    let files = try manager.contentsOfDirectory(atPath: folder.path)
+                    let unused = AttachmentCleanup.unused(files.map { DataAreaItems.placeholderTarget($0) ?? $0 }, in: .parse(data))
+                    for file in files where !unused.contains(DataAreaItems.placeholderTarget(file) ?? file) {
+                        try manager.copyItem(at: folder.appendingPathComponent(file), to: copy.appendingPathComponent(file))
+                    }
                 }
                 try DataAreaFiles.replaceItem(at: ConversationPackage.jsonlURL(package: package), with: data)
             } catch {

@@ -45,12 +45,14 @@ public enum FilesConversationChange {
         if let current, let id = ConversationFileContents.parse(current).header?.id?.lowercased(), id != editedId {
             throw ConversationMerge.MergeError.headerMismatch([id, editedId].sorted())
         }
-        let merged = try ConversationMerge.merge([current, editedData].compactMap(\.self))
+        let files = [current, editedData].compactMap(\.self)
+        let merged = try ConversationMerge.merge(files)
 
         let source = edited.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
         let target = package.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
         try manager.createDirectory(at: package, withIntermediateDirectories: true)
-        let names = ((try? manager.contentsOfDirectory(atPath: source.path)) ?? []).filter { !$0.hasPrefix(".") }
+        let expired = AttachmentCleanup.expired(merging: files)
+        let names = ((try? manager.contentsOfDirectory(atPath: source.path)) ?? []).filter { !$0.hasPrefix(".") && !expired.contains($0) }
         if !names.isEmpty { try manager.createDirectory(at: target, withIntermediateDirectories: true) }
         for name in names {
             let destination = target.appendingPathComponent(name, isDirectory: false)

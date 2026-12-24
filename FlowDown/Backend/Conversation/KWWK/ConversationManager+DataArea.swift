@@ -1583,7 +1583,7 @@ extension ConversationManager {
                 Logger.app.infoFile("[Index] warm launch listed \(cached.count) conversations from index without reading packages")
                 reconciler.start(
                     initialFullBuild: false,
-                    beforeFirstScan: { FDConvSession.removeDeletedPackages() },
+                    beforeFirstScan: { cleanUpBeforeFirstScan(area) },
                     onInitialBatch: nil,
                     onChange: onChange,
                     onReload: onReload,
@@ -1594,7 +1594,7 @@ extension ConversationManager {
         } else {
             reconciler.start(
                 initialFullBuild: true,
-                beforeFirstScan: { FDConvSession.removeDeletedPackages() },
+                beforeFirstScan: { cleanUpBeforeFirstScan(area) },
                 onInitialBatch: { [weak reconciler] entries, deleted in
                     let pending = PendingConversationEdits.all(in: pendingFile)
                     let pendingDel = readPendingDeletionState()
@@ -1633,6 +1633,12 @@ extension ConversationManager {
             )
             shared.files.reconcilerStarted(reconciler)
         }
+    }
+
+    private static func cleanUpBeforeFirstScan(_ area: any DataArea) {
+        FDConvSession.removeDeletedPackages()
+        AttachmentCleanup.didRemove = { FilesCopyKeeper.shared.changed(conversations: [$0]) }
+        AttachmentCleanup.lookAtDue(in: area)
     }
 
     /// Applies the whole index on the main thread (after it was made again).
@@ -1820,9 +1826,12 @@ extension ConversationManager {
         conversations.value.values.filter { ConversationIndex.packageProblem(ofRowId: $0.id) == nil }
     }
 
-    /// Looks once, metadata only, for what changed in the data area while the app was not active.
+    /// Looks once, metadata only, for what changed in the data area while the app was not active, and for the attachment
+    /// files whose time was over meanwhile.
     func checkForMissedConversationChanges() {
-        files.activeReconciler?.scanner.checkForChanges()
+        guard let reconciler = files.activeReconciler else { return }
+        reconciler.scanner.checkForChanges()
+        DispatchQueue.global(qos: .utility).async { AttachmentCleanup.lookAtDue(in: reconciler.area) }
     }
 
     /// Count of unreadable `.fdconv` packages observed in the active data area.

@@ -80,7 +80,10 @@ public enum FilesExtraCopy {
         try DataAreaFiles.writing(package, options: .forDeleting) { actual in
             let jsonl = ConversationPackage.jsonlURL(package: actual)
             // Something may have come since it was read, or iCloud took the other file away. The next time sees that too.
-            guard try Data(contentsOf: jsonl) == merged, holds(merged, in: target), try attachments(of: actual).allSatisfy({ hasAttachment($0.name, in: target) }),
+            let there = DataAreaItems.withoutMaterializing { try? Data(contentsOf: ConversationPackage.jsonlURL(package: target)) }
+            let expired = AttachmentCleanup.expired(merging: [merged, there].compactMap(\.self))
+            guard try Data(contentsOf: jsonl) == merged, holds(merged, in: target),
+                  try attachments(of: actual).allSatisfy({ expired.contains($0.name) || hasAttachment($0.name, in: target) }),
                   [actual, jsonl].allSatisfy({ versions?.conflictVersions(of: $0).isEmpty ?? true })
             else { throw changed(package) }
             try FileManager.default.removeItem(at: actual)

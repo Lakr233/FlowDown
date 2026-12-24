@@ -6,7 +6,8 @@ import os
 /// (`NSFileVersion`, through the data area's `DataAreaVersionProvider`). Every version is merged into the current file
 /// with step 1's union merge (`ConversationMerge`: records by id, erased wins, canonical order), so two devices that
 /// resolve the same versions write the same bytes and stop there. The attachment files a version has and the current
-/// package lacks are copied in first: names are content hashes, so a name never holds other bytes. The merged file is
+/// package lacks are copied in first, but for those of messages deleted long ago (`AttachmentCleanup`): names are content
+/// hashes, so a name never holds other bytes. The merged file is
 /// written with a coordinated replace (a temporary file renamed over it), then the versions are marked resolved and
 /// removed (left, they use the user's iCloud space), in the same coordinated write.
 ///
@@ -34,6 +35,8 @@ public enum ConversationConflicts {
             var mergedFiles: [DataAreaConflictVersion] = []
             var mergedPackages: [DataAreaConflictVersion] = []
             var unread: (any Error)?
+            let jsonls = fileVersions.map(\.url) + packageVersions.map { ConversationPackage.jsonlURL(package: $0.url) }
+            let expired = (try? jsonls.map { try Data(contentsOf: $0) }).map { AttachmentCleanup.expired(merging: files + $0) } ?? []
             for version in fileVersions {
                 do {
                     try files.append(Data(contentsOf: version.url))
@@ -43,7 +46,7 @@ public enum ConversationConflicts {
             for version in packageVersions {
                 do {
                     let theirs = try Data(contentsOf: ConversationPackage.jsonlURL(package: version.url))
-                    try copyMissingAttachments(from: version.url, into: actual)
+                    try copyMissingAttachments(from: version.url, into: actual, except: expired)
                     files.append(theirs)
                     mergedPackages.append(version)
                 } catch { (unread, unreadCount) = (unread ?? error, unreadCount + 1) }
@@ -91,18 +94,18 @@ public enum ConversationConflicts {
     /// The attachment files of `source` (a version of the package) that `package` does not have, each written as a
     /// temporary file renamed into place. Inside the coordinated write of `package`. Throws before anything is copied when
     /// one of them is not downloaded yet.
-    static func copyMissingAttachments(from source: URL, into package: URL) throws {
+    static func copyMissingAttachments(from source: URL, into package: URL, except expired: Set<String>) throws {
         let manager = FileManager.default
         let folder = source.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
         let names: [String]
         do { names = try manager.contentsOfDirectory(atPath: folder.path) } catch let error as CocoaError where error.code == .fileReadNoSuchFile { return }
         for name in names {
-            guard let waiting = DataAreaItems.placeholderTarget(name),
+            guard let waiting = DataAreaItems.placeholderTarget(name), !expired.contains(waiting),
                   !manager.fileExists(atPath: ConversationPackage.attachmentURL(package: package, fileName: waiting).path)
             else { continue }
             throw DataAreaError.notDownloaded(path: folder.appendingPathComponent(waiting, isDirectory: false).path)
         }
-        for name in names.sorted() where !name.hasPrefix(".") {
+        for name in names.sorted() where !name.hasPrefix(".") && !expired.contains(name) {
             let target = ConversationPackage.attachmentURL(package: package, fileName: name)
             guard !manager.fileExists(atPath: target.path) else { continue }
             let data = try Data(contentsOf: folder.appendingPathComponent(name, isDirectory: false))

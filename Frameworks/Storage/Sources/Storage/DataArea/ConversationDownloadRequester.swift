@@ -225,6 +225,9 @@ private final class DownloadNetworkMonitor: @unchecked Sendable {
 
     private init() {}
 
+    /// False until the system has said so.
+    var isOnline: Bool { lock.withLock { $0.previous?.isSatisfied ?? false } }
+
     func startIfNeeded() {
         let shouldStart = lock.withLock { s -> Bool in
             guard !s.started else { return false }
@@ -435,6 +438,9 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
             return made
         }
     }
+
+    /// Whether there is a network, as far as is known since a requester was made.
+    static var isOnline: Bool { DownloadNetworkMonitor.shared.isOnline }
 
     /// The requester of the data area a package is in; nil outside every data area.
     public static func forPackage(_ package: URL) -> ConversationDownloadRequester? {

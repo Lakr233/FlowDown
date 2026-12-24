@@ -1,8 +1,9 @@
 import Foundation
 
 /// Erasing an entry (mapping v2 section 6): the entry keeps its id, parentId, timestamp, type and role; its text,
-/// reasoning and attachment blocks go; `fd.erased` is set. The result depends only on those kept fields (and the kept
-/// tool calls when asked), so two devices that erase the same entry write the same bytes.
+/// reasoning and attachment blocks go; `fd.erased` is set, and `fd.attachments` keeps the names of the files it had
+/// (`AttachmentCleanup`). The result depends only on the entry (and the kept tool calls when asked), so two devices that
+/// erase the same entry write the same bytes.
 ///
 /// pi does not know `fd.erased`, so an erased entry must also mean nothing to pi's projection:
 /// - An erased `context_edit` points at itself (`targetId` = its own id, `replacement: null`). pi's
@@ -14,6 +15,10 @@ import Foundation
 /// - An erased user message keeps `content: []`. pi would send it as an empty user message; continuing such a file in
 ///   pi can fail with providers that reject empty content (accepted, see the mapping notes).
 public enum ConversationErasure {
+    /// In an erased entry's `fd`. An older version leaves it alone, or drops it with the entry's other fields: then the files
+    /// stay.
+    static let attachmentsKey = "attachments"
+
     /// Stored in the form a parsed line has (integral numbers as `.int`), so a value read back from a file compares equal.
     public static let zeroUsage: ConversationJSON = {
         let encoded = (try? ConversationJSONCoding.encode(PIUsage.zero)) ?? .object([:])
@@ -24,7 +29,10 @@ public enum ConversationErasure {
     ///   - rev: the new `fd.rev` (the deletion time, ms). Nil keeps the entry's own.
     ///   - erasedBy: set only by the merge closure for an entry whose `fd.versionOf` target was erased.
     ///   - keepToolCalls: deleting an assistant that called tools keeps its toolCall blocks (and so its results).
-    public static func erasedJSON(_ json: ConversationJSON, rev: Int64? = nil, erasedBy: String? = nil, keepToolCalls: Bool = false) -> ConversationJSON {
+    ///   - listsAttachments: false only to compare entries (`ConversationMerge.comparisonBytes`).
+    public static func erasedJSON(
+        _ json: ConversationJSON, rev: Int64? = nil, erasedBy: String? = nil, keepToolCalls: Bool = false, listsAttachments: Bool = true,
+    ) -> ConversationJSON {
         guard case let .object(fields) = json, fields["type"]?.stringValue != ConversationFileFormat.EntryType.compaction else { return json }
         var result: [String: ConversationJSON] = [:]
         for key in ["type", "id", "parentId", "timestamp"] { result[key] = fields[key] ?? (key == "parentId" ? .null : nil) }
@@ -33,6 +41,8 @@ public enum ConversationErasure {
         if let rev { fd["rev"] = .int(rev) } else if let old = fields["fd"]?["rev"] { fd["rev"] = old }
         fd["erased"] = .bool(true)
         if let erasedBy { fd["erasedBy"] = .string(erasedBy) }
+        let attachments = listsAttachments ? AttachmentCleanup.names(in: json) : []
+        if !attachments.isEmpty { fd[attachmentsKey] = .array(attachments.sorted().map(ConversationJSON.string)) }
         result["fd"] = .object(fd)
 
         typealias T = ConversationFileFormat.EntryType
@@ -102,9 +112,11 @@ public enum ConversationErasure {
     }
 
     /// A compaction line comes back unchanged, bytes included (it cannot be erased).
-    public static func erasedLine(_ line: ConversationLine, rev: Int64? = nil, erasedBy: String? = nil, keepToolCalls: Bool = false) -> ConversationLine {
+    public static func erasedLine(
+        _ line: ConversationLine, rev: Int64? = nil, erasedBy: String? = nil, keepToolCalls: Bool = false, listsAttachments: Bool = true,
+    ) -> ConversationLine {
         guard line.type != ConversationFileFormat.EntryType.compaction else { return line }
-        return ConversationLine(json: erasedJSON(line.json, rev: rev, erasedBy: erasedBy, keepToolCalls: keepToolCalls))
+        return ConversationLine(json: erasedJSON(line.json, rev: rev, erasedBy: erasedBy, keepToolCalls: keepToolCalls, listsAttachments: listsAttachments))
     }
 
     /// Rewrites a file with the given entries erased (deletion is rare, so the whole file is rewritten). Other lines
@@ -223,14 +235,15 @@ public enum ConversationMerge {
         return content.reduce(0) { $0 + ($1["type"]?.stringValue == "toolCall" ? 1 : 0) }
     }
 
+    /// Without the files' names, as the versions before those were kept compare: all devices must choose the same one.
     static func comparisonBytes(_ line: ConversationLine) -> Data {
         guard let target = line.versionOf else { return line.raw }
-        return closureErased(line, target: target).raw
+        return closureErased(line, target: target, listsAttachments: false).raw
     }
 
-    static func closureErased(_ line: ConversationLine, target: String) -> ConversationLine {
+    static func closureErased(_ line: ConversationLine, target: String, listsAttachments: Bool = true) -> ConversationLine {
         // Closure-erased form: kept fields plus the original's rev and pts, so it ranks like the original.
-        ConversationErasure.erasedLine(line, rev: nil, erasedBy: target, keepToolCalls: false)
+        ConversationErasure.erasedLine(line, rev: nil, erasedBy: target, keepToolCalls: false, listsAttachments: listsAttachments)
     }
 
     /// Erases, to a fixed point, every entry whose `fd.versionOf` target is erased.

@@ -380,6 +380,7 @@ struct FDConvStoreTests {
         let store = try Self.open(root)
         try store.append(Self.record(M.message("u1", parent: nil, ms: 0, text: "q")))
         let name = try #require(try store.storeAttachment(Data("secret".utf8), type: ConversationAttachmentFile.text))
+        try store.append(Self.record(M.message("u2", parent: "u1", ms: 0, text: name)))
         let file = ConversationPackage.attachmentURL(package: store.packageURL, fileName: name)
         let copyCreation = Self.creation.addingTimeInterval(86400 * 40)
         let copy = FDConvStore.packageURL(conversationId: "copy-of-it", creation: copyCreation, root: root)

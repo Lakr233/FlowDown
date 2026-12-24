@@ -989,7 +989,11 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             relativePath: pkg.relativePath,
             jsonlSize: pkg.jsonlSize,
             jsonlMtimeMs: pkg.jsonlMtimeMs,
-            isDeleted: { id, contents in self.isDeleted(id, contents: contents, in: pass) },
+            isDeleted: { id, contents in
+                let isDeleted = self.isDeleted(id, contents: contents, in: pass)
+                if !isDeleted { AttachmentCleanup.note(contents, of: pkg, in: self.area) }
+                return isDeleted
+            },
         )
     }
 

@@ -321,7 +321,7 @@ public enum DataAreaMerger {
                         try DataAreaFiles.writing(targetURL) { actual in
                             // The file first: a package without it could not be moved back (`ICloudMoveStore.beginCopy`).
                             try ConversationPackage.write(jsonl: loaded.jsonl, attachments: [:], to: actual)
-                            try ConversationPackage.writeAttachments(loaded.attachments, to: actual)
+                            try ConversationPackage.writeAttachments(loaded.attachments, merging: [loaded.jsonl], to: actual)
                         }
                         report.conversationsCopied += 1
                     case .downloaded:

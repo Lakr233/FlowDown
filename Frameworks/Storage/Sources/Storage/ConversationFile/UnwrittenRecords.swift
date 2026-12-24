@@ -66,6 +66,7 @@ final class UnwrittenRecords: @unchecked Sendable {
     // MARK: Records
 
     func add(_ lines: some Sequence<ConversationLine>, error: Error) {
+        keepFiles(of: lines)
         lock.withLock {
             pending += lines
             if !pending.isEmpty { lastError = error }
@@ -74,6 +75,7 @@ final class UnwrittenRecords: @unchecked Sendable {
 
     /// A reply that the draft at `url` held as the conversation was opened, and the file refused again.
     func addRecovered(_ line: ConversationLine, from url: URL, error: Error) {
+        keepFiles(of: [line])
         lock.withLock {
             pending.append(line)
             lastError = error
@@ -84,6 +86,11 @@ final class UnwrittenRecords: @unchecked Sendable {
                 earlierDrafts[id] = url
             }
         }
+    }
+
+    /// Their files stay while the app runs: the file does not name them yet.
+    private func keepFiles(of lines: some Sequence<ConversationLine>) {
+        AttachmentCleanup.noteStored(lines.reduce(into: Set<String>()) { $0.formUnion(AttachmentCleanup.names(in: $1.json)) }, of: conversationId, at: .max)
     }
 
     /// Puts them at the end of the jsonl; stops at the first the file refuses, those before it are done.
