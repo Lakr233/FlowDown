@@ -778,6 +778,8 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
             let current = ChatSelection.shared.latestSelection.identifier
             ChatSelection.shared.select(.none)
             ConversationSessionManager.shared.closeAndInvalidateAllSessions(keepingDrafts: keepingDrafts)
+            // From here on the list stays as it is.
+            ConversationManager.shared.showWaitingChanges()
             return current
         }
         await ConversationManager.shared.files.resetAndStopReconciler(holdingList: true)

@@ -1033,7 +1033,12 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
 
     private func endRun(_ run: Int) {
         finish { if $0.activeRun == run { $0.activeRun = nil } }
+        // What waits for its turn while conversations are moved.
+        Task.detached(priority: .utility) { await ConversationManager.finishFileProviderTitles() }
     }
+
+    /// Whether conversation after conversation may change now, with the app in front: once it is not, nothing can be left for later.
+    var isMovingInFront: Bool { state.withLock { $0.activeRun != nil && !$0.isInBackground } }
 
     /// Ends something that ran, and with it starts what was asked for meanwhile: in between the session would look stopped.
     private func finish(_ change: @Sendable (inout State) -> Void) {
