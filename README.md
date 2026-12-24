@@ -42,7 +42,6 @@ Join our community on [Discord](https://discord.gg/UHKMRyJcgc) for feedback and 
   - **Vision Support**: Interact with vision-capable models.
   - **Audio Support**: Send audio messages to compatible models using attachments.
   - **File Attachments**: Add files and documents to your conversations.
-  - **Web Search**: Grant the AI access to real-time information from the web.
   - **Reusable Templates**: Save and quickly reuse your favorite prompts.
 - **System Integration**:
   - **iCloud Sync**: Seamlessly syncs your conversations, settings, and custom models across all your Apple devices.

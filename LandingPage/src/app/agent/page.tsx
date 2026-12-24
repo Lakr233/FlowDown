@@ -24,7 +24,7 @@ export default function AgentPage() {
             "The user wants local model support through MLX or Apple Intelligence.",
             "The user wants OpenAI-compatible cloud model configuration with custom endpoints and headers.",
             "The user wants a privacy-first workspace with local storage and optional iCloud sync.",
-            "The user wants MCP client support, web search, attachments, memory, and Apple Shortcuts automation.",
+            "The user wants MCP client support, attachments, and Apple Shortcuts automation.",
           ],
         },
         {

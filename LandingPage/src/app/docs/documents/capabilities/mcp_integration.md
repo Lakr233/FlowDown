@@ -27,8 +27,6 @@ Only connect to MCP servers you trust—they can receive the full conversation c
 - Approve to run the tool. Results appear in the reasoning panel: text is inlined, and image/audio outputs are attached so you and the model can inspect them. Errors are logged.
 - Status badges in MCP settings reflect the live connection; re-run **Verify Configuration** if a server looks stuck.
 
-![Tool integration and MCP server list](../../../res/screenshots/imgs/ai-assistant-tool-integration-and-mcp-configuration.png)
-
 ### Example scenarios
 
 - “List the files in my project” → file-system MCP server.

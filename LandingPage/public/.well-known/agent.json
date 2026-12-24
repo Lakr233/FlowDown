@@ -1,6 +1,6 @@
 {
   "name": "FlowDown AI",
-  "description": "Privacy-first native AI workspace for iOS, iPadOS, and macOS with local models, OpenAI-compatible provider profiles, MCP client support, web search, attachments, memory, and Shortcuts automation.",
+  "description": "Privacy-first native AI workspace for iOS, iPadOS, and macOS with local models, OpenAI-compatible provider profiles, MCP client support, attachments, and Shortcuts automation.",
   "url": "https://flowdown.ai",
   "version": "2026-05-09",
   "publisher": {
@@ -14,9 +14,7 @@
     "apple-intelligence",
     "openai-compatible-providers",
     "mcp-client",
-    "web-search",
     "attachments",
-    "memory",
     "apple-shortcuts",
     "icloud-sync"
   ],

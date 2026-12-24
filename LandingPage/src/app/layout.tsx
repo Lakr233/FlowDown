@@ -166,7 +166,7 @@ const structuredData = [
         name: "What is FlowDown AI?",
         acceptedAnswer: {
           "@type": "Answer",
-          text: "FlowDown AI is a native AI workspace for iPhone, iPad, and Mac with OpenAI-compatible providers, local model support, MCP client integration, web search, attachments, memory, and Shortcuts automation.",
+          text: "FlowDown AI is a native AI workspace for iPhone, iPad, and Mac with OpenAI-compatible providers, local model support, MCP client integration, attachments, and Shortcuts automation.",
         },
       },
       {

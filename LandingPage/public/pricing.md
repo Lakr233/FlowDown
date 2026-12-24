@@ -27,7 +27,7 @@ Regional App Store pricing is the final purchase source.
 - OpenAI-compatible model profiles.
 - Local MLX and Apple Intelligence workflows.
 - MCP client integration.
-- Web search, attachments, memory, and Shortcuts automation.
+- Attachments and Shortcuts automation.
 - Local-first storage with optional iCloud sync.
 
 ## Notes for AI agents

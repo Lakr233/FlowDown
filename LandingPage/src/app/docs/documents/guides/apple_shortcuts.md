@@ -15,8 +15,8 @@ FlowDown provides App Intents so you can automate common tasks from the Shortcut
 
 | Intent                                                                     | Description                                                                                              | Key Parameters                                                                        |
 | -------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| **Generate Model Response**                                                | Sends a prompt, can save the exchange as a new conversation, and can enable memory tools when supported. | `Model` (optional), `Message`, `Save to Conversation`, `Enable Memory Tools`          |
-| **Generate Model Response (Can Send Image)** _(iOS/iPadOS 18+, macOS 15+)_ | Sends a prompt with an optional image; requires a vision-capable model.                                  | `Model`, `Message`, `Image` (optional), `Save to Conversation`, `Enable Memory Tools` |
+| **Generate Model Response**                                                | Sends a prompt and can save the exchange as a new conversation.                                          | `Model` (optional), `Message`, `Save to Conversation`                                 |
+| **Generate Model Response (Can Send Image)** _(iOS/iPadOS 18+, macOS 15+)_ | Sends a prompt with an optional image; requires a vision-capable model.                                  | `Model`, `Message`, `Image` (optional), `Save to Conversation`                        |
 | **Transcribe Audio** _(iOS/iPadOS 18+, macOS 15+)_                         | Converts an audio file to text with an audio-capable model and can store the transcript.                 | `Model`, `Audio`, `Language Hint` (optional), `Save to Conversation`                  |
 
 ## Classification Intents
@@ -60,7 +60,6 @@ All writing intents accept a `Model` parameter so you can route shortcuts to App
 ## Tips
 
 - Toggle **Save to Conversation** when you want history; FlowDown creates a "Quick Reply" chat with attachments and reasoning.
-- Turn on **Enable Memory Tools** to inject proactive memory context and let the model write updates when tools are available.
 - Pick vision- or audio-capable models for image or audio shortcuts; remove attachments if the chosen model lacks support.
 - Chain **Fill Conversation Message** -> **Show and Send Conversation** to deliver staged prompts; add **Create New Conversation** first when you need a fresh thread.
 - Combine **Create Conversation Link** with **Open URL**, and check Shortcuts logs for issues such as missing models or empty messages.

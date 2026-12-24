@@ -17,7 +17,6 @@
   <url><loc>https://flowdown.ai/docs/documents/guides/calendar_workflow</loc><lastmod>2026-05-09</lastmod><priority>0.7</priority></url>
   <url><loc>https://flowdown.ai/docs/documents/capabilities/tools_automation</loc><lastmod>2026-05-09</lastmod><priority>0.8</priority></url>
   <url><loc>https://flowdown.ai/docs/documents/capabilities/mcp_integration</loc><lastmod>2026-05-09</lastmod><priority>0.8</priority></url>
-  <url><loc>https://flowdown.ai/docs/documents/capabilities/web_search</loc><lastmod>2026-05-09</lastmod><priority>0.7</priority></url>
   <url><loc>https://flowdown.ai/docs/documents/capabilities/attachments</loc><lastmod>2026-05-09</lastmod><priority>0.7</priority></url>
   <url><loc>https://flowdown.ai/docs/documents/configuration/system_prompts</loc><lastmod>2026-05-09</lastmod><priority>0.6</priority></url>
   <url><loc>https://flowdown.ai/docs/documents/configuration/chat_templates</loc><lastmod>2026-05-09</lastmod><priority>0.6</priority></url>
@@ -27,7 +26,6 @@
   <url><loc>https://flowdown.ai/docs/documents/models/vision</loc><lastmod>2026-05-09</lastmod><priority>0.6</priority></url>
   <url><loc>https://flowdown.ai/docs/documents/settings/general</loc><lastmod>2026-05-09</lastmod><priority>0.6</priority></url>
   <url><loc>https://flowdown.ai/docs/documents/settings/data_backup</loc><lastmod>2026-05-09</lastmod><priority>0.6</priority></url>
-  <url><loc>https://flowdown.ai/docs/documents/settings/memory_management</loc><lastmod>2026-05-09</lastmod><priority>0.6</priority></url>
   <url><loc>https://flowdown.ai/docs/documents/troubleshooting/faq</loc><lastmod>2026-05-09</lastmod><priority>0.7</priority></url>
   <url><loc>https://flowdown.ai/docs/documents/troubleshooting/report_issue</loc><lastmod>2026-05-09</lastmod><priority>0.6</priority></url>
   <url><loc>https://flowdown.ai/docs/documents/architecture/chat_pipeline</loc><lastmod>2026-05-09</lastmod><priority>0.6</priority></url>
