@@ -54,7 +54,7 @@ final class SidebarSyncStatusView: UIView {
     @available(*, unavailable)
     required init?(coder _: NSCoder) { fatalError() }
 
-    /// Subscribes to migration progress and the iCloud sync monitor (existing publishers only; no polling).
+    /// Subscribes to what is erased, migration progress and the iCloud sync monitor (existing publishers only; no polling).
     func bindToLiveSources() {
         cancellables.removeAll()
         #if DEBUG
@@ -64,21 +64,23 @@ final class SidebarSyncStatusView: UIView {
             }
         #endif
         let monitor = DataAreaSyncStatusMonitor.shared
-        Publishers.CombineLatest3(
+        Publishers.CombineLatest4(
+            DataEraser.shared.progress,
             DataAreaMigrationCoordinator.shared.progress,
             monitor.status,
             monitor.transfer,
         )
         .ensureMainThread()
-        .sink { [weak self] progress, status, transfer in
-            self?.update(migration: progress, status: status, transfer: transfer)
+        .sink { [weak self] erase, progress, status, transfer in
+            self?.update(erase: erase, migration: progress, status: status, transfer: transfer)
         }
         .store(in: &cancellables)
     }
 
-    func update(migration: MigrationProgress, status: DataAreaSyncStatus, transfer: DataAreaSyncTransfer) {
+    func update(erase: DataEraser.Progress? = nil, migration: MigrationProgress, status: DataAreaSyncStatus, transfer: DataAreaSyncTransfer) {
         let total = baseline.record(pending: transfer.pendingCount)
         let input = SidebarSyncStatusInput(
+            erase: erase,
             migration: migration,
             uploadingConversations: transfer.uploadingConversations,
             downloadingConversations: transfer.downloadingConversations,
@@ -119,6 +121,8 @@ final class SidebarSyncStatusView: UIView {
         static let environmentKey = "FLOWDOWN_SIDEBAR_SYNC_PREVIEW"
 
         case idle
+        case erasing
+        case eraseFailed = "erase-failed"
         case migration
         case uploading
         case downloading
@@ -135,6 +139,10 @@ final class SidebarSyncStatusView: UIView {
             switch self {
             case .idle:
                 SidebarSyncStatusInput()
+            case .erasing:
+                SidebarSyncStatusInput(erase: .init(step: .conversations, erased: 137, total: 370))
+            case .eraseFailed:
+                SidebarSyncStatusInput(erase: .init(step: .failed(left: 3), erased: 367, total: 370))
             case .migration:
                 SidebarSyncStatusInput(migration: MigrationProgress(phase: .conversations, completed: 137, total: 369))
             case .uploading:

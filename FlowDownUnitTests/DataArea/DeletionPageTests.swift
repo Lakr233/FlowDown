@@ -95,6 +95,25 @@ struct DeletionPageTests {
         try await body(progress)
     }
 
+    @Test
+    func `the row in Maintenance says while it goes on`() async throws {
+        try await Self.withProgress { progress in
+            let maintenance = SettingController.SettingContent.MaintenanceController()
+            maintenance.loadViewIfNeeded()
+            let row = try #require(maintenance.eraseAllDataRow)
+            let explanation = row.descriptionLabel.text, running = String(localized: "Deleting…")
+            #expect(explanation != running)
+            for step in [Progress.Step.models, .conversations] {
+                progress.send(Progress(step: step, total: 7))
+                #expect(row.descriptionLabel.text == running)
+            }
+            for step in [Progress.Step.failed(left: 2), .finished] {
+                progress.send(Progress(step: step, total: 7))
+                #expect(row.descriptionLabel.text == explanation)
+            }
+        }
+    }
+
     // MARK: On the Phone
 
     @Test
@@ -133,6 +152,60 @@ struct DeletionPageTests {
                 try await ConvTest.waitUntil(timeout: .seconds(5)) { presenter.presentedViewController == nil }
                 #expect(DataEraser.shared.progress.value == nil)
                 #expect(!MigrationFlow.showsRunningDeletion(from: presenter))
+            }
+        }
+    }
+
+    @Test
+    func `while it goes on, no row and no switch in Settings begins anything else, also not for later`() async throws {
+        try await SyncedDevice.with("page-others", oldDatabase: OldAppData.seed) { device in
+            let area = try await device.launch()
+            let maintenance = SettingController.SettingContent.MaintenanceController()
+            let data = SettingController.SettingContent.DataControlController()
+            try await withAsyncWindow(size: CGSize(width: 390, height: 844), root: maintenance) { window, _ in
+                let isHeld = DataAreaNotes<Bool>(), goOn = DispatchSemaphore(value: 0)
+                DataAreaFiles.accessProbe = { _ in
+                    guard DataEraser.shared.latest?.step == .conversations, isHeld.all.isEmpty else { return }
+                    isHeld.add(true)
+                    _ = goOn.wait(timeout: .now() + 60)
+                }
+                defer {
+                    DataAreaFiles.accessProbe = nil
+                    goOn.signal()
+                }
+                DataEraser.shared.start()
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { !isHeld.all.isEmpty && DataEraser.shared.progress.value?.step == .conversations }
+
+                func expectPage(over presenter: UIViewController, _ how: String, _ tap: () async -> Void) async throws {
+                    await tap()
+                    let page = (presenter.presentedViewController as? UINavigationController)?.viewControllers.first as? DeletionPage
+                    try #require(page != nil, "\(how)")
+                    try await ConvTest.waitUntil(timeout: .seconds(5)) { page?.viewIfLoaded?.window != nil }
+                    page?.actionBar.primaryButton.sendActions(for: .touchUpInside)
+                    try await ConvTest.waitUntil(timeout: .seconds(5)) { presenter.presentedViewController == nil }
+                }
+                for title: String.LocalizationValue in ["Erase All Data", "Reset", "Migrate Data", "Delete Old Data"] {
+                    let name = String(localized: title)
+                    let row = try #require(Self.views(ConfigurableActionView.self, in: maintenance.view, alsoHidden: true).first { $0.titleLabel.text == name })
+                    try await expectPage(over: maintenance, name) { await row.actionBlock(maintenance) }
+                }
+                window.rootViewController = data
+                data.loadViewIfNeeded()
+                let toggle = try #require(data.syncToggleRow)
+                try #require(toggle.boolValue)
+                try await expectPage(over: data, "iCloud Sync") {
+                    toggle.switchView.isOn = false
+                    toggle.valueChanged()
+                }
+                #expect(toggle.boolValue && toggle.switchView.isOn)
+
+                goOn.signal()
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { DataEraser.shared.progress.value?.step == .finished }
+                await device.settle()
+                #expect(SyncSettings.isSyncEnabled && FDConvDataArea.activeArea?.identity == area.identity)
+                #expect(!DataAreaSwitchCoordinator.shared.isTransitioning)
+                #expect(DataAreaMigrationCoordinator.shared.uiSnapshot.value.progress.phase == .completed)
+                #expect(!OldDataDeletionRun.shared.isRunning)
             }
         }
     }

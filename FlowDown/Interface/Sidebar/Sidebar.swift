@@ -113,6 +113,8 @@ class Sidebar: UIView, NewChatButton.Delegate, SearchControllerOpenButton.Delega
         guard let presenter = parentViewController else { return }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         switch action {
+        case .showDeletion:
+            MigrationFlow.present(from: presenter, entry: .deletion(.everything))
         case .showMigrationProgress:
             MigrationFlow.present(from: presenter, entry: .progress)
         case .openDataSettings:

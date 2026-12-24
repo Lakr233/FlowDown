@@ -39,6 +39,31 @@ struct SidebarSyncStatusTests {
     }
 
     @Test
+    func `what is erased comes before everything else, and opens its page also when it is not finished`() throws {
+        func display(_ step: DataEraser.Progress.Step, total: Int = 370) -> SidebarSyncStatusDisplay? {
+            SidebarSyncStatusModel.display(for: SidebarSyncStatusInput(
+                erase: .init(step: step, erased: total == 0 ? 0 : 137, total: total),
+                migration: MigrationProgress(phase: .conversations, completed: 1, total: 2),
+                issue: .storageFull,
+            ))
+        }
+        let running = try #require(display(.conversations))
+        #expect(running.text == String(localized: "Deleting \(137)/\(370) conversations"))
+        #expect(running.text.contains("137/370"))
+        #expect(abs((running.progress ?? -1) - 137.0 / 370.0) < 0.0001)
+        #expect(running.tapAction == .showDeletion && !running.isWarning)
+        #expect(display(.conversations, total: 0)?.progress == nil)
+        #expect(display(.models)?.text == String(localized: "Deleting Your Data"))
+        for left in [3, nil] {
+            let failed = try #require(display(.failed(left: left)))
+            #expect(failed.text == String(localized: "Deletion Not Finished"))
+            #expect(failed.isWarning && failed.progress == nil && failed.tapAction == .showDeletion)
+        }
+        // Then the next one has its turn.
+        #expect(display(.finished)?.tapAction == .showMigrationProgress)
+    }
+
+    @Test
     func migrationShowsCountAndProgressAndOpensProgressPage() throws {
         let input = SidebarSyncStatusInput(
             migration: MigrationProgress(phase: .conversations, completed: 137, total: 369),
