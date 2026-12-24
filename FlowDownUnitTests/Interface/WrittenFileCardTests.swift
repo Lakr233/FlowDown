@@ -32,7 +32,7 @@ struct WrittenFileCardTests {
     // MARK: Place
 
     @Test
-    func `the cards show below the answer of their turn, through every step of it; pictures a tool read stay above`() async throws {
+    func `the cards show below the answer of their turn, through every step of it, and pictures a tool read stay above`() async throws {
         try await withTemporarySession { session in
             session.addUser("A page.")
             let picture = session.addTool("flowdown_script")
@@ -67,7 +67,7 @@ struct WrittenFileCardTests {
     // MARK: Opening
 
     @Test
-    func `a page opens as the page, its scripts run, and it can be shared; other text opens as text under its name`() async throws {
+    func `a page opens as the page, its scripts run, and it can be shared, while other text opens as text under its name`() async throws {
         let html = "<p id='p'>still</p><script>document.getElementById('p').textContent = 'alive'</script>"
         for name in ["page.html", "Page.HTM"] {
             let holder = AttachmentsBar.textPreview(for: Self.file(name, html))
