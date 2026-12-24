@@ -22,11 +22,11 @@ final class DisposableExporter: NSObject {
         super.init()
     }
 
-    init(deletableItems: [URL], cleanupURLs: [URL]? = nil, title: String.LocalizationValue? = nil) {
+    init(deletableItems: [URL], cleanupURLs: [URL]? = nil, title: String.LocalizationValue? = nil, keepsPublicCopy: Bool = true) {
         items = deletableItems
         cleanupTargets = cleanupURLs ?? deletableItems
         self.title = title.map { String(localized: $0) }
-        keepsPublicCopy = true
+        self.keepsPublicCopy = keepsPublicCopy
         super.init()
     }
 

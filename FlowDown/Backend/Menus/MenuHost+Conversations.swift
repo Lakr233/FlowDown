@@ -311,6 +311,19 @@ struct ConversationMenuExecutor {
                 }
             }
 
+        case .exportConversationFile:
+            guard let controller = resolvedController() else { return }
+            let presenter = controller.topPresentableController ?? controller
+            let anchor = anchorViewProvider() ?? presenter.view
+            Indicator.progress(title: "Export Conversation File", controller: presenter) { report, completion in
+                let zip = try await ConversationManager.shared.exportConversationFile(identifier: ref.id, report: report)
+                await completion {
+                    // Larger and more private than a document: no copy in Exports.
+                    let exporter = DisposableExporter(deletableItems: [zip], cleanupURLs: [zip.deletingLastPathComponent()], title: "Export Conversation File", keepsPublicCopy: false)
+                    if let anchor { exporter.run(anchor: anchor) }
+                }
+            }
+
         case .compressConversation:
             guard !ref.isFailedMigrationReadOnly,
                   !MenuConversationRef.isFailedMigrationReadOnlyCheck(ref.id),

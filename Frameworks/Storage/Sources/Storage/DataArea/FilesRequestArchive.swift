@@ -43,7 +43,7 @@ public enum FilesRequestArchive {
             case .deleteConversation, .deleteModel:
                 return false
             case .editConversation, .importConversation:
-                let (data, contents, _) = try FilesConversationChange.contents(ofPackage: payload)
+                let (data, contents, _) = try FilesConversationChange.contents(ofPackageFromOutside: payload)
                 _ = try ConversationMerge.merge([data])
                 guard request.action == .importConversation else { return false }
                 return contents.headerValue().map { !ConversationDeletion.isValidMarkerConversationId($0.id) } ?? true
@@ -156,18 +156,9 @@ public enum FilesRequestArchive {
     private static func importConversation(
         _ request: FilesRequest, payload: URL, in area: any DataArea, _ mayWrite: () throws -> Void,
     ) throws -> Outcome {
-        let id = try FilesConversationChange.contents(ofPackage: payload).id
-        return try DataAreaQueue.conversation(id).run("carry out an import from Files") {
-            let step = try FilesConversationChange.importPackage(payload, root: area.conversationsURL, nowMs: request.createdMs) { target, write in
-                try DataAreaFiles.writing(target, options: .forMerging) {
-                    try mayWrite()
-                    try write($0)
-                }
-            }
-            switch step {
-            case let .notDownloaded(url): return .waiting(url)
-            case let .imported(imported): return done(imported.package, id: imported.conversationId, request, in: area)
-            }
+        switch try FilesConversationChange.importPackage(payload, into: area, nowMs: request.createdMs, mayWrite: mayWrite) {
+        case let .notDownloaded(url): return .waiting(url)
+        case let .imported(imported): return done(imported.package, id: imported.conversationId, request, in: area)
         }
     }
 

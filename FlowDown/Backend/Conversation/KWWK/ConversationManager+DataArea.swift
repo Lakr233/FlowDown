@@ -2267,18 +2267,21 @@ extension ConversationManager {
 
     /// Notifies the active reconciler that a conversation package was written on disk so its index row and FTS rows stay
     /// fresh. When `clearPendingWrites` is true, any pending local metadata write generation captured now is cleared
-    /// once the reconciler finishes reading the updated package.
-    func conversationFileWritten(_ identifier: Conversation.ID, packageURL: URL, clearPendingWrites: Bool = false) {
+    /// once the reconciler finishes reading the updated package. `completion` runs then, on any thread.
+    func conversationFileWritten(
+        _ identifier: Conversation.ID, packageURL: URL, clearPendingWrites: Bool = false, completion: @escaping @Sendable () -> Void = {},
+    ) {
         let gen = clearPendingWrites ? files.currentLocalInfoGeneration(identifier) : nil
         guard let reconciler = files.activeReconciler else {
             if let gen { files.clearLocalInfoPending(identifier, ifAtMost: gen) }
-            return
+            return completion()
         }
         let fileList = files
         let path = FDConvStore.relativePath(ofPackage: packageURL, root: reconciler.area.conversationsURL)
         reconciler.refreshAfterOwnWrite(at: packageURL) {
             if let gen { fileList.clearLocalInfoPending(identifier, ifAtMost: gen) }
             if let path { FilesCopyKeeper.shared.changed(conversations: [path]) }
+            completion()
         }
     }
 

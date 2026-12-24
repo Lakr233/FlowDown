@@ -121,6 +121,12 @@ public enum AttachmentCleanup {
         return named.isEmpty ? [] : named.subtracting(used(named, in: contents))
     }
 
+    /// `unused` once all of `jsonls` are merged.
+    static func unused(_ files: some Sequence<String>, merging jsonls: [Data]) -> Set<String> {
+        guard let merged = try? ConversationMerge.merge(jsonls), merged.droppedLineCount == 0 else { return [] }
+        return unused(files, in: merged.contents)
+    }
+
     /// The files whose time is over: a copy of the conversation that still has them must not bring them back.
     static func expired(in contents: ConversationFileContents, now: Date = Date()) -> Set<String> {
         guard contents.header != nil, contents.skippedLineNumbers.isEmpty else { return [] }

@@ -1556,14 +1556,15 @@ public final class FDConvStore {
         return copy
     }
 
-    /// The package `source` copied to `package` with `jsonl` as its file, in one coordinated access (the package read,
-    /// the copy written), without the files of deleted messages. A copy that fails leaves nothing behind (review item 7 of
+    /// The package `source` copied to `package` with `jsonl` as its file (nil: its own), in one coordinated access (the
+    /// package read, the copy written), without the files of deleted messages. A copy that fails leaves nothing behind (review item 7 of
     /// commit 7): the folder is removed when this made it.
-    private static func copyPackage(_ source: URL, to package: URL, jsonl data: Data) throws {
+    static func copyPackage(_ source: URL, to package: URL, jsonl: Data? = nil) throws {
         try DataAreaFiles.reading(source, writing: package) { source, package in
             let manager = FileManager.default
             let existed = manager.fileExists(atPath: package.path)
             do {
+                let data = try jsonl ?? Data(contentsOf: ConversationPackage.jsonlURL(package: source))
                 try manager.createDirectory(at: package, withIntermediateDirectories: true)
                 let folder = source.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
                 if manager.fileExists(atPath: folder.path) {

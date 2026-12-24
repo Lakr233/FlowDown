@@ -1,0 +1,213 @@
+import Foundation
+import os
+@testable import Storage
+import Testing
+
+/// A conversation's file handed to the user (`ConversationPackageExport`), and one taken in
+/// (`FilesConversationChange.importPackage`).
+@Suite(.serialized, .globalAppState)
+struct ConversationPackageExportTests {
+    typealias F = DataAreaFixtures
+    typealias C = AttachmentCleanupTests
+    typealias Sandbox = DataAreaSandbox
+
+    private static let limit: TimeInterval = 5
+
+    /// The conversation's file outside of the app.
+    private static func export(_ place: C.Place, to sandbox: Sandbox, _ name: String = "exported") throws -> URL {
+        let copy = sandbox.folder.appendingPathComponent("\(name).fdconv", isDirectory: true)
+        try ConversationPackageExport.export(conversationId: place.id, creation: ConvArea.creation(), packagePath: place.path, from: place.area, to: copy)
+        return copy
+    }
+
+    private static func open(_ copy: URL, in area: any DataArea) throws -> FilesConversationChange.Import {
+        guard case let .imported(imported) = try FilesConversationChange.importPackage(copy, into: area, nowMs: C.now()) else { throw CocoaError(.fileReadUnknown) }
+        return imported
+    }
+
+    private static func withPlace(_ label: String, _ body: (Sandbox, C.Place) throws -> Void) throws {
+        try C.withICloud(label) { sandbox, place in
+            try place.write([
+                C.message("a", [C.block(C.one)]), C.message("b", parent: "a", ms: 2, [C.block(C.two)]), C.message("branch", ms: 3, [C.block(C.three)]),
+            ], [C.one, C.two, C.three])
+            try body(sandbox, place)
+        }
+    }
+
+    // MARK: Export
+
+    @Test
+    func `the exported file is the conversation byte for byte, without the files of deleted messages`() throws {
+        try Self.withPlace("export-same") { sandbox, place in
+            try place.erase(["a"], at: C.now())
+            let before = Sandbox.snapshot(of: place.package)
+            let copy = try Self.export(place, to: sandbox)
+            #expect(Sandbox.snapshot(of: place.package) == before && place.files.count == 3)
+            #expect(Sandbox.snapshot(of: copy) == before.filter { !$0.key.hasSuffix(C.name(C.one)) })
+        }
+    }
+
+    /// What another device wrote at the same time, and a title that waits for the file.
+    private static func addPending(to place: C.Place, _ sandbox: Sandbox) throws {
+        let theirs = try ConversationFileWriter.appending(ConvArea.user("theirs", parent: "b", ms: F.creationMs + 9, text: "there"), to: Data(contentsOf: place.jsonl))
+        try place.versions.add(ConversationConflictTests.version(sandbox, "1", jsonl: theirs, attachments: [:]), of: place.package)
+        try PendingConversationEdits.record(
+            PendingConversationEdit(conversationId: place.id, packagePath: place.path, creationMs: F.creationMs, info: ConversationInfo(title: "Later")),
+            in: PendingConversationEdits.fileURL(root: place.area.conversationsURL),
+        )
+    }
+
+    @Test
+    func `a title from before the file was here, and what another device wrote at the same time, are in it`() throws {
+        try Self.withPlace("export-pending") { sandbox, place in
+            try Self.addPending(to: place, sandbox)
+            let contents = try ConvArea.contents(Self.export(place, to: sandbox))
+            #expect(contents.lines.contains { $0.id == "theirs" })
+            #expect(ConvArea.titles(contents) == ["Later"])
+        }
+    }
+
+    @Test
+    func `an export writes nothing into a data area that is read only`() throws {
+        try Self.withPlace("export-read-only") { sandbox, place in
+            try Self.addPending(to: place, sandbox)
+            place.area.access = .readOnly(formatVersion: 99)
+            let before = Sandbox.snapshot(of: place.area.rootURL)
+            let copy = try Self.export(place, to: sandbox)
+            #expect(Sandbox.snapshot(of: copy) == Sandbox.snapshot(of: place.package))
+            #expect(Sandbox.snapshot(of: place.area.rootURL) == before)
+        }
+    }
+
+    @Test
+    func `nothing is exported while a file it needs is only in iCloud`() throws {
+        try Self.withPlace("export-missing") { sandbox, place in
+            try place.erase(["a"], at: C.now())
+            for name in [C.one, C.two].map(C.name) { try FileManager.default.removeItem(at: place.attachment(name)) }
+            let unused = try F.placeholder(for: place.attachment(C.name(C.one))), needed = try F.placeholder(for: place.attachment(C.name(C.two)))
+            #expect(throws: DataAreaError.notDownloaded(path: place.attachment(C.name(C.two)).path)) { try Self.export(place, to: sandbox) }
+            #expect(!F.exists(sandbox.folder.appendingPathComponent("exported.fdconv")))
+
+            try FileManager.default.removeItem(at: needed)
+            try C.two.write(to: place.attachment(C.name(C.two)))
+            let copy = try Self.export(place, to: sandbox)
+            #expect(ConversationConflictTests.attachments(copy) == [C.two, C.three].map(C.name).sorted())
+            #expect(F.exists(unused))
+        }
+    }
+
+    @Test
+    func `the export waits for the file and then for what it names`() async throws {
+        try await Sandbox.withAsync("export-download") { sandbox in
+            // iCloud: brings a file that is asked for, except the ones it keeps.
+            let cloud = OSAllocatedUnfairLock<[String: Data]>(initialState: [:])
+            let area = ICloudDataArea(
+                rootURL: sandbox.container.appendingPathComponent("FlowDown", isDirectory: true), identity: DataAreaChooser.identity(token: Sandbox.tokenA), versions: FakeVersionProvider(),
+                download: { url in
+                    guard let data = cloud.withLock({ $0[url.lastPathComponent] }) else { return }
+                    try data.write(to: url)
+                    try? FileManager.default.removeItem(at: url.deletingLastPathComponent().appendingPathComponent(DataAreaItems.placeholderName(for: url.lastPathComponent)))
+                },
+            )
+            sandbox.register(area)
+            DataAreaRegistry.registerLocalState(sandbox.directories.local, forConversationsRoot: area.conversationsURL)
+            let place = C.place(in: area, versions: FakeVersionProvider())
+            try place.write([C.message("a", [C.block(C.one)]), C.message("b", ms: 2, [C.block(C.two)])], [C.one, C.two])
+            let whole = Sandbox.snapshot(of: place.package)
+            for url in [place.jsonl, place.attachment(C.name(C.one))] {
+                let data = try Data(contentsOf: url)
+                if url == place.jsonl { cloud.withLock { $0[url.lastPathComponent] = data } }
+                try FileManager.default.removeItem(at: url)
+                try F.placeholder(for: url)
+            }
+            let progress = DataAreaNotes<[Int]>()
+            func download() async throws {
+                try await ConversationPackageExport.download(
+                    conversationId: place.id, creation: ConvArea.creation(), packagePath: place.path, from: area, limit: Self.limit,
+                ) { progress.add([$0, $1]) }
+            }
+            await #expect(throws: DataAreaError.notDownloaded(path: place.attachment(C.name(C.one)).path)) { try await download() }
+
+            cloud.withLock { $0[C.name(C.one)] = C.one }
+            try await download()
+            let copy = try Self.export(place, to: sandbox)
+            #expect(Sandbox.snapshot(of: copy) == whole)
+            #expect(progress.all == [[0, 2], [1, 2], [0, 1]])
+        }
+    }
+
+    // MARK: Open
+
+    @Test
+    func `opening a file of a conversation that is here changes nothing the second time and brings nothing deleted back`() throws {
+        try Self.withPlace("import-here") { sandbox, place in
+            let copy = try Self.export(place, to: sandbox)
+            let before = Sandbox.snapshot(of: place.area.rootURL)
+            #expect(try Self.open(copy, in: place.area).conversationId == place.id)
+            #expect(Sandbox.snapshot(of: place.area.rootURL) == before)
+
+            try place.erase(["a"], at: C.now())
+            try FileManager.default.removeItem(at: place.attachment(C.name(C.one)))
+            try place.write([ConvArea.user("new", parent: "b", ms: F.creationMs + 9, text: "since then")])
+            let after = Sandbox.snapshot(of: place.area.rootURL)
+            #expect(try Self.open(copy, in: place.area).package.path == place.package.path)
+            #expect(Sandbox.snapshot(of: place.area.rootURL) == after)
+        }
+    }
+
+    @Test
+    func `a conversation that was deleted comes back as a new one, each time it is deleted again`() throws {
+        try Self.withPlace("import-deleted") { sandbox, place in
+            let copy = try Self.export(place, to: sandbox)
+            let root = place.area.conversationsURL
+            var ids = [place.id], package = place.package
+            for _ in 0 ..< 2 {
+                try ConversationDeletion.delete(conversationId: #require(ids.last), package: package, root: root, deletedAt: C.now())
+                let imported = try Self.open(copy, in: place.area)
+                #expect(!ids.contains(imported.conversationId))
+                #expect(ConversationDeletion.marker(at: ConversationDeletion.markerURL(root: root, conversationId: imported.conversationId)) == nil, "nothing deletes it again")
+                #expect(FDConvStore.packages(root: root).map(\.lastPathComponent) == [imported.package.lastPathComponent])
+                #expect(Set(ConversationConflictTests.attachments(imported.package)) == Set([C.one, C.two, C.three].map(C.name)))
+                #expect(try ConvArea.contents(imported.package).lines.count == 3)
+                #expect(try Self.open(copy, in: place.area).conversationId == imported.conversationId, "opened twice it is one")
+                ids.append(imported.conversationId)
+                package = imported.package
+            }
+        }
+    }
+
+    @Test
+    func `a file that is damaged, or has a link in it, is refused and nothing is written`() throws {
+        try Self.withPlace("import-refused") { sandbox, place in
+            let manager = FileManager.default
+            let secret = sandbox.folder.appendingPathComponent("secret.txt")
+            try Data("secret".utf8).write(to: secret)
+            let before = Sandbox.snapshot(of: place.area.rootURL)
+            func refuses(_ what: String, _ change: (URL) throws -> Void) throws {
+                let copy = try Self.export(place, to: sandbox, what)
+                try change(copy)
+                #expect(throws: FilesChangeError.self, "\(what)") { try FilesConversationChange.importPackage(copy, into: place.area, nowMs: C.now()) }
+                #expect(Sandbox.snapshot(of: place.area.rootURL) == before, "\(what)")
+            }
+            try refuses("no header") { copy in
+                let jsonl = ConversationPackage.jsonlURL(package: copy)
+                try ConversationFileContents(header: nil, lines: ConvArea.contents(copy).lines).serialized().write(to: jsonl)
+            }
+            try refuses("damaged line") { copy in
+                let jsonl = ConversationPackage.jsonlURL(package: copy)
+                try (Data(contentsOf: jsonl) + Data("{\"type\":\"mess\n".utf8)).write(to: jsonl)
+            }
+            try refuses("linked attachment") { try manager.createSymbolicLink(at: ConversationPackage.attachmentURL(package: $0, fileName: "extra.txt"), withDestinationURL: secret) }
+            try refuses("linked jsonl") { copy in
+                let jsonl = ConversationPackage.jsonlURL(package: copy), real = sandbox.folder.appendingPathComponent("real.jsonl")
+                try manager.moveItem(at: jsonl, to: real)
+                try manager.createSymbolicLink(at: jsonl, withDestinationURL: real)
+            }
+            try refuses("linked package") { copy in
+                let real = sandbox.folder.appendingPathComponent("real.fdconv", isDirectory: true)
+                try manager.moveItem(at: copy, to: real)
+                try manager.createSymbolicLink(at: copy, withDestinationURL: real)
+            }
+        }
+    }
+}

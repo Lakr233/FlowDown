@@ -110,6 +110,10 @@ extension AppDelegate {
         performConversationMenuAction(.exportConversationPlainText)
     }
 
+    @objc func exportConversationFileFromMenu(_: Any?) {
+        performConversationMenuAction(.exportConversationFile)
+    }
+
     @objc func saveConversationImageFromMenu(_ sender: UICommand) {
         let presetID = sender.propertyList as? String
         performConversationMenuAction(.saveConversationImage, payloadID: presetID)

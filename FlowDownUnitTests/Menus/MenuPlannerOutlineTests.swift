@@ -55,7 +55,7 @@ struct MenuPlannerOutlineTests {
         )
         #expect(
             pendingPlan.outline
-                == "«Cloud Pending Chat» [Favorite|Rename|Pick New Icon|Generate New Title] [Save Image >|Export Document >|Compress to New Chat|Generate Chat Template|Duplicate] [Delete Conversation!⚠]",
+                == "«Cloud Pending Chat» [Favorite|Rename|Pick New Icon|Generate New Title] [Save Image >|Export Document >|Export Conversation File|Compress to New Chat|Generate Chat Template|Duplicate] [Delete Conversation!⚠]",
         )
 
         let legacyConv = MenuConversationRef(
@@ -92,7 +92,7 @@ struct MenuPlannerOutlineTests {
         )
         #expect(
             sidebarPlan.outline
-                == "«Architecture Notes» [Terminate] [Unfavorite|Rename|Pick New Icon|Generate New Title⊘] [Save Image >|Export Document >|Compress to New Chat|Generate Chat Template⊘|Duplicate] [Remove Icon!|Delete Conversation!⚠]",
+                == "«Architecture Notes» [Terminate] [Unfavorite|Rename|Pick New Icon|Generate New Title⊘] [Save Image >|Export Document >|Export Conversation File|Compress to New Chat|Generate Chat Template⊘|Duplicate] [Remove Icon!|Delete Conversation!⚠]",
         )
 
         let iosTitleBar = MenuPlanner.plan(
@@ -103,7 +103,7 @@ struct MenuPlannerOutlineTests {
         )
         #expect(
             iosTitleBar.outline
-                == "«12/19/26, 9:00 AM» [Terminate] [New Chat|New Chat with Template >] [Unfavorite|Rename|Pick New Icon|Generate New Title⊘] [Save Image >|Export Document >|Compress to New Chat|Generate Chat Template⊘|Duplicate] [Remove Icon!|Delete Conversation!⚠]",
+                == "«12/19/26, 9:00 AM» [Terminate] [New Chat|New Chat with Template >] [Unfavorite|Rename|Pick New Icon|Generate New Title⊘] [Save Image >|Export Document >|Export Conversation File|Compress to New Chat|Generate Chat Template⊘|Duplicate] [Remove Icon!|Delete Conversation!⚠]",
         )
         #expect(iosTitleBar.outline(expandingSubmenus: true).contains("New Chat with Template > ([Reviewer])"))
         #expect(iosTitleBar.outline(expandingSubmenus: true).contains("Export Document > ([Export Markdown|Export Plain Text])"))
@@ -116,7 +116,7 @@ struct MenuPlannerOutlineTests {
         )
         #expect(
             macCollapsed.outline
-                == "«12/19/26, 9:00 AM» [Terminate] [Show Sidebar] [Unfavorite|Rename|Pick New Icon|Generate New Title⊘] [Save Image >|Export Document >|Compress to New Chat|Generate Chat Template⊘|Duplicate] [Remove Icon!|Delete Conversation!⚠]",
+                == "«12/19/26, 9:00 AM» [Terminate] [Show Sidebar] [Unfavorite|Rename|Pick New Icon|Generate New Title⊘] [Save Image >|Export Document >|Export Conversation File|Compress to New Chat|Generate Chat Template⊘|Duplicate] [Remove Icon!|Delete Conversation!⚠]",
         )
 
         let searchRow = MenuPlanner.plan(
@@ -127,7 +127,7 @@ struct MenuPlannerOutlineTests {
         )
         #expect(
             searchRow.outline
-                == "«Architecture Notes» [Terminate] [Unfavorite|Rename|Pick New Icon|Generate New Title] [Save Image >|Export Document >|Compress to New Chat|Generate Chat Template|Duplicate] [Remove Icon!|Delete Conversation!⚠]",
+                == "«Architecture Notes» [Terminate] [Unfavorite|Rename|Pick New Icon|Generate New Title] [Save Image >|Export Document >|Export Conversation File|Compress to New Chat|Generate Chat Template|Duplicate] [Remove Icon!|Delete Conversation!⚠]",
         )
     }
 

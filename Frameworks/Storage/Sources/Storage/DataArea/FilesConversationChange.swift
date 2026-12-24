@@ -29,12 +29,25 @@ public enum FilesConversationChange {
         return (data, contents, id)
     }
 
+    /// `contents(ofPackage:)` of a package from outside. A link in it would take in another file the app can read.
+    static func contents(ofPackageFromOutside package: URL) throws -> (data: Data, contents: ConversationFileContents, id: String) {
+        let manager = FileManager.default
+        let paths = (manager.enumerator(atPath: package.path)?.compactMap { $0 as? String } ?? []).map { package.appendingPathComponent($0).path }
+        for path in [package.path] + paths {
+            let type = try manager.attributesOfItem(atPath: path)[.type] as? FileAttributeType
+            guard type == .typeDirectory || type == .typeRegular else {
+                throw FilesChangeError.invalidDocument("the .fdconv package holds something that is neither a file nor a folder")
+            }
+        }
+        return try contents(ofPackage: package)
+    }
+
     /// Merges an edited package into `package`: all records of both, and the attachments `package` does not have. One that
     /// the edited package lacks stays: it may only not have been downloaded when Files got its copy. `newId`: the id the
     /// conversation came back under (`importPackage`) after this was edited.
     @discardableResult
     public static func merge(_ edited: URL, as newId: String? = nil, into package: URL) throws -> ConversationMerge.Result {
-        var (editedData, editedContents, editedId) = try contents(ofPackage: edited)
+        var (editedData, editedContents, editedId) = try contents(ofPackageFromOutside: edited)
         if let newId = newId?.lowercased(), newId != editedId {
             editedContents = rewriteConversationContents(editedContents, newConversationId: newId)
             (editedData, editedId) = (editedContents.serialized(), newId)
@@ -128,38 +141,50 @@ public enum FilesConversationChange {
         case notDownloaded(URL)
     }
 
+    /// `importPackage` into a data area, behind everything the app writes to the conversation. `mayWrite` is asked before.
+    public static func importPackage(_ source: URL, into area: any DataArea, nowMs: Int64, mayWrite: () throws -> Void = {}) throws -> ImportStep {
+        let id = try contents(ofPackageFromOutside: source).id
+        return try DataAreaQueue.conversation(id).run("import a conversation") {
+            try importPackage(source, root: area.conversationsURL, nowMs: nowMs) { target, write in
+                try DataAreaFiles.writing(target, options: .forMerging) {
+                    try mayWrite()
+                    try write($0)
+                }
+            }
+        }
+    }
+
     /// Imports a package into the conversations under `root`. A conversation deleted there comes back under a new id made
-    /// from the old one and the time of its delete, the same on every device. One that is there takes what is new.
-    /// `coordinate` runs the writing with the target package.
+    /// from the old one and the time of its delete, the same on every device. One that is there takes what is new, and the
+    /// files its messages still name. `coordinate` runs the writing with the target package.
     public static func importPackage(
         _ source: URL, root: URL, nowMs: Int64, coordinate: (URL, (URL) throws -> Void) throws -> Void,
     ) throws -> ImportStep {
-        let (data, contents, _) = try contents(ofPackage: source)
+        let (data, contents, _) = try contents(ofPackageFromOutside: source)
         guard let header = contents.headerValue(), ConversationDeletion.isValidMarkerConversationId(header.id) else {
             throw FilesChangeError.invalidDocument("the conversation has no valid header")
         }
         var id = header.id.lowercased()
-        var jsonl = data
         let creationMs = ConversationTimestamp.milliseconds(of: header.timestamp) ?? nowMs
-        let markerURL = ConversationDeletion.markerURL(root: root, conversationId: id)
-        let target: URL
-        switch ConversationDeletion.marker(at: markerURL) {
-        case .notDownloaded?:
-            return .notDownloaded(markerURL)
-        case let .deletedAt(deletedAtMs)?:
+        // The one that came back may have been deleted too.
+        while let marker = ConversationDeletion.marker(at: ConversationDeletion.markerURL(root: root, conversationId: id)) {
+            guard case let .deletedAt(deletedAtMs) = marker else { return .notDownloaded(ConversationDeletion.markerURL(root: root, conversationId: id)) }
             id = restoredConversationId(oldId: id, deletedAtMs: deletedAtMs)
-            jsonl = rewriteConversationContents(contents, newConversationId: id).serialized()
+        }
+        let jsonl = id == header.id.lowercased() ? data : rewriteConversationContents(contents, newConversationId: id).serialized()
+        let target: URL
+        if let existing = DataAreaItems.withoutMaterializing({ FDConvStore.existingPackage(conversationId: id, root: root) }) {
+            guard FDConvStore.packageStatus(of: existing) != .notDownloaded else { return .notDownloaded(existing) }
+            target = existing
+        } else {
             target = ConversationPackage.packageURL(root: root, conversationId: id, creationMilliseconds: creationMs)
-        case nil:
-            if let existing = DataAreaItems.withoutMaterializing({ FDConvStore.existingPackage(conversationId: id, root: root) }) {
-                guard FDConvStore.packageStatus(of: existing) != .notDownloaded else { return .notDownloaded(existing) }
-                target = existing
-            } else {
-                target = ConversationPackage.packageURL(root: root, conversationId: id, creationMilliseconds: creationMs)
-            }
         }
         let attachments = try ConversationPackage.read(package: source).attachments
-        try coordinate(target) { try ConversationPackage.write(jsonl: jsonl, attachments: attachments, to: $0) }
+        try coordinate(target) { package in
+            let there = try? Data(contentsOf: ConversationPackage.jsonlURL(package: package))
+            let unused = AttachmentCleanup.unused(attachments.keys, merging: [there, jsonl].compactMap(\.self))
+            try ConversationPackage.write(jsonl: jsonl, attachments: attachments.filter { !unused.contains($0.key) }, to: package)
+        }
         return .imported(Import(
             conversationId: id, creationMs: creationMs,
             title: ConversationInfo(contents: ConversationFileContents.parse(jsonl)).title, package: target,

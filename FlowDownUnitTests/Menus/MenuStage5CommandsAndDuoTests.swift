@@ -147,7 +147,7 @@ struct MenuStage5CommandsAndDuoTests {
         )
 
         // File menu: New Chat, New Chat with Template (11 items, first 9 Cmd+Opt+1..9),
-        // Duplicate, Export Markdown, Export Plain Text, Save Image presets, Delete Conversation.
+        // Duplicate, Export Markdown, Export Plain Text, Export Conversation File, Save Image presets, Delete Conversation.
         let fileMenus = try #require(builder.childrenByMenu[.file])
         #expect(maxNonInlineDepth(in: fileMenus) <= 1)
 
@@ -162,6 +162,7 @@ struct MenuStage5CommandsAndDuoTests {
         #expect(exportMD.input == "e" && exportMD.modifierFlags == .command)
 
         #expect(fileCommands.contains { $0.action == #selector(AppDelegate.exportConversationPlainTextFromMenu(_:)) })
+        #expect(fileCommands.contains { $0.action == #selector(AppDelegate.exportConversationFileFromMenu(_:)) })
 
         let deleteCmd = try #require(fileCommands.first { $0.action == #selector(AppDelegate.deleteConversationFromMenu(_:)) } as? UIKeyCommand)
         #expect(deleteCmd.input == "\u{8}" && deleteCmd.modifierFlags == [.command, .shift])
@@ -359,7 +360,7 @@ struct MenuStage5CommandsAndDuoTests {
         )
         for action: MenuActionID in [
             .newChat, .newChatWithTemplate, .duplicateConversation,
-            .exportConversationMarkdown, .exportConversationPlainText, .saveConversationImage,
+            .exportConversationMarkdown, .exportConversationPlainText, .exportConversationFile, .saveConversationImage,
             .deleteConversation, .searchConversations, .focusInput,
             .favoriteConversation, .renameConversation, .compressConversation,
             .retryMessage, .toggleTools, .previousConversation, .nextConversation,
@@ -390,7 +391,7 @@ struct MenuStage5CommandsAndDuoTests {
         empty.isConversationEmpty = true
         empty.hasRetryableMessage = false
         for action: MenuActionID in [
-            .duplicateConversation, .exportConversationMarkdown, .exportConversationPlainText,
+            .duplicateConversation, .exportConversationMarkdown, .exportConversationPlainText, .exportConversationFile,
             .saveConversationImage, .compressConversation, .retryMessage,
         ] {
             #expect(MenuCommands.validate(action: action, state: empty).isEnabled == false, "Expected \(action) disabled when empty")
@@ -401,7 +402,7 @@ struct MenuStage5CommandsAndDuoTests {
         var readOnly = normal
         readOnly.isFailedMigrationReadOnly = true
         for action: MenuActionID in [
-            .duplicateConversation, .favoriteConversation, .renameConversation,
+            .duplicateConversation, .exportConversationFile, .favoriteConversation, .renameConversation,
             .compressConversation, .retryMessage, .toggleTools, .focusInput,
         ] {
             #expect(MenuCommands.validate(action: action, state: readOnly).isEnabled == false, "Expected \(action) disabled in read-only fallback")
@@ -425,7 +426,7 @@ struct MenuStage5CommandsAndDuoTests {
         modal.hasModalPresentation = true
         for action: MenuActionID in [
             .newChat, .newChatWithTemplate, .duplicateConversation,
-            .exportConversationMarkdown, .exportConversationPlainText, .saveConversationImage,
+            .exportConversationMarkdown, .exportConversationPlainText, .exportConversationFile, .saveConversationImage,
             .deleteConversation, .searchConversations, .focusInput,
             .favoriteConversation, .renameConversation, .compressConversation,
             .retryMessage, .terminateConversation, .toggleTools,

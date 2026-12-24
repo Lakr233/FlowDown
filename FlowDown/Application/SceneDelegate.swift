@@ -99,10 +99,11 @@ private extension SceneDelegate {
     func handleIncomingURL(_ url: URL, sourceApplication: String?) {
         if url.scheme == "flowdown" { return handleFlowDownURL(url, sourceApplication: sourceApplication) }
         guard url.scheme == "file" else { return }
-        switch url.pathExtension {
+        switch url.pathExtension.lowercased() {
         case "fdmodel", "plist": importModel(from: url)
         case "fdtemplate": importTemplate(from: url)
         case "fdmcp": importMCPServer(from: url)
+        case "fdconv": importConversation(from: url)
         default: break
         }
     }
@@ -152,6 +153,17 @@ private extension SceneDelegate {
             let server = try MCPService.shared.importServer(from: data)
             let serverName = URL(string: server.endpoint)?.host ?? (server.name.isEmpty ? String(localized: "MCP Server") : server.name)
             self.mainController.queueBootMessage(text: "Successfully imported MCP server \(serverName)")
+        }
+    }
+
+    func importConversation(from url: URL) {
+        Task { @MainActor in
+            do {
+                let id = try await ConversationManager.shared.importConversationFile(at: url)
+                FlowDownLinkRouter.open(ConversationLink.Target(conversationID: id), referencingView: window)
+            } catch {
+                mainController.queueBootMessage(text: "Failed to import conversation: \(error.localizedDescription)")
+            }
         }
     }
 

@@ -58,6 +58,7 @@ enum MenuActionID: String, CaseIterable, Hashable, Sendable {
     case exportConversationDocument
     case exportConversationMarkdown
     case exportConversationPlainText
+    case exportConversationFile
     case compressConversation
     case generateChatTemplate
     case duplicateConversation
@@ -282,6 +283,12 @@ enum MenuCatalogue {
                 id: .exportConversationPlainText,
                 title: String(localized: "Export Plain Text"),
                 symbol: "doc.plaintext",
+            )
+        case .exportConversationFile:
+            MenuActionDefinition(
+                id: .exportConversationFile,
+                title: String(localized: "Export Conversation File"),
+                symbol: "doc.zipper",
             )
         case .compressConversation:
             MenuActionDefinition(

@@ -144,6 +144,7 @@ enum MenuPlanner {
             ]
             group5.append(.submenu(MenuLayout.submenu(.exportConversationDocument, sections: [exportItems], firstPickIsDefault: false)))
             if !readOnly {
+                group5.append(.item(MenuLayout.item(.exportConversationFile)))
                 group5.append(.item(MenuLayout.item(.compressConversation)))
                 group5.append(.item(MenuLayout.item(.generateChatTemplate, isDisabled: !facts.modelSupportsTools)))
                 group5.append(.item(MenuLayout.item(.duplicateConversation)))
