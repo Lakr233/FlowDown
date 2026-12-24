@@ -1860,7 +1860,8 @@ final class FDConvSession: @unchecked Sendable {
 
     /// What goes with the messages in `deleted` besides them: the files the model wrote for the user in their turn, with their
     /// steps, when the turn's last answer is among them, since their cards show below that one. In a turn stopped or failed
-    /// before any answer, the user's message or the error row takes them: a card has no Delete of its own.
+    /// before any answer the user's message takes them: a card has no Delete of its own. An error row takes none: it can be
+    /// left below another turn, whose files are not its own.
     private func fileSteps(deletedWith deleted: Set<Row.ID>) -> Set<String> {
         let rows = baseRows + tail
         guard let first = rows.firstIndex(where: { deleted.contains($0.objectId) }) else { return [] }
@@ -1868,7 +1869,7 @@ final class FDConvSession: @unchecked Sendable {
         let turn = rows[start...].prefix { $0 === rows[start] || $0.role != .user }
         let owner: Row? = if let answer = turn.last(where: { isAnswer($0) }) {
             deleted.contains(answer.objectId) ? answer : nil
-        } else if turn.contains(where: { $0.role != .toolHint && deleted.contains($0.objectId) }) {
+        } else if rows[start].role == .user, deleted.contains(rows[start].objectId) {
             // By a result: from the user's message the turn would be looked for above it.
             turn.last { $0.role == .toolHint && store.tree.entry(id: $0.objectId) != nil }
         } else {

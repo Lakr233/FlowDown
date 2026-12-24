@@ -358,15 +358,15 @@ struct FDConvWrittenFileTests {
         }
     }
 
-    enum End: CaseIterable { case stopped, stoppedThinking, failed, failedThenErrorDeleted }
+    enum End: CaseIterable { case stopped, stoppedThinking, failed }
 
     /// A card has no Delete of its own, and here no answer it would go with.
     @Test(arguments: End.allCases) @MainActor
-    func `stopped or failed before an answer, the message or the error takes the files of its turn, and only those`(_ end: End) async throws {
+    func `stopped or failed before an answer, the message takes the files of its turn, and only those`(_ end: End) async throws {
         let last: Script.Reply = switch end {
         case .stopped: .held([], then: [])
         case .stoppedThinking: .held([Script.chunk(["role": "assistant", "reasoning_content": "Now the answer."])], then: [])
-        case .failed, .failedThenErrorDeleted: .status(400, #"{"error":{"message":"Bad request from the scripted model."}}"#)
+        case .failed: .status(400, #"{"error":{"message":"Bad request from the scripted model."}}"#)
         }
         let script = try Script([
             .stream(Self.running(Self.adding("one.md", "same") + Self.adding("a.md", "A"))), .stream(Script.text("First.")),
@@ -389,9 +389,13 @@ struct FDConvWrittenFileTests {
             #expect(Self.shown(h) == ["one.md: same", "a.md: A", "two.md: same", "page.html: \(Self.page)"], "\(Self.list(h))")
             #expect(Self.files(h) == [Self.fileName("same"), Self.fileName("A"), Self.fileName(Self.page)])
 
-            let deleted = try #require(end == .failedThenErrorDeleted ? h.session.messages.last : h.session.messages.last { $0.role == .user })
-            #expect((ReplyErrorDocument.description(in: deleted.document) != nil) == (end == .failedThenErrorDeleted))
-            h.session.delete(messageIdentifier: deleted.objectId)
+            if end == .failed {
+                let error = try #require(h.session.messages.last { ReplyErrorDocument.description(in: $0.document) != nil })
+                h.session.delete(messageIdentifier: error.objectId)
+                try await Self.cleanUp(h)
+                #expect(Self.shown(h).count == 4 && Self.files(h).count == 3, "an error takes no file with it")
+            }
+            try h.session.delete(messageIdentifier: #require(h.session.messages.last { $0.role == .user }).objectId)
             try await Self.cleanUp(h)
             #expect(Self.shown(h) == ["one.md: same", "a.md: A"] && Self.files(h) == [Self.fileName("same"), Self.fileName("A")], "\(Self.files(h))")
             let list = Self.list(h)
