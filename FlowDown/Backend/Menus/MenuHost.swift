@@ -53,7 +53,7 @@ final class MenuHost {
     weak var rowTable: UITableView?
     private(set) var openSwipeID: MenuItemID?
     /// A swipe button has done its work: its row may go now, UIKit only closes it as it goes.
-    private var isSwipeDone = false
+    private(set) var isSwipeDone = false
 
     var resolvedViewController: UIViewController? {
         viewController ?? viewControllerProvider?()

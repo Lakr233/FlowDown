@@ -227,22 +227,29 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
     }
 
     private func restoreSingleSelection(_ identifier: Conversation.ID?) {
-        Set(tableView.indexPathsForSelectedRows ?? []).forEach { tableView.deselectRow(at: $0, animated: false) }
         if let identifier, let indexPath = dataSource.indexPath(for: identifier) {
             let visible = tableView.indexPathsForVisibleRows?.contains(indexPath) ?? false
             let shouldReveal = !visible && identifier != lastRevealedSelection
             lastRevealedSelection = identifier
-            tableView.selectRow(at: indexPath, animated: false, scrollPosition: shouldReveal ? .middle : .none)
+            selectOnly(indexPath, scrollPosition: shouldReveal ? .middle : .none)
         } else if dataSource.numberOfSections(in: tableView) > 0, dataSource.tableView(tableView, numberOfRowsInSection: 0) > 0 {
             let first = IndexPath(row: 0, section: 0)
             let visible = tableView.indexPathsForVisibleRows?.contains(first) ?? false
-            tableView.selectRow(at: first, animated: false, scrollPosition: visible ? .none : .middle)
+            selectOnly(first, scrollPosition: visible ? .none : .middle)
             if let replacement = Self.replacementSelection(
                 for: identifier,
                 displayed: dataSource.snapshot().itemIdentifiers,
                 isAvailable: { ConversationManager.shared.conversation(identifier: $0) != nil },
             ) { ChatSelection.shared.select(replacement) }
         }
+    }
+
+    /// A row that is selected already is left alone: it would be drawn twice for every change anywhere in the list.
+    private func selectOnly(_ indexPath: IndexPath, scrollPosition: UITableView.ScrollPosition) {
+        let selected = tableView.indexPathsForSelectedRows ?? []
+        guard selected != [indexPath] || scrollPosition != .none else { return }
+        selected.forEach { tableView.deselectRow(at: $0, animated: false) }
+        tableView.selectRow(at: indexPath, animated: false, scrollPosition: scrollPosition)
     }
 
     func updateDataSource() {
@@ -351,14 +358,19 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
                 dateSections.append(sectionDate)
             }
         }
+        let shown = dataSource.snapshot()
         var reloadedSections: Set<Date> = []
-        if dataSource.snapshot().sectionIdentifiers.count == 1, dateSections.count > 1 {
+        if shown.sectionIdentifiers.count == 1, dateSections.count > 1 {
             snapshot.reloadSections(dateSections)
             reloadedSections = Set(dateSections)
         }
         let rows = byID.mapValues(RowContent.init)
         let changedIDs = orderedIDs.filter { id in shownRows[id].map { $0 != rows[id] } ?? false }
         shownRows = rows
+        let isAsShown = shown.itemIdentifiers == orderedIDs && shown.sectionIdentifiers == snapshot.sectionIdentifiers
+            && snapshot.sectionIdentifiers.allSatisfy { shown.numberOfItems(inSection: $0) == snapshot.numberOfItems(inSection: $0) }
+        // The list is published for every change anywhere, most of them change nothing here.
+        guard !isAsShown || !changedIDs.isEmpty else { return }
         lastReconfiguredIDs = changedIDs
         let toReconfigure = reloadedSections.isEmpty ? changedIDs : changedIDs.filter { id in
             sectionByID[id].map { !reloadedSections.contains($0) } ?? true
@@ -367,7 +379,10 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
             snapshot.reconfigureItems(toReconfigure)
         }
         fullRebuildCount += 1
-        dataSource.apply(snapshot, animatingDifferences: true)
+        // While hundreds of conversations are updated the rows would never stop moving. A row its own button removes goes
+        // as always.
+        let isMigrating = DataAreaMigrationCoordinator.shared.progress.value.isMigrating
+        dataSource.apply(snapshot, animatingDifferences: !isMigrating || menuHost.isSwipeDone)
     }
 
     static func replacementSelection(for selected: Conversation.ID?, displayed: [Conversation.ID], isAvailable: (Conversation.ID) -> Bool) -> Conversation.ID? {
