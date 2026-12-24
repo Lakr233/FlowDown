@@ -251,6 +251,32 @@ struct WrittenFileCardTests {
         }
     }
 
+    /// Such as a prompt that wants a name until it gets one: Cancel only asks again, and the dialogs cover Done.
+    @Test(arguments: ["alert", "prompt"], [true, false])
+    func `a page that asks again and again can be closed, or goes on`(_ call: String, closes: Bool) async throws {
+        try await withAsyncWindow { window, controller in
+            window.windowScene = try #require(UIApplication.shared.connectedScenes.first { $0 is UIWindowScene } as? UIWindowScene)
+            let preview = HTMLPreviewController(content: "<p id='p'>page</p>")
+            controller.present(preview, animated: false)
+            let webView = try #require(preview.webView)
+            #expect(try await Self.shown(in: webView, waitingFor: "page") == "page")
+            _ = try await webView.evaluateJavaScript("setTimeout(() => { for (let n = 1; n < 9; n++) \(call)('Again ' + n); document.title = 'heard' })")
+            let answer: String.LocalizationValue = call == "alert" ? "OK" : "Cancel"
+            for _ in 1 ... 5 { try await Self.press(answer, over: preview) }
+            try await Self.press(closes ? "Close" : "Continue", over: preview)
+            if closes {
+                try await ConvTest.waitUntil(timeout: .seconds(10)) { controller.presentedViewController == nil }
+            } else {
+                try await ConvTest.waitUntil(timeout: .seconds(10)) {
+                    preview.presentedViewController.map { Self.subview(of: $0.view, UILabel.self) { $0.text == "Again 6" } != nil } ?? false
+                }
+                for _ in 6 ... 8 { try await Self.press(answer, over: preview) }
+                #expect(controller.presentedViewController === preview)
+            }
+            try await ConvTest.waitUntil(timeout: .seconds(10)) { webView.title == "heard" }
+        }
+    }
+
     /// The title is read without waiting for the page, which stands still until it hears back.
     @Test(arguments: ["alert('Sure?')", "confirm('Sure?')", "prompt('Sure?')"])
     func `a page whose window is closed under its dialog hears back`(_ call: String) async throws {
