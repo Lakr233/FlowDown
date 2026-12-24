@@ -78,6 +78,21 @@ MODEL_TOOL_FORBIDDEN_UI: list[tuple[str, re.Pattern[str]]] = [
     ("import SwiftUI", re.compile(r"^\s*import\s+SwiftUI\b", re.MULTILINE)),
 ]
 
+# Interface texts call it the authorization token, in every language.
+API_KEY_TRANSLATED_PATTERN = (
+    r"\bapi[\s-]*(?:schl\u00fcssel|[\u5bc6\u79d8\u91d1][\u94a5\u9470\u5319]|\u30ad\u30fc|\u9375|\ud0a4)"
+    r"|\b(?:claves?|cl\u00e9s?)\s+(?:de\s+(?:la\s+|l[\u2019'])?|d[\u2019'])?api\b"
+)
+API_KEY_TEXT_RE = re.compile(rf"\bapi[\s-]*keys?\b|{API_KEY_TRANSLATED_PATTERN}", re.IGNORECASE)
+# In code only words a person reads: `apiKey` and the header `x-api-key` are names.
+API_KEY_LITERAL_RE = re.compile(rf"\bapi\s+keys?\b|{API_KEY_TRANSLATED_PATTERN}", re.IGNORECASE)
+INTERFACE_CODE_PREFIXES = (
+    "FlowDown/",
+    "FlowDownFileProvider/",
+    "FlowDownTranslationProvider/",
+    "FlowDownWidgets/",
+)
+
 TEST_PREDICATE_FORBIDDEN_RE = re.compile(r"(#expect\b|#require\b|\bIssue\.record\b)")
 
 IOS26_AVAILABILITY_RE = re.compile(r"[#@]available\s*\([^)]*\biOS\s+26(?:\.\d+)?\b")
@@ -460,6 +475,36 @@ def check_product_name_localization(root: Path, tracked_files: list[str]) -> lis
                     f"[product_name_localization] English privacy policy contains '{PRODUCT_NAME_ZH}'"
                 )
 
+    return violations
+
+
+def check_no_api_key_text(root: Path, tracked_files: list[str]) -> list[str]:
+    """No text of the app or its extensions says "API key", whatever the language."""
+    violations: list[str] = []
+    for rel in tracked_files:
+        path = root / rel
+        if not path.is_file():
+            continue
+        if rel.endswith(".xcstrings"):
+            raw = path.read_text(encoding="utf-8")
+            for key, entry in json.loads(raw).get("strings", {}).items():
+                line_no = find_first_line(raw, json.dumps(key, ensure_ascii=False))
+                texts = [("key", key)]
+                for lang, unit in entry.get("localizations", {}).items():
+                    texts.extend((lang, value) for value in _iter_xcstrings_units(unit))
+                for lang, text in texts:
+                    if API_KEY_TEXT_RE.search(text):
+                        violations.append(
+                            f"{rel}:{line_no}: [no_api_key_text] {lang} says 'API key', "
+                            f"use 'authorization token': {text!r}"
+                        )
+        elif rel.endswith(".swift") and rel.startswith(INTERFACE_CODE_PREFIXES):
+            code = strip_swift_comments(path.read_text(encoding="utf-8"))
+            for match in API_KEY_LITERAL_RE.finditer(code):
+                violations.append(
+                    f"{rel}:{line_number_for_offset(code, match.start())}: [no_api_key_text] "
+                    f"text says {match.group(0)!r}, use 'authorization token'"
+                )
     return violations
 
 
@@ -1665,6 +1710,7 @@ def check_menu_unification_guards(
 
 CHECKS = [
     ("product_name_localization", check_product_name_localization),
+    ("no_api_key_text", check_no_api_key_text),
     ("shell_script_hygiene", check_shell_script_hygiene),
     ("submodule_override", check_submodule_override),
     ("ui_edge_blur_scroll_edge", check_ui_edge_blur_scroll_edge),

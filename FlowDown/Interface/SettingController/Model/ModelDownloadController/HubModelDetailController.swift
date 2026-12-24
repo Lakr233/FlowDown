@@ -11,7 +11,6 @@ class HubModelDetailController: SettingPageController {
     let card = ModelCardView()
     let markdownContainerView = UIView()
     let indicator = UIActivityIndicatorView(style: .medium)
-    let downloadButtonIndicator = UIActivityIndicatorView(style: .medium)
     var task: Task<Void, Error>?
 
     private var requiresUpdateHeight = false
@@ -142,13 +141,9 @@ class HubModelDetailController: SettingPageController {
             item.action = #selector(download)
             navigationItem.rightBarButtonItem = item
         } else {
-            navigationItem.rightBarButtonItem = nil
-            downloadButtonIndicator.startAnimating()
-            let spinnerItem = UIBarButtonItem(customView: downloadButtonIndicator)
-            spinnerItem.title = String(localized: "Download")
-            spinnerItem.accessibilityLabel = String(localized: "Download")
-            spinnerItem.applyDuoPriority(.standard)
-            navigationItem.rightBarButtonItem = spinnerItem
+            let item = UIBarButtonItem.duoItem(title: String(localized: "Download"), priority: .high)
+            item.isEnabled = false
+            navigationItem.rightBarButtonItem = item
             guard sizeTask == nil else { return }
             sizeTask = Task { [weak self] in await self?.checkDownloadSize() }
         }

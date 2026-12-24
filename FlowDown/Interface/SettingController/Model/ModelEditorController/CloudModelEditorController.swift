@@ -202,12 +202,12 @@ class CloudModelEditorController: SettingPageController {
         switch mismatch.address {
         case .endpoint:
             let now = mismatch.actualOrigin ?? model.endpoint
-            message = "The inference endpoint of this model was changed outside FlowDown.\n\nBefore: \(before)\nNow: \(now)\n\nYour API key is sent there only if you allow it."
+            message = "The inference endpoint of this model was changed outside FlowDown.\n\nBefore: \(before)\nNow: \(now)\n\nYour authorization token is sent there only if you allow it."
         case .modelList:
             let now = mismatch.actualOrigin ?? model.model_list_endpoint
-            message = "The address this model gets its model list from was changed outside FlowDown.\n\nBefore: \(before)\nNow: \(now)\n\nYour API key is sent there only if you allow it."
+            message = "The address this model gets its model list from was changed outside FlowDown.\n\nBefore: \(before)\nNow: \(now)\n\nYour authorization token is sent there only if you allow it."
         }
-        presentSettingAlert(title: "Send API Key to the New Address?", message: message, confirmTitle: "Allow", cancelTitle: "Cancel", onConfirm: { [weak self] in
+        presentSettingAlert(title: "Send the Token to the New Address?", message: message, confirmTitle: "Allow", cancelTitle: "Cancel", onConfirm: { [weak self] in
             guard let self else { return }
             do {
                 try ModelManager.shared.confirmEndpointOriginChange(mismatch, for: identifier)
