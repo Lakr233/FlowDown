@@ -492,7 +492,8 @@ class ChatView: UIView {
 
     private func removeUnusedListViews() {
         let activeIDs = Set(ConversationManager.shared.conversations.value.keys)
-        for key in messageListViews.keys where !activeIDs.contains(key) { messageListViews.removeValue(forKey: key)?.removeFromSuperview() }
+        // Never the one on the screen: a conversation opened before the update moved it is listed in lowercase since.
+        for key in messageListViews.keys where key != conversationIdentifier && !activeIDs.contains(key) { messageListViews.removeValue(forKey: key)?.removeFromSuperview() }
     }
 }
 
