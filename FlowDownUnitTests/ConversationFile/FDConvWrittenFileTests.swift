@@ -279,7 +279,9 @@ struct FDConvWrittenFileTests {
                 try await ConvTest.waitUntil(timeout: .seconds(30)) { !opened.isEmpty || controller.presentedViewController != nil }
                 return opened
             }
-            try await withAsyncWindow { _, controller in
+            try await withAsyncWindow { window, controller in
+                // In a window that is not drawn, an alert is taken down again as soon as it is presented.
+                window.windowScene = try #require(UIApplication.shared.connectedScenes.first { $0 is UIWindowScene } as? UIWindowScene)
                 let opened = try await tap(in: controller)
                 #expect(opened.isEmpty && asked.all.contains(file.lastPathComponent), "\(asked.all)")
                 controller.dismiss(animated: false)
