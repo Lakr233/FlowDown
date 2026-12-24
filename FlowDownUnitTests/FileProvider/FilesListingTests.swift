@@ -145,7 +145,7 @@
             #expect(names[known.id] == "From FlowDown.fdconv" && names[unknown.id] == "Only In The File.fdconv")
             let (addresses, folders) = f.listings { names.keys.reduce(into: [NSFileProviderItemIdentifier: URL]()) { $0[$1] = f.store.urlForItem(withPersistentIdentifier: $1) } }
             #expect(folders.isEmpty)
-            #expect(names.count == 6 && Set(addresses.values).count == 6)
+            #expect(names.count == 10 && Set(addresses.values).count == 10)
             for (id, name) in names {
                 #expect(addresses[id]?.lastPathComponent == name)
                 #expect(addresses[id] == f.addressFromTheDisk(id))
@@ -402,7 +402,7 @@
             Self.anchor(enumerator)
             try FileManager.default.removeItem(at: goes.url)
             let changes = Self.changes(enumerator, from: anchor)
-            #expect(changes.deleted == [goes.id.rawValue])
+            #expect(changes.deleted == (isWorkingSet ? [] : ["convfold:\(goes.path)"]) + [goes.id.rawValue])
             let names = Self.items(enumerator).names
             #expect(names.contains("Stays.fdconv") && !names.contains("Goes.fdconv"))
             let told = try #require(changes.anchor)
@@ -464,14 +464,14 @@
             defer { f.cleanup() }
             let added = try f.add(1, title: "Old")
             let enumerator = Self.enumerator(.container(Self.dayId), f)
-            #expect(Self.items(enumerator).names == ["Old.fdconv"])
+            #expect(Self.items(enumerator).names == ["Old.fdconv", "Old"])
             try f.writeTitles([added.path: "New"])
             // What Files shows after this is what it was given here.
             var shown = Self.items(enumerator).names
             let anchor = try #require(Self.anchor(enumerator))
             let updated = Self.changes(enumerator, from: anchor).updated
             if !updated.isEmpty { shown = Set(updated.map(\.filename)) }
-            #expect(shown == ["New.fdconv"])
+            #expect(shown == ["New.fdconv", "New"])
         }
 
         @Test
@@ -483,9 +483,9 @@
             Self.anchor(enumerator)
             let goes = try f.add(2, title: "Goes")
             let anchor = try #require(Self.anchor(enumerator))
-            #expect(Self.items(enumerator).names == ["Stays.fdconv", "Goes.fdconv"])
+            #expect(Self.items(enumerator).names == ["Stays.fdconv", "Stays", "Goes.fdconv", "Goes"])
             try FileManager.default.removeItem(at: goes.url)
-            #expect(Self.changes(enumerator, from: anchor).deleted == [goes.id.rawValue])
+            #expect(Self.changes(enumerator, from: anchor).deleted == ["convfold:\(goes.path)", goes.id.rawValue])
         }
 
         enum Drop: CaseIterable, Sendable { case age, clockSetBack, invalidate, changes, changeInFiles, error }
@@ -510,7 +510,8 @@
             }
             let items = f.listings { Self.items(enumerator) }
             #expect(!items.folders.isEmpty)
-            #expect(items.value.names == ["One.fdconv", drop == .changeInFiles ? "Renamed.fdconv" : "Two.fdconv"])
+            let second = drop == .changeInFiles ? "Renamed" : "Two"
+            #expect(items.value.names == ["One.fdconv", "One", "\(second).fdconv", second])
         }
 
         @Test
@@ -524,7 +525,7 @@
             Self.anchor(enumerator)
             try f.add(2, title: "Two")
             #expect(await ModelTest.eventually(deadline: .seconds(30)) { signals.withLock { $0 } > 0 })
-            #expect(Self.items(enumerator).names == ["One.fdconv", "Two.fdconv"])
+            #expect(Self.items(enumerator).names == ["One.fdconv", "One", "Two.fdconv", "Two"])
         }
     }
 
