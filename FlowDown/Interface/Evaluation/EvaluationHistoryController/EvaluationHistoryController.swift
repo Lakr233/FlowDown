@@ -188,10 +188,7 @@ class EvaluationHistoryController: UIViewController, UITableViewDelegate, UIDocu
         guard let id = dataSource.itemIdentifier(for: indexPath),
               let session = sessions.first(where: { $0.id == id })
         else { return nil }
-        return menuHost.trailingSwipeActions(
-            for: EvaluationMenuExecutor.sessionSubject(for: session),
-            facts: MenuFacts(),
-        )
+        return menuHost.trailingSwipeActions { (EvaluationMenuExecutor.sessionSubject(for: session), MenuFacts()) }
     }
 
     func tableView(_: UITableView, contextMenuConfigurationForRowAt indexPath: IndexPath, point _: CGPoint) -> UIContextMenuConfiguration? {

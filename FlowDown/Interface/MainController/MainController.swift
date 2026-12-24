@@ -88,6 +88,8 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
 
     var isSidebarCollapsed: Bool {
         didSet {
+            // Nobody closes a row that was left open in a list out of sight, and the list keeps still for it.
+            if isSidebarCollapsed { sidebar.conversationSelectionView.menuHost.closeSwipe() }
             guard oldValue != isSidebarCollapsed, !isAdaptingSidebarToLayout else { return }
             if sidebarPresentation != .drawer { UserDefaults.standard.set(isSidebarCollapsed, forKey: Self.sidebarCollapsedKey) }
             UIImpactFeedbackGenerator(style: .light).impactOccurred()

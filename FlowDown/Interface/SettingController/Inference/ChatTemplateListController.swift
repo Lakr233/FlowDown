@@ -52,6 +52,7 @@ class ChatTemplateListController: UIViewController {
             $0.register(Cell.self, forCellReuseIdentifier: "Cell")
         }
         dataSource.defaultRowAnimation = .fade
+        menuHost.rowTable = tableView
         tableView.snp.makeConstraints { $0.edges.equalToSuperview() }
 
         navigationItem.rightBarButtonItem = MenuHost.barButtonItem(
@@ -69,7 +70,7 @@ class ChatTemplateListController: UIViewController {
     }
 
     func reload(items: [ChatTemplate.ID], animated: Bool) {
-        if menuHost.isShowingContextMenu {
+        if menuHost.isHoldingRow {
             let validIDs = Set(items.map(\.uuidString))
             menuHost.dismissContextMenu(in: tableView) { itemID in
                 validIDs.contains(itemID.payload)
@@ -91,7 +92,7 @@ class ChatTemplateListController: UIViewController {
         snapshot.appendItems(items)
         dataSource.apply(snapshot, animatingDifferences: animated)
         Task { @MainActor [weak self] in
-            guard let self, !menuHost.isShowingContextMenu else { return }
+            guard let self, !menuHost.isHoldingRow else { return }
             var snapshot = dataSource.snapshot()
             snapshot.reconfigureItems(tableView.indexPathsForVisibleRows?.compactMap { self.dataSource.itemIdentifier(for: $0) } ?? [])
             dataSource.apply(snapshot, animatingDifferences: animated)
@@ -179,10 +180,20 @@ extension ChatTemplateListController: UITableViewDelegate, UIDocumentPickerDeleg
     }
 
     func tableView(_: UITableView, trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
-        guard let itemID = dataSource.itemIdentifier(for: indexPath),
-              let subject = ChatTemplateMenuExecutor.subject(for: itemID)
-        else { return nil }
-        return menuHost.trailingSwipeActions(for: subject, facts: MenuFacts())
+        guard let itemID = dataSource.itemIdentifier(for: indexPath) else { return nil }
+        return menuHost.trailingSwipeActions { ChatTemplateMenuExecutor.subject(for: itemID).map { ($0, MenuFacts()) } }
+    }
+
+    func tableView(_: UITableView, willBeginEditingRowAt indexPath: IndexPath) {
+        menuHost.swipeWillOpen(identifier: dataSource.itemIdentifier(for: indexPath).map(MenuItemID.chatTemplate))
+    }
+
+    func tableView(_: UITableView, didEndEditingRowAt _: IndexPath?) {
+        menuHost.rowWasLetGo()
+    }
+
+    func tableView(_: UITableView, dragSessionDidEnd _: UIDragSession) {
+        menuHost.rowWasLetGo()
     }
 
     func tableView(_: UITableView, contextMenuConfigurationForRowAt indexPath: IndexPath, point _: CGPoint) -> UIContextMenuConfiguration? {

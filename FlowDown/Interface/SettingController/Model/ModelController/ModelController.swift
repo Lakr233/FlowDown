@@ -49,10 +49,10 @@ extension SettingController.SettingContent {
         var cancellable: Set<AnyCancellable> = []
 
         @TypedStorage(key: "ModelController.showCloudModel", defaultValue: true)
-        var showCloudModels { didSet { updateDataSource() } }
+        var showCloudModels { didSet { showOtherModels() } }
 
         @TypedStorage(key: "ModelController.showLocalModel", defaultValue: true)
-        var showLocalModels { didSet { updateDataSource() } }
+        var showLocalModels { didSet { showOtherModels() } }
 
         lazy var addItem = MenuHost.barButtonItem(
             title: String(localized: "Add Model"),
@@ -101,6 +101,7 @@ extension SettingController.SettingContent {
                 $0.dragInteractionEnabled = true
             }
             dataSource.defaultRowAnimation = .fade
+            menuHost.rowTable = tableView
             view.addSubview(tableView)
             tableView.snp.makeConstraints { $0.edges.equalToSuperview() }
             navigationItem.rightBarButtonItems = [addItem, filterBarItem]
@@ -116,8 +117,14 @@ extension SettingController.SettingContent {
             }
         }
 
+        /// Asked for by the person: a row left open does not keep the list from changing.
+        func showOtherModels() {
+            menuHost.closeSwipe()
+            updateDataSource()
+        }
+
         func updateDataSource() {
-            if menuHost.isShowingContextMenu {
+            if menuHost.isHoldingRow {
                 let localIDs = Set(ModelManager.shared.localModels.value.map(\.id))
                 let cloudIDs = Set(ModelManager.shared.cloudModels.value.map(\.id))
                 menuHost.dismissContextMenu(in: tableView) { itemID in
@@ -148,7 +155,7 @@ extension SettingController.SettingContent {
         }
 
         func updateVisibleItems() {
-            if menuHost.isShowingContextMenu {
+            if menuHost.isHoldingRow {
                 guard !hasPendingVisibleItemsUpdate else { return }
                 hasPendingVisibleItemsUpdate = true
                 menuHost.afterContextMenuCloses { [weak self] in
@@ -235,10 +242,20 @@ extension SettingController.SettingContent.ModelController: UITableViewDelegate,
     }
 
     func tableView(_: UITableView, trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
-        guard let item = dataSource.itemIdentifier(for: indexPath),
-              let subject = menuSubject(for: item)
-        else { return nil }
-        return menuHost.trailingSwipeActions(for: subject, facts: MenuFacts())
+        guard let item = dataSource.itemIdentifier(for: indexPath) else { return nil }
+        return menuHost.trailingSwipeActions { [weak self] in self?.menuSubject(for: item).map { ($0, MenuFacts()) } }
+    }
+
+    func tableView(_: UITableView, willBeginEditingRowAt indexPath: IndexPath) {
+        menuHost.swipeWillOpen(identifier: dataSource.itemIdentifier(for: indexPath).map { .model($0.identifier) })
+    }
+
+    func tableView(_: UITableView, didEndEditingRowAt _: IndexPath?) {
+        menuHost.rowWasLetGo()
+    }
+
+    func tableView(_: UITableView, dragSessionDidEnd _: UIDragSession) {
+        menuHost.rowWasLetGo()
     }
 
     func tableView(_: UITableView, contextMenuConfigurationForRowAt indexPath: IndexPath, point _: CGPoint) -> UIContextMenuConfiguration? {
@@ -277,7 +294,7 @@ extension SettingController.SettingContent.ModelController: UITableViewDelegate,
         perform(#selector(commitSearch), with: nil, afterDelay: 0.25)
     }
 
-    @objc func commitSearch() { updateDataSource() }
+    @objc func commitSearch() { showOtherModels() }
 
     func documentPicker(_: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
         urls.forEach { _ = $0.startAccessingSecurityScopedResource() }

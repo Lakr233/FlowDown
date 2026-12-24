@@ -49,6 +49,12 @@ final class MenuHost {
     private(set) var openContextMenuID: MenuItemID?
     private var afterCloseQueue: [@MainActor () -> Void] = []
 
+    /// The table of a list that changes by itself and has rows to swipe or drag.
+    weak var rowTable: UITableView?
+    private(set) var openSwipeID: MenuItemID?
+    /// A swipe button has done its work: its row may go now, UIKit only closes it as it goes.
+    private(set) var isSwipeDone = false
+
     var resolvedViewController: UIViewController? {
         viewController ?? viewControllerProvider?()
     }
@@ -81,6 +87,11 @@ final class MenuHost {
     func contextMenuWillEnd() {
         isShowingContextMenu = false
         openContextMenuID = nil
+        runWaitingWork()
+    }
+
+    private func runWaitingWork() {
+        guard !isHoldingRow else { return }
         let queued = afterCloseQueue
         afterCloseQueue.removeAll()
         for work in queued {
@@ -88,8 +99,9 @@ final class MenuHost {
         }
     }
 
+    /// Runs `work` when no row is held any more: its context menu, its swipe buttons and the drag are over.
     func afterContextMenuCloses(_ work: @escaping @MainActor () -> Void) {
-        if isShowingContextMenu {
+        if isHoldingRow {
             afterCloseQueue.append(work)
         } else {
             work()
@@ -111,6 +123,7 @@ final class MenuHost {
         ifRowIsGone isPresent: (MenuItemID) -> Bool,
     ) {
         dismissContextMenu(in: tableView.contextMenuInteraction, ifRowIsGone: isPresent)
+        if let openSwipeID, !isPresent(openSwipeID) { closeSwipe() }
     }
 
     func dismissContextMenu(
@@ -118,6 +131,36 @@ final class MenuHost {
         ifRowIsGone isPresent: (MenuItemID) -> Bool,
     ) {
         dismissContextMenu(in: collectionView.contextMenuInteraction, ifRowIsGone: isPresent)
+    }
+
+    // MARK: - Swipe & Drag Freeze
+
+    /// True while the person has hold of a row: its context menu or its swipe buttons are open, or it is dragged. A
+    /// change to the list would take the row away from under the finger. The table is asked each time, because it does
+    /// not always say when a swipe is over.
+    var isHoldingRow: Bool {
+        if isShowingContextMenu { return true }
+        guard let rowTable, rowTable.window != nil else { return false }
+        if rowTable.hasActiveDrag { return true }
+        guard !isSwipeDone else { return false }
+        return rowTable.isEditing || openSwipeID != nil && rowTable.visibleCells.contains(where: \.configurationState.isSwiped)
+    }
+
+    func swipeWillOpen(identifier: MenuItemID?) {
+        openSwipeID = identifier
+        isSwipeDone = false
+    }
+
+    func closeSwipe() {
+        openSwipeID = nil
+        rowTable?.setEditing(false, animated: true)
+    }
+
+    /// A swipe or a drag is over. UIKit still works on the row when it says so, and the next one may be opening already.
+    func rowWasLetGo() {
+        openSwipeID = nil
+        isSwipeDone = false
+        DispatchQueue.main.async { [weak self] in self?.runWaitingWork() }
     }
 
     // MARK: - Confirmation & Execution
@@ -337,30 +380,34 @@ final class MenuHost {
         }
     }
 
-    func leadingSwipeActions(
-        for subject: MenuSubject,
-        facts: MenuFacts,
-    ) -> UISwipeActionsConfiguration? {
-        let plan = MenuPlanner.plan(
-            subject: subject,
-            place: place,
-            surface: .leadingSwipe,
-            facts: facts,
-        )
-        return makeRenderer(for: subject).swipeConfiguration(for: plan, edge: .leadingSwipe)
+    /// `row` gives the row as it is now. It is asked again when a button is tapped: the list keeps still meanwhile, what
+    /// it shows does not.
+    func leadingSwipeActions(for row: @escaping @MainActor () -> (subject: MenuSubject, facts: MenuFacts)?) -> UISwipeActionsConfiguration? {
+        swipeActions(.leadingSwipe, for: row)
     }
 
-    func trailingSwipeActions(
-        for subject: MenuSubject,
-        facts: MenuFacts,
+    func trailingSwipeActions(for row: @escaping @MainActor () -> (subject: MenuSubject, facts: MenuFacts)?) -> UISwipeActionsConfiguration? {
+        swipeActions(.trailingSwipe, for: row)
+    }
+
+    private func swipeActions(
+        _ surface: MenuSurface,
+        for row: @escaping @MainActor () -> (subject: MenuSubject, facts: MenuFacts)?,
     ) -> UISwipeActionsConfiguration? {
-        let plan = MenuPlanner.plan(
-            subject: subject,
-            place: place,
-            surface: .trailingSwipe,
-            facts: facts,
-        )
-        return makeRenderer(for: subject).swipeConfiguration(for: plan, edge: .trailingSwipe)
+        guard let (subject, facts) = row() else { return nil }
+        let plan = MenuPlanner.plan(subject: subject, place: place, surface: surface, facts: facts)
+        return makeRenderer(for: subject).swipeConfiguration(for: plan, edge: surface) { [weak self] item in
+            guard let self, let (subject, facts) = row() else { return false }
+            let items = MenuPlanner.plan(subject: subject, place: place, surface: surface, facts: facts).sections.joined()
+            for case let .item(now) in items where now.action == item.action && !now.isDisabled {
+                execute(now, subject: subject)
+                guard !now.confirms else { return false }
+                isSwipeDone = true
+                DispatchQueue.main.async { [weak self] in self?.runWaitingWork() }
+                return true
+            }
+            return false
+        }
     }
 
     func accessibilityCustomActions(

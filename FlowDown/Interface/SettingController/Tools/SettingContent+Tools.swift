@@ -120,6 +120,7 @@ extension SettingController.SettingContent {
                 $0.dragInteractionEnabled = true
             }
             _ = mcpDataSource
+            menuHost.rowTable = mcpTableView
             applyMCPServers([])
             stackView.addArrangedSubview(mcpTableView)
 
@@ -135,7 +136,7 @@ extension SettingController.SettingContent {
         }
 
         func applyMCPServers(_ serverIDs: [ModelContextServer.ID]) {
-            if menuHost.isShowingContextMenu {
+            if menuHost.isHoldingRow {
                 let validIDs = Set(serverIDs)
                 menuHost.dismissContextMenu(in: mcpTableView) { itemID in
                     validIDs.contains(itemID.payload)
@@ -290,10 +291,23 @@ extension SettingController.SettingContent.ToolsController: UITableViewDelegate,
     }
 
     func tableView(_: UITableView, trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
-        guard case let .server(clientId) = mcpDataSource.itemIdentifier(for: indexPath),
-              let subject = MCPServerMenuExecutor.subject(for: clientId, allowSyntheticFallback: true)
-        else { return nil }
-        return menuHost.trailingSwipeActions(for: subject, facts: MenuFacts())
+        guard case let .server(clientId) = mcpDataSource.itemIdentifier(for: indexPath) else { return nil }
+        return menuHost.trailingSwipeActions {
+            MCPServerMenuExecutor.subject(for: clientId, allowSyntheticFallback: true).map { ($0, MenuFacts()) }
+        }
+    }
+
+    func tableView(_: UITableView, willBeginEditingRowAt indexPath: IndexPath) {
+        guard case let .server(clientId) = mcpDataSource.itemIdentifier(for: indexPath) else { return }
+        menuHost.swipeWillOpen(identifier: .mcpServer(clientId))
+    }
+
+    func tableView(_: UITableView, didEndEditingRowAt _: IndexPath?) {
+        menuHost.rowWasLetGo()
+    }
+
+    func tableView(_: UITableView, dragSessionDidEnd _: UIDragSession) {
+        menuHost.rowWasLetGo()
     }
 
     func tableView(_: UITableView, leadingSwipeActionsConfigurationForRowAt _: IndexPath) -> UISwipeActionsConfiguration? { nil }
