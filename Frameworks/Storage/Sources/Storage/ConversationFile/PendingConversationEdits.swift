@@ -186,9 +186,15 @@ public enum PendingConversationEdits {
 
     /// The pending edit matching `conversationId` or `packagePath`, if any.
     public static func matching(conversationId: String?, packagePath: String?, in file: URL) -> PendingConversationEdit? {
-        let found = all(in: file).filter { $0.matches(conversationId: conversationId, packagePath: packagePath) }
-        // One made to this conversation goes before one made to whatever was at the path.
-        return found.first { $0.conversationId != nil && $0.conversationId == conversationId?.lowercased() } ?? found.first
+        matching(conversationId: conversationId, packagePath: packagePath, among: all(in: file))
+    }
+
+    /// All edits in `edits` for `conversationId` or `packagePath` as one. There can be two: one knows only the id, the other
+    /// only the path.
+    public static func matching(conversationId: String?, packagePath: String?, among edits: [PendingConversationEdit]) -> PendingConversationEdit? {
+        let found = edits.filter { $0.matches(conversationId: conversationId, packagePath: packagePath) }.sorted { $0.updatedAtMs < $1.updatedAtMs }
+        guard let oldest = found.first else { return nil }
+        return found.dropFirst().reduce(oldest) { $0.merging($1) }
     }
 
     /// Records `edit` in `file`, merging with any existing pending edit for the same conversation or package path. When it

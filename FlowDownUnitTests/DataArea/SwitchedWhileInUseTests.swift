@@ -349,16 +349,25 @@ struct SwitchedWhileInUseTests {
             await device.settle()
             try #require(manager.conversation(identifier: id) == nil)
 
-            if change == .off { _ = try await device.setSync(true) }
+            let title = change == .off ? "Rye bread" : "Rye loaf"
+            if change == .off {
+                _ = try await device.setSync(true)
+            } else {
+                // Named once more, in the row it has until it is downloaded. This edit has only its place, the first only its id.
+                let row = ConversationIndex.placeholderId(forPackagePath: path)
+                try #require(manager.conversation(identifier: row) != nil)
+                manager.editConversation(identifier: row) { $0.update(\.title, to: title) }
+                await device.settle()
+            }
             let area = try #require(FDConvDataArea.activeArea)
             try #require(area.kind == .iCloud)
             try ConversationPackage.write(jsonl: jsonl, attachments: [:], to: package)
             try FileManager.default.removeItem(at: placeholder)
             try await Self.listAgain(on: device)
             try await ConvTest.waitUntil(timeout: .seconds(30)) { manager.conversation(identifier: id) != nil && !manager.isConversationDownloading(id) }
-            #expect(manager.conversation(identifier: id)?.title == "Rye bread")
+            #expect(manager.conversation(identifier: id)?.title == title)
             #expect(manager.conversation(identifier: id)?.isFavorite == true)
-            #expect(try ConversationInfo(contents: ConvArea.contents(package)).title == "Rye bread")
+            #expect(try ConversationInfo(contents: ConvArea.contents(package)).title == title)
             #expect(Self.messages(of: id, in: area) == ["Question", "Answer"])
             #expect(PendingConversationEdits.all(in: PendingConversationEdits.fileURL(root: area.conversationsURL)).isEmpty)
         }
