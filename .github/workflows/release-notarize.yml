@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - "*.*.*"
+  # A run started by hand makes the notarized ZIP of that branch and publishes nothing.
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -13,15 +15,22 @@ jobs:
     name: Notarize macOS build
     runs-on: macos-26
     env:
-      VERSION: ${{ github.ref_name }}
+      # A branch name can hold a slash, which would end up in the file name.
+      VERSION: ${{ github.event_name == 'workflow_dispatch' && format('trial-{0}', github.run_number) || github.ref_name }}
     steps:
       - name: Validate ref
         id: tag_check
         run: |
           set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "Started by hand: the ZIP is kept as an artifact, no release is made." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           if [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "ok=true" >> "$GITHUB_OUTPUT"
-            echo "mode=tag" >> "$GITHUB_OUTPUT"
+            echo "publish=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "ok=false" >> "$GITHUB_OUTPUT"
@@ -73,19 +82,20 @@ jobs:
             BuildArtifacts/macos-notary.xcresult
           if-no-files-found: error
           retention-days: 7
-      - name: Create release (replace if exists)
-        if: steps.tag_check.outputs.ok == 'true'
+      - name: Create release (unless one was prepared)
+        if: steps.tag_check.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          # A draft written before the tag was pushed keeps its notes and its pre-release mark.
           if gh release view "${VERSION}" >/dev/null 2>&1; then
-            echo "Release ${VERSION} already exists; deleting to replace"
-            gh release delete "${VERSION}" --yes
+            echo "Release ${VERSION} already exists; keeping its notes"
+          else
+            gh release create "${VERSION}" --title "${VERSION}" --notes "Automated release for ${VERSION}"
           fi
-          gh release create "${VERSION}" --title "${VERSION}" --notes "Automated release for ${VERSION}"
       - name: Upload notarized ZIP to release
-        if: steps.tag_check.outputs.ok == 'true'
+        if: steps.tag_check.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ env.VERSION }}
