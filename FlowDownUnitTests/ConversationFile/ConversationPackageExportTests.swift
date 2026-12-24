@@ -199,6 +199,26 @@ struct ConversationPackageExportTests {
     }
 
     @Test
+    func `a conversation opened while everything is being erased is a new one, which stays`() throws {
+        try Self.withPlace("import-erasing") { sandbox, place in
+            let copy = try Self.export(place, to: sandbox)
+            let root = place.area.conversationsURL, erasedAt = C.now()
+            let record = EraseRecord.everything(in: place.area, token: nil, erasedAt: erasedAt, listed: [], alsoSmallFiles: [], localModels: [])
+            ConversationsBeingErased.set(record, root: root)
+            defer { ConversationsBeingErased.set(nil, root: root) }
+
+            let imported = try Self.open(copy, in: place.area)
+            for conversation in record.conversations {
+                _ = try ConversationDeletion.erase(conversation, erasedAt: erasedAt, root: root, writesMarker: true)
+            }
+            #expect(FDConvStore.packages(root: root).map(\.lastPathComponent) == [imported.package.lastPathComponent])
+            #expect(try ConvArea.contents(imported.package).lines.count == 3)
+            #expect(Set(ConversationConflictTests.attachments(imported.package)) == Set([C.one, C.two, C.three].map(C.name)))
+            #expect(try Self.open(copy, in: place.area).conversationId == imported.conversationId, "opened again once it is over it is still one")
+        }
+    }
+
+    @Test
     func `an id in capitals is the same conversation, whichever of the two has it`() throws {
         try Self.withPlace("import-capitals") { sandbox, place in
             let lower = try Self.export(place, to: sandbox, "lower"), upper = try Self.export(place, to: sandbox, "upper")

@@ -174,19 +174,28 @@ public enum FilesConversationChange {
     }
 
     /// Imports a package into the conversations under `root`. A conversation deleted there comes back under a new id made
-    /// from the old one and the time of its delete, the same on every device. One that is there takes what is new, and the
-    /// files its messages still name. A file whose content is not what its name says is left out: it would take the place of
-    /// the right one. `coordinate` runs the writing with the target package.
+    /// from the old one and the time of its delete, the same on every device, also while "Erase All Data" is still to remove
+    /// it. One that is there takes what is new, and the files its messages still name. A file whose content is not what its
+    /// name says is left out: it would take the place of the right one. `coordinate` runs the writing with the target package.
     public static func importPackage(
         _ source: URL, root: URL, coordinate: (URL, (URL) throws -> Void) throws -> Void,
     ) throws -> ImportStep {
         let (data, contents, ownId) = try contents(ofPackageFromOutside: source)
         let creationMs = try creationMs(ofConversationFromOutside: contents)
         var id = ownId
+        let beingErased = ConversationsBeingErased.deletionTimes(root: root)
         // The one that came back may have been deleted too.
-        while let marker = ConversationDeletion.marker(at: ConversationDeletion.markerURL(root: root, conversationId: id)) {
-            guard case let .deletedAt(deletedAtMs) = marker else { return .notDownloaded(ConversationDeletion.markerURL(root: root, conversationId: id)) }
-            id = restoredConversationId(oldId: id, deletedAtMs: deletedAtMs)
+        while true {
+            let markerURL = ConversationDeletion.markerURL(root: root, conversationId: id)
+            if let marker = ConversationDeletion.marker(at: markerURL) {
+                guard case let .deletedAt(deletedAtMs) = marker else { return .notDownloaded(markerURL) }
+                id = restoredConversationId(oldId: id, deletedAtMs: deletedAtMs)
+            } else if let erasedAt = beingErased[id] {
+                // It goes any moment, with what would be merged into it.
+                id = restoredConversationId(oldId: id, deletedAtMs: erasedAt)
+            } else {
+                break
+            }
         }
         let imported = id == ownId ? contents : rewriteConversationContents(contents, newConversationId: id)
         let target: URL
