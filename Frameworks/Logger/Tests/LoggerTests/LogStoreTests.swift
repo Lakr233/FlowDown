@@ -45,6 +45,32 @@ struct LogStoreTests {
         }
     }
 
+    @Test func whatOlderVersionsWrote_isGoneAtTheStart_andIsNeverShared() throws {
+        let fm = FileManager.default
+        let directory = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let logs = LogStore.logDirectory(baseDirectory: directory)
+        try fm.createDirectory(at: logs, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: directory) }
+        func writeAsBefore() throws {
+            for name in ["FlowDown.log"] + (1 ... 5).map({ "FlowDown.log.\($0)" }) {
+                try Data("my message, my key\n".utf8).write(to: logs.appendingPathComponent(name))
+            }
+        }
+        func shared(after line: String) throws -> [String] {
+            let store = LogStore(directory: directory)
+            store.append(level: .info, category: "Tests", message: line)
+            let text = String(decoding: store.readRecent(), as: UTF8.self)
+            #expect(try text == store.readTail() && fm.contentsOfDirectory(atPath: logs.path) == [store.logFileURL.lastPathComponent])
+            return text.split(separator: "\n").compactMap { $0.split(separator: " ").last.map(String.init) }
+        }
+        try writeAsBefore()
+        #expect(try shared(after: "first") == ["first"])
+        #expect(try shared(after: "second") == ["first", "second"])
+        // An older version was used once more in between.
+        try writeAsBefore()
+        #expect(try shared(after: "third") == ["first", "second", "third"])
+    }
+
     @Test func errorsAreLoggedWithoutWhatTheySay_andPathsWithoutTheUser() throws {
         let room = NSError(domain: NSPOSIXErrorDomain, code: 28)
         let error = NSError(domain: NSCocoaErrorDomain, code: 640, userInfo: [NSLocalizedDescriptionKey: "Secret", NSUnderlyingErrorKey: room])
