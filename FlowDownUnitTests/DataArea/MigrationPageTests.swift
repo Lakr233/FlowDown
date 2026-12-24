@@ -435,6 +435,152 @@ struct MigrationPageTests {
         }
     }
 
+    /// What turns or fills on a page, also inside a button.
+    @MainActor
+    private static func indicators(in view: UIView) -> [UIView] {
+        guard !view.isHidden, view.alpha > 0 else { return [] }
+        let isOne = view is UIActivityIndicatorView || view is UIProgressView
+            || (view as? UIButton)?.configuration?.showsActivityIndicator == true
+        return (isOne ? [view] : []) + view.subviews.flatMap(indicators)
+    }
+
+    private struct Shown {
+        let name: String
+        let snapshot: MigrationFlowSnapshot
+        let deletion: OldDataDeletionRun.Phase
+        /// The title of the only row with a spinner or a bar.
+        let working: String?
+
+        init(_ name: String, _ snapshot: MigrationFlowSnapshot, deletion: OldDataDeletionRun.Phase = .none, working: String?) {
+            self.name = name
+            self.snapshot = snapshot
+            self.deletion = deletion
+            self.working = working
+        }
+    }
+
+    @MainActor
+    private static var everyPage: [Shown] {
+        typealias Change = (inout MigrationFlowSnapshot) -> Void
+        let fresh: Change = { ($0.smallFilesCompleted, $0.conversationsCompleted) = (false, false) }
+        let unmoved: Change = { $0.conversationsCompleted = false }
+        let moving: Change = { ($0.isMovingPulledHistory, $0.legacyCloudPullCompleted) = (true, true) }
+        let missing: Change = {
+            fresh(&$0)
+            ($0.isDeviceGoneThrough, $0.isFirstUpgrade, $0.deviceConversationCount) = (true, true, 312)
+        }
+        let failed: Change = { ($0.conversationFailedCount, $0.totalFailedCount, $0.deviceConversationTotal) = (3, 3, 312) }
+        func both(_ changes: Change...) -> Change { { snapshot in changes.forEach { $0(&snapshot) } } }
+        let alone: Change = { $0.showsLegacyCloudStep = false }
+        let (models, conversations, history) = (
+            MigrationStepKind.smallFiles.localizedTitle, MigrationStepKind.conversations.localizedTitle, MigrationStepKind.legacyCloud.localizedTitle,
+        )
+        return [
+            Shown("just opened", snapshot(.idle, 0, of: 0, fresh), working: nil),
+            Shown("models", snapshot(.smallFiles, 1, of: 4, fresh), working: models),
+            Shown("conversations, not counted yet", snapshot(.conversations, 0, of: 0, unmoved), working: conversations),
+            Shown("conversations", snapshot(.conversations, 128, of: 312, unmoved), working: conversations),
+            Shown("conversations, without iCloud", snapshot(.conversations, 128, of: 312, both(unmoved, alone)), working: conversations),
+            Shown("asking iCloud", snapshot(.pullingLegacyCloud), working: history),
+            Shown("reading", snapshot(.pullingLegacyCloud, 3335), working: history),
+            Shown("history, its models", snapshot(.smallFiles, 1, of: 4, moving), working: history),
+            Shown("history, not counted yet", snapshot(.conversations, 0, of: 0, moving), working: history),
+            Shown("history", snapshot(.conversations, 12, of: 46, moving), working: history),
+
+            Shown("something is missing, launched again", snapshot(.idle, 0, of: 0, missing), working: nil),
+            Shown("something is missing, models again", snapshot(.smallFiles, 1, of: 4, missing), working: models),
+            Shown("something is missing, conversations again", snapshot(.conversations, 128, of: 312, missing), working: conversations),
+            Shown("something is missing, reading", snapshot(.pullingLegacyCloud, 3335, of: 0, missing), working: history),
+            Shown("something is missing, history, its models", snapshot(.smallFiles, 1, of: 4, both(missing, moving)), working: history),
+            Shown("something is missing, history", snapshot(.conversations, 12, of: 46, both(missing, moving)), working: history),
+            Shown("something is missing, finished", snapshot(.completed, 0, of: 0, missing), working: nil),
+
+            Shown("waiting for downloads", finished { ($0.isUnfinished, $0.isWaitingForDownload) = (true, true) }, working: nil),
+            Shown("waiting for iCloud", finished { ($0.isUnfinished, $0.legacyCloudPullDeferred) = (true, true) }, working: nil),
+            Shown("stopped", snapshot(.stopped, 12, of: 46), working: nil),
+            Shown("stopped with failures", snapshot(.stopped, 12, of: 46, failed), working: nil),
+            Shown("finished with failures", finished(failed), working: nil),
+            Shown("retry, models", snapshot(.smallFiles, 0, of: 0, failed), working: models),
+            Shown("retry, conversations", snapshot(.conversations, 1, of: 312, both(failed, unmoved)), working: conversations),
+            Shown("retry, reading", snapshot(.pullingLegacyCloud, 0, of: 0, failed), working: history),
+            Shown("retry, history", snapshot(.conversations, 1, of: 46, both(failed, moving)), working: history),
+            Shown("Migrate Data", snapshot(.smallFiles, 0, of: 0) { $0.isReimportMode = true }, working: models),
+            Shown("finished", finished(), working: nil),
+
+            Shown("deleting", finished(), deletion: .running, working: String(localized: "Deleting…")),
+            Shown("deleting while models are moved", snapshot(.smallFiles, 1, of: 4), deletion: .running, working: models),
+            Shown("deleting while conversations are moved", snapshot(.conversations, 128, of: 312), deletion: .running, working: conversations),
+            Shown("deleting while it is read", snapshot(.pullingLegacyCloud, 40), deletion: .running, working: history),
+            Shown("deleting while the history is moved", snapshot(.conversations, 12, of: 46, moving), deletion: .running, working: history),
+            Shown("deleting, stopped", snapshot(.stopped), deletion: .running, working: nil),
+            Shown("deleted", finished(), deletion: .done, working: nil),
+        ]
+    }
+
+    /// Never one in the header and one in a row, nor in two rows.
+    @Test @MainActor
+    func `the whole page has at most one spinner or bar, in the row that is worked on`() throws {
+        let coordinator = DataAreaMigrationCoordinator.shared
+        let before = coordinator.uiSnapshot.value
+        defer {
+            coordinator.uiSnapshot.send(before)
+            OldDataDeletionRun.shared.phase.send(.none)
+        }
+        func check(_ page: MigrationProgressPage, _ window: UIWindow, _ shown: Shown, _ how: String) {
+            window.layoutIfNeeded()
+            page.tableView.layoutIfNeeded()
+            let rows = Self.indicators(in: window).map { view in
+                let cell = sequence(first: view) { $0.superview }.first { $0 is UITableViewCell }
+                return cell.flatMap { Self.texts(in: $0).first } ?? "outside the rows"
+            }
+            #expect(rows == [shown.working].compactMap(\.self), "\(shown.name), \(how)")
+        }
+        let size = CGSize(width: 390, height: 1200)
+        let first = Self.makePage()
+        try withWindow(size: size, root: UINavigationController(rootViewController: first)) { window, _ in
+            // One page through all of them: its cells are used again.
+            for shown in Self.everyPage {
+                guard case .none = shown.deletion else { continue }
+                first.apply(snapshot: shown.snapshot)
+                check(first, window, shown, "shown before")
+            }
+        }
+        for shown in Self.everyPage {
+            coordinator.uiSnapshot.send(shown.snapshot)
+            OldDataDeletionRun.shared.phase.send(shown.deletion)
+            let page = MigrationProgressPage(flow: MigrationFlow(entry: .progress))
+            page.canDeleteOldData = { $0.progress.phase == .completed }
+            try withWindow(size: size, root: UINavigationController(rootViewController: page)) { window, _ in
+                check(page, window, shown, "opened in it")
+            }
+        }
+        let intro = MigrationIntroPage(flow: MigrationFlow(entry: .intro))
+        try withWindow(size: size, root: UINavigationController(rootViewController: intro)) { window, _ in
+            window.layoutIfNeeded()
+            #expect(Self.indicators(in: window).isEmpty, "before Continue")
+        }
+    }
+
+    /// Also in what no run gets to.
+    @Test
+    func `no snapshot has two rows that are worked on`() {
+        let flags: [WritableKeyPath<MigrationFlowSnapshot, Bool>] = [
+            \.smallFilesCompleted, \.conversationsCompleted, \.isDeviceGoneThrough, \.isMovingPulledHistory, \.showsLegacyCloudStep,
+            \.legacyCloudPullDeferred, \.legacyCloudPullCompleted, \.isUnfinished,
+        ]
+        var wrong: [String] = []
+        for phase in [MigrationProgress.Phase.idle, .smallFiles, .pullingLegacyCloud, .conversations, .completed, .stopped] {
+            for bits in 0 ..< 1 << flags.count {
+                var snapshot = Self.snapshot(phase, 1, of: 2)
+                for (bit, flag) in flags.enumerated() { snapshot[keyPath: flag] = bits & 1 << bit != 0 }
+                let state = MigrationProgressViewState.make(from: snapshot, deletion: .running)
+                let working = state.steps.filter { if case .running = $0.status { true } else { $0.fraction != nil } }
+                if working.count + (state.deletion == .running ? 1 : 0) > 1 { wrong.append("\(phase) \(bits)") }
+            }
+        }
+        #expect(wrong.isEmpty)
+    }
+
     @Test @MainActor
     func `the number beside the warning is the one of those that were moved`() throws {
         let page = Self.makePage()
