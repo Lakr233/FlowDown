@@ -48,10 +48,13 @@ class AnimatedTextLabel: UIView {
     // New text is shown on layout, once the label has the final width to truncate to.
     override func layoutSubviews() {
         super.layoutSubviews()
-        // Litext draws the line at the top of its bounds; the measured height is rounded up, so center the line itself.
+        // Litext draws the line at zero of its bounds; the measured height is rounded up, so center the line itself.
         let scale = max(window?.screen.scale ?? traitCollection.displayScale, 1)
         let top = ((bounds.height - lineHeight) / 2 * scale).rounded() / scale
-        label.frame = CGRect(x: 0, y: top, width: bounds.width, height: ceil(lineHeight * scale) / scale)
+        // A layer cuts off what is drawn outside of it, and accents, emoji and other scripts reach beyond the line.
+        let room = ceil(lineHeight / 2)
+        label.bounds.origin.y = -room
+        label.frame = CGRect(x: 0, y: top - room, width: bounds.width, height: ceil(lineHeight * scale) / scale + 2 * room)
         // Text set before the label is on screen waits for the window and then animates in.
         guard window != nil else { return }
         let shown = fittedText(width: bounds.width)
@@ -64,7 +67,8 @@ class AnimatedTextLabel: UIView {
         var ascent: CGFloat = 0
         var descent: CGFloat = 0
         CTLineGetTypographicBounds(CTLineCreateWithAttributedString(measured(text ?? "")), &ascent, &descent, nil)
-        lineHeight = ascent + descent
+        // CoreText sets the line with the metrics of `font` too, even if another font draws every character.
+        lineHeight = max(ascent, font.ascender) + max(descent, -font.descender)
         invalidateIntrinsicContentSize()
         setNeedsLayout()
     }
