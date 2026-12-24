@@ -215,6 +215,9 @@ class HTMLPreviewController: UIViewController {
     private var stage = Stage.waiting
     private var waitingDialog: (() -> Void)?
     private var endDialog: (() -> Void)?
+    /// The dialogs that each came right after the answer to the last.
+    private var dialogsInRow = 0
+    private var lastAnswer = Date.distantPast
 
     /// `file` is the file the page comes from, which the page is then named after and can be shared as.
     init(content: String, file: (data: Data, name: String, pathExtension: String)? = nil) {
@@ -315,7 +318,7 @@ class HTMLPreviewController: UIViewController {
 /// dialog that goes without one, or never shows, replies `unanswered`.
 @MainActor
 private final class PageQuestion<Answer: Sendable> {
-    private var reply: (@MainActor (Answer) -> Void)?
+    fileprivate var reply: (@MainActor (Answer) -> Void)?
     private let unanswered: Answer
 
     init(unanswered: Answer, reply: @escaping @MainActor (Answer) -> Void) {
@@ -375,11 +378,25 @@ extension HTMLPreviewController: WKUIDelegate {
     }
 
     /// Shows a dialog of the page over it, and over nothing else: not while something is open there, nor once it is closed.
+    /// After some in a row the person can close the page: one that asks in an endless loop covers its Done.
     private func ask<Answer>(_ question: PageQuestion<Answer>, in dialog: @escaping (String, PageQuestion<Answer>) -> AlertViewController) {
+        dialogsInRow = Date().timeIntervalSince(lastAnswer) < 1 ? dialogsInRow + 1 : 1
+        let reply = question.reply
+        question.reply = { [weak self] in
+            self?.lastAnswer = .now
+            reply?($0)
+        }
         let show = { [weak self] in
             guard let self, presentedViewController == nil else { return }
             endDialog = { [weak question] in question?.end() }
-            present(dialog(title ?? "", question), animated: true)
+            let next = dialog(title ?? "", question)
+            guard dialogsInRow > 5 else { return present(next, animated: true) }
+            dialogsInRow = 0
+            present(AlertViewController(title: "\(title ?? "")", message: "") { context in
+                // The page hears back only when it goes: it would ask again at once.
+                context.addAction(title: "Close") { context.dispose { withExtendedLifetime(next) { self.dismissOrPop() } } }
+                context.addAction(title: "Continue", attribute: .accent) { context.dispose { self.present(next, animated: true) } }
+            }, animated: true)
         }
         switch stage {
         case .waiting: waitingDialog = show
