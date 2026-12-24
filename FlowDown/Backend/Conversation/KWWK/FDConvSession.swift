@@ -500,7 +500,8 @@ final class FDConvSession: @unchecked Sendable {
         let reader = LegacyReaderBox(AppEnvironment.current.legacyDatabase)
         let started = Date()
         let allowsCreatingPackage = Self.mayCreatePackage(id)
-        let closedState = closedState
+        // Not `closedState`: older compilers take the one in the closure above for it.
+        let isClosed = closedState
         isOpening = true
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.slowOpeningInterval) { [weak self] in
             guard let self, isOpening, !isDeleted else { return }
@@ -508,8 +509,8 @@ final class FDConvSession: @unchecked Sendable {
             isOpeningSlowly = true
             rebuild()
         }
-        DataAreaQueue.conversation(id).enqueue { [weak self, closedState] in
-            guard self != nil, !closedState.withLock({ $0 }) else { return }
+        DataAreaQueue.conversation(id).enqueue { [weak self, isClosed] in
+            guard self != nil, !isClosed.withLock({ $0 }) else { return }
             if Self.isFailedDuplicate(id) {
                 DispatchQueue.main.async { [weak self] in self?.close() }
                 return
@@ -521,9 +522,9 @@ final class FDConvSession: @unchecked Sendable {
                 conversationId: id, creation: creation, packageRelativePath: packageRelativePath,
                 storage: reader.reader, localModels: models, allowsCreatingPackage: allowsCreatingPackage,
             ))
-            guard !closedState.withLock({ $0 }) else { return }
+            guard !isClosed.withLock({ $0 }) else { return }
             DispatchQueue.main.async { [weak self] in
-                guard let self, !closedState.withLock({ $0 }) else { return }
+                guard let self, !isClosed.withLock({ $0 }) else { return }
                 Logger.app.infoFile("[KWWK] conversation \(id) opened off the main thread in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
                 finishOpening(box.opening, creation: creation, packageRelativePath: packageRelativePath)
             }
