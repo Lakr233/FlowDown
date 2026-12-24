@@ -75095,7 +75095,7 @@
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Téléchargement de %lld conversations"
+            "value" : "%lld conversations en cours de téléchargement"
           }
         }
       }
@@ -75147,7 +75147,7 @@
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Synchronisation de %lld conversations"
+            "value" : "%lld conversations en cours de synchronisation"
           }
         }
       }
