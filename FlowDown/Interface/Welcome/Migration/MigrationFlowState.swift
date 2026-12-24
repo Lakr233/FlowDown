@@ -96,6 +96,9 @@ struct MigrationProgressViewState: Equatable, Sendable {
     /// The keys "Update Paused", "All Set" and the like are from before the page said that the data moves; the catalog has what is
     /// shown, also in English.
     static func make(from snapshot: MigrationFlowSnapshot, deletion: OldDataDeletion = .unavailable) -> MigrationProgressViewState {
+        var snapshot = snapshot
+        // Nothing starts there.
+        if snapshot.isAreaReadOnly, snapshot.progress.phase == .idle { snapshot.progress.phase = .stopped }
         let phase = snapshot.progress.phase
         let totalFailed = max(snapshot.totalFailedCount, snapshot.progress.failedCount)
         let isPaused = isPaused(snapshot, totalFailed: totalFailed)
@@ -313,7 +316,7 @@ struct MigrationProgressViewState: Equatable, Sendable {
                 secondaryAction: .none,
             )
         case .stopped:
-            let canLeave = snapshot.smallFilesCompleted || snapshot.isDeviceGoneThrough
+            let canLeave = snapshot.smallFilesCompleted || snapshot.isDeviceGoneThrough || snapshot.isAreaReadOnly
             return MigrationActionBarState(
                 primaryTitle: String(localized: "Try Again"),
                 isPrimaryEnabled: true,

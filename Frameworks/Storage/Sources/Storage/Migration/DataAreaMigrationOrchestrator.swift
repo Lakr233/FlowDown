@@ -1453,7 +1453,8 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                         attempts: previousAttempts + 1,
                         lastError: error.localizedDescription,
                         lastAttemptMs: nowMs,
-                        isOnlyInLegacyHistory: state.failedItems[failKey]?.isOnlyInLegacyHistory,
+                        // Read from the database of this device.
+                        isOnlyInLegacyHistory: state.failedItems[failKey]?.isOnlyInLegacyHistory ?? false,
                     )
                 }
             }
