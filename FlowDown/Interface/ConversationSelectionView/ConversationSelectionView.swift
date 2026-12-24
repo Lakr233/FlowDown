@@ -108,7 +108,10 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
         weak var owner: ConversationSelectionView?
         dataSource = .init(tableView: tableView) { tv, indexPath, id in
             let cell = tv.dequeueReusableCell(withIdentifier: "Cell", for: indexPath) as! Cell
-            cell.use(ConversationManager.shared.conversation(identifier: id) ?? owner?.listedConversations[id])
+            let conversation = ConversationManager.shared.conversation(identifier: id) ?? owner?.listedConversations[id]
+            cell.use(conversation)
+            // A row is also drawn without a new list: when it scrolls in, or when a reply starts or ends.
+            if let conversation { owner?.shownRows[id] = RowContent(conversation) }
             cell.accessibilityActionsProvider = { [weak cell] in
                 guard let owner, let convID = cell?.conversationIdentifier else { return [] }
                 return owner.accessibilityCustomActions(for: convID)
@@ -500,8 +503,8 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
         menuHost.swipeWillOpen(identifier: dataSource.itemIdentifier(for: indexPath).map(MenuItemID.conversation))
     }
 
-    func tableView(_: UITableView, didEndEditingRowAt _: IndexPath?) {
-        menuHost.rowWasLetGo()
+    func tableView(_: UITableView, didEndEditingRowAt indexPath: IndexPath?) {
+        menuHost.rowWasLetGo(identifier: indexPath.flatMap { dataSource.itemIdentifier(for: $0) }.map(MenuItemID.conversation))
     }
 
     // MARK: - UITableViewDragDelegate & UITableViewDropDelegate

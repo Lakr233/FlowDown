@@ -98,6 +98,12 @@ extension SettingController.SettingContent {
             MCPService.shared.updateFromDatabase()
         }
 
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            // What was just added has to be in the list on the way back.
+            menuHost.closeSwipe()
+        }
+
         override func setupContentViews() {
             super.setupContentViews()
             addHeader("MCP Servers")
@@ -302,8 +308,9 @@ extension SettingController.SettingContent.ToolsController: UITableViewDelegate,
         menuHost.swipeWillOpen(identifier: .mcpServer(clientId))
     }
 
-    func tableView(_: UITableView, didEndEditingRowAt _: IndexPath?) {
-        menuHost.rowWasLetGo()
+    func tableView(_: UITableView, didEndEditingRowAt indexPath: IndexPath?) {
+        guard case let .server(clientId) = indexPath.flatMap({ mcpDataSource.itemIdentifier(for: $0) }) else { return menuHost.rowWasLetGo() }
+        menuHost.rowWasLetGo(identifier: .mcpServer(clientId))
     }
 
     func tableView(_: UITableView, dragSessionDidEnd _: UIDragSession) {

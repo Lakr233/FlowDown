@@ -167,6 +167,30 @@ struct HeldRowTests {
     }
 
     @Test
+    func `the dot goes when the reply was written and ended while a row was swiped open`() async throws {
+        try await SidebarBench.withList { view, ids in
+            @MainActor func dot() -> Bool? {
+                view.dataSource.indexPath(for: ids[4]).flatMap { view.tableView.cellForRow(at: $0) as? ConversationSelectionView.Cell }
+                    .map { !$0.statusDot.isHidden }
+            }
+            // A second try writes nothing at first, so nothing is published when it starts.
+            ConversationSessionManager.shared.markSessionExecuting(ids[4])
+            defer { ConversationSessionManager.shared.markSessionCompleted(ids[4]) }
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { dot() == true }
+            try take(ids[2], in: view)
+            let conversations = ConversationManager.shared.conversations
+            conversations.send(conversations.value)
+            try await SidebarBench.settle()
+            ConversationSessionManager.shared.markSessionCompleted(ids[4])
+            await AppDataArea.mainTurns()
+            #expect(dot() == true, "the list keeps still")
+            letGo(in: view)
+            try await SidebarBench.settle()
+            #expect(dot() == false)
+        }
+    }
+
+    @Test
     func `opening the next row closes the first one, and the list goes on keeping still`() async throws {
         try await SidebarBench.withList { view, ids in
             let applied = view.fullRebuildCount
@@ -238,6 +262,37 @@ struct HeldRowTests {
             try await ConvTest.waitUntil(timeout: .seconds(30)) { !view.tableView.isEditing }
             letGo(in: view)
             try await ConvTest.waitUntil(timeout: .seconds(30)) { selected() == ids[4] }
+        }
+    }
+
+    @Test
+    func `the list catches up when UIKit does not say that the row it was told to close is closed`() async throws {
+        try await SidebarBench.withList { view, ids in
+            try take(ids[2], in: view)
+            ConversationManager.shared.deleteConversation(identifier: ids[2])
+            try await SidebarBench.settle()
+            #expect(!view.tableView.isEditing && Set(SidebarBench.shown(in: view)) == Set(ids).subtracting([ids[2]]))
+
+            @MainActor func selected() -> String? { view.tableView.indexPathForSelectedRow.flatMap { view.dataSource.itemIdentifier(for: $0) } }
+            try take(ids[3], in: view)
+            ChatSelection.shared.select(ids[4])
+            try await SidebarBench.settle()
+            #expect(!view.tableView.isEditing && selected() == ids[4])
+        }
+    }
+
+    @Test
+    func `the end of one row leaves the next one, which is open already, known by its id`() async throws {
+        try await SidebarBench.withList { view, ids in
+            let first = try #require(view.dataSource.indexPath(for: ids[2]))
+            try take(ids[2], in: view)
+            try take(ids[4], in: view)
+            let delegate: UITableViewDelegate = view
+            delegate.tableView?(view.tableView, didEndEditingRowAt: first)
+            #expect(view.menuHost.openSwipeID == .conversation(ids[4]))
+            ConversationManager.shared.deleteConversation(identifier: ids[4])
+            try await SidebarBench.settle()
+            #expect(!view.tableView.isEditing, "deleted elsewhere: its row closes")
         }
     }
 
@@ -324,8 +379,11 @@ struct HeldRowTests {
 
     enum SettingsList: CaseIterable { case templates, models, servers }
 
-    @Test(arguments: SettingsList.allCases)
-    func `the lists in the settings keep still while a row is swiped open`(list: SettingsList) async throws {
+    /// The page of `list` with one row in it at least. `add` makes one more, away from the page.
+    private func withPage(
+        of list: SettingsList,
+        _ body: @MainActor (_ page: UIViewController & UITableViewDelegate, _ table: UITableView, _ add: @MainActor () -> Void) async throws -> Void,
+    ) async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
         var cleanups: [@MainActor () -> Void] = []
         defer { cleanups.forEach { $0() } }
@@ -358,17 +416,40 @@ struct HeldRowTests {
             let page = SettingController.SettingContent.ToolsController()
             (controller, table) = (page, page.mcpTableView)
         }
-        @MainActor func rows() -> Int { (0 ..< table.numberOfSections).reduce(0) { $0 + table.numberOfRows(inSection: $1) } }
         try await withAsyncWindow(root: controller) { window, _ in
             window.layoutIfNeeded()
             await AppDataArea.mainTurns()
-            let before = rows()
-            open(IndexPath(row: 0, section: 0), of: table, delegate: controller)
+            try await body(controller, table, add)
+        }
+    }
+
+    private func rows(of table: UITableView) -> Int { (0 ..< table.numberOfSections).reduce(0) { $0 + table.numberOfRows(inSection: $1) } }
+
+    @Test(arguments: SettingsList.allCases)
+    func `the lists in the settings keep still while a row is swiped open`(list: SettingsList) async throws {
+        try await withPage(of: list) { page, table, add in
+            let before = rows(of: table)
+            open(IndexPath(row: 0, section: 0), of: table, delegate: page)
             add()
             await AppDataArea.mainTurns(10)
-            #expect(rows() == before)
-            close(table, delegate: controller)
-            try await ConvTest.waitUntil(timeout: .seconds(30)) { rows() == before + 1 }
+            #expect(rows(of: table) == before)
+            close(table, delegate: page)
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { rows(of: table) == before + 1 }
+        }
+    }
+
+    @Test(arguments: SettingsList.allCases)
+    func `what was added with a row left open is in the list on the way back from its page`(list: SettingsList) async throws {
+        try await withPage(of: list) { page, table, add in
+            let before = rows(of: table)
+            open(IndexPath(row: 0, section: 0), of: table, delegate: page)
+            add()
+            await AppDataArea.mainTurns(10)
+            #expect(rows(of: table) == before)
+            page.beginAppearanceTransition(false, animated: false)
+            page.endAppearanceTransition()
+            await AppDataArea.mainTurns(10)
+            #expect(!table.isEditing && rows(of: table) == before + 1)
         }
     }
 
