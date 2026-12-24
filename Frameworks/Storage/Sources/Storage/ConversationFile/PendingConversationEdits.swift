@@ -159,20 +159,28 @@ private extension ConversationInfo {
 public enum PendingConversationEdits {
     public static let fileName = "pending-info-edits.json"
     private static let lock = NSLock()
+    /// By the path of the file: edits it could not take (a full disk), the only copy of what the person changed. They count
+    /// like those in the file, which takes them the next time it is read or written.
+    private nonisolated(unsafe) static var unstored: [String: [PendingConversationEdit]] = [:]
 
     /// `<local state>/pending-info-edits.json` (`FDConvStore.localStateFolder(forRoot:)`).
     public static func fileURL(root: URL) -> URL {
         FDConvStore.localStateFolder(forRoot: root).appendingPathComponent(fileName, isDirectory: false)
     }
 
-    /// Every pending edit in `file`; empty when there is none or the file cannot be read. A file that fails to decode is
-    /// moved aside as `pending-info-edits.json.corrupt-<ms>-<rand>` beside it in `Local/`.
+    /// Every pending edit in `file`, and those it could not take yet; empty when there is none or the file cannot be read. A
+    /// file that fails to decode is moved aside as `pending-info-edits.json.corrupt-<ms>-<rand>` beside it in `Local/`.
     public static func all(in file: URL) -> [PendingConversationEdit] {
         lock.withLock {
-            do { return try read(file) } catch {
+            let list: [PendingConversationEdit]
+            do { list = try read(file) } catch {
                 Logger.database.errorFile("[KWWK] cannot read pending conversation edits: \(error)")
-                return []
+                return unstored[file.path] ?? []
             }
+            if unstored[file.path] != nil, (try? write(list, to: file)) != nil {
+                SyncLog.info("changes to conversations not downloaded are stored now")
+            }
+            return list
         }
     }
 
@@ -183,18 +191,28 @@ public enum PendingConversationEdits {
         return found.first { $0.conversationId != nil && $0.conversationId == conversationId?.lowercased() } ?? found.first
     }
 
-    /// Records `edit` in `file`, merging with any existing pending edit for the same conversation or package path.
+    /// Records `edit` in `file`, merging with any existing pending edit for the same conversation or package path. When it
+    /// throws, the edit is kept in memory and stored later.
     public static func record(_ edit: PendingConversationEdit, in file: URL) throws {
         guard !edit.isEmpty else { return }
         try lock.withLock {
-            var list = try read(file)
-            if let index = list.firstIndex(where: { $0.matches(conversationId: edit.conversationId, packagePath: edit.packagePath) }) {
-                list[index] = list[index].merging(edit)
-            } else {
-                list.append(edit)
+            do { try write(adding(edit, to: read(file)), to: file) } catch {
+                unstored[file.path] = adding(edit, to: unstored[file.path] ?? [])
+                throw error
             }
-            try write(list, to: file)
         }
+    }
+
+    private static func adding(_ edit: PendingConversationEdit, to list: [PendingConversationEdit]) -> [PendingConversationEdit] {
+        guard let index = list.firstIndex(where: { $0.matches(conversationId: edit.conversationId, packagePath: edit.packagePath) }) else { return list + [edit] }
+        var list = list
+        list[index] = list[index].merging(edit)
+        return list
+    }
+
+    /// Everything is erased: what `file` could not take must not be written to it afterwards.
+    public static func forgetUnstored(in file: URL) {
+        lock.withLock { unstored[file.path] = nil }
     }
 
     /// Removes any pending edit for `conversationId` or `packagePath`: only for a conversation deleted here, once its marker
@@ -343,7 +361,12 @@ public enum PendingConversationEdits {
         Logger.database.infoFile("[KWWK] flushed pending local edits into downloaded conversation \(store.conversationId)")
     }
 
+    /// What is in `file`, with what it could not take.
     private static func read(_ file: URL) throws -> [PendingConversationEdit] {
+        try (unstored[file.path] ?? []).reduce(readStored(file)) { adding($1, to: $0) }
+    }
+
+    private static func readStored(_ file: URL) throws -> [PendingConversationEdit] {
         let manager = FileManager.default
         guard manager.fileExists(atPath: file.path) else { return [] }
         let data = try Data(contentsOf: file)
@@ -357,11 +380,13 @@ public enum PendingConversationEdits {
 
     private static func write(_ list: [PendingConversationEdit], to file: URL) throws {
         let manager = FileManager.default
-        guard !list.isEmpty else {
+        if list.isEmpty {
             if manager.fileExists(atPath: file.path) { try manager.removeItem(at: file) }
-            return
+        } else {
+            try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try LocalStateFiles.encoded(list).write(to: file, options: .atomic)
         }
-        try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try LocalStateFiles.encoded(list).write(to: file, options: .atomic)
+        // `list` came from `read`, which has them.
+        unstored[file.path] = nil
     }
 }

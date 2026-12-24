@@ -287,6 +287,102 @@ struct SwitchedWhileInUseTests {
         }
     }
 
+    @Test(arguments: Switch.allCases) @MainActor
+    func `a conversation renamed during the switch has its new title after it`(_ change: Switch) async throws {
+        try await Self.withDevice("renamed-meanwhile", before: change) { device in
+            let id = await Self.makeChat("Bread", on: device).id
+            ConversationManager.shared.editConversation(identifier: id) { $0.update(\.shouldAutoRename, to: true) }
+            await device.settle()
+            if change != .off { _ = await Self.makeModel(on: device) }
+            let hold = change == .off ? Hold { $0.path.contains("/LocalData/Conversations/") } : Hold(at: device.placeAfterConversations)
+            defer { hold.end() }
+            let switching = Task { try await change.make(on: device) }
+            try await hold.reached()
+            #expect(DataAreaSwitchCoordinator.shared.isHoldingChats)
+
+            Self.renameAndFavorite(id)
+            try? await ConvTest.waitUntil(timeout: .seconds(1)) { false }
+            hold.end()
+            let area = try await switching.value
+            try #require(area.kind == (change == .off ? .local : .iCloud))
+            await device.settle()
+            #expect(device.titlesInApp == ["Rye bread"])
+            #expect(ConversationManager.shared.conversation(identifier: id)?.isFavorite == true)
+            let package = try #require(FDConvStore.existingPackage(conversationId: id, root: area.conversationsURL))
+            #expect(try ConversationInfo(contents: ConvArea.contents(package)).title == "Rye bread")
+            #expect(Self.messages(of: id, in: area) == ["Question", "Answer"])
+        }
+    }
+
+    /// Off: it stays behind in iCloud, the list has it no more. On: iCloud's copy is not downloaded, the list has that one,
+    /// by its place.
+    @Test(arguments: [Switch.off, .on]) @MainActor
+    func `a conversation that is not downloaded keeps what is changed in it during the switch`(_ change: Switch) async throws {
+        try await Self.withDevice("renamed-not-downloaded", before: change) { device in
+            let manager = ConversationManager.shared
+            let id = await Self.makeChat("Bread", on: device).id
+            manager.editConversation(identifier: id) { $0.update(\.shouldAutoRename, to: true) }
+            await device.settle()
+            let before = try #require(FDConvDataArea.activeArea)
+            let path = try #require(manager.files.packagePath(for: id))
+            let jsonl = try Data(contentsOf: ConversationPackage.jsonlURL(package: before.conversationsURL.appendingPathComponent(path, isDirectory: true)))
+            let package = device.sandbox.container.appendingPathComponent("FlowDown/Conversations/\(path)", isDirectory: true)
+            let placeholder = try DataAreaFixtures.placeholder(for: package)
+            if change == .off {
+                ConversationSessionManager.shared.closeAndInvalidateAllSessions()
+                await DataAreaQueue.drainAllQueues()
+                try FileManager.default.removeItem(at: package)
+                try await Self.listAgain(on: device)
+                try #require(manager.isConversationDownloading(id))
+                _ = await Self.makeChat("Butter", on: device)
+            } else {
+                _ = await Self.makeModel(on: device)
+            }
+
+            let hold = change == .off ? Hold { $0.path.contains("/LocalData/Conversations/") } : Hold(at: device.placeAfterConversations)
+            defer { hold.end() }
+            let switching = Task { try await change.make(on: device) }
+            try await hold.reached()
+            Self.renameAndFavorite(id)
+            hold.end()
+            _ = try await switching.value
+            await device.settle()
+            try #require(manager.conversation(identifier: id) == nil)
+
+            if change == .off { _ = try await device.setSync(true) }
+            let area = try #require(FDConvDataArea.activeArea)
+            try #require(area.kind == .iCloud)
+            try ConversationPackage.write(jsonl: jsonl, attachments: [:], to: package)
+            try FileManager.default.removeItem(at: placeholder)
+            try await Self.listAgain(on: device)
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { manager.conversation(identifier: id) != nil && !manager.isConversationDownloading(id) }
+            #expect(manager.conversation(identifier: id)?.title == "Rye bread")
+            #expect(manager.conversation(identifier: id)?.isFavorite == true)
+            #expect(try ConversationInfo(contents: ConvArea.contents(package)).title == "Rye bread")
+            #expect(Self.messages(of: id, in: area) == ["Question", "Answer"])
+            #expect(PendingConversationEdits.all(in: PendingConversationEdits.fileURL(root: area.conversationsURL)).isEmpty)
+        }
+    }
+
+    /// The person names it. A title the app made up arrives right after, too late.
+    @MainActor
+    private static func renameAndFavorite(_ id: Conversation.ID) {
+        ConversationManager.shared.editConversation(identifier: id) {
+            $0.update(\.title, to: "Rye bread")
+            $0.update(\.shouldAutoRename, to: false)
+            $0.update(\.isFavorite, to: true)
+        }
+        ConversationManager.shared.applyFallbackTitle("Question", to: id)
+        ConversationManager.shared.applyMetadata(ConversationMetadata(title: "Baking", icon: nil), to: id, isAutomatic: true)
+    }
+
+    @MainActor
+    private static func listAgain(on device: SyncedDevice) async throws {
+        let reconciler = try #require(ConversationManager.shared.files.activeReconciler)
+        _ = try await ConvTest.runOffMain { reconciler.reconcileNow() }
+        await device.settle()
+    }
+
     @Test @MainActor
     func `a conversation made while signing in is in iCloud with its first message`() async throws {
         try await Self.withDevice("made-meanwhile", before: .signIn) { device in
