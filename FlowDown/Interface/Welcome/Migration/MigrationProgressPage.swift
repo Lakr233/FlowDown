@@ -59,7 +59,7 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
             return cell
         case .deleteOldData:
             let cell = tv.dequeueReusableCell(withIdentifier: "delete", for: indexPath)
-            self?.configureDeletion(cell)
+            if let deletion = self?.currentViewState.deletion { (cell as? MigrationStepCell)?.show(deletion) }
             return cell
         }
     }
@@ -124,7 +124,7 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
             $0.backgroundColor = .systemGroupedBackground
             $0.delegate = self
             $0.register(MigrationStepCell.self, forCellReuseIdentifier: "step")
-            $0.register(UITableViewCell.self, forCellReuseIdentifier: "delete")
+            $0.register(MigrationStepCell.self, forCellReuseIdentifier: "delete")
             $0.register(UITableViewHeaderFooterView.self, forHeaderFooterViewReuseIdentifier: "text")
             $0.dataSource = dataSource
             $0.tableHeaderView = headerContainer
@@ -331,29 +331,6 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
         dataSource.itemIdentifier(for: indexPath) == .deleteOldData && deletion == .offered
     }
 
-    private func configureDeletion(_ cell: UITableViewCell) {
-        var content = UIListContentConfiguration.cell()
-        content.directionalLayoutMargins = .init(top: 16, leading: MigrationStepCell.inset, bottom: 16, trailing: MigrationStepCell.inset)
-        content.axesPreservingSuperviewLayoutMargins = []
-        content.textProperties.font = .preferredFont(forTextStyle: .body)
-        cell.accessoryView = nil
-        cell.accessibilityTraits = []
-        switch currentViewState.deletion {
-        case .unavailable, .offered:
-            content.text = String(localized: "Delete Old Data…")
-            content.textProperties.color = .systemRed
-            cell.accessibilityTraits = .button
-        case .running:
-            content.text = String(localized: "Deleting…")
-            content.textProperties.color = .secondaryLabel
-            cell.accessoryView = UIActivityIndicatorView(style: .medium).with { $0.startAnimating() }
-        case .done:
-            content.text = String(localized: "Deleted")
-            cell.accessoryView = MigrationStepCell.makeCheckmark()
-        }
-        cell.contentConfiguration = content
-    }
-
     // MARK: Delete Old Data
 
     @discardableResult
@@ -454,6 +431,28 @@ final class MigrationStepCell: UITableViewCell {
         UIImageView(
             image: UIImage(systemName: "checkmark")?.applyingSymbolConfiguration(.init(pointSize: 15, weight: .semibold)),
         ).with { $0.tintColor = .accent }
+    }
+
+    /// The row of the old data. What stands at its end is in line with the rows above it.
+    func show(_ deletion: OldDataDeletion) {
+        switch deletion {
+        case .unavailable, .offered:
+            nameLabel.text = String(localized: "Delete Old Data…")
+            nameLabel.textColor = .systemRed
+        case .running:
+            nameLabel.text = String(localized: "Deleting…")
+            nameLabel.textColor = .secondaryLabel
+            spinner.startAnimating()
+        case .done:
+            nameLabel.text = String(localized: "Deleted")
+            nameLabel.textColor = .label
+        }
+        spinner.isHidden = deletion != .running
+        icon.isHidden = deletion != .done
+        for view in [detailLabel, bar] { view.isHidden = true }
+        selectionStyle = deletion == .offered ? .default : .none
+        accessibilityLabel = nameLabel.text
+        accessibilityTraits = deletion == .offered ? .button : []
     }
 
     func show(_ item: MigrationStepItem) {

@@ -360,6 +360,13 @@ struct MigrationPageTests {
         await deletion.value
         #expect(try shown().row == [String(localized: "Deleted")])
         #expect(try shown().footer.isEmpty)
+        // Its check mark is right below the ones above it.
+        let marks = try (0 ..< page.tableView.numberOfSections).map { section in
+            let cell = try #require(page.tableView.cellForRow(at: IndexPath(row: 0, section: section)) as? MigrationStepCell)
+            try #require(!cell.icon.isHidden)
+            return cell.icon.convert(cell.icon.bounds, to: page.tableView).maxX
+        }
+        #expect(Set(marks).count == 1, "\(marks)")
     }
 
     enum Reopened: CaseIterable, Sendable { case whileItRuns, afterwards }
