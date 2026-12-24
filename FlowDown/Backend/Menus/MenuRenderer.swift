@@ -43,9 +43,11 @@ struct MenuRenderer {
         return UIMenu(title: inlineHeader ? "" : (plan.header ?? ""), children: inlineSections)
     }
 
+    /// - Parameter run: What a tap does instead of `perform`, and whether the button has done its work with that.
     func swipeConfiguration(
         for plan: MenuPlan,
         edge: MenuSurface = .trailingSwipe,
+        run: ((MenuPlanItem) -> Bool)? = nil,
     ) -> UISwipeActionsConfiguration? {
         let items = plan.sections.flatMap { section in
             section.compactMap { node -> MenuPlanItem? in
@@ -61,13 +63,16 @@ struct MenuRenderer {
             items
         }
 
+        let perform = self.perform
+        let run = run ?? { item in
+            perform(item)
+            return !item.confirms
+        }
         let actions = orderedItems.map { item -> UIContextualAction in
             let label = item.shortTitle?.isEmpty == false ? (item.shortTitle ?? item.title) : item.title
             let style: UIContextualAction.Style = item.isDestructive ? .destructive : .normal
-            let perform = self.perform
             let action = UIContextualAction(style: style, title: label) { _, _, completion in
-                perform(item)
-                completion(!item.confirms)
+                completion(run(item))
             }
             if !item.symbol.isEmpty {
                 action.image = UIImage(systemName: item.symbol)

@@ -35,10 +35,13 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
     private var lastRevealedSelection: Conversation.ID?
     private var waitingForListing = false
     private var waitingForTransition = false
-    private var hasPendingContextMenuRefresh = false
-    private var lastExecutingSessionIDs: Set<Conversation.ID> = []
+    /// What waits until the held row is let go: the whole list, or only the rows whose generating state changed.
+    private var hasPendingRefresh = false
     private var pendingExecutingReconfigureIDs: Set<Conversation.ID> = []
-    private var hasPendingExecutingRefreshAfterContextMenu = false
+    private var isWaitingForHeldRow = false
+    /// The conversation that was open when a row was swiped open.
+    private var selectionAtSwipe: Conversation.ID?
+    private var lastExecutingSessionIDs: Set<Conversation.ID> = []
     /// Number of full snapshot rebuilds (`updateDataSource`), exposed for incremental-update tests.
     private(set) var fullRebuildCount = 0
     /// Optional test hook invoked when the diffable data source configures a cell for an identifier.
@@ -119,6 +122,7 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
         tableView.delegate = self
         tableView.dragDelegate = self
         tableView.dropDelegate = self
+        menuHost.rowTable = tableView
         addSubview(tableView)
         addSubview(loadingIndicator)
         tableView.snp.makeConstraints { $0.edges.equalToSuperview() }
@@ -156,21 +160,29 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
         let changed = Self.changedExecutingIdentifiers(previous: lastExecutingSessionIDs, current: executingIDs)
         lastExecutingSessionIDs = executingIDs
         guard !changed.isEmpty else { return }
-        if menuHost.isShowingContextMenu {
+        if menuHost.isHoldingRow {
             pendingExecutingReconfigureIDs.formUnion(changed)
-            if !hasPendingExecutingRefreshAfterContextMenu {
-                hasPendingExecutingRefreshAfterContextMenu = true
-                menuHost.afterContextMenuCloses { [weak self] in
-                    guard let self else { return }
-                    hasPendingExecutingRefreshAfterContextMenu = false
-                    let pending = pendingExecutingReconfigureIDs
-                    pendingExecutingReconfigureIDs.removeAll()
-                    reconfigureExecutingRows(pending)
-                }
-            }
+            catchUpAfterHeldRow()
             return
         }
         reconfigureExecutingRows(changed)
+    }
+
+    /// One change brings everything that waited, whatever the row was held by.
+    private func catchUpAfterHeldRow() {
+        guard !isWaitingForHeldRow else { return }
+        isWaitingForHeldRow = true
+        menuHost.afterContextMenuCloses { [weak self] in
+            guard let self else { return }
+            isWaitingForHeldRow = false
+            if hasPendingRefresh {
+                reconcileSelection(ChatSelection.shared.latestSelection.identifier)
+            } else {
+                let pending = pendingExecutingReconfigureIDs
+                pendingExecutingReconfigureIDs.removeAll()
+                reconfigureExecutingRows(pending)
+            }
+        }
     }
 
     private func reconfigureExecutingRows(_ changedIDs: Set<Conversation.ID>) {
@@ -185,6 +197,10 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
     override func didMoveToWindow() {
         super.didMoveToWindow()
         menuHost.viewController = parentViewController
+        if window == nil {
+            menuHost.closeSwipe()
+            menuHost.rowWasLetGo()
+        }
     }
 
     func accessibilityCustomActions(for id: Conversation.ID) -> [UIAccessibilityCustomAction] {
@@ -202,7 +218,7 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
     private func reconcileSelection(_ identifier: Conversation.ID?) {
         updateDataSource()
         // Rows held during a listing or transition keep their selection; it is restored once the list is whole.
-        guard !menuHost.isShowingContextMenu, !isHoldingRows else { return }
+        guard !menuHost.isHoldingRow, !isHoldingRows else { return }
         Logger.ui.debugFile("ConversationSelectionView received global selection: \(identifier ?? "nil")")
         // The temporary id of a conversation that has arrived has no row any more, the conversation has.
         let arrived = identifier.flatMap { ConversationManager.shared.files.arrivedConversationId(for: $0) }
@@ -230,27 +246,30 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
     }
 
     func updateDataSource() {
-        // Freeze list updates while a context menu is presented so cells never shift underneath the preview.
-        if menuHost.isShowingContextMenu {
+        // Freeze list updates while a row is held so cells never shift underneath the menu, the swipe buttons or the drag.
+        if menuHost.isHoldingRow {
+            hasPendingRefresh = true
+            catchUpAfterHeldRow()
             let liveIDs = Set(ConversationManager.shared.conversations.value.keys)
+            let isMenuOpen = menuHost.isShowingContextMenu
             menuHost.dismissContextMenu(in: tableView) { openID in
                 switch openID.kind {
                 case "conversation":
+                    // The swipe buttons find a conversation that has arrived meanwhile.
                     return liveIDs.contains(openID.payload)
+                        || !isMenuOpen && ConversationManager.shared.files.arrivedConversationId(for: openID.payload) != nil
                 default:
                     return true
                 }
             }
-            if !hasPendingContextMenuRefresh {
-                hasPendingContextMenuRefresh = true
-                menuHost.afterContextMenuCloses { [weak self] in
-                    guard let self else { return }
-                    hasPendingContextMenuRefresh = false
-                    reconcileSelection(ChatSelection.shared.latestSelection.identifier)
-                }
+            // Another conversation opened from elsewhere has to be shown as the open one.
+            if menuHost.openSwipeID != nil, selectionAtSwipe != ChatSelection.shared.latestSelection.identifier {
+                menuHost.closeSwipe()
             }
             return
         }
+        hasPendingRefresh = false
+        pendingExecutingReconfigureIDs.removeAll()
 
         // While the launch opens the data area / lists conversation files (step 3, commit 3.5) OR a serialized
         // data-area switch / erase / delete / reset / migration catch-up is running (step 3, commit 6.1), the list
@@ -445,19 +464,29 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
     }
 
     func tableView(_: UITableView, trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
-        guard let id = dataSource.itemIdentifier(for: indexPath),
-              let conv = ConversationManager.shared.conversation(identifier: id)
-        else { return nil }
-        let ref = MenuConversationRef.from(conversation: conv)
-        return menuHost.trailingSwipeActions(for: .conversation(ref), facts: MenuFacts.forConversation(conv))
+        guard let id = dataSource.itemIdentifier(for: indexPath) else { return nil }
+        return menuHost.trailingSwipeActions { Self.swipedRow(id) }
     }
 
     func tableView(_: UITableView, leadingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
-        guard let id = dataSource.itemIdentifier(for: indexPath),
-              let conv = ConversationManager.shared.conversation(identifier: id)
-        else { return nil }
-        let ref = MenuConversationRef.from(conversation: conv)
-        return menuHost.leadingSwipeActions(for: .conversation(ref), facts: MenuFacts.forConversation(conv))
+        guard let id = dataSource.itemIdentifier(for: indexPath) else { return nil }
+        return menuHost.leadingSwipeActions { Self.swipedRow(id) }
+    }
+
+    /// The conversation of a row as it is now, under its own id when it has arrived since the row was made.
+    private static func swipedRow(_ id: Conversation.ID) -> (subject: MenuSubject, facts: MenuFacts)? {
+        let manager = ConversationManager.shared
+        guard let conv = manager.conversation(identifier: manager.files.arrivedConversationId(for: id) ?? id) else { return nil }
+        return (.conversation(.from(conversation: conv)), .forConversation(conv))
+    }
+
+    func tableView(_: UITableView, willBeginEditingRowAt indexPath: IndexPath) {
+        selectionAtSwipe = ChatSelection.shared.latestSelection.identifier
+        menuHost.swipeWillOpen(identifier: dataSource.itemIdentifier(for: indexPath).map(MenuItemID.conversation))
+    }
+
+    func tableView(_: UITableView, didEndEditingRowAt _: IndexPath?) {
+        menuHost.rowWasLetGo()
     }
 
     // MARK: - UITableViewDragDelegate & UITableViewDropDelegate
@@ -477,6 +506,10 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
     func tableView(_ tableView: UITableView, dragPreviewParametersForRowAt indexPath: IndexPath) -> UIDragPreviewParameters? {
         guard let cell = tableView.cellForRow(at: indexPath) else { return nil }
         return MenuPreview.dragParameters(for: cell, cornerRadius: 12)
+    }
+
+    func tableView(_: UITableView, dragSessionDidEnd _: UIDragSession) {
+        menuHost.rowWasLetGo()
     }
 
     func tableView(_: UITableView, canHandle session: UIDropSession) -> Bool {
