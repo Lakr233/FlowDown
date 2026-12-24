@@ -248,7 +248,9 @@ struct ConversationSelectionViewTests {
     @Test(arguments: [
         ("x", ["a", "b"], Set(["a", "b"]), "a"),
         ("b", ["a", "b"], Set(["a", "b"]), nil),
-        (nil, ["a", "b"], Set(["a", "b"]), nil),
+        (nil, ["a", "b"], Set(["a", "b"]), "a"),
+        (nil, ["a", "b"], Set(["b"]), nil),
+        (nil, [], Set(["a"]), nil),
         ("x", ["a", "b"], Set(["c"]), nil),
     ] as [(String?, [String], Set<String>, String?)])
     @MainActor
