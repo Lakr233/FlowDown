@@ -4,7 +4,7 @@ import ResourcePage from "@/components/agent-readiness/ResourcePage";
 export const metadata: Metadata = {
   title: "FlowDown AI Privacy",
   description:
-    "FlowDown AI privacy summary, local-first storage model, provider data flow, and CloudKit sync notes.",
+    "FlowDown AI privacy summary, local-first storage model, provider data flow, and iCloud Sync notes.",
   alternates: {
     canonical: "/privacy",
   },
@@ -20,9 +20,9 @@ export default function PrivacyPage() {
         {
           title: "Data handling",
           items: [
-            "Conversation data is stored on the user's device.",
-            "Optional iCloud sync uses the user's Apple iCloud account through CloudKit.",
-            "Provider API credentials are entered by the user and used to contact selected AI services.",
+            "Content and configurations stay on the user's device unless the user turns on iCloud Sync or sends content to a model service or tool.",
+            "iCloud Sync is off by default. When it is on, conversations with their images and files, model and MCP server settings, and chat templates are stored in the user's own iCloud.",
+            "API keys are entered by the user and stored in the system Keychain. If the user has iCloud Keychain, Apple syncs them to the user's other devices, whether or not iCloud Sync is on.",
             "MCP server headers are configured by the user inside FlowDown.",
             "Logs can be exported by the user for support after sensitive data is removed.",
           ],

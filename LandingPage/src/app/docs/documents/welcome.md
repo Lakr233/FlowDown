@@ -2,8 +2,6 @@
 
 FlowDown is a privacy-first AI workspace that blends local inference with OpenAI-compatible services to deliver a smooth, high-quality experience.
 
-![Screenshot](../../res/screenshots/imgs/flowdown-onboarding-feature-highlights.png)
-
 ## Installation Guide
 
 We recommend installing the production build from the [App Store](./app_store) for the best experience. Advanced users can also build from source on GitHub.
@@ -16,7 +14,7 @@ We take privacy seriously. Your data stays on your device by default, with optio
 
 ### Quickstart
 
-Choose Apple Intelligence when it is available, download a local MLX model, or configure your own OpenAI-compatible provider in **Settings → Models**.
+Choose Apple Intelligence when it is available, download a local MLX model, or configure your own OpenAI-compatible provider in **Settings → Model**.
 
 ### Feedback & Privacy
 
@@ -25,21 +23,21 @@ Always sanitize feedback before sending. Do not upload service credentials or pe
 ## Key Features
 
 - **Immersive experience**: Polished interface with smooth Markdown rendering.
-- **Multi-device sync**: CloudKit keeps conversations, model profiles, and MCP services aligned across iPhone, iPad, and Mac, with manual refresh.
+- **Multi-device sync**: Optional iCloud Sync keeps conversations, model and MCP server settings, and chat templates up to date across iPhone, iPad, and Mac.
 - **Hybrid model ecosystem**: Native support for Apple Intelligence, on-device MLX models, and any OpenAI-compatible API with custom headers.
 - **Flexible configuration & sharing**: Set context length and request body, including temperature, per model; import/export `.fdmodel` files or drag configurations to share.
 - **Automation**: Shortcuts triggers. Titles and icons are generated automatically to reduce repetitive steps.
-- **Powerful toolchain**: Calendar management, web scraping, location services, URL preview, and MCP toolchains keep complex workflows automated.
-- **Shortcuts integration**: Ask, summarize, or create conversation links via Shortcuts (image input on iOS 18/macOS 15), plus exports for conversations, databases, and logs.
+- **Powerful toolchain**: Calendar and reminder management, reading web pages, location services, and MCP toolchains keep complex workflows automated.
+- **Shortcuts integration**: Ask, summarize, or create conversation links via Shortcuts (image input on iOS 18/macOS 15), plus exports for conversations and logs.
 
 ## Version Comparison
 
-FlowDown offers two tracks: the continually updated **FlowDown** App Store release and the archived **FlowDown Community** edition. Move to the App Store build for CloudKit sync, modern UI design, and ongoing security updates.
+FlowDown offers two tracks: the continually updated **FlowDown** App Store release and the archived **FlowDown Community** edition. Move to the App Store build for iCloud Sync, modern UI design, and ongoing security updates.
 
 | **Feature**                     | **FlowDown (App Store)** | **FlowDown Community** |
 | :------------------------------ | :----------------------- | :--------------------- |
 | Chat with AI & Markdown         | ✅                       | ✅                     |
-| iCloud sync & backups           | ✅                       | ❌                     |
+| iCloud Sync                     | ✅                       | ❌                     |
 | Immersive interface             | ✅                       | ❌                     |
 | Per-model temperature & body    | ✅                       | ❌                     |
 | MLX on-device + Apple FM        | ✅                       | ❌                     |
@@ -54,7 +52,7 @@ Share feedback through:
 
 - [Discord Community](https://discord.gg/UHKMRyJcgc)
 - [GitHub Issues](https://github.com/Lakr233/FlowDown/issues)
-- In-app **Settings → Support → Export Logs** (send via email with sensitive data removed)
+- In-app **Settings → Support → View Logs → Share** (send via email with sensitive data removed)
 
 ## License Information
 

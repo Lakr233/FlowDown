@@ -1,8 +1,8 @@
 # Inference Configuration
 
-One place for context windows, sampling, and Reasoning/Thinking toggles. Settings apply per model profile and take effect immediately (synced via iCloud and backups).
+One place for context windows, sampling, and Reasoning/Thinking toggles. Settings apply per model profile and take effect immediately. With iCloud Sync on, the settings of cloud models sync to your other devices.
 
-For local, on-device inference, FlowDown supports MLX model profiles only. GGUF and Core ML files are not supported as direct local model formats in the app.
+For local, on-device inference, FlowDown supports MLX model profiles only. GGUF and Core ML files are not supported as direct local model formats in the app. You can download MLX models from Hugging Face or ModelScope under **Settings → Model → ＋ → Download Model**. An interrupted download can continue where it stopped.
 
 Current local model families include:
 
@@ -27,7 +27,7 @@ Support follows the model's MLX `model_type`; individual checkpoints can still r
 ## Where to edit
 
 1. Go to **Settings → Model** and pick a profile.
-2. Adjust items under **Inference** and **Networking (Optional)**, then save.
+2. Adjust items under **Parameters** and **Networking (Advanced)**, then save.
 
 ## Core parameters
 
@@ -38,24 +38,24 @@ Support follows the model's MLX `model_type`; individual checkpoints can still r
 
 For providers that support chain-of-thought keys in the request body:
 
-1. Open **Additional Body Fields** and use **Reasoning Parameters** (•••).
-2. Insert one key: `reasoning` / `enable_thinking` / `thinking_mode` / `thinking`.
-3. Pick a **Reasoning Budget** preset (512/1024/4096/8192 tokens). FlowDown writes `reasoning.max_tokens` or `thinking_budget` based on the key.
+1. Open **Body Fields** and choose **Reasoning** in the menu.
+2. Pick a **Parameter Format**: `reasoning` / `reasoning_effort` / `thinking` / `enable_thinking` / `thinking_mode`.
+3. Pick an **Effort** or a **Budget** preset (512/1024/4096/8192 tokens). For a budget, FlowDown writes `reasoning.max_tokens`, `thinking.budget_tokens`, or `thinking_budget` based on the format.
 4. Add provider-specific switches or tracing fields in the same JSON object if needed.
 
-> If multiple reasoning keys are present, the editor will prompt you to keep one.
+> The menu keeps one reasoning format. Picking another one replaces the keys that are there.
 
 ## Context and tools
 
 - Counted toward context: global/per-conversation system prompts, recent messages, attachment text/media, tool definitions and outputs, reasoning fields.
-- Media estimates: images ~512 tokens; audio ~1024 tokens. When trimmed, FlowDown shows “Some messages were removed to fit the model’s memory.”
+- Media estimates: images ~512 tokens; audio ~1024 tokens. When trimmed, FlowDown shows “Some messages have been removed to fit the model context length.”
 - Control usage: lower MCP result counts or compress long chats.
 
 ## Provider & networking options
 
-- **Headers / Body**: set auth, tenant IDs, reasoning toggles, or sampling keys in **Request headers** and **Additional body fields**. Keep JSON valid.
+- **Headers / Body**: set auth, tenant IDs, reasoning toggles, or sampling keys in **Header** and **Body Fields**. Keep JSON valid.
 - **Content format**: `chatCompletions` vs `responses` must match the endpoint, or calls will fail.
-- **Capabilities**: declare Tool/Vision/Audio/Developer role to expose the right UI toggles and control attachment return paths.
+- **Capabilities**: declare **Tool**, **Visual**, **Audio**, and **Role** (developer role) to expose the right UI toggles and control attachment return paths.
 
 ## Related links
 

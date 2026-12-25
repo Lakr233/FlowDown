@@ -18,14 +18,17 @@ This page collects common FlowDown questions. If you still need help, see the [I
 
 **How do I enable iCloud sync?**
 
-- Sign in with iCloud, then turn on **Settings → Data → iCloud Sync**. If you hit issues, try toggling sync off and on; if that doesn't help, use **Reset and Delete iCloud Data** under **Settings → Data → Maintenance → Reset** to delete the data on this device and in iCloud and start fresh. Export a backup first if you want to keep it. Still stuck, export logs under **Settings → Support**.
-- See [Data Backup & Reset](../settings/data_backup.md) for detailed steps and safeguards.
+- Sign in to iCloud and turn on iCloud Drive in the system settings, then turn on **Settings → Data → iCloud Sync**.
+- See [Data, Sync & Reset](/docs/documents/settings/data_backup) for details.
+
+**Why do my devices show different conversations after the update to 6.0?**
+
+- FlowDown 6.0 does not sync with earlier versions. Update all your devices. See [Update from FlowDown 5](/docs/documents/settings/data_backup#update-from-flowdown-5).
 
 **Can I back up or reset data?**
 
-- Yes. Follow [Data Backup & Reset](../settings/data_backup.md) for current steps and cautions. Always export a backup before upgrades or rollbacks.
-
-![Data export and reset options](../../../res/screenshots/imgs/flowdown-data-maintenance-and-reset-panel.png)
+- FlowDown 6.0 has no database backup. You can export conversations, models, MCP servers, and chat templates one by one.
+- You can reset data under **Settings → Data → Maintenance**. See [Data, Sync & Reset](/docs/documents/settings/data_backup) for steps and cautions.
 
 ## Models & Inference
 
@@ -44,13 +47,13 @@ This page collects common FlowDown questions. If you still need help, see the [I
 
 **How do I adjust tool availability quickly?**
 
-- Long-press the composer action bar to open the tool quick menu.
-- Full settings are under **Settings → Tools**, where you can require confirmation prompts.
+- Long-press **Tools** below the composer to turn individual tools on or off.
+- Full settings are under **Settings → Tools**, where you can turn **Require Confirmation** on or off.
 
 **What automation options exist?**
 
-- Built-in tools cover calendar planning, web scraping, location (iOS/iPadOS), and URL enrichment.
-- MCP servers add remote tools; test connections under **Settings → Tools → MCP Servers**.
+- Built-in tools cover calendar planning, reminders, reading web pages, and location (iOS/iPadOS).
+- MCP servers add remote tools; test connections under **Settings → Tools**.
 - Apple Shortcuts provide asking models, setting default models, summarizing notes, and image-in prompts on iOS 18/macOS 15.
 
 ## Connectivity & Compliance
@@ -67,10 +70,10 @@ This page collects common FlowDown questions. If you still need help, see the [I
 
 **The app reports repeated sync failures. What should I do?**
 
-- Turn off sync under **Settings → Data Control**, then choose **Reset Sync State**.
-- Re-enable sync, wait for the indicator to turn green, then try again.
+- Look at the bottom of the sidebar. It shows what is stopping the sync, such as full iCloud storage.
+- Check that you are signed in to iCloud, that iCloud Drive is on, and that all your devices have FlowDown 6.0 or later.
 - If the issue persists, export sanitized logs and share them with the support team.
 
 **Where can I find diagnostic logs?**
 
-- Go to **Settings → Support**, export logs, remove sensitive information, and attach them to your report.
+- Go to **Settings → Support → View Logs**, choose **Share**, remove sensitive information, and attach them to your report.

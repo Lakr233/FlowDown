@@ -87,8 +87,8 @@ const faqs = [
     answer: (
       <ul className="list-disc ml-6 space-y-1">
         <li>
-          <strong>Local storage:</strong> All conversation data is
-          stored on your device
+          <strong>Local storage:</strong> Conversation data is stored on
+          your device, and in your own iCloud if you turn on iCloud Sync
         </li>
         <li>
           <strong>No data collection:</strong> FlowDown does not

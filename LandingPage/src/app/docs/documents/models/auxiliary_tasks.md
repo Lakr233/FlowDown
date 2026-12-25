@@ -14,7 +14,7 @@ Auxiliary tasks are background chores such as titling conversations, choosing a 
 
 ## Model Requirements
 
-Titles and icons are generated through a tool call, so they need a chat model with tool calling. With any other model the conversation keeps its existing title and icon.
+Titles and icons are generated through a tool call, so they need a chat model with tool calling. With any other model, the title is taken from your first message and the icon does not change.
 
 Auxiliary tasks use the same model as the conversation, so they are billed to that model. To change which model runs them, switch the conversation's model.
 
