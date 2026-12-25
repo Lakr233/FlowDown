@@ -198,13 +198,31 @@ public final class ConversationIndex: @unchecked Sendable {
 
     /// Deterministic placeholder conversation id for a not-downloaded package whose header has not been read yet.
     public static func placeholderId(forPackagePath relativePath: String) -> String {
-        placeholderIdPrefix + relativePath
+        rowId(placeholderIdPrefix, forPackagePath: relativePath)
+    }
+
+    /// The id of a row under the place of its package. Ids are compared in lower case, so what that would change is written as
+    /// in an address (`B` is `%42`): the place comes out of the id as it is, and two names that differ only there stay two.
+    static func rowId(_ prefix: String, forPackagePath relativePath: String) -> String {
+        relativePath.unicodeScalars.reduce(into: prefix) { id, scalar in
+            if scalar == "%" || scalar.properties.lowercaseMapping != String(scalar) {
+                for byte in String(scalar).utf8 { id += "%" + String(byte, radix: 16) }
+            } else {
+                id.unicodeScalars.append(scalar)
+            }
+        }
     }
 
     /// Extracts the relative package path from a placeholder id, or nil for a real conversation id.
     public static func packagePath(fromPlaceholderId id: String) -> String? {
         guard id.hasPrefix(placeholderIdPrefix) else { return nil }
-        return String(id.dropFirst(placeholderIdPrefix.count))
+        return packagePath(ofRowId: id)
+    }
+
+    /// The path in an id that `rowId` made.
+    static func packagePath(ofRowId id: String) -> String {
+        let path = String(id.drop { $0 != ":" }.dropFirst())
+        return path.removingPercentEncoding ?? path
     }
 
     /// The problem a row id stands for, or nil for a conversation or a placeholder.
@@ -261,7 +279,7 @@ public final class ConversationIndex: @unchecked Sendable {
             _needsFullRebuild = false
             guard let db = handle else { return }
             do { try execLocked(db, "DELETE FROM index_meta WHERE key = 'building'") } catch {
-                Logger.database.errorFile("[Index] cannot note that the index is whole, it is built again at the next launch: \(error)")
+                Logger.database.errorFile("[Index] cannot note that the index is whole, it is built again at the next launch: \(error.logCode)")
             }
         }
     }
@@ -802,7 +820,7 @@ public final class ConversationIndex: @unchecked Sendable {
             }
             _needsFullRebuild = try scalarIntLocked(handle!, "SELECT count(*) FROM index_meta WHERE key = 'building'") > 0
         } catch {
-            Logger.database.errorFile("[Index] index at \(fileURL.lastPathComponent) cannot be opened (\(error)); deleting and rebuilding")
+            Logger.database.errorFile("[Index] index at \(fileURL.lastPathComponent) cannot be opened (\(error.logCode)); deleting and rebuilding")
             closeLocked()
             removeDatabaseFilesLocked()
             _rebuildCount += 1
@@ -1238,7 +1256,7 @@ public enum ConversationPackageIndexer {
         do {
             data = try DataAreaFiles.read(jsonlURL)
         } catch {
-            Logger.database.errorFile("[Index] cannot read \(relativePath): \(error)")
+            Logger.database.errorFile("[Index] cannot read \(SyncLog.package(relativePath)): \(error.logCode)")
             return .unreadable
         }
         return parse(

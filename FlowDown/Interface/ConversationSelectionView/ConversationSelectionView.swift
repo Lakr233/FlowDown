@@ -221,9 +221,13 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
 
     private func reconcileSelection(_ identifier: Conversation.ID?) {
         updateDataSource()
+        selectOpenConversation(identifier)
+    }
+
+    private func selectOpenConversation(_ identifier: Conversation.ID?) {
         // Rows held during a listing or transition keep their selection; it is restored once the list is whole.
         guard !menuHost.isHoldingRow, !isHoldingRows else { return }
-        Logger.ui.debugFile("ConversationSelectionView received global selection: \(identifier ?? "nil")")
+        Logger.ui.debugFile("ConversationSelectionView received global selection: \(identifier.map(SyncLog.id) ?? "nil")")
         // The temporary id of a conversation that has arrived has no row any more, the conversation has.
         let arrived = identifier.flatMap { ConversationManager.shared.files.arrivedConversationId(for: $0) }
         if let arrived { ChatSelection.shared.select(arrived) }
@@ -413,7 +417,7 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
 
     func tableView(_: UITableView, didSelectRowAt indexPath: IndexPath) {
         guard let id = dataSource.itemIdentifier(for: indexPath) else { return }
-        Logger.ui.debugFile("ConversationSelectionView didSelectRowAt: \(id)")
+        Logger.ui.debugFile("ConversationSelectionView didSelectRowAt: \(SyncLog.id(id))")
         ChatSelection.shared.select(id, options: [.collapseSidebar])
     }
 
@@ -508,6 +512,10 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
 
     func tableView(_: UITableView, didEndEditingRowAt indexPath: IndexPath?) {
         menuHost.rowWasLetGo(identifier: indexPath.flatMap { dataSource.itemIdentifier(for: $0) }.map(MenuItemID.conversation))
+        // UIKit cleared the selection when the buttons came out, and still works on the row now.
+        DispatchQueue.main.async { [weak self] in
+            self?.selectOpenConversation(ChatSelection.shared.latestSelection.identifier)
+        }
     }
 
     // MARK: - UITableViewDragDelegate & UITableViewDropDelegate

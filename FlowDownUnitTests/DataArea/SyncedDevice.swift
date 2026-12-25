@@ -70,7 +70,7 @@ final class SyncedDevice {
             try seed(seeder)
             try seeder.checkpointAndClose()
         }
-        let reader = LegacySQLiteReader(databaseDir: databaseDir)
+        let reader = LegacySQLiteReader(databaseDir: databaseDir, readsDamaged: true)
         legacyReader = reader
         (enabledDefaults, enabledSuite) = try StorageUnitTestSupport.makeDefaults("Enabled")
 
@@ -112,8 +112,11 @@ final class SyncedDevice {
         DataMaintenance.localModelDownloadTempDirProvider = { modelDownloads }
         DataMaintenance.appGroupCloudModelsURL = { sharedModels }
         DataMaintenance.evaluationDeleteHandler = { _ in }
+        let documents = sandbox.folder
+        DataMaintenance.setAsideDatabasesFolder = { documents }
 
         SyncSettings.setSyncEnabled(true)
+        UserDefaults.standard.removeObject(forKey: LegacyDataCleanup.signedOutDefaultsKey)
         configureCoordinator()
     }
 
@@ -131,6 +134,7 @@ final class SyncedDevice {
         let device = try SyncedDevice(sandbox, keychain: keychain, puller: puller, oldDatabase: oldDatabase)
         // The app starts with an empty list; the test host's may hold a conversation its sidebar made a moment ago.
         await ConversationManager.shared.files.resetAndStopReconciler()
+        OldDataDeletionRun.shared.forgetResult()
         do {
             try await body(device)
         } catch {
@@ -167,7 +171,10 @@ final class SyncedDevice {
         DataMaintenance.secretStore = origMaintenanceSecrets
 
         legacyReader.close()
+        // An erase leaves another one.
+        AppEnvironment.current.legacyDatabase.close()
         AppEnvironment.restoreForTesting(previousEnvironment)
+        UserDefaults.standard.removeObject(forKey: LegacyDataCleanup.signedOutDefaultsKey)
         SyncSettings.setSyncEnabled(origSync)
         ConversationManager.shouldShowGuideMessage = origGuide
         FDConvSession.packageRootSource = origRootSource
@@ -218,6 +225,11 @@ final class SyncedDevice {
         await DataAreaQueue.drainAllQueues()
         FDConvDataArea.clearActiveArea()
         legacyReader.close()
+        // Another start is another process: what the one before still does with its reader does not count for this one.
+        if AppEnvironment.current.legacyDatabase as? LegacySQLiteReader === legacyReader {
+            legacyReader = LegacySQLiteReader(databaseDir: legacyReader.databaseDir, readsDamaged: true)
+            AppEnvironment.swapForTesting(.init(legacyDatabase: legacyReader))
+        }
         openCountAtStart = legacyReader.openCount
         configureCoordinator()
 
@@ -242,7 +254,8 @@ final class SyncedDevice {
         await settle()
         if let area = FDConvDataArea.activeArea { sandbox.track(area) }
         let selected = selection.latestSelection.identifier
-        if let selected {
+        // A reset that was closed holds it.
+        if let selected, !DataAreaMigrationCoordinator.shared.holdsOldData {
             await ConversationSessionManager.shared.session(for: selected).waitUntilOpen()
             await settle()
         }
@@ -268,7 +281,9 @@ final class SyncedDevice {
     /// Whether the launch waits for "Continue", once it knows.
     private func isWaitingForContinue() async -> Bool {
         let coordinator = DataAreaMigrationCoordinator.shared
-        try? await ConvTest.waitUntil(timeout: .seconds(20)) { !coordinator.holdsOldData || coordinator.isAwaitingFirstUpgradeConfirmation }
+        try? await ConvTest.waitUntil(timeout: .seconds(20)) {
+            !coordinator.holdsOldData || coordinator.isAwaitingFirstUpgradeConfirmation || ICloudResetRun.holdsWhatIsHere
+        }
         return coordinator.isAwaitingFirstUpgradeConfirmation
     }
 
@@ -283,6 +298,21 @@ final class SyncedDevice {
         let empty = LegacySQLiteReader(databaseDir: sandbox.folder.appendingPathComponent("NoObjects.db", isDirectory: true))
         legacyReader = empty
         AppEnvironment.swapForTesting(.init(legacyDatabase: empty))
+    }
+
+    /// "Erase All Data" of a version before 711: the 5.x database stays as it was.
+    func eraseKeepingOldDatabase() async throws {
+        AppEnvironment.current.legacyDatabase.close()
+        let database = AppEnvironment.current.legacyDatabase.databaseDir, manager = FileManager.default
+        let copy = sandbox.folder.appendingPathComponent("KeptObjects.db", isDirectory: true)
+        try manager.copyItem(at: database, to: copy)
+        try await DataMaintenance.eraseAllData()
+        await settle()
+        if manager.fileExists(atPath: database.path) { try manager.removeItem(at: database) }
+        try manager.moveItem(at: copy, to: database)
+        legacyReader = LegacySQLiteReader(databaseDir: database, readsDamaged: true)
+        openCountAtStart = 0
+        AppEnvironment.swapForTesting(.init(legacyDatabase: legacyReader))
     }
 
     /// "Reset": what the app does, then a start with fresh preferences (sync is off).
@@ -319,8 +349,11 @@ final class SyncedDevice {
     }
 
     func settle() async {
-        await DataEraser.shared.waitUntilOverForTesting()
-        await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
+        // An erase goes on once the data area is open, and the migration after it.
+        for _ in 1 ... 2 {
+            await DataEraser.shared.waitUntilOverForTesting()
+            await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
+        }
         await DataAreaQueue.drainAllQueues()
         await ConversationManager.shared.files.activeReconciler?.waitUntilIdle()
         await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }

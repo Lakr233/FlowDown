@@ -14,7 +14,10 @@ enum DeletionKind: Equatable {
     @MainActor
     var viewState: AnyPublisher<DeletionViewState?, Never> {
         switch self {
-        case .everything: DataEraser.shared.progress.map { $0.map(DeletionViewState.make) }.eraseToAnyPublisher()
+        case .everything:
+            DataEraser.shared.progress
+                .map { $0.map { DeletionViewState.make($0, isOldDataInICloud: DataEraser.shared.isOldDataInICloud) } }
+                .eraseToAnyPublisher()
         case .oldData:
             OldDataDeletionRun.shared.phase
                 .combineLatest(OldDataDeletionRun.shared.progress, DeletionViewState.makeOldData)
@@ -34,7 +37,17 @@ enum DeletionKind: Equatable {
         case .oldData:
             OldDataDeletionRun.shared.startAgain()
         case .reset:
-            ICloudResetRun.shared.start()
+            ICloudResetRun.shared.tryAgain()
+        }
+    }
+
+    /// The page is closed without trying again.
+    @MainActor
+    func leave() {
+        switch self {
+        case .everything: DataEraser.shared.forgetKeptOldDatabase()
+        case .oldData: break
+        case .reset: ICloudResetRun.shared.forgetClosed()
         }
     }
 
@@ -59,7 +72,7 @@ struct DeletionViewState: Equatable {
     var footer: String?
     let actionBar: MigrationActionBarState
 
-    static func make(_ progress: DataEraser.Progress) -> DeletionViewState {
+    static func make(_ progress: DataEraser.Progress, isOldDataInICloud: Bool = false) -> DeletionViewState {
         var models = MigrationStepItem(kind: .smallFiles, status: .completed, result: String(localized: "Deleted"))
         var conversations = MigrationStepItem(kind: .conversations, status: .pending)
         var title = String(localized: "Deleting Your Data")
@@ -68,6 +81,12 @@ struct DeletionViewState: Equatable {
             : String(localized: "Conversations, models, and other data on this device are being deleted. Your settings are kept.")
         var footer: String?
         let actionBar: MigrationActionBarState
+        let allConversations = MigrationStepItem(
+            kind: .conversations, status: .completed,
+            result: progress.total > 0
+                ? String(format: String(localized: "Conversation Count (Migration Page)", defaultValue: "%lld"), progress.total)
+                : String(localized: "Deleted"),
+        )
         switch progress.step {
         case .models:
             models = MigrationStepItem(kind: .smallFiles, status: .running(detail: nil))
@@ -84,16 +103,14 @@ struct DeletionViewState: Equatable {
         case .finished:
             title = String(localized: "All Deleted")
             subtitle = String(localized: "Your conversations, models, and other data were deleted. Your settings were kept.")
-            conversations = MigrationStepItem(
-                kind: .conversations, status: .completed,
-                result: progress.total > 0
-                    ? String(format: String(localized: "Conversation Count (Migration Page)", defaultValue: "%lld"), progress.total)
-                    : String(localized: "Deleted"),
-            )
+            conversations = allConversations
+            if isOldDataInICloud {
+                footer = String(localized: "The data an earlier version of FlowDown kept in iCloud is still there. To delete it, use Delete Old Data in Maintenance.")
+            }
             actionBar = .deletionFinished
         case let .failed(left):
             title = String(localized: "Deletion Not Finished")
-            if let left {
+            if let left, left > 0 {
                 conversations = MigrationStepItem(
                     kind: .conversations, status: .warning(count: left), result: "\(progress.erased) / \(progress.total)",
                 )
@@ -101,6 +118,7 @@ struct DeletionViewState: Equatable {
                     ? String(localized: "1 conversation was not deleted. You can try again now.")
                     : String(format: String(localized: "%lld conversations were not deleted. You can try again now."), left)
             } else {
+                if left == 0 { conversations = allConversations }
                 models = MigrationStepItem(kind: .smallFiles, status: .warning(count: 0))
                 subtitle = String(localized: "Some data was not deleted. You can try again now.")
             }
@@ -112,6 +130,7 @@ struct DeletionViewState: Equatable {
     static func makeOldData(_ phase: OldDataDeletionRun.Phase, _ progress: OldDataDeletionRun.Progress) -> DeletionViewState? {
         let itemsRead = MigrationProgressViewState.itemsRead(progress.itemsRead)
         var check = MigrationStepItem(kind: .check, status: .completed, result: itemsRead)
+        let kinds: [MigrationStepKind] = progress.isOnlyOnDevice ? [.device] : [.device, .previousCloud]
         let failure: (any Error)?
         switch phase {
         case .none:
@@ -119,7 +138,7 @@ struct DeletionViewState: Equatable {
         case .done:
             return DeletionViewState(
                 title: String(localized: "Old Data Deleted"), subtitle: String(localized: "Your data in this version is not affected."),
-                rows: [check] + steps(.device, .previousCloud, done: 2), actionBar: .deletionFinished,
+                rows: [check] + steps(kinds, done: kinds.count), actionBar: .deletionFinished,
             )
         case .running:
             failure = nil
@@ -147,7 +166,7 @@ struct DeletionViewState: Equatable {
         }
         return DeletionViewState(
             title: title, subtitle: subtitle,
-            rows: [check] + steps(.device, .previousCloud, done: done, isFailed: failure != nil), actionBar: actionBar,
+            rows: [check] + steps(kinds, done: done, isFailed: failure != nil), actionBar: actionBar,
         )
     }
 
@@ -158,19 +177,27 @@ struct DeletionViewState: Equatable {
         case .iCloud: (failure, done) = (nil, 0)
         case .device: (failure, done) = (nil, 1)
         case let .failed(error): (failure, done) = (error, 0)
+        case let .closed(isICloudDeleted):
+            return DeletionViewState(
+                title: String(localized: "Reset Not Finished"),
+                subtitle: isICloudDeleted
+                    ? String(localized: "The app was closed before the reset was finished. The data in iCloud was deleted, but data may still be on this device.")
+                    : String(localized: "The app was closed before the reset was finished. Data may still be in iCloud, and the data on this device was not deleted."),
+                rows: steps([.iCloudData, .deviceData], done: isICloudDeleted ? 1 : 0, isFailed: true), actionBar: .deletionFailed,
+            )
         }
         return DeletionViewState(
             title: failure == nil ? String(localized: "Resetting") : String(localized: "Deletion Not Finished"),
             subtitle: failure == nil
                 ? String(localized: "The data in iCloud and on this device is being deleted, and settings return to their defaults. The app will close afterward.")
                 : (failure as? DataMaintenanceError)?.errorDescription ?? String(localized: "Some data was not deleted. You can try again now."),
-            rows: steps(.iCloudData, .deviceData, done: done, isFailed: failure != nil),
+            rows: steps([.iCloudData, .deviceData], done: done, isFailed: failure != nil),
             actionBar: failure == nil ? .deleting : .deletionFailed,
         )
     }
 
     /// One after the other, and nobody knows how long either takes. `done` is nil before the first one.
-    private static func steps(_ kinds: MigrationStepKind..., done: Int?, isFailed: Bool = false) -> [MigrationStepItem] {
+    private static func steps(_ kinds: [MigrationStepKind], done: Int?, isFailed: Bool = false) -> [MigrationStepItem] {
         kinds.enumerated().map { index, kind in
             if let done, index < done { return MigrationStepItem(kind: kind, status: .completed, result: String(localized: "Deleted")) }
             guard index == done else { return MigrationStepItem(kind: kind, status: .pending) }
@@ -275,6 +302,7 @@ final class DeletionPage: StepsPage, UITableViewDelegate {
             break
         case .continueInBackground, .dismissLater:
             flow.dismiss()
+            kind.leave()
         case .getStarted:
             // First the page: it closes by itself when there is nothing to tell.
             flow.dismiss()
@@ -312,6 +340,8 @@ final class DeletionPage: StepsPage, UITableViewDelegate {
         case oldDataFailed = "old-data-failed"
         case reset
         case resetFailed = "reset-failed"
+        case resetClosed = "reset-closed"
+        case resetClosedOnDevice = "reset-closed-on-device"
 
         static var current: DeletionPreview? {
             ProcessInfo.processInfo.environment[environmentKey].flatMap(DeletionPreview.init)
@@ -331,6 +361,8 @@ final class DeletionPage: StepsPage, UITableViewDelegate {
             case .oldDataFailed: .makeOldData(.failed(LegacyDataCleanupError.cloudDeleteFailed), .init(step: .cloud, itemsRead: 4022))
             case .reset: .makeReset(.iCloud)
             case .resetFailed: .makeReset(.failed(DataMaintenanceError.iCloudUnavailable))
+            case .resetClosed: .makeReset(.closed(isICloudDeleted: false))
+            case .resetClosedOnDevice: .makeReset(.closed(isICloudDeleted: true))
             }
         }
     }

@@ -309,6 +309,18 @@ struct KWWKBridgeTests {
         #expect(requests == endpoints.count * 2)
     }
 
+    /// kwwk marks the end of the prompt for OpenRouter's cache for these models unless told not to; today's client does not.
+    @Test(arguments: ["anthropic/claude-sonnet-4.5", "~anthropic/claude-sonnet-latest", "google/gemini-3-pro", "~google/gemini-pro-latest"])
+    func `Claude and Gemini on OpenRouter: no cache marks in the request`(identifier: String) async throws {
+        let configuration = KWWKModelFactory.Configuration(
+            identifier: identifier, endpoint: "https://openrouter.ai/api/v1/chat/completions", token: KWWKParity.token, capabilities: [.tool], contextWindow: 100_000,
+        )
+        let context = KWWKAI.Context(systemPrompt: "You are FlowDown.", messages: [.user(KWWKAI.UserMessage(content: [.text(.init(text: "Hello."))], timestamp: 0))])
+        let sent = try await KWWKSend.capture(configuration, context: context, tools: nil)
+        #expect(!String(decoding: sent.body, as: UTF8.self).contains("cache_control"), "\(String(decoding: sent.body, as: UTF8.self))")
+        #expect(Self.messages(sent.body).map { $0["content"] as? String } == ["You are FlowDown.", "Hello."])
+    }
+
     /// kwwk keeps 5 images for a provider it does not know; FlowDown sends every image, as today.
     @Test @MainActor
     func `twelve images in one message: kwwk sends all twelve, as today`() async throws {
@@ -644,7 +656,7 @@ struct KWWKBridgeTests {
         #expect(compat.thinkingFormat == "openai" && compat.supportsReasoningEffort == false && compat.requiresReasoningContentOnAssistantMessages == false)
         #expect(compat.requiresThinkingAsText == false && compat.supportsStrictMode == true && compat.supportsDeveloperRole == true)
         #expect(compat.sendsPromptCacheKey == false && compat.sendSessionAffinityHeaders == false && compat.supportsLongCacheRetention == false)
-        #expect(compat.cacheControlFormat == nil && compat.maxImagesPerRequest == Int.max && compat.maxToolCallIdLength == 64)
+        #expect(compat.cacheControlFormat == "none" && compat.maxImagesPerRequest == Int.max && compat.maxToolCallIdLength == 64)
         let plain = KWWKModelFactory.model(.init(identifier: "m", endpoint: KWWKParity.endpoint, capabilities: [.auditory]))
         #expect(!plain.reasoning && plain.input == [.text, .audio] && plain.compat?.supportsDeveloperRole == false)
         #expect(KWWKModelFactory.model(.init(identifier: "m", endpoint: KWWKParity.endpoint, responseFormat: .responses)).api == KWWKModelFactory.responsesAPI)

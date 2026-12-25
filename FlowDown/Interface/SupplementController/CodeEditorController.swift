@@ -19,20 +19,36 @@ extension UIViewController {
     }
 }
 
+/// Runestone's default colors without the strip behind the line numbers, which is pure black in the dark.
+private final class CodeEditorTheme: Theme {
+    private let base = DefaultTheme()
+
+    let gutterBackgroundColor = UIColor.clear
+    let gutterHairlineColor = UIColor.clear
+    let selectedLinesGutterBackgroundColor = UIColor.clear
+
+    var font: UIFont { base.font }
+    var textColor: UIColor { base.textColor }
+    var lineNumberColor: UIColor { base.lineNumberColor }
+    var lineNumberFont: UIFont { base.lineNumberFont }
+    var selectedLineBackgroundColor: UIColor { base.selectedLineBackgroundColor }
+    var selectedLinesLineNumberColor: UIColor { base.selectedLinesLineNumberColor }
+    var invisibleCharactersColor: UIColor { base.invisibleCharactersColor }
+    var pageGuideHairlineColor: UIColor { base.pageGuideHairlineColor }
+    var pageGuideBackgroundColor: UIColor { base.pageGuideBackgroundColor }
+    var markedTextBackgroundColor: UIColor { base.markedTextBackgroundColor }
+
+    func textColor(for highlightName: String) -> UIColor? { base.textColor(for: highlightName) }
+    func fontTraits(for highlightName: String) -> FontTraits { base.fontTraits(for: highlightName) }
+    func highlightedRange(forFoundTextRange range: NSRange, ofStyle style: UITextSearchFoundTextStyle) -> HighlightedRange? {
+        base.highlightedRange(forFoundTextRange: range, ofStyle: style)
+    }
+}
+
 class CodeEditorController: UIViewController {
     let textView = RunestoneEditorView.new()
     private var collector: ((String) -> Void)?
-    lazy var doneBarButtonItem: UIBarButtonItem = {
-        let item = UIBarButtonItem.duoItem(
-            title: String(localized: "Done"),
-            symbol: "checkmark",
-            priority: .high,
-        )
-        item.style = .done
-        item.target = self
-        item.action = #selector(done)
-        return item
-    }()
+    lazy var doneBarButtonItem = UIBarButtonItem.duoDoneItem(target: self, action: #selector(done))
 
     lazy var cancelBarButtonItem: UIBarButtonItem = {
         let item = UIBarButtonItem.duoItem(
@@ -51,10 +67,11 @@ class CodeEditorController: UIViewController {
         textView.alwaysBounceVertical = true
         textView.isEditable = true
         textView.text = text
-        textView.apply(theme: TomorrowTheme())
+        textView.apply(theme: CodeEditorTheme())
         navigationItem.rightBarButtonItems = [doneBarButtonItem]
         let resolved = language.flatMap(TreeSitterLanguage.language(withIdentifier:)) ?? TreeSitterLanguage.language(withIdentifier: "markdown")
-        if let resolved { textView.applyAsync(language: resolved, text: text) {} }
+        // Applying a language brings the default theme back.
+        if let resolved { textView.applyAsync(language: resolved, text: text) { [textView] in textView.theme = CodeEditorTheme() } }
     }
 
     @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
@@ -64,7 +81,12 @@ class CodeEditorController: UIViewController {
         view.backgroundColor = .background
         view.addSubview(textView)
         textView.snp.makeConstraints { $0.edges.equalToSuperview() }
-        textView.textContainerInset.bottom = 400
+        if textView.isEditable {
+            textView.textContainerInset.bottom = 400
+        } else {
+            textView.textContainerInset.bottom = 32
+            textView.verticalOverscrollFactor = 0
+        }
     }
 
     @objc func done() {
@@ -175,9 +197,19 @@ class JsonEditorController: CodeEditorController, TextViewDelegate {
     func textViewDidChange(_ textView: TextView) { onTextDidChange?(textView.text) }
 }
 
-class JsonStringMapEditorController: CodeEditorController {
+class JsonStringMapEditorController: CodeEditorController, TextViewDelegate {
+    /// Whether somebody typed, even if the text is the same again.
+    private(set) var wasEdited = false
+
     init(text: String) { super.init(language: "json", text: text) }
     @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        textView.editorDelegate = self
+    }
+
+    func textViewDidChange(_: TextView) { wasEdited = true }
 
     override func done() {
         if textView.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -251,15 +283,7 @@ class HTMLPreviewController: UIViewController {
         self.webView = webView
         loadText(at: Self.address)
         NotificationCenter.default.addObserver(self, selector: #selector(sceneDidDisconnect), name: UIScene.didDisconnectNotification, object: nil)
-        let doneItem = UIBarButtonItem.duoItem(
-            title: String(localized: "Done"),
-            symbol: "checkmark",
-            priority: .high,
-        )
-        doneItem.style = .done
-        doneItem.target = self
-        doneItem.action = #selector(dismissOrPop)
-        navigationItem.rightBarButtonItems = [doneItem]
+        navigationItem.rightBarButtonItems = [.duoDoneItem(target: self, action: #selector(dismissOrPop))]
         if file != nil {
             navigationItem.leftBarButtonItem = UIBarButtonItem.duoItem(
                 title: String(localized: "Share"),
@@ -499,14 +523,7 @@ class TextEditorContentController: UIViewController {
             make.bottom.equalTo(view.keyboardLayoutGuide.snp.top)
         }
         assert(navigationController != nil)
-        let doneItem = UIBarButtonItem.duoItem(
-            title: String(localized: "Done"),
-            symbol: "checkmark",
-            priority: .high,
-            primaryAction: UIAction { [weak self] _ in self?.done() },
-        )
-        doneItem.style = .done
-        navigationItem.rightBarButtonItem = doneItem
+        navigationItem.rightBarButtonItem = .duoDoneItem(primaryAction: UIAction { [weak self] _ in self?.done() })
         navigationItem.leftBarButtonItem = UIBarButtonItem.duoItem(
             title: String(localized: "Cancel"),
             symbol: "xmark",

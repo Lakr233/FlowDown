@@ -40,6 +40,13 @@ nonisolated enum AppEnvironment {
         containerLock.withLock { $0 = newValue }
     }
 
+    /// After the 5.x database was deleted: a reader only looks once whether there is one.
+    nonisolated static func lookAgainForLegacyDatabase() {
+        let database = current.legacyDatabase
+        database.close()
+        bootstrap(Container(legacyDatabase: LegacySQLiteReader(databaseDir: database.databaseDir, readsDamaged: true)))
+    }
+
     #if DEBUG
         @discardableResult
         nonisolated static func swapForTesting(_ newValue: Container?) -> Container? {

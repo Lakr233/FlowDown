@@ -7,7 +7,7 @@ import Testing
 
 /// Commit 12's fixes of the review of commit 11 (Ato) in the conversation itself: a retried reply that used tools, its
 /// text deleted, opens the reply before the retry, its calls, results and hints gone with it (M-1, and the PM's case of
-/// tools switched on before the retry, msg 5409); a turn with no reply left shows no switcher, and a message of the
+/// tools switched on before the retry, msg 5409); a turn with no reply left shows no switcher of the next, and a message of the
 /// user after the first record of a branch starts the next turn (L-a). On the 6.0 path with the development switch on.
 /// The files of deleted conversations (L-b, L-c) are in `FDConvReviewElevenFilesTests`, the request timeout in
 /// `FDConvReviewElevenNetworkTests`.
@@ -55,6 +55,15 @@ struct FDConvReviewElevenTests {
     /// A reply that calls the notes tool (`PromptCacheTools.privateNotes`, which answers "Secret notes.").
     static func calling(_ id: String) -> Script.Reply {
         .stream(Script.calls([Call(id, "private_notes", #"{"reason":"Read my notes"}"#)]))
+    }
+
+    /// The rows with a switcher, each with the versions it lists.
+    @MainActor
+    static func switchers(_ h: Harness) -> [String] {
+        zip(h.rows, h.session.messages).compactMap { row, message in
+            let versions = h.session.previousVersions(of: message).map(\.document)
+            return versions.isEmpty ? nil : "\(row): \(versions.joined(separator: ", "))"
+        }
     }
 
     /// Retry from the message menu with the composer's tools on, until the reply `ending` shows.
@@ -180,7 +189,8 @@ struct FDConvReviewElevenTests {
 
     /// No regression, as today: a retried reply that used a tool, the conversation gone on below it, then its text
     /// deleted (Delete; Delete This And After takes what is below too). The call and its result stay, with the message
-    /// and the reply below them, after a reopen too; the turn has no reply row left, so no switcher (L-a). Then Delete This
+    /// and the reply below them, after a reopen too; the turn has no reply row left, so its switcher shows where it ends,
+    /// as a message was written below (L-a; findings 9 and 10 of the review of the merge with 710). Then Delete This
     /// And After on the message below (review of commit 12, M-a: the walk went from its reply past the message into the
     /// turn above, erased B's call and result, and opened A): only the message's turn goes, the tool row stays. With
     /// Dynamic System Info on and off (review of commit 13).
@@ -200,9 +210,10 @@ struct FDConvReviewElevenTests {
             let expected = ["user Read my notes.", "toolHint ", "user Second.", "assistant Two."]
             #expect(Self.rows(h) == expected, "\(h.rows)")
             #expect(A.liveRecords(h).filter { $0.hasPrefix("toolResult") || $0.contains(" calls ") }.count == 2, "\(A.liveRecords(h))")
-            #expect(h.session.messages.allSatisfy { h.session.previousVersions(of: $0).isEmpty }, "\(h.rows)")
+            #expect(Self.switchers(h) == ["user Read my notes.: A."], "\(h.rows)")
             await h.reopen()
             #expect(Self.rows(h) == expected, "\(h.rows)")
+            #expect(Self.switchers(h) == ["user Read my notes.: A."], "\(h.rows)")
 
             let second = try A.row(h, "user Second.").objectId
             h.session.deleteCurrentAndAfter(messageIdentifier: second)
@@ -351,11 +362,11 @@ struct FDConvReviewElevenTests {
     /// Ato's L-a (the PM saw it too on commit 11's build, msg 5411): a reply A retried as B, B stopped mid-stream (its
     /// stop hint below it), then a message sent and answered below the hint, then B deleted. B goes, the hint, the
     /// message and its reply stay (as today); but the switcher of the first turn went on the next turn's reply, choosing
-    /// A there hid the message and its reply, and A's switcher then listed that reply as a version of A. Now the first
-    /// turn, with no reply row left, has no switcher, after a reopen too; the next turn's reply has only its own (here,
-    /// after a retry of it). The reverse view: A opened before the delete (and the branch opened again from A's switcher)
-    /// lists B's stopped reply, its turn's, never the next turn's; and A opened after the delete (as tapping A did on
-    /// commit 11's build, a file left so) has no switcher: the branch with no reply in that turn is no version of A.
+    /// A there hid the message and its reply. Now the next turn's reply has only its own (here, after a retry of it). The
+    /// first turn, with no reply row left, has its switcher where it ends, after a reopen too: a message was written below
+    /// it, so A and that message can each be opened from the other (findings 9 and 10 of the review of the merge with
+    /// 710). A opened before the delete (and the branch opened again from A's switcher) lists B's stopped reply, its
+    /// turn's; A opened after the delete lists what stands below the hint.
     @Test(arguments: [true, false], [false, true]) @MainActor
     func `a stopped retry deleted after the conversation went on leaves no switcher on the next turn`(dynamicInfo: Bool, lookedAtA: Bool) async throws {
         let script = Script([.stream(Script.text("A.")), .held(St.partial, then: St.rest), .stream(Script.text("Two.")), .stream(Script.text("Two again."))])
@@ -394,30 +405,29 @@ struct FDConvReviewElevenTests {
             try await A.waitIdle(h)
             let expected = ["user Name a fruit.", "hint \(cancelled)", "user Another fruit.", "assistant Two."]
             #expect(Self.rows(h) == expected, "\(h.rows)")
-            #expect(h.session.messages.allSatisfy { h.session.previousVersions(of: $0).isEmpty }, "no switcher: \(h.rows)")
+            #expect(Self.switchers(h) == ["user Name a fruit.: A."], "\(h.rows)")
             await h.reopen()
             #expect(Self.rows(h) == expected, "\(h.rows)")
-            #expect(h.session.messages.allSatisfy { h.session.previousVersions(of: $0).isEmpty }, "no switcher after a reopen: \(h.rows)")
+            #expect(Self.switchers(h) == ["user Name a fruit.: A."], "after a reopen: \(h.rows)")
 
             h.session.retry(byClearAfter: try A.row(h, "assistant Two.").objectId)
             try await ConvTest.waitUntil(timeout: .seconds(30)) { h.rows.contains("assistant Two again.") && h.session.currentTask == nil }
             #expect(Self.rows(h) == ["user Name a fruit.", "hint \(cancelled)", "user Another fruit.", "assistant Two again."], "\(h.rows)")
             #expect(try A.versions(h, "assistant Two again.") == ["Two."], "only the second turn's own switcher")
 
-            // A's branch open (as tapping A left the file on commit 11's build): A shows with no switcher, never one
-            // listing a reply of a later turn.
+            // A's branch open: its switcher leads back to the message.
             try h.store.select(leaf: a)
             await h.reopen()
             #expect(Self.rows(h) == ["user Name a fruit.", "assistant A."], "\(h.rows)")
-            #expect(try A.versions(h, "assistant A.").isEmpty, "no reply of a later turn is a version of A")
-            #expect(h.session.messages.allSatisfy { h.session.previousVersions(of: $0).isEmpty }, "no switcher: \(h.rows)")
+            #expect(Self.switchers(h) == ["assistant A.: Two again."], "\(h.rows)")
         }
     }
 
     /// L-a in the file: below the fork, a turn whose reply was deleted (or that never had one: a stop before the reply),
-    /// then a message and its reply. The message starts the next turn: no switcher on its reply. A message of the user
+    /// then a message and its reply. The message starts the next turn: no switcher on its reply, but where the first turn
+    /// ends (findings 9 and 10 of the review of the merge with 710). A message of the user
     /// deleted after the turn's reply ends the turn too: the switcher stays on the turn's own reply. And with the other
-    /// version open, the branch has no message of its turn to stand for it (its first message is the next turn's).
+    /// version open, what stands below the hint is there for the branch.
     @Test
     func `a message of the user after the first record of a branch starts the next turn`() throws {
         for stoppedBeforeReply in [false, true] {
@@ -435,10 +445,12 @@ struct FDConvReviewElevenTests {
             try R10.withStore(records) { store throws in
                 if !stoppedBeforeReply { try store.erase(["b1"]) }
                 #expect(R10.shown(store) == ["u1", "s2", "h1", "u2", "r2"], "\(R10.shown(store))")
-                #expect(FDConvDisplayRows.branchVersions(of: store.tree).isEmpty, "\(FDConvDisplayRows.branchVersions(of: store.tree))")
+                let below = FDConvDisplayRows.branchVersions(of: store.tree)
+                #expect(below.mapValues { $0.map { $0["document"] as? String } } == ["u1": ["first"]], "\(below)")
                 try store.select(leaf: "a1")
                 #expect(R10.shown(store) == ["u1", "a1"], "\(R10.shown(store))")
-                #expect(FDConvDisplayRows.branchVersions(of: store.tree).isEmpty, "\(FDConvDisplayRows.branchVersions(of: store.tree))")
+                let back = FDConvDisplayRows.branchVersions(of: store.tree)
+                #expect(back.mapValues { $0.map { $0["document"] as? String } } == ["a1": ["two"]], "\(back)")
             }
         }
         try R10.withStore([

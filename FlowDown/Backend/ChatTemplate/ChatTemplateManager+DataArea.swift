@@ -353,7 +353,7 @@ extension ChatTemplateManager {
             do {
                 try SmallFileStore.delete(id: idString, kind: .template, in: targetArea)
             } catch {
-                Logger.model.errorFile("[SmallFiles] cannot delete \(idString).fdtemplate: \(error)")
+                Logger.model.errorFile("[SmallFiles] cannot delete \(idString).fdtemplate: \(error.logCode)")
                 box.clearOptimisticDelete(id: itemIdentifier)
                 let refreshed = SmallFileStore.loadAll(ChatTemplateFile.self, in: targetArea)
                 DispatchQueue.main.async {
@@ -459,7 +459,7 @@ extension ChatTemplateManager {
             do {
                 try SmallFileStore.saveBatch(files, in: targetArea)
             } catch {
-                Logger.model.errorFile("[SmallFiles] cannot save template batch: \(error)")
+                Logger.model.errorFile("[SmallFiles] cannot save template batch: \(error.logCode)")
                 box.clearPendingWrites(tokens)
                 let refreshed = SmallFileStore.loadAll(ChatTemplateFile.self, in: targetArea)
                 DispatchQueue.main.async {

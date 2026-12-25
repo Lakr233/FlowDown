@@ -36,6 +36,7 @@ final class CountingOldDatabase: LegacyDatabaseReading, @unchecked Sendable {
     func legacyAllChatTemplates() throws -> [LegacyChatTemplateRow] { try reader.legacyAllChatTemplates() }
     func legacyAllConversationSummaries() throws -> [LegacyConversationSummary] { try reader.legacyAllConversationSummaries() }
     func legacyConversationIdentifiers() throws -> [Conversation.ID] { try reader.legacyConversationIdentifiers() }
+    func legacyConversationChangeDates() throws -> [Conversation.ID: Date] { try reader.legacyConversationChangeDates() }
     func legacyConversationSnapshot(identifier: Conversation.ID) throws -> LegacyConversationSnapshot? {
         try reader.legacyConversationSnapshot(identifier: identifier)
     }

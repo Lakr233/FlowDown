@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Storage
 import ZIPFoundation
 
@@ -61,11 +62,17 @@ extension ConversationManager {
 
     /// The list has a conversation that was never here under a stand-in, until its file says its id.
     private func identifierOnceDownloaded(_ identifier: Conversation.ID, packagePath: String?) async -> Conversation.ID {
-        guard ConversationIndex.packagePath(fromPlaceholderId: identifier) != nil, let packagePath, let reconciler = files.activeReconciler else { return identifier }
-        let package = reconciler.area.conversationsURL.appendingPathComponent(packagePath, isDirectory: true)
+        guard ConversationIndex.packagePath(fromPlaceholderId: identifier) != nil, let packagePath else { return identifier }
+        return await self.identifier(ofPackageAt: packagePath, replacing: identifier) ?? identifier
+    }
+
+    /// The id of the conversation in the package at `path`, once the list has it as it is now. Nil when it cannot be read there.
+    private func identifier(ofPackageAt path: String, replacing placeholder: Conversation.ID? = nil) async -> Conversation.ID? {
+        guard let reconciler = files.activeReconciler else { return nil }
+        let package = reconciler.area.conversationsURL.appendingPathComponent(path, isDirectory: true)
         return await withCheckedContinuation { continuation in
-            reconciler.reconcilePackage(at: package, replacingPlaceholderId: identifier) { result in
-                if case let .indexed(id, _) = result { continuation.resume(returning: id) } else { continuation.resume(returning: identifier) }
+            reconciler.reconcilePackage(at: package, replacingPlaceholderId: placeholder) { result in
+                if case let .indexed(id, _) = result { continuation.resume(returning: id) } else { continuation.resume(returning: nil) }
             }
         }
     }
@@ -82,37 +89,90 @@ extension ConversationManager {
     // MARK: Open
 
     /// Where iOS puts a file shared from another app, for the app to remove. Tests replace it.
-    static var inboxURL = URL.documentsDirectory.appendingPathComponent("Inbox", isDirectory: true)
+    nonisolated(unsafe) static var inboxURL = URL.documentsDirectory.appendingPathComponent("Inbox", isDirectory: true)
     private static var filesBeingOpened: Set<String> = []
+    /// Files opened are counted: what was opened before "Erase All Data" was tapped is not taken in after it.
+    private(set) static var lastOpening = 0
+    private static var lastErasedOpening = 0
+
+    private static func nextOpening() -> Int {
+        lastOpening += 1
+        return lastOpening
+    }
+
+    static func endOpenings(upTo opening: Int) { lastErasedOpening = max(lastErasedOpening, opening) }
+
+    private static func checkIsNotErased(_ opening: Int) throws {
+        guard opening > lastErasedOpening else { throw CancellationError() }
+    }
+
+    /// How much more iOS lets the app use before it ends it. 0: not known. Tests replace it.
+    nonisolated(unsafe) static var availableMemory: () -> Int = {
+        #if targetEnvironment(macCatalyst)
+            0
+        #else
+            os_proc_available_memory()
+        #endif
+    }
 
     /// Takes in what could not be when it was shared, while something was still in iCloud: nobody else can reach it there. After
-    /// the files this launch opens.
-    func importConversationFilesLeftInInbox() async {
-        #if !targetEnvironment(macCatalyst)
+    /// the files this launch opens. Not into an iCloud that was emptied while a reset waits for an answer: the next launch does.
+    /// What the app was reading when it ended goes to `visibleFolder`: it may have ended because of that. Gives what is there now.
+    @discardableResult
+    func importConversationFilesLeftInInbox(visibleFolder: URL? = ModelManager.visibleFolder) async -> [ConversationFileKeptError] {
+        #if targetEnvironment(macCatalyst)
+            return []
+        #else
+            let opening = Self.nextOpening()
             await conversationFilesListed()
-            let inbox = Self.inboxURL
-            let files = await Task.detached { (try? FileManager.default.contentsOfDirectory(at: inbox, includingPropertiesForKeys: nil)) ?? [] }.value
+            let files = await Task.detached { () -> [URL] in
+                guard !ICloudResetRun.holdsWhatIsHere else { return [] }
+                do { try DataEraser.eraseIncomingOfClosedErase() } catch {
+                    Logger.app.errorFile("what is left in the inbox waits, cannot tell what was erased: \(error.logCode)")
+                    return []
+                }
+                return (try? FileManager.default.contentsOfDirectory(at: Self.inboxURL, includingPropertiesForKeys: nil)) ?? []
+            }.value
+            var kept: [ConversationFileKeptError] = []
             for file in files where file.pathExtension.lowercased() == ConversationFileFormat.packageExtension && !Self.filesBeingOpened.contains(file.lastPathComponent) {
-                do { _ = try await importConversationFile(at: file) } catch {
+                if await Task.detached(operation: { Self.isMarkedAsBeingRead(file) }).value {
+                    Logger.app.errorFile("the app ended while it read a conversation file, not read again")
+                    if let moved = await Task.detached(operation: { Self.moveToFiles(file, visibleFolder) }).value { kept.append(moved) }
+                    continue
+                }
+                do { _ = try await importConversationFile(at: file, opening: opening, visibleFolder: visibleFolder) } catch {
                     Logger.app.errorFile("a conversation file left in the inbox cannot be taken in: \(error.logCode)")
+                    if let error = error as? ConversationFileKeptError { kept.append(error) }
                 }
             }
+            return kept
         #endif
     }
 
     /// The id to show for a `.fdconv` that was opened. FlowDown's own in Files only says which conversation it is: what is in it can
     /// be older than the conversation, or left from one deleted since, so nothing of it is read or taken in.
-    func openConversationFile(at url: URL) async throws -> Conversation.ID {
+    func openConversationFile(at url: URL, visibleFolder: URL? = ModelManager.visibleFolder) async throws -> Conversation.ID {
+        // Before the first wait: an erase tapped from here on counts for it, and the look into the inbox leaves it alone.
+        let opening = Self.nextOpening()
+        Self.filesBeingOpened.insert(url.lastPathComponent)
+        defer { Self.filesBeingOpened.remove(url.lastPathComponent) }
         #if !targetEnvironment(macCatalyst)
             if let path = await Task.detached(priority: .userInitiated, operation: { Self.conversationPath(ofOwnFile: url) }).value {
                 await conversationFilesListed()
                 let index = files.activeReconciler?.index
                 let entry = await Task.detached(priority: .userInitiated) { (try? index?.entry(packagePath: path)) ?? nil }.value
+                if let entry { return entry.id }
+                var id: Conversation.ID?
+                if !path.isEmpty {
+                    // Put into Files a moment ago: the app takes it in first, one deleted here before under another id.
+                    await FilesRequestRunner.shared.run(waitingAtMost: 10)
+                    id = await identifier(ofPackageAt: FilesRequestRunner.shared.importedPath(of: path) ?? path)
+                }
                 // One that is gone is not found under this id either.
-                return entry?.id ?? ConversationIndex.placeholderId(forPackagePath: path)
+                return id ?? ConversationIndex.placeholderId(forPackagePath: path)
             }
         #endif
-        return try await importConversationFile(at: url)
+        return try await importConversationFile(at: url, opening: opening, visibleFolder: visibleFolder)
     }
 
     #if !targetEnvironment(macCatalyst)
@@ -129,11 +189,16 @@ extension ConversationManager {
         }
     #endif
 
-    /// Takes the conversation of a `.fdconv` in, and gives its id: what is new of one that is here, one that was deleted here as
-    /// a new one.
-    func importConversationFile(at url: URL) async throws -> Conversation.ID {
+    /// Takes the conversation of a `.fdconv` in, and gives its id: what is new of one that is here, one that was deleted here, or
+    /// went on differently elsewhere, as a new one. One that is too large to be read goes from the inbox to `visibleFolder` (`ConversationFileKeptError`).
+    func importConversationFile(at url: URL, visibleFolder: URL? = ModelManager.visibleFolder) async throws -> Conversation.ID {
+        try await importConversationFile(at: url, opening: Self.nextOpening(), visibleFolder: visibleFolder)
+    }
+
+    private func importConversationFile(at url: URL, opening: Int, visibleFolder: URL?) async throws -> Conversation.ID {
         Self.filesBeingOpened.insert(url.lastPathComponent)
         defer { Self.filesBeingOpened.remove(url.lastPathComponent) }
+        let isInInbox = Self.isInInbox(url)
         do {
             let copy = try await Task.detached(priority: .userInitiated) { try Self.takeCopy(of: url) }.value
             defer { Task.detached { try? FileManager.default.removeItem(at: copy.deletingLastPathComponent()) } }
@@ -143,11 +208,16 @@ extension ConversationManager {
             while true {
                 // Not while the data area is switched.
                 let step = try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
+                    try await Self.checkIsNotErased(opening)
                     guard let area = FDConvDataArea.activeArea else {
                         throw NSError.localized(String(localized: "Unknown Error"), domain: "ConversationManager", code: 500)
                     }
                     return try await Task.detached(priority: .userInitiated) {
-                        try (area, FilesConversationChange.importPackage(copy, into: area))
+                        if isInInbox { Self.markAsBeingRead(url) }
+                        let step = try FilesConversationChange.importPackage(copy, into: area)
+                        // The app may be closed while this waits.
+                        if isInInbox, case .notDownloaded = step { Self.removeMark(from: url) }
+                        return (area, step)
                     }.value
                 }
                 switch step {
@@ -160,25 +230,48 @@ extension ConversationManager {
                         conversationFileWritten(imported.conversationId, packageURL: imported.package) { listed.resume() }
                     }
                     ConversationSessionManager.shared.cachedSession(for: imported.conversationId)?.engine?.watcher?.check()
-                    await Self.removeFromInbox(url)
+                    if isInInbox { await Task.detached { try? FileManager.default.removeItem(at: url) }.value }
                     return imported.conversationId
                 }
             }
         } catch {
-            if error is FilesChangeError || error is ConversationMerge.MergeError { await Self.removeFromInbox(url) }
+            let kept = await Task.detached { () -> ConversationFileKeptError? in
+                guard isInInbox else { return nil }
+                switch error {
+                // It never can be taken in.
+                case is FilesChangeError, is ConversationMerge.MergeError: try? FileManager.default.removeItem(at: url)
+                case CocoaError.fileReadTooLarge: return Self.moveToFiles(url, visibleFolder)
+                // Whoever shared it may have no other.
+                default: Self.removeMark(from: url)
+                }
+                return nil
+            }.value
+            try Self.checkIsNotErased(opening)
+            if let kept { throw kept }
             throw Self.explained(error)
         }
     }
 
-    /// Only once it is in, or never can be: whoever shared it may have no other.
-    private static func removeFromInbox(_ url: URL) async {
-        #if !targetEnvironment(macCatalyst)
-            let inbox = inboxURL
-            await Task.detached {
-                guard url.deletingLastPathComponent().resolvingSymlinksInPath().path == inbox.resolvingSymlinksInPath().path else { return }
-                try? FileManager.default.removeItem(at: url)
-            }.value
+    private nonisolated static func isInInbox(_ url: URL) -> Bool {
+        #if targetEnvironment(macCatalyst)
+            false
+        #else
+            url.deletingLastPathComponent().resolvingSymlinksInPath().path == inboxURL.resolvingSymlinksInPath().path
         #endif
+    }
+
+    /// On a file in the inbox for as long as it is read. It is still there when the app ends meanwhile.
+    private nonisolated static let readingMark = "wiki.qaq.flowdown.reading"
+
+    private nonisolated static func markAsBeingRead(_ file: URL) { setxattr(file.path, readingMark, "1", 1, 0, 0) }
+    private nonisolated static func removeMark(from file: URL) { removexattr(file.path, readingMark, 0) }
+    private nonisolated static func isMarkedAsBeingRead(_ file: URL) -> Bool { getxattr(file.path, readingMark, nil, 0, 0, 0) > 0 }
+
+    /// There the person can open it again, or delete it. Nil, and a mark stays, when it cannot be moved.
+    private nonisolated static func moveToFiles(_ file: URL, _ folder: URL?) -> ConversationFileKeptError? {
+        guard let folder, let name = ModelManager.makeVisible(file, in: folder) else { return nil }
+        removeMark(from: folder.appendingPathComponent(name))
+        return ConversationFileKeptError(fileName: name)
     }
 
     /// The package copied out of reach of whoever handed it over.
@@ -188,12 +281,26 @@ extension ConversationManager {
         let folder = disposableResourcesDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let copy = folder.appendingPathComponent("conversation").appendingPathExtension(ConversationFileFormat.packageExtension)
-        do { try DataAreaFiles.reading(url) { try FileManager.default.copyItem(at: $0, to: copy) } } catch {
+        do {
+            try DataAreaFiles.reading(url) {
+                guard isReadable(package: $0) else { throw CocoaError(.fileReadTooLarge, userInfo: [NSFilePathErrorKey: url.path]) }
+                try FileManager.default.copyItem(at: $0, to: copy)
+            }
+        } catch {
             try? FileManager.default.removeItem(at: folder)
             throw error
         }
         return copy
     }
+
+    /// Measured with many short messages: merging a conversation into the one here needs 43 times the size of its file.
+    private nonisolated static func isReadable(package: URL) -> Bool {
+        let available = availableMemory()
+        let size = (try? ConversationPackage.jsonlURL(package: package).resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        return available == 0 || size * memoryPerByte < available
+    }
+
+    private nonisolated static let memoryPerByte = 45
 
     /// What the user reads of an error from the conversation files.
     private static func explained(_ error: Error) -> Error {
@@ -204,7 +311,16 @@ extension ConversationManager {
         case is FilesChangeError, is ConversationMerge.MergeError: text = String(localized: "This file is damaged, or it is not a FlowDown conversation.")
         default: return error
         }
-        Logger.app.errorFile("conversation file: \(error)")
+        Logger.app.errorFile("conversation file: \(error.logCode)")
         return NSError.localized(text, domain: "ConversationManager", code: 500)
+    }
+}
+
+/// A conversation file that was too large to be read, or whose reading did not end, and is in Files now.
+struct ConversationFileKeptError: LocalizedError {
+    let fileName: String
+
+    var errorDescription: String? {
+        String(localized: "“\(fileName)” could not be opened. It may be too large. It is now in the FlowDown folder in the Files app, where you can open it again or delete it.")
     }
 }

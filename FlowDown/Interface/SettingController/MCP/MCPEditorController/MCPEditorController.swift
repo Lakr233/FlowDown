@@ -113,9 +113,13 @@ class MCPEditorController: SettingPageController {
         }
         addInfoRow(icon: "list.bullet", title: "Headers", description: "This value will be added to the request as additional header.", value: headerValue, tap: { [weak self] view in
             guard let self, let client = MCPService.shared.server(with: serverId) else { return }
-            (view.parentViewController ?? self).presentJsonMapEditor(title: "Edit Headers", text: client.header) { [weak self] object in
-                let json = (try? JSONSerialization.data(withJSONObject: object, options: .prettyPrinted)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                self?.editServer(updatesSecrets: true) { $0.update(\.header, to: json == "{}" ? "" : json) }
+            (view.parentViewController ?? self).presentJsonMapEditor(title: "Edit Headers", text: client.header) { [weak self] object, wasEdited in
+                let json = object.isEmpty ? nil : (try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])).flatMap { String(data: $0, encoding: .utf8) }
+                let header = json ?? ""
+                // An empty editor may only mean that the headers are not on this device yet. Storing that would delete them
+                // everywhere, so it takes somebody who typed and emptied it.
+                guard header != client.header || (header.isEmpty && wasEdited) else { return }
+                self?.editServer(updatesSecrets: true) { $0.update(\.header, to: header) }
             }
         })
 

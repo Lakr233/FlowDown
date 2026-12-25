@@ -45,7 +45,7 @@ enum TranslationModelOption: Identifiable, Equatable {
     case privateCloudCompute
     case cloud(CloudModel)
 
-    static let privateCloudComputeDisplayName = "Apple Intelligence PCC"
+    static let privateCloudComputeDisplayName = "Private Cloud Compute"
     var isPrivateCloudCompute: Bool { if case .privateCloudCompute = self { true } else { false } }
     var usesDeveloperRole: Bool { if case let .cloud(model) = self { model.capabilities.contains(.developerRole) } else { false } }
     var supportsTools: Bool { if case let .cloud(model) = self { model.capabilities.contains(.tool) } else { true } }

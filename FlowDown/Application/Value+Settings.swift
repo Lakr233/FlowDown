@@ -234,7 +234,7 @@ enum TranslationSettings {
             return Logger.app.errorFile("unable to determine app group location, skipping structured translation setting sync")
         }
         do { try writeSharedStructuredTranslationEnabled(enabled, to: url) }
-        catch { Logger.app.errorFile("unable to write structured translation setting on \(url.path) with error \(error.localizedDescription)") }
+        catch { Logger.app.errorFile("unable to write structured translation setting on \(url.path) with error \(error.logCode)") }
     }
     static func writeSharedStructuredTranslationEnabled(_ enabled: Bool, to url: URL) throws { try AppGroup.writeBool(enabled, to: url) }
 }

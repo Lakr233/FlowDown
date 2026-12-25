@@ -456,7 +456,7 @@ private final class LenientDefaultTool: ConfigurableModelTool, @unchecked Sendab
 private enum ScriptToolText {
     static let names = [
         ("en", "Advanced Features"), ("de", "Erweiterte Funktionen"), ("es", "Funciones avanzadas"), ("fr", "Fonctionnalités avancées"),
-        ("ja", "高度な機能"), ("ko", "고급 기능"), ("zh-Hans", "复杂功能"), ("zh-Hant", "複雜功能"),
+        ("ja", "高度な機能"), ("ko", "고급 기능"), ("zh-Hans", "复杂功能"), ("zh-Hant", "進階功能"),
     ]
     static let englishExplain = "Lets the language model read and write app data as FlowDown, with FlowDown's permissions, in a defined way."
     /// "Script" in each language; none of them may reach the user.

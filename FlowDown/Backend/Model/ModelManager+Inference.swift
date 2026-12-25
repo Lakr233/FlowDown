@@ -203,7 +203,7 @@ extension ModelManager {
                     }
                 }
             } catch {
-                Logger.model.errorFile("local model test failed: \(error.localizedDescription)")
+                Logger.model.errorFile("local model test failed: \(error.logCode)")
                 completion(.failure(error))
             }
         }

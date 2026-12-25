@@ -166,8 +166,6 @@ public enum AttachmentCleanup {
         var package: String
         var conversationId: String
         var due: Int64
-        /// When it was due here with nothing left to fetch from iCloud.
-        var seenDue: Int64?
     }
 
     /// `Local/attachment-cleanups.json`.
@@ -185,7 +183,7 @@ public enum AttachmentCleanup {
         let data = try Data(contentsOf: file)
         do { return try JSONDecoder().decode([Waiting].self, from: data) } catch {
             // Each conversation is noted again when its file changes or the index is made again.
-            Logger.database.errorFile("[KWWK] the list of attachment files to remove cannot be decoded, started again: \(error)")
+            Logger.database.errorFile("[KWWK] the list of attachment files to remove cannot be decoded, started again: \(error.logCode)")
             return []
         }
     }
@@ -198,6 +196,7 @@ public enum AttachmentCleanup {
             let index = list.firstIndex { $0.package == package }
             let old = index.map { list[$0] }
             let new = change(old)
+            if new == nil { firstLooks.withLock { $0[lookKey(package, root: root)] = nil } }
             guard new != old else { return }
             if let index { list.remove(at: index) }
             if let new { list.append(new) }
@@ -218,12 +217,12 @@ public enum AttachmentCleanup {
         let due = files.compactMap { erased[$0]?.erasedAt }.min().map { self.due(erasedAt: $0, in: area) }
         var entry: Waiting?
         do {
-            try update(package.relativePath, root: area.conversationsURL) { old in
-                entry = due.map { Waiting(package: package.relativePath, conversationId: id, due: $0, seenDue: old?.seenDue) }
+            try update(package.relativePath, root: area.conversationsURL) { _ in
+                entry = due.map { Waiting(package: package.relativePath, conversationId: id, due: $0) }
                 return entry
             }
         } catch {
-            Logger.database.errorFile("[KWWK] cannot note the attachment files to remove from conversation \(id): \(error)")
+            Logger.database.errorFile("[KWWK] cannot note the attachment files to remove from conversation \(id): \(error.logCode)")
         }
         if let entry { look(at: entry, in: area, now: now) }
     }
@@ -238,9 +237,10 @@ public enum AttachmentCleanup {
         for entry in waiting(root: area.conversationsURL) { look(at: entry, in: area, now: now) }
     }
 
-    /// `lookAtDue` at launch. In iCloud it comes once there is a network, of which nothing is known yet, and once more when
-    /// that look can be confirmed: some people never come back within `confirmation`. Does nothing while nothing waits.
-    public static func lookAtLaunch(in area: any DataArea, now: @escaping @Sendable () -> Date = { Date() }) {
+    /// `lookAtDue` at launch, and when the app comes back from the background. In iCloud it comes once there is a network, of
+    /// which nothing is known at launch, and once more when that look can be confirmed: some people never come back within
+    /// `confirmation`. Does nothing while nothing waits.
+    public static func lookAndConfirm(in area: any DataArea, now: @escaping @Sendable () -> Date = { Date() }) {
         let list = waiting(root: area.conversationsURL), ms = ConversationTimestamp.milliseconds(of: now())
         guard !list.isEmpty else { return }
         let due = list.filter { $0.due <= ms }.count
@@ -252,8 +252,10 @@ public enum AttachmentCleanup {
         }
         network.whenOnline({
             guard let area = current() else { return }
+            let connection = network.connection
             lookAndLog(in: area, now: now())
-            later(secondLook) { if let area = current() { lookAtDue(in: area, now: now()) } }
+            // In the background it would only begin anew, and might confirm itself over a sleep.
+            later(secondLook) { if let area = current(), network.connection == connection { lookAtDue(in: area, now: now()) } }
         }, offline: { log(waiting: list.count, looks: Array(repeating: .offline, count: due)) })
     }
 
@@ -297,10 +299,11 @@ public enum AttachmentCleanup {
         let ms = ConversationTimestamp.milliseconds(of: now)
         guard entry.due <= ms else { return completion(.tooSoon) }
         guard !area.access.isReadOnly else { return completion(.readOnly) }
-        guard entry.seenDue.map({ !($0 ... $0 + confirmation.lowerBound).contains(ms) }) ?? true else { return completion(.tooSoon) }
+        let first = firstLook(at: entry.package, root: area.conversationsURL)
+        guard first.map({ !($0 ... $0 + confirmation.lowerBound).contains(ms) }) ?? true else { return completion(.tooSoon) }
         DataAreaQueue.conversation(entry.conversationId).enqueue {
             do { try completion(clean(entry.package, of: entry.conversationId, in: area, now: now)) } catch {
-                Logger.database.errorFile("[KWWK] cannot remove attachment files of conversation \(entry.conversationId), they stay for now: \(error)")
+                Logger.database.errorFile("[KWWK] cannot remove attachment files of conversation \(entry.conversationId), they stay for now: \(error.logCode)")
                 completion(.failed)
             }
         }
@@ -309,10 +312,26 @@ public enum AttachmentCleanup {
     // MARK: Removing
 
     /// Between these two the second look must come. A device that was off for weeks has not heard of the others when it starts:
-    /// it must have been in reach of iCloud for a while.
-    private static let confirmation: ClosedRange<Int64> = 10 * 60 * 1000 ... 2 * 24 * 60 * 60 * 1000
-    /// From the look at launch to the one that confirms it.
+    /// it must have been in reach of iCloud for a while. Not much longer: an app that sleeps does not hear that the network
+    /// was gone.
+    private static let confirmation: ClosedRange<Int64> = 10 * 60 * 1000 ... 60 * 60 * 1000
+    /// From a look to the one that confirms it.
     private static let secondLook: TimeInterval = 11 * 60
+
+    /// When something of a package was due here with nothing left to fetch from iCloud, and in which connection. Only in
+    /// memory: nobody knows what the others did while the app was closed.
+    private static let firstLooks = OSAllocatedUnfairLock<[String: (at: Int64, connection: UUID)]>(initialState: [:])
+
+    private static func lookKey(_ package: String, root: URL) -> String { root.appendingPathComponent(package).path }
+
+    static func firstLook(at package: String, root: URL) -> Int64? {
+        let connection = network.connection
+        return firstLooks.withLock { $0[lookKey(package, root: root)] }.flatMap { $0.connection == connection ? $0.at : nil }
+    }
+
+    /// The app goes to the background, or comes back from it. It may sleep there, and is not told that the network was gone: no
+    /// look from before confirms one from after.
+    public static func appWasAway() { network.startNewConnection() }
 
     /// Whether iCloud has this package as it is here, and nothing newer that is known here. Tests replace it.
     public static var isUpToDate: @Sendable (URL) -> Bool {
@@ -392,15 +411,12 @@ public enum AttachmentCleanup {
                 return .counted
             }
             if isICloud {
-                var isConfirmed = false
-                try update(path, root: root) { entry in
-                    guard var entry else { return nil }
-                    let since = entry.seenDue.map { ms - $0 } ?? .max
-                    isConfirmed = confirmation.contains(since)
-                    if !(0 ... confirmation.upperBound).contains(since) { entry.seenDue = ms }
-                    return entry
+                let since = firstLook(at: path, root: root).map { ms - $0 } ?? .max
+                if !(0 ... confirmation.upperBound).contains(since) {
+                    let look = (at: ms, connection: network.connection)
+                    firstLooks.withLock { $0[lookKey(path, root: root)] = look }
                 }
-                guard isConfirmed else { return .counted }
+                guard confirmation.contains(since) else { return .counted }
             }
 
             var removed: [String] = []
@@ -412,7 +428,7 @@ public enum AttachmentCleanup {
             }
             let left = try DataAreaFiles.writing(package, options: .forMerging) { actual -> Files? in
                 guard [actual, ConversationPackage.jsonlURL(package: actual)].allSatisfy({ area.versions.conflictVersions(of: $0).isEmpty }),
-                      !isICloud || (network.isOnline && isUpToDate(actual)), var files = try Files(in: actual, of: conversationId, area: area)
+                      !isICloud || (firstLook(at: path, root: root) != nil && isUpToDate(actual)), var files = try Files(in: actual, of: conversationId, area: area)
                 else { return nil }
                 for name in files.dueAt.filter({ $0.value <= ms }).keys.sorted() {
                     try FileManager.default.removeItem(at: ConversationPackage.attachmentURL(package: actual, fileName: name))

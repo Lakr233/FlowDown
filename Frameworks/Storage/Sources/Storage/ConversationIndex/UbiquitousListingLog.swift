@@ -123,13 +123,13 @@ struct UbiquitousListingLog {
         guard !lines.isEmpty || !errors.isEmpty else { return }
         if changes.count <= SyncLog.namedLimit, takeLines(lines.count + errors.count) {
             lines.forEach(SyncLog.info)
-            for (path, error) in errors.sorted(by: { $0.key < $1.key }) { SyncLog.error("\(SyncLog.package(path)) cannot upload: \(error)") }
+            for (path, code) in errors.sorted(by: { $0.key < $1.key }) { SyncLog.error("\(SyncLog.package(path)) cannot upload: \(code)") }
             return
         }
         if counts.isFar(from: toldCounts) { tell(text(packageCount(), markerCount)) }
-        for error in Set(errors.values).subtracting(toldErrors).sorted() {
-            SyncLog.error("\(errors.values.count { $0 == error }) packages cannot upload: \(error)")
-            toldErrors.insert(error)
+        for code in Set(errors.values).subtracting(toldErrors).sorted() {
+            SyncLog.error("\(errors.values.count { $0 == code }) packages cannot upload: \(code)")
+            toldErrors.insert(code)
         }
     }
 

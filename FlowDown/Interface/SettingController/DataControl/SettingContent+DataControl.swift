@@ -11,10 +11,16 @@ extension DataAreaSwitchOutcome {
     var notice: (title: String.LocalizationValue, message: String.LocalizationValue)? {
         guard case let .switched(area, report) = self else { return nil }
         if area.kind == .iCloud {
-            guard !report.failedItems.isEmpty else { return nil }
+            if !report.failedItems.isEmpty {
+                return (
+                    "Some Items Could Not Be Moved to iCloud",
+                    "They are still on this device, but won't appear for now. FlowDown will try again automatically."
+                )
+            }
+            guard !report.waitingForOtherAccount.isEmpty else { return nil }
             return (
-                "Some Items Could Not Be Moved to iCloud",
-                "They are still on this device, but won't appear for now. FlowDown will try again automatically."
+                "Some Items Belong to Another Apple Account",
+                "They are from the Apple Account you used before and were not moved to iCloud for the current account. They are still on this device. To see them again, sign in to that account or turn off iCloud Sync."
             )
         }
         if !report.failedItems.isEmpty {
@@ -228,10 +234,12 @@ extension SettingController.SettingContent {
             row.configure(value: "\(items.count)", isDestructive: true)
         }
 
-        /// Shown as long as "Delete Old Data" is offered in Maintenance.
+        /// Shown as long as "Delete Old Data" is offered in Maintenance, unless nobody is signed in to iCloud: nothing of the other
+        /// devices comes here then.
         private func applyUpdateOtherDevices(_ snapshot: MigrationFlowSnapshot) {
-            var isShown = LegacyDataCleanup.canDelete(
-                snapshot, persisted: .live, hasLegacyDatabase: AppEnvironment.current.legacyDatabase.hasLegacyDatabase,
+            let persisted = LegacyDataCleanup.PersistedMigration.live
+            var isShown = !persisted.isSignedOut && LegacyDataCleanup.canDelete(
+                snapshot, persisted: persisted, hasLegacyDatabase: AppEnvironment.current.legacyDatabase.hasLegacyDatabase,
             )
             #if DEBUG
                 if let preview = DataControlPreview.legacyRows { isShown = preview.showDelete }
@@ -331,6 +339,8 @@ extension SettingController.SettingContent {
         weak var reimportICloudRow: ConfigurableActionView?
         weak var reimportICloudContainer: UIView?
         weak var reimportICloudSeparator: UIView?
+        weak var setAsideDatabasesContainer: UIView?
+        weak var setAsideDatabasesSeparator: UIView?
         weak var deleteLegacyDataRow: ConfigurableActionView?
         weak var eraseAllDataRow: ConfigurableActionView?
         weak var deleteLegacyDataContainer: UIView?
@@ -339,14 +349,46 @@ extension SettingController.SettingContent {
         private var cancellables: Set<AnyCancellable> = []
         /// Set when the last "Delete Old Data" attempt failed; the row then asks to try again.
         private(set) var legacyDeletionFailed = false
-        private static var isPreparingLegacyDeletion = false
+        /// Before one of the two questions the whole old database is read, which can take a while.
+        private static var isPreparingQuestion = false
         /// Injected by tests (and the DEBUG preview) to delete old data without touching real files or CloudKit.
         var legacyCleanupDependencies: LegacyDataCleanup.Dependencies?
         var hasLegacyDatabaseProvider: () -> Bool = { AppEnvironment.current.legacyDatabase.hasLegacyDatabase }
         /// Persisted migration state used to decide whether the upgrade fully finished; injected by tests.
         var persistedMigrationProvider: @Sendable () -> LegacyDataCleanup.PersistedMigration = { .live }
 
+        /// Injected by tests; asked off the main thread.
+        var setAsideDatabasesProvider: @Sendable () -> [SetAsideDatabase] = { SetAsideDatabase.all(in: DataMaintenance.setAsideDatabasesFolder()) }
+        private(set) var setAsideDatabases: [SetAsideDatabase] = []
+        /// Injected by tests, where the app may still be starting.
+        var isMovingOldDataProvider: () -> Bool = { DataAreaMigrationCoordinator.shared.isMovingOldData }
+        /// Injected by tests.
+        var isAppAwayProvider: () -> Bool = { UIApplication.shared.applicationState == .background }
+
         init() { super.init(title: "Maintenance") }
+
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            Task { await loadSetAsideDatabases() }
+            Task {
+                await LegacyDataCleanup.lookWhetherSignedOut()
+                applyLegacyDataRows(DataAreaMigrationCoordinator.shared.uiSnapshot.value)
+            }
+        }
+
+        func loadSetAsideDatabases() async {
+            let provider = setAsideDatabasesProvider
+            setAsideDatabases = await Task.detached(priority: .userInitiated) { provider() }.value
+            applyLegacyDataRows(DataAreaMigrationCoordinator.shared.uiSnapshot.value)
+        }
+
+        /// An alert that is presented while the app is away is taken down again at once, and nobody sees it.
+        private func waitWhileAppIsAway() async {
+            guard isAppAwayProvider() else { return }
+            for await _ in NotificationCenter.default.notifications(named: UIApplication.didBecomeActiveNotification).map({ _ in }) {
+                if !isAppAwayProvider() { return }
+            }
+        }
 
         static func canDeleteICloudDataOnReset() -> Bool {
             SyncSettings.isSyncEnabled || FDConvDataArea.activeArea?.kind == .iCloud
@@ -360,7 +402,7 @@ extension SettingController.SettingContent {
             addRows([
                 ConfigurableObject(icon: "sparkles", title: "Clean Up", explain: "Clear the cache, temporary files, and unsent drafts.", ephemeralAnnotation: .action { controller in
                     controller.presentSettingAlert(
-                        title: "Clean Up", message: "Your conversations and settings won't be affected.", confirmTitle: "Clean Up", cancelTitle: "Cancel",
+                        title: "Clean Up Cache and Drafts?", message: "Your conversations and settings won't be affected.", confirmTitle: "Clean Up", cancelTitle: "Cancel",
                         onConfirm: {
                             DataMaintenance.cleanUp()
                             Indicator.present(title: "Cleaned", referencingView: controller.view)
@@ -370,25 +412,33 @@ extension SettingController.SettingContent {
             ])
             let eraseRow = addActionRow(
                 icon: "trash", title: "Erase All Data", description: "Delete all conversations, models, and other data, but keep settings.",
-            ) { controller in
-                guard !MigrationFlow.showsRunningDeletion(from: controller) else { return }
-                controller.presentSettingAlert(
-                    title: "Erase All Data?", message: "This can't be undone. If iCloud Sync is on, the data is also deleted on your other devices.",
-                    confirmTitle: "Erase All", cancelTitle: "Cancel",
-                    onConfirm: {
-                        guard !MigrationFlow.showsRunningDeletion(from: controller) else { return }
-                        DataEraser.shared.start()
-                        MigrationFlow.present(from: controller, entry: .deletion(.everything))
-                    },
-                )
+            ) { [weak self] controller in
+                guard !Self.isPreparingQuestion, !MigrationFlow.showsRunningDeletion(from: controller) else { return }
+                Self.isPreparingQuestion = true
+                Task { [weak self] in
+                    await self?.loadSetAsideDatabases()
+                    let message = await LegacyDataCleanup.eraseMessage(hasSetAsideDatabases: self?.setAsideDatabases.isEmpty == false)
+                    await self?.waitWhileAppIsAway()
+                    Self.isPreparingQuestion = false
+                    controller.presentSettingAlert(
+                        title: "Erase All Data?", message: "\(message)",
+                        confirmTitle: "Erase All", cancelTitle: "Cancel",
+                        onConfirm: {
+                            guard !MigrationFlow.showsRunningDeletion(from: controller) else { return }
+                            DataEraser.shared.start()
+                            MigrationFlow.present(from: controller, entry: .deletion(.everything))
+                        },
+                    )
+                }
             }
             eraseAllDataRow = eraseRow
             // Its page may have been closed while it goes on.
             DataEraser.shared.progress
-                .map { $0?.isRunning == true }
+                .map { $0?.isRunning }
                 .removeDuplicates()
-                .sink { [weak eraseRow] isRunning in
-                    eraseRow?.configure(description: isRunning ? "Deleting…" : "Delete all conversations, models, and other data, but keep settings.")
+                .sink { [weak self, weak eraseRow] isRunning in
+                    eraseRow?.configure(description: isRunning == true ? "Deleting…" : "Delete all conversations, models, and other data, but keep settings.")
+                    if isRunning == false { Task { await self?.loadSetAsideDatabases() } }
                 }
                 .store(in: &cancellables)
             addRows([
@@ -426,9 +476,9 @@ extension SettingController.SettingContent {
 
         // MARK: Old Data (FlowDown 5.x)
 
-        /// The "Old Data" section ("Migrate Data" and "Delete Old Data") sits at the top of Maintenance; migration
-        /// normally runs on its own, so they are not on the main Data page. The whole section, header included, is
-        /// hidden when neither row is shown.
+        /// The "Old Data" section ("Migrate Data", "Try Recovering Database" and "Delete Old Data") sits at the top of
+        /// Maintenance; migration normally runs on its own, so they are not on the main Data page. The whole section, header
+        /// included, is hidden when no row is shown.
         private func setupLegacyDataRows() {
             legacyDataHeaderContainer = stackView.addArrangedSubviewWithMargin(
                 ConfigurableSectionHeaderView().with(header: "Old Data"),
@@ -447,15 +497,30 @@ extension SettingController.SettingContent {
             reimportICloudContainer = reimportRow.superview
             reimportICloudSeparator = stackView.arrangedSubviews.last
 
+            setAsideDatabasesContainer = addActionRow(
+                icon: "clock.arrow.circlepath",
+                title: "Try Recovering Database",
+                description: "Add the conversations in a database that FlowDown set aside earlier. Your current data will not be changed.",
+            ) { [weak self] _ in
+                guard let self else { return }
+                navigationController?.pushViewController(SetAsideDatabasesController(databases: setAsideDatabases), animated: true)
+            }.superview
+            setAsideDatabasesSeparator = stackView.arrangedSubviews.last
+
             let deleteRow = addActionRow(
                 icon: "trash",
                 title: "Delete Old Data",
                 description: "Remove the data an earlier version of FlowDown kept on this device and in iCloud.",
             ) { [weak self] _ in
                 guard let self, !MigrationFlow.showsRunningDeletion(from: self) else { return }
-                Self.presentDeleteLegacyDataConfirmation(from: self) { [weak self] in
+                // First why the last one failed, with its "Try Again".
+                guard !OldDataDeletionRun.shared.showsFailureOnOwnPage() else {
+                    MigrationFlow.present(from: self, entry: .deletion(.oldData))
+                    return
+                }
+                Self.presentDeleteLegacyDataConfirmation(from: self) { [weak self] asked in
                     guard let self, !MigrationFlow.showsRunningDeletion(from: self) else { return }
-                    OldDataDeletionRun.shared.start(onOwnPage: true) { try await self.performLegacyDataDeletion() }
+                    OldDataDeletionRun.shared.start(onOwnPage: true, asked: asked) { try await self.performLegacyDataDeletion() }
                     MigrationFlow.present(from: self, entry: .deletion(.oldData))
                 }
             }
@@ -468,6 +533,9 @@ extension SettingController.SettingContent {
             migration.uiSnapshot
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] snapshot in self?.applyLegacyDataRows(snapshot) }
+                .store(in: &cancellables)
+            migration.runEnded
+                .sink { [weak self] in self?.applyLegacyDataRows(migration.uiSnapshot.value) }
                 .store(in: &cancellables)
             // The migration page may have been closed while it deletes.
             OldDataDeletionRun.shared.phase
@@ -502,14 +570,19 @@ extension SettingController.SettingContent {
             #endif
             reimportICloudContainer?.isHidden = !showMigrate
             reimportICloudSeparator?.isHidden = !showMigrate
+            // It would wait for the migration, which itself may wait for the person.
+            let showSetAside = !setAsideDatabases.isEmpty && !isMovingOldDataProvider()
+            setAsideDatabasesContainer?.isHidden = !showSetAside
+            setAsideDatabasesSeparator?.isHidden = !showSetAside
             deleteLegacyDataContainer?.isHidden = !showDelete
             deleteLegacyDataSeparator?.isHidden = !showDelete
-            legacyDataHeaderContainer?.isHidden = !(showMigrate || showDelete)
-            legacyDataHeaderSeparator?.isHidden = !(showMigrate || showDelete)
+            legacyDataHeaderContainer?.isHidden = !(showMigrate || showSetAside || showDelete)
+            legacyDataHeaderSeparator?.isHidden = !(showMigrate || showSetAside || showDelete)
             deleteLegacyDataRow?.configure(
                 description: OldDataDeletionRun.shared.isChecking ? "Checking…"
                     : OldDataDeletionRun.shared.isRunning ? "Deleting…"
                     : legacyDeletionFailed || OldDataDeletionRun.shared.hasFailed ? "Not all old data has been deleted. Tap to try again."
+                    : !setAsideDatabases.isEmpty ? "Remove the data an earlier version of FlowDown kept on this device and in iCloud. Databases that FlowDown set aside are not deleted. You can still get their conversations back with Try Recovering Database."
                     : "Remove the data an earlier version of FlowDown kept on this device and in iCloud.",
             )
         }
@@ -522,17 +595,19 @@ extension SettingController.SettingContent {
             return .live
         }
 
-        /// Also for the finished migration page.
-        static func presentDeleteLegacyDataConfirmation(from presenter: UIViewController, onConfirm: @escaping @MainActor () -> Void) {
-            guard !isPreparingLegacyDeletion else { return }
-            isPreparingLegacyDeletion = true
+        /// Also for the finished migration page. `onConfirm` gets what the question said.
+        static func presentDeleteLegacyDataConfirmation(
+            from presenter: UIViewController, onConfirm: @escaping @MainActor (OldDataDeletionRun.Asked) -> Void,
+        ) {
+            guard !isPreparingQuestion else { return }
+            isPreparingQuestion = true
             Task { [weak presenter] in
-                let message = await LegacyDataCleanup.confirmationMessage()
-                isPreparingLegacyDeletion = false
+                let (message, asked) = await LegacyDataCleanup.confirmation()
+                isPreparingQuestion = false
                 guard let presenter else { return }
                 let alert = UIAlertController(title: String(localized: "Delete Old Data?"), message: message, preferredStyle: .alert)
                 alert.addAction(UIAlertAction(title: String(localized: "Cancel"), style: .cancel))
-                alert.addAction(UIAlertAction(title: String(localized: "Delete"), style: .destructive) { _ in onConfirm() })
+                alert.addAction(UIAlertAction(title: String(localized: "Delete"), style: .destructive) { _ in onConfirm(asked) })
                 presenter.presentOnTop(alert)
             }
         }
@@ -569,6 +644,8 @@ extension SettingController.SettingContent {
             // The app is used meanwhile, and its list follows.
             try await DataAreaSwitchCoordinator.shared.runSerializedOperation(keepsArea: true) {
                 DataAreaSwitchCoordinator.shared.leaveAreaInUse()
+                let asked = await OldDataDeletionRun.shared.asked
+                let isSignedOut = await LegacyDataCleanup.lookWhetherSignedOut() || asked.isOnlyForDevice
                 // Re-check under the data-area gate so a migration or re-import started meanwhile blocks deletion.
                 // A pending previous-iCloud-history catch-up also blocks it.
                 let (snapshot, persisted) = await MainActor.run {
@@ -578,15 +655,18 @@ extension SettingController.SettingContent {
                     throw LegacyDataCleanupError.migrationNotFinished
                 }
                 // Another one's old data was not checked.
-                let account = FDConvDataArea.accountToken
-                // Deletes the only copy of what 5.x wrote since, unless that is moved first.
+                let account = await DataAreaMigrationCoordinator.shared.oldICloudAccount()
+                await MainActor.run { OldDataDeletionRun.shared.progress.value.isOnlyOnDevice = isSignedOut }
+                // Deletes the only copy of what 5.x wrote since, unless that is moved first, or was counted in the question.
                 if !skipCheck {
                     do {
-                        try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion { count in
+                        try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion(
+                            isSignedOut: isSignedOut, mayBeUnreadable: asked.isDatabaseUnreadable, writtenSinceErase: asked.writtenSinceErase,
+                        ) { count in
                             DispatchQueue.main.async { OldDataDeletionRun.shared.progress.value.itemsRead = count }
                         }
                     } catch {
-                        Logger.app.errorFile("[LegacyDataCleanup] the old data stays: \(error)")
+                        Logger.app.errorFile("[LegacyDataCleanup] the old data stays: \(error.logCode)")
                         if let file = error as? UnreadableConversationFile {
                             throw LegacyDataCleanupError.unreadableFile(name: (file.name as NSString).deletingPathExtension)
                         }
@@ -594,7 +674,8 @@ extension SettingController.SettingContent {
                     }
                 }
                 try await LegacyDataCleanup.deleteLegacyData(
-                    using: dependencies, isSameAccount: { DataAreaAccountIdentity.tokensEqual(account, FDConvDataArea.accountToken) },
+                    using: dependencies, isSignedOut: isSignedOut,
+                    isSameAccount: { await DataAreaAccountIdentity.tokensEqual(account, DataAreaMigrationCoordinator.shared.oldICloudAccount()) },
                 ) { step in
                     await MainActor.run { OldDataDeletionRun.shared.progress.value.step = step }
                 }

@@ -460,13 +460,15 @@ struct DataAreaLegacySQLiteSwitchTests {
                 #expect(try FileManager.default.contentsOfDirectory(atPath: legacyDir.path).sorted() == ["database.db", "database.db-wal"])
 
                 // DataMaintenance.eraseAllData collects active legacy IDs via LegacySQLiteReader, writes deletion markers,
-                // closes the reader again, and leaves Objects.db + -wal 100% untouched.
+                // closes the reader again, and deletes Objects.db + -wal.
+                let kept = sandbox.folder.appendingPathComponent("KeptObjects.db", isDirectory: true)
+                try FileManager.default.copyItem(at: legacyDir, to: kept)
                 try await DataMaintenance.eraseAllData()
                 #expect(reader.isOpen == false)
                 #expect(manager.conversations.value.isEmpty)
-                #expect(try Self.sha256(of: dbFile) == dbHashBefore)
-                #expect(try Self.sha256(of: walFile) == walHashBefore)
-                #expect(try FileManager.default.contentsOfDirectory(atPath: legacyDir.path).sorted() == ["database.db", "database.db-wal"])
+                #expect(!FileManager.default.fileExists(atPath: legacyDir.path))
+                try FileManager.default.moveItem(at: kept, to: legacyDir)
+                AppEnvironment.swapForTesting(.init(legacyDatabase: reader))
 
                 // DataMaintenance.deleteICloudData wipes 6.0 iCloud Drive + Keychain and NEVER touches 5.x CloudKit zone.
                 let fakeICloudRoot = sandbox.container.appendingPathComponent("FlowDown", isDirectory: true)

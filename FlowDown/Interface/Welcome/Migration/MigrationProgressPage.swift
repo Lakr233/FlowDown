@@ -160,8 +160,10 @@ final class MigrationProgressPage: StepsPage, UITableViewDelegate {
         switch action {
         case .none, .migrateData:
             break
-        case .continueInBackground, .dismissLater:
+        case .continueInBackground:
             flow.dismiss()
+        case .dismissLater:
+            flow.putOff()
         case .getStarted:
             flow.finish()
         case .retryFailedItems:
@@ -202,8 +204,8 @@ final class MigrationProgressPage: StepsPage, UITableViewDelegate {
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
         guard canSelect(indexPath) else { return }
-        SettingController.SettingContent.MaintenanceController.presentDeleteLegacyDataConfirmation(from: self) { [weak self] in
-            self?.performDeletion()
+        SettingController.SettingContent.MaintenanceController.presentDeleteLegacyDataConfirmation(from: self) { [weak self] asked in
+            self?.performDeletion(asked: asked)
         }
     }
 
@@ -214,9 +216,9 @@ final class MigrationProgressPage: StepsPage, UITableViewDelegate {
     // MARK: Delete Old Data
 
     @discardableResult
-    func performDeletion() -> Task<Void, Never>? {
+    func performDeletion(asked: OldDataDeletionRun.Asked = .init()) -> Task<Void, Never>? {
         guard deletion == .offered else { return nil }
-        return OldDataDeletionRun.shared.start(deleteOldData)
+        return OldDataDeletionRun.shared.start(asked: asked, deleteOldData)
     }
 
     /// Also one that began on a page closed by now.
@@ -351,7 +353,7 @@ final class MigrationStepCell: UITableViewCell {
         var symbol: String?
         switch item.status {
         case .pending:
-            detailLabel.text = String(localized: "Waiting")
+            detailLabel.text = item.result ?? String(localized: "Waiting")
         case let .running(detail):
             detailLabel.text = detail
             isSpinning = item.fraction == nil

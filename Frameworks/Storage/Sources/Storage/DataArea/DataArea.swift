@@ -335,7 +335,7 @@ public enum DataAreaItems {
     private static func logReadFailure(_ error: Error, of url: URL) {
         let isNew = loggedReadFailures.withLock { $0.count < 500 && $0.insert(url.path).inserted }
         guard isNew else { return }
-        Logger.database.errorFile("[Downloads] cannot read the iCloud state of \(ConversationDownloadRequester.name(url)), taken as downloaded: \((error as NSError).localizedDescription)")
+        Logger.database.errorFile("[Downloads] cannot read the iCloud state of \(ConversationDownloadRequester.name(url)), taken as downloaded: \(error.logCode)")
     }
 }
 

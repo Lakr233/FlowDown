@@ -271,7 +271,7 @@
             let zhHant = f.store.virtualRootDisplayNames()
             #expect(zhHant[.conversations] == "對話")
             #expect(zhHant[.cloudModels] == "雲端模型")
-            #expect(zhHant[.localModels] == "本地模型")
+            #expect(zhHant[.localModels] == "本機模型")
 
             // Disambiguation when a user already has a local folder named "Conversations"
             f.languageBox.withLock { $0 = "en" }
@@ -632,6 +632,28 @@
             #expect(FileManager.default.fileExists(atPath: f1.localDataURL.appendingPathComponent("Deleted/\(oldId)").path))
         }
 
+        @Test
+        func `importDocument of a friend's copy that went on differently makes a conversation of its own, once`() throws {
+            let f = try Fixture()
+            defer { f.cleanup() }
+            try f.writeActiveArea(kind: "local")
+            let id = "dddd2222-2222-4333-8444-555566667777", ms: Int64 = 1_766_400_000_000
+            func make(_ root: URL, _ last: String, at lastMs: Int64) throws -> URL {
+                try f.createConversationPackage(in: root, id: id, creationMs: ms, messages: [
+                    (id: "both", parentId: nil, text: "both", ms: ms + 1), (id: last, parentId: "both", text: last, ms: lastMs),
+                ]).url
+            }
+            let here = try make(f.localDataURL, "mine", at: ms + 2), friend = try make(f.tempRoot.appendingPathComponent("Friend"), "theirs", at: ms + 3)
+            let before = try Data(contentsOf: ConversationPackage.jsonlURL(package: here))
+            let conversations = MappedRootKind.conversations.itemIdentifier
+            let first = try f.store.importDocument(at: friend, toParentItemIdentifier: conversations).entry.identifier
+            let second = try f.store.importDocument(at: friend, toParentItemIdentifier: conversations).entry.identifier
+            #expect(first == second && !first.hasSuffix(here.lastPathComponent))
+            #expect(try Data(contentsOf: ConversationPackage.jsonlURL(package: here)) == before)
+            let new = f.localDataURL.appendingPathComponent("Conversations/\(first.dropFirst("convpkg:".count))")
+            #expect(try String(decoding: Data(contentsOf: ConversationPackage.jsonlURL(package: new)), as: UTF8.self).contains("theirs"))
+        }
+
         // MARK: - 8. Cloud Models Secret Guard, Listing, Rename, Edit, Delete & Import Rejection
 
         @Test
@@ -813,6 +835,164 @@
             #expect(try f.store.children(of: MappedRootKind.localModels.itemIdentifier).isEmpty)
         }
 
+        /// A model as it is on disk: `manifest` and `content` in a folder of this name.
+        private func writeModel(in folder: URL, name: String, id: String = "model-1", size: UInt64 = 4_000_000_000) throws -> URL {
+            let model = LocalModel(id: id, model_identifier: "mlx-community/Qwen3-4B-4bit", downloaded: Date(timeIntervalSince1970: 1_700_000_000), size: size, capabilities: [])
+            let url = folder.appendingPathComponent(name, isDirectory: true)
+            for part in ["manifest", "content"] {
+                try FileManager.default.createDirectory(at: url.appendingPathComponent(part, isDirectory: true), withIntermediateDirectories: true)
+            }
+            try PropertyListEncoder().encode(model).write(to: url.appendingPathComponent("manifest/info.plist"), options: .atomic)
+            try Data("weights".utf8).write(to: url.appendingPathComponent("content/weights.bin"))
+            return url
+        }
+
+        @Test
+        func `a model package is one item that can be read, renamed, moved and deleted, and nothing else`() throws {
+            let f = try Fixture()
+            defer { f.cleanup() }
+            let root = MappedRootKind.localModels.itemIdentifier
+            let real = try writeModel(in: f.localModelsURL, name: "Qwen3-4B-4bit.fdlm")
+            _ = try writeModel(in: f.localModelsURL, name: "My Model", id: "model-2")
+
+            let listed = try f.store.children(of: root)
+            #expect(listed.map(\.name) == ["My Model", "Qwen3-4B-4bit.fdlm"])
+            let package = try #require(listed.last)
+            #expect(package.identifier == "lmodel:Qwen3-4B-4bit.fdlm" && !package.isDirectory && package.childCount == nil)
+            #expect(package.typeIdentifier == "wiki.qaq.fdlm" && package.size == 4_000_000_000)
+            #expect(package.capabilities == [.allowsReading, .allowsRenaming, .allowsReparenting, .allowsDeleting])
+            let item = FileProviderItem.make(entry: package, rootName: "FlowDown")
+            #expect(item.contentType.conforms(to: .package) && item.documentSize == 4_000_000_000)
+
+            // A folder a person named keeps working as a folder.
+            let folder = try #require(listed.first)
+            #expect(folder.isDirectory && folder.childCount == 2)
+            #expect(try f.store.children(of: folder.itemIdentifier).map(\.name) == ["content", "manifest"])
+
+            // Nothing in the package is an item, for lists as well as for an identifier from before it was one.
+            #expect(!f.store.workingSet().entries.contains { $0.identifier.hasPrefix("lmodel:Qwen3-4B-4bit.fdlm/") })
+            let inside = NSFileProviderItemIdentifier("lmodel:Qwen3-4B-4bit.fdlm/content")
+            #expect(throws: SharedFilesError.notADirectory(package.identifier)) { try f.store.children(of: package.itemIdentifier) }
+            #expect(throws: SharedFilesError.noSuchItem(inside.rawValue)) { try f.store.entry(for: inside) }
+            #expect(throws: SharedFilesError.noSuchItem(inside.rawValue)) { try f.store.deleteItem(withIdentifier: inside) }
+            #expect(f.store.urlForItem(withPersistentIdentifier: inside) == nil)
+            let file = f.tempRoot.appendingPathComponent("config.json")
+            try Data("{}".utf8).write(to: file)
+            #expect(throws: SharedFilesError.notADirectory(package.identifier)) { try f.store.importDocument(at: file, toParentItemIdentifier: package.itemIdentifier) }
+            #expect(throws: SharedFilesError.notADirectory(package.identifier)) { try f.store.createDirectory(withName: "New", inParentItemIdentifier: package.itemIdentifier) }
+            #expect(throws: SharedFilesError.notADirectory(package.identifier)) {
+                try f.store.reparentItem(withIdentifier: folder.itemIdentifier, toParentItemWithIdentifier: package.itemIdentifier, newName: nil)
+            }
+
+            // Handed out whole. What another app writes into the copy never gets into the model.
+            let mirror = try #require(f.store.urlForItem(withPersistentIdentifier: package.itemIdentifier))
+            #expect(mirror.lastPathComponent == "Qwen3-4B-4bit.fdlm")
+            try f.store.startProvidingItem(at: mirror)
+            #expect(try Data(contentsOf: mirror.appendingPathComponent("content/weights.bin")) == Data("weights".utf8))
+            try Data("changed".utf8).write(to: mirror.appendingPathComponent("content/weights.bin"))
+            #expect(f.store.saveChange(at: mirror) == [package.itemIdentifier])
+            #expect(try Data(contentsOf: real.appendingPathComponent("content/weights.bin")) == Data("weights".utf8))
+            #expect(try f.store.entry(for: package.itemIdentifier).unsavedReason == nil)
+            // A store that starts anew finds the item of the copy again.
+            #expect(f.makeStore().persistentIdentifierForItem(at: mirror) == package.itemIdentifier)
+
+            // Settings changed in FlowDown are a new version, although the folder itself did not change.
+            let settings = real.appendingPathComponent("manifest/info.plist")
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: 3600)], ofItemAtPath: settings.path)
+            #expect(try f.store.entry(for: package.itemIdentifier).contentVersion != package.contentVersion)
+
+            // Files may leave the extension out of the new name.
+            let renamed = try f.store.renameItem(withIdentifier: package.itemIdentifier, toName: "Favourite 2.5")
+            #expect(renamed.entry.identifier == "lmodel:Favourite 2.5.fdlm" && !renamed.entry.isDirectory)
+            let again = try f.store.renameItem(withIdentifier: renamed.entry.itemIdentifier, toName: "Best.fdlm")
+            #expect(again.entry.identifier == "lmodel:Best.fdlm")
+            _ = try f.store.deleteItem(withIdentifier: again.entry.itemIdentifier)
+            #expect(try f.store.children(of: root).map(\.name) == ["My Model"])
+        }
+
+        @Test
+        func `a model put into Local Models is there in one step or not at all`() throws {
+            let f = try Fixture()
+            defer { f.cleanup() }
+            let root = MappedRootKind.localModels.itemIdentifier
+            let source = try writeModel(in: f.tempRoot, name: "Qwen3.fdlm")
+            let imported = try f.store.importDocument(at: source, toParentItemIdentifier: root)
+            #expect(imported.entry.identifier == "lmodel:Qwen3.fdlm" && imported.entry.size == 4_000_000_000)
+            #expect(LocalModelFolders(directory: f.localModelsURL).refresh().models.map(\.id) == ["model-1"])
+            #expect(FileManager.default.fileExists(atPath: source.path))
+
+            // Cut off in the middle of the content: a file in it cannot be read.
+            let broken = try writeModel(in: f.tempRoot, name: "Broken.fdlm", id: "model-2")
+            let weights = broken.appendingPathComponent("content/weights.bin")
+            try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: weights.path)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: weights.path) }
+            #expect(throws: (any Error).self) { try f.store.importDocument(at: broken, toParentItemIdentifier: root) }
+            #expect(try FileManager.default.contentsOfDirectory(atPath: f.localModelsURL.path) == ["Qwen3.fdlm"])
+        }
+
+        @Test
+        func `a plain folder does not become a package, and a package stays where FlowDown finds it`() throws {
+            let f = try Fixture()
+            defer { f.cleanup() }
+            let root = MappedRootKind.localModels.itemIdentifier
+            let folder = try f.store.createDirectory(withName: "Group", inParentItemIdentifier: root).entry
+            _ = try writeModel(in: f.localModelsURL.appendingPathComponent("Group"), name: "One.fdlm")
+            _ = try writeModel(in: f.localModelsURL.appendingPathComponent("Group"), name: "Two", id: "model-2")
+            #expect(throws: SharedFilesError.invalidName("Group.fdlm")) { try f.store.renameItem(withIdentifier: folder.itemIdentifier, toName: "Group.fdlm") }
+            #expect(throws: SharedFilesError.invalidName("New.fdlm")) { try f.store.createDirectory(withName: "New.fdlm", inParentItemIdentifier: root) }
+            #expect(try f.store.children(of: folder.itemIdentifier).map(\.name) == ["One.fdlm", "Two"])
+            // One from before can be undone.
+            try FileManager.default.createDirectory(at: f.localModelsURL.appendingPathComponent("Old.fdlm/Inside"), withIntermediateDirectories: true)
+            let undone = try f.store.renameItem(withIdentifier: NSFileProviderItemIdentifier("lmodel:Old.fdlm"), toName: "Old").entry
+            #expect(undone.name == "Old" && undone.isDirectory)
+
+            // A model with a name of its own becomes a package. In a folder it can be renamed and taken out, not put in.
+            let two = try f.store.renameItem(withIdentifier: NSFileProviderItemIdentifier("lmodel:Group/Two"), toName: "Two.fdlm").entry
+            #expect(two.identifier == "lmodel:Group/Two.fdlm")
+            let top = try f.store.reparentItem(withIdentifier: two.itemIdentifier, toParentItemWithIdentifier: root, newName: nil).entry
+            #expect(top.identifier == "lmodel:Two.fdlm")
+            #expect(throws: MappedFileProviderError.protectedItem("lmodel:Two.fdlm")) {
+                try f.store.reparentItem(withIdentifier: top.itemIdentifier, toParentItemWithIdentifier: folder.itemIdentifier, newName: nil)
+            }
+            #expect(try f.store.children(of: root).map(\.name) == ["Group", "Old", "Two.fdlm"])
+        }
+
+        @Test
+        func `an import that was cut off is found again, and links are refused`() throws {
+            let f = try Fixture()
+            defer { f.cleanup() }
+            let temporary = f.tempRoot.appendingPathComponent("tmp")
+            let left = try writeModel(in: temporary, name: "model-import-\(UUID().uuidString)")
+            _ = try writeModel(in: temporary, name: "Other.fdlm")
+            #expect(MappedFileProviderStore.interruptedImports(in: temporary).map(\.lastPathComponent) == [left.lastPathComponent])
+
+            let before = MappedFileProviderStore.interruptedImports().count
+            let linked = try writeModel(in: f.tempRoot, name: "Linked.fdlm")
+            try FileManager.default.createSymbolicLink(at: linked.appendingPathComponent("content/notes.txt"), withDestinationURL: temporary)
+            #expect(throws: (any Error).self) { try f.store.importDocument(at: linked, toParentItemIdentifier: MappedRootKind.localModels.itemIdentifier) }
+            #expect(try FileManager.default.contentsOfDirectory(atPath: f.localModelsURL.path).isEmpty)
+            #expect(MappedFileProviderStore.interruptedImports().count == before)
+        }
+
+        @Test
+        func `a file saved after its model got a name does not bring the old folder back`() throws {
+            let f = try Fixture()
+            defer { f.cleanup() }
+            let folder = try writeModel(in: f.localModelsURL, name: "model-1")
+            let config = NSFileProviderItemIdentifier("lmodel:model-1/content/weights.bin")
+            let mirror = try #require(f.store.urlForItem(withPersistentIdentifier: config))
+            try f.store.startProvidingItem(at: mirror)
+
+            #expect(LocalModelFolders(directory: f.localModelsURL, namesPackages: true).adoptPackageNames() == 1)
+            try Data("edited".utf8).write(to: mirror, options: .atomic)
+            _ = f.store.saveChange(at: mirror)
+            #expect(try FileManager.default.contentsOfDirectory(atPath: f.localModelsURL.path) == ["Qwen3-4B-4bit.fdlm"])
+            #expect(!FileManager.default.fileExists(atPath: folder.path))
+            // The change is kept aside.
+            let kept = try FileManager.default.contentsOfDirectory(atPath: f.bridgeStateURL.appendingPathComponent("Unsaved").path)
+            #expect(kept.count == 1 && kept.first?.hasSuffix("weights.bin") == true)
+        }
+
         // MARK: - 10. stopProvidingItem Cleans ONLY .fp-mirror Cache and Never Touches Real Files
 
         @Test
@@ -882,7 +1062,7 @@
         @Test(arguments: [
             ("en", "Conversations", "Cloud Models", "Local Models", "FlowDown"),
             ("zh-Hans", "对话", "云端模型", "本地模型", "浮望"),
-            ("zh-Hant", "對話", "雲端模型", "本地模型", "浮望"),
+            ("zh-Hant", "對話", "雲端模型", "本機模型", "浮望"),
             ("ja", "会話", "クラウドモデル", "ローカルモデル", "FlowDown"),
             ("ko", "대화들", "클라우드 모델", "로컬 모델", "FlowDown"),
             ("de", "Unterhaltungen", "Cloud-Modelle", "Lokale Modelle", "FlowDown"),

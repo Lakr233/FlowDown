@@ -110,19 +110,19 @@ extension ModelManager {
         if !model.token.isEmpty { request.setValue("Bearer \(model.token)", forHTTPHeaderField: "Authorization") }
         for (key, value) in model.headers { request.setValue(value, forHTTPHeaderField: key) }
 
-        let safeURL = CloudModelSecretSanitizer.redactURLForLogging(url.absoluteString)
+        let modelID = model.id
         let deliver: ([String]) -> Void = { input in Task { @MainActor in block(input) } }
         URLSession.shared.dataTask(with: request) { data, response, error in
             if let error {
-                Logger.network.errorFile("[fetchModelList] request error for URL \(safeURL): \(error.localizedDescription)")
+                Logger.network.errorFile("[fetchModelList] request error for model \(modelID): \(error.logCode)")
                 return deliver([])
             }
             if let http = response as? HTTPURLResponse, http.statusCode != 200 {
-                Logger.network.errorFile("[fetchModelList] non-200 status: \(http.statusCode) for URL: \(safeURL)")
+                Logger.network.errorFile("[fetchModelList] non-200 status: \(http.statusCode) for model \(modelID)")
             }
             guard let data else { return deliver([]) }
             guard let json = try? JSONSerialization.jsonObject(with: data) else {
-                Logger.network.errorFile("[fetchModelList] non-JSON response (\(data.count) bytes) for URL: \(safeURL)")
+                Logger.network.errorFile("[fetchModelList] non-JSON response (\(data.count) bytes) for model \(modelID)")
                 return deliver([])
             }
             deliver(self.scrubModel(fromDic: json).sorted())

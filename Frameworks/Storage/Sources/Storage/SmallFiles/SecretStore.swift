@@ -472,7 +472,7 @@ public final class SecretStore: @unchecked Sendable {
             }
         }
         if let firstError {
-            Logger.database.errorFile("[Keychain] failed to clear FlowDown secrets: \(firstError)")
+            Logger.database.errorFile("[Keychain] failed to clear FlowDown secrets: \(firstError.logCode)")
             throw firstError
         }
     }
@@ -489,7 +489,7 @@ public final class SecretStore: @unchecked Sendable {
             }
         }
         if let firstError {
-            Logger.database.errorFile("[Keychain] failed to clear local fallback FlowDown secrets: \(firstError)")
+            Logger.database.errorFile("[Keychain] failed to clear local fallback FlowDown secrets: \(firstError.logCode)")
             throw firstError
         }
     }
@@ -511,13 +511,13 @@ public final class SecretStore: @unchecked Sendable {
         case let .failure(.syncEntitlementUnavailable(status)):
             logSyncFallbackOnce(status: status)
         case let .failure(error):
-            Logger.database.errorFile("[Keychain] synchronizable read failed for \(service): \(error)")
+            Logger.database.errorFile("[Keychain] synchronizable read failed for \(service): \(error.logCode)")
         }
         switch backend.read(service: service, account: account, synchronizable: false) {
         case let .success(data):
             return data
         case let .failure(error):
-            Logger.database.errorFile("[Keychain] local read failed for \(service): \(error)")
+            Logger.database.errorFile("[Keychain] local read failed for \(service): \(error.logCode)")
             return nil
         }
     }
@@ -533,11 +533,11 @@ public final class SecretStore: @unchecked Sendable {
             case .success:
                 return
             case let .failure(localError):
-                Logger.database.errorFile("[Keychain] local fallback write failed for \(service): \(localError)")
+                Logger.database.errorFile("[Keychain] local fallback write failed for \(service): \(localError.logCode)")
                 throw localError
             }
         case let .failure(error):
-            Logger.database.errorFile("[Keychain] synchronizable write failed for \(service): \(error)")
+            Logger.database.errorFile("[Keychain] synchronizable write failed for \(service): \(error.logCode)")
             throw error
         }
     }
@@ -555,7 +555,7 @@ public final class SecretStore: @unchecked Sendable {
             firstError = error
         }
         if let firstError {
-            Logger.database.errorFile("[Keychain] delete failed for \(service): \(firstError)")
+            Logger.database.errorFile("[Keychain] delete failed for \(service): \(firstError.logCode)")
             throw firstError
         }
     }
@@ -610,7 +610,7 @@ public enum LocalSecretFailures {
     public static func all(in file: URL) -> [LocalSecretFailure] {
         lock.withLock {
             do { return try read(file) } catch {
-                Logger.database.errorFile("[Keychain] cannot read local secret failures: \(error)")
+                Logger.database.errorFile("[Keychain] cannot read local secret failures: \(error.logCode)")
                 return []
             }
         }
@@ -658,7 +658,7 @@ public enum LocalSecretFailures {
         do { return try JSONDecoder().decode([LocalSecretFailure].self, from: data) } catch {
             let aside = LocalStateFiles.asideURL(for: file)
             try manager.moveItem(at: file, to: aside)
-            Logger.database.errorFile("[Keychain] local secret failures cannot be decoded (\(error)), moved aside as \(aside.lastPathComponent)")
+            Logger.database.errorFile("[Keychain] local secret failures cannot be decoded (\(error.logCode)), moved aside as \(aside.lastPathComponent)")
             return []
         }
     }
@@ -720,7 +720,7 @@ public enum SharedSecretRecord {
             do {
                 return try read(fileURL(in: localFolder)).contains { $0.kind == kind && $0.id.lowercased() == key }
             } catch {
-                Logger.database.errorFile("[Keychain] cannot read which secrets are shared: \(error)")
+                Logger.database.errorFile("[Keychain] cannot read which secrets are shared: \(error.logCode)")
                 return true
             }
         }
@@ -754,7 +754,7 @@ public enum SharedSecretRecord {
                 }
                 if kept.count != entries.count { try write(kept, to: file) }
             } catch {
-                Logger.database.errorFile("[Keychain] cannot clean up shared secrets: \(error)")
+                Logger.database.errorFile("[Keychain] cannot clean up shared secrets: \(error.logCode)")
             }
         }
     }

@@ -303,7 +303,7 @@ enum FDConvDataArea {
                 do {
                     try activeState.write(to: stateURL)
                 } catch {
-                    Logger.app.errorFile("[FileProvider] cannot write active-area.json: \(error)")
+                    Logger.app.errorFile("[FileProvider] cannot write active-area.json: \(error.logCode)")
                 }
             }
             SharedFilesDomain.signalChanges()
@@ -329,7 +329,7 @@ enum FDConvDataArea {
                     if isOtherAccount || count > 0 { Logger.app.infoFile("[FilesCopy] another iCloud account: \(count) changes from Files dropped") }
                 }
             } catch {
-                Logger.app.errorFile("[FilesCopy] no copy for Files, whose data it is cannot be kept: \(error)")
+                Logger.app.errorFile("[FilesCopy] no copy for Files, whose data it is cannot be kept: \(error.logCode)")
             }
             FilesCopyKeeper.shared.open(area: result.area, areaId: areaId, isOtherAccount: isOtherAccount, containerURL: containerURL)
             return areaId
@@ -345,7 +345,7 @@ enum FDConvDataArea {
             guard var published = FileProviderActiveAreaState.read(from: stateURL), published.language != language else { return }
             published.language = language
             do { try published.write(to: stateURL) } catch {
-                Logger.app.errorFile("[FileProvider] cannot write active-area.json: \(error)")
+                Logger.app.errorFile("[FileProvider] cannot write active-area.json: \(error.logCode)")
             }
             SharedFilesDomain.signalChanges()
         #endif

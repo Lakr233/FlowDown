@@ -9,7 +9,7 @@ import UIKit
 
 enum AppleIntelligenceModelNames {
     static let localModel = "Apple Intelligence Local"
-    static let privateCloudComputeModel = "Apple Intelligence PCC"
+    static let privateCloudComputeModel = "Private Cloud Compute"
     static var local: String { String(localized: "Local (Apple Intelligence Model)", defaultValue: "Local") }
     static var privateCloudCompute: String { String(localized: "Private Cloud Compute") }
 }
@@ -68,6 +68,8 @@ class ModelManager: NSObject {
 
     var chatServiceFactory: ChatServiceFactory?
     var gpuSupportProvider: () -> Bool = { MLX.GPU.isSupported }
+    /// Gets the copy of a package before it is checked and installed (tests).
+    var unpackedPackageProbe: ((URL) -> Void)?
     var localInferenceQueue: LocalInferenceQueue = .shared
     var onDeviceModelPredicate: ((ModelIdentifier) -> Bool)?
     var dateProvider: () -> Date = { Date() }
@@ -89,7 +91,17 @@ class ModelManager: NSObject {
         if resolvedLocalModelDir.standardizedFileURL != legacyLocalModelDir.standardizedFileURL {
             SharedLocalStorageMigrator.migrateLocalModelsIfNeeded(from: legacyLocalModelDir, to: resolvedLocalModelDir)
         }
-        self.init(localModelDir: resolvedLocalModelDir, localModelDownloadTempDir: tempDir)
+        self.init(
+            localModelDir: resolvedLocalModelDir,
+            localModelDownloadTempDir: tempDir,
+            namesPackages: Self.namesPackages(in: resolvedLocalModelDir, legacyDir: legacyLocalModelDir),
+        )
+    }
+
+    /// Whether models in `directory` get folders called after them. Never in the folder 5.x looks in too, which on a Mac is
+    /// the only one: it deletes every folder there that is not called exactly like the identifier of its model.
+    static func namesPackages(in directory: URL, legacyDir: URL) -> Bool {
+        directory.resolvingSymlinksInPath().standardizedFileURL.path != legacyDir.resolvingSymlinksInPath().standardizedFileURL.path
     }
 
     /// Resolves the default `Models.Local` directory: on iOS, places it in `<group.wiki.qaq>/FlowDown/Models.Local`
@@ -113,11 +125,11 @@ class ModelManager: NSObject {
         return legacyDir
     }
 
-    init(localModelDir: URL, localModelDownloadTempDir: URL) {
+    init(localModelDir: URL, localModelDownloadTempDir: URL, namesPackages: Bool = false) {
         assert(LocalModelIdentifier.self == ModelIdentifier.self && CloudModelIdentifier.self == ModelIdentifier.self)
         self.localModelDir = localModelDir
         self.localModelDownloadTempDir = localModelDownloadTempDir
-        localModelFolders = LocalModelFolders(directory: localModelDir)
+        localModelFolders = LocalModelFolders(directory: localModelDir, namesPackages: namesPackages)
         super.init()
 
         try? FileManager.default.createDirectory(at: localModelDir, withIntermediateDirectories: true)
@@ -126,6 +138,7 @@ class ModelManager: NSObject {
         downloadValues.isExcludedFromBackup = true
         var downloadDir = localModelDownloadTempDir
         try? downloadDir.setResourceValues(downloadValues)
+        if localModelFolders.adoptPackageNames() > 0 { signalSharedFilesForLocalModelChange() }
         localModels.send(scanLocalModels())
         cloudModels.send(scanCloudModels())
         startWatchingLocalModelDirectory()
@@ -231,7 +244,7 @@ class ModelManager: NSObject {
             var errors: [String] = []
             for url in urls {
                 switch url.pathExtension.lowercased() {
-                case "zip":
+                case "zip", LocalModel.packageExtension:
                     switch ModelManager.shared.unpackAndImport(modelAt: url) {
                     case let .success(model): success.append(model.model_identifier)
                     case let .failure(error): errors.append(error.localizedDescription)
@@ -270,13 +283,13 @@ class ModelManager: NSObject {
             do {
                 try data.write(to: url)
                 Logger.model.infoFile("successfully write to \(url.path)")
-            } catch { Logger.model.errorFile("unable to write on \(url.path) with error \(error.localizedDescription)") }
+            } catch { Logger.model.errorFile("unable to write on \(url.path) with error \(error.logCode)") }
         }
     }
 
     private func syncToAppGroup(_ url: URL?, label: String, write: (URL) throws -> Void) {
         guard let url else { return Logger.model.errorFile("unable to determine app group location, skipping \(label) sync") }
-        do { try write(url) } catch { Logger.model.errorFile("unable to write \(label) on \(url.path) with error \(error.localizedDescription)") }
+        do { try write(url) } catch { Logger.model.errorFile("unable to write \(label) on \(url.path) with error \(error.logCode)") }
     }
 
     private static func writeSharedUTF8(_ text: String, to url: URL) throws {

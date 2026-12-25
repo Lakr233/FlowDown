@@ -106,4 +106,47 @@ struct HubModelPagesTests {
             try await ConvTest.waitUntil { Self.spinners(in: navigation.view).isEmpty }
         }
     }
+
+    /// Answers a search on Hugging Face with the models whose name has the word in it.
+    private final class SearchTransport: HubTransport, @unchecked Sendable {
+        static let models = ["mlx-community/first-model", "mlx-community/second-model"]
+
+        func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+            let url = try #require(request.url)
+            let word = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "search" }?.value
+            let found = Self.models.filter { word.map($0.contains) ?? true }.map { ["id": $0] }
+            return try (JSONSerialization.data(withJSONObject: found), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+
+        func download(_: URLRequest, to _: URL, resumingFrom _: Int64, onLength _: @escaping (Int64) -> Void) async throws {}
+    }
+
+    @Test
+    func `cancelling the search for a model to download brings the whole list back`() async throws {
+        let page = HubModelDownloadController(source: .huggingFace, transport: SearchTransport())
+        let navigation = UINavigationController(rootViewController: page)
+        func shown() -> [String] { page.dataSource.snapshot().itemIdentifiers.map(\.id) }
+        try await withAsyncWindow(root: navigation, makeKey: true) { window, _ in
+            // In a window that is not drawn, an alert is taken down again as soon as it is presented.
+            window.windowScene = try #require(UIApplication.shared.connectedScenes.first { $0 is UIWindowScene } as? UIWindowScene)
+            window.layoutIfNeeded()
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { shown() == SearchTransport.models }
+            // The page opens with a warning, which has to go before the search can open.
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { navigation.presentedViewController?.isBeingPresented == false }
+            await withCheckedContinuation { continuation in navigation.dismiss(animated: false) { continuation.resume() } }
+
+            let search = try #require(page.navigationItem.searchController)
+            search.isActive = true
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { search.presentingViewController != nil && !search.isBeingPresented }
+            search.searchBar.text = "second"
+            page.searchBar(search.searchBar, textDidChange: "second")
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { shown() == ["mlx-community/second-model"] }
+
+            search.isActive = false
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { search.presentingViewController == nil }
+            try? await ConvTest.waitUntil { shown() == SearchTransport.models }
+            let (word, models) = (search.searchBar.text ?? "", shown())
+            #expect(word.isEmpty && models == SearchTransport.models)
+        }
+    }
 }

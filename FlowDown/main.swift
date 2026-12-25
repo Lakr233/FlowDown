@@ -11,19 +11,6 @@ let logger = Logger.app
 _ = LogStore.shared
 let disposableResourcesDir = FileManager.default.temporaryDirectory.appendingPathComponent("DisposableResources")
 
-/// Removes what earlier launches left in `folder`. It is moved away at once: what this one puts there from now on, as a file
-/// that is being opened, stays however late the rest is removed.
-@discardableResult
-nonisolated func clearDisposableResources(in folder: URL) -> Task<Void, Never> {
-    let parent = folder.deletingLastPathComponent(), prefix = folder.lastPathComponent + "-"
-    try? FileManager.default.moveItem(at: folder, to: parent.appendingPathComponent(prefix + UUID().uuidString))
-    return Task.detached(priority: .background) {
-        for name in (try? FileManager.default.contentsOfDirectory(atPath: parent.path)) ?? [] where name.hasPrefix(prefix) {
-            try? FileManager.default.removeItem(at: parent.appendingPathComponent(name))
-        }
-    }
-}
-
 private func boot() throws -> Never {
     #if !targetEnvironment(simulator)
         RecoveryMode.assertSandboxed()
@@ -34,6 +21,7 @@ private func boot() throws -> Never {
         ConfigurableKit.storage = UserDefaultKeyValueStorage(suite: .standard, prefix: "in-house.")
     #endif
 
+    DisposableResources.setAside()
     AppEnvironment.bootstrap(try AppEnvironment.Container.live())
 
     #if targetEnvironment(simulator) || arch(x86_64)
@@ -49,7 +37,10 @@ private func boot() throws -> Never {
     _ = ConversationManager.shared
     _ = MCPService.shared
 
-    clearDisposableResources(in: disposableResourcesDir)
+    Task.detached(priority: .background) {
+        DisposableResources.removeSetAside()
+        LegacySQLiteReader.removeStaleSnapshots()
+    }
 
     #if targetEnvironment(macCatalyst)
         _ = UpdateManager.shared
@@ -65,6 +56,6 @@ private func boot() throws -> Never {
 do {
     try boot()
 } catch {
-    logger.errorFile("startup failed \(error)")
+    logger.errorFile("startup failed \(error.logCode)")
     RecoveryMode.launch(with: error)
 }

@@ -105,7 +105,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         if !RecoveryMode.isActivated { logger.infoFile("Did register for remote notifications") }
     }
     func application(_: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
-        if !RecoveryMode.isActivated { logger.errorFile("ERROR: Failed to register for notifications: \(error.localizedDescription)") }
+        if !RecoveryMode.isActivated { logger.errorFile("ERROR: Failed to register for notifications: \(error.logCode)") }
     }
 
     func application(_: UIApplication, didReceiveRemoteNotification _: [AnyHashable: Any], fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void) {

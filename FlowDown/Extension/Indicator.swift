@@ -2,6 +2,7 @@ import AlertController
 import Foundation
 import SafariServices
 import SPIndicator
+import Storage
 import UIKit
 
 enum Indicator {
@@ -57,6 +58,33 @@ enum Indicator {
                 Task.detached(priority: .userInitiated) { await runProgressTask(on: controller, alert: alert, operation: completionExecutor) }
             }
         }
+    }
+
+    /// Shows a progress with a Cancel while `work` runs. A tap closes it at once; this returns when `work` has ended.
+    @MainActor
+    static func cancellable<Value: Sendable>(
+        title: String.LocalizationValue, on controller: UIViewController, work: @escaping @Sendable (CoordinationCanceller) -> Value,
+    ) async -> Value {
+        let canceller = CoordinationCanceller()
+        let alert = AlertViewController(title: title) { context in
+            context.addAction(title: "Cancel") {
+                canceller.cancel()
+                context.dispose()
+            }
+        }
+        // The alert made for a progress has no buttons, so the one with a button gets the progress, right above it.
+        if let rows = alert.contentView.subviews.flatMap(\.subviews).compactMap({ $0 as? UIStackView }).first {
+            let spinner = UIActivityIndicatorView(style: .medium)
+            spinner.startAnimating()
+            rows.insertArrangedSubview(spinner, at: max(0, rows.arrangedSubviews.count - 1))
+        }
+        controller.presentOnTop(alert)
+        let value = await Task.detached(priority: .userInitiated) { work(canceller) }.value
+        // Not while it comes or goes, nor before another message on top of it is closed.
+        while alert.isBeingPresented || alert.isBeingDismissed || alert.presentedViewController != nil { try? await Task.sleep(for: .milliseconds(100)) }
+        guard alert.presentingViewController != nil else { return value }
+        await withCheckedContinuation { done in alert.dismiss(animated: true) { done.resume() } }
+        return value
     }
 
     /// Shows a web page; other schemes are ignored, since opening them could route back into this or another app.

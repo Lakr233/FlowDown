@@ -274,7 +274,7 @@ class SearchContentController: UIViewController, UITextFieldDelegate, UITableVie
     private func selectRow(_ row: Int) {
         guard searchResults.indices.contains(row) else { return }
         let id = searchResults[row].conversation.id
-        Logger.ui.debugFile("selectResultAndDismiss called for conversation: \(id)")
+        Logger.ui.debugFile("selectResultAndDismiss called for conversation: \(SyncLog.id(id))")
         dismissPanel(selecting: id)
     }
 

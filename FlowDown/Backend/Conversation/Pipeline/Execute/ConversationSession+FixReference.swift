@@ -82,7 +82,7 @@ extension ConversationSession {
                 let closesClause = content[range.upperBound...].first.map { $0.isWhitespace || $0.isPunctuation } ?? true
                 if content[before] == " ", closesClause { lowerBound = before }
             }
-            Logger.model.debugFile("removing unresolved reference \(label)")
+            Logger.model.debugFile("removing unresolved reference: \(label.count) characters")
             removals.append(lowerBound ..< range.upperBound)
         }
         guard !removals.isEmpty else { return content }

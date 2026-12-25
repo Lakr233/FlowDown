@@ -108,7 +108,7 @@ class UpdateManager: NSObject {
         Indicator.progress(title: "Checking for Updates", controller: controller) { completionHandler in
             let package: DistributionChannel.RemotePackage?
             do { package = try await self.fetchAvailableUpdate() } catch {
-                Logger.app.errorFile("failed to check for updates: \(error.localizedDescription)")
+                Logger.app.errorFile("failed to check for updates: \(error.logCode)")
                 throw error
             }
             await completionHandler {

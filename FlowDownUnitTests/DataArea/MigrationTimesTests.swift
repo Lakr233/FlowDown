@@ -36,6 +36,24 @@ struct MigrationTimesTests {
         }
     }
 
+    /// Stopped in a pause, or in the middle of the second one.
+    @Test
+    func `what came after the last conversation is in the time of the whole pass, too`() throws {
+        let lines = Lines()
+        let times = MigrationTimes(isAfterPull: false) { lines.add($0) }
+        MigrationTimes.time(.write, in: times) { Thread.sleep(forTimeInterval: 0.05) }
+        times.conversationEnded(isSkipped: false)
+        MigrationTimes.time(.pause, in: times) { Thread.sleep(forTimeInterval: 0.2) }
+        MigrationTimes.time(.read, in: times) { Thread.sleep(forTimeInterval: 0.1) }
+        times.ended()
+
+        let line = try #require(lines.all.first)
+        #expect(Self.value("conversations", in: line) == 1)
+        let sum = Step.allCases.map { Self.value($0.rawValue, in: line) }.reduce(0, +)
+        // Each is rounded by itself.
+        #expect(sum >= 349 && sum <= Self.value("ms", in: line) + Step.allCases.count, "\(line)")
+    }
+
     @Test
     func `a pass with no conversation has no line`() {
         let lines = Lines()

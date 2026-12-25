@@ -130,7 +130,7 @@ public enum ConversationDeletion {
                 guard let data = try DataAreaFiles.readIfPresent(url) else { return nil }
                 return .deletedAt(deletedAt(markerData: data))
             } catch {
-                Logger.database.errorFile("[KWWK] cannot read the deletion marker \(url.lastPathComponent): \(error)")
+                Logger.database.errorFile("[KWWK] cannot read the deletion marker \(SyncLog.file(url.lastPathComponent)): \(error.logCode)")
                 return .deletedAt(.max)
             }
         }
@@ -159,7 +159,7 @@ public enum ConversationDeletion {
                 guard let data = try DataAreaFiles.readIfPresent(url) else { return .none }
                 return .deletedAt(deletedAt(markerData: data))
             } catch {
-                Logger.database.errorFile("[KWWK] cannot read the deletion marker \(url.lastPathComponent), edits waiting for it stay: \(error)")
+                Logger.database.errorFile("[KWWK] cannot read the deletion marker \(SyncLog.file(url.lastPathComponent)), edits waiting for it stay: \(error.logCode)")
                 return .unreadable
             }
         }
@@ -240,7 +240,7 @@ public enum ConversationDeletion {
                 in: PendingConversationEdits.fileURL(root: root),
             )
         } catch {
-            Logger.database.errorFile("[KWWK] cannot drop the pending edit of deleted conversation \(id): \(error)")
+            Logger.database.errorFile("[KWWK] cannot drop the pending edit of deleted conversation \(id): \(error.logCode)")
         }
         if let target, FDConvStore.packageStatus(of: target) == .downloaded {
             try DataAreaFiles.remove(target)
@@ -329,7 +329,7 @@ public enum ConversationDeletion {
                 conversationId: conversation.id, packagePath: conversation.package, in: PendingConversationEdits.fileURL(root: root),
             )
         } catch {
-            Logger.database.errorFile("[Erase] cannot drop a pending edit of an erased conversation: \(error)")
+            Logger.database.errorFile("[Erase] cannot drop a pending edit of an erased conversation: \(error.logCode)")
         }
         if let id = conversation.id { FDConvStore.removeReplyDrafts(conversationId: id, root: root) }
         return isErased ? .erased : .notHere
@@ -392,13 +392,13 @@ public enum ConversationDeletion {
             do {
                 contents = ConversationFileContents.parse(try DataAreaFiles.read(jsonlURL))
             } catch {
-                Logger.database.errorFile("[KWWK] cannot read downloaded placeholder package \(entry.package): \(error)")
+                Logger.database.errorFile("[KWWK] cannot read downloaded placeholder package \(SyncLog.package(entry.package)): \(error.logCode)")
                 return .failed
             }
             guard let realId = contents.header?.id?.lowercased(),
                   isValidMarkerConversationId(realId)
             else {
-                Logger.database.errorFile("[KWWK] cannot read real conversation id from downloaded placeholder package \(entry.package)")
+                Logger.database.errorFile("[KWWK] cannot read real conversation id from downloaded placeholder package \(SyncLog.package(entry.package))")
                 return .failed
             }
             do {
@@ -448,15 +448,15 @@ public enum ConversationDeletion {
                 }
                 switch outcome {
                 case .completed:
-                    Logger.database.infoFile("[KWWK] finished pending placeholder deletion: wrote marker for \(realId) and removed \(entry.package)")
+                    Logger.database.infoFile("[KWWK] finished pending placeholder deletion: wrote marker for \(realId) and removed \(SyncLog.package(entry.package))")
                 case .resurrected:
-                    Logger.database.infoFile("[KWWK] downloaded placeholder \(entry.package) (\(realId)) has records written after its offline delete: kept and cleared from pending deletions")
+                    Logger.database.infoFile("[KWWK] downloaded placeholder \(SyncLog.package(entry.package)) (\(realId)) has records written after its offline delete: kept and cleared from pending deletions")
                 default:
                     break
                 }
                 return outcome
             } catch {
-                Logger.database.errorFile("[KWWK] cannot finish pending placeholder deletion for \(entry.package) (\(realId)): \(error)")
+                Logger.database.errorFile("[KWWK] cannot finish pending placeholder deletion for \(SyncLog.package(entry.package)) (\(realId)): \(error.logCode)")
                 return .failed
             }
         }
@@ -501,7 +501,7 @@ public enum ConversationDeletion {
             do {
                 if let state = try rows?() { read = (Set(state.active.map { $0.lowercased() }), Set(state.removed.map { $0.lowercased() })) }
             } catch {
-                Logger.database.errorFile("[KWWK] cannot read the conversation rows for the list of deletions: \(error)")
+                Logger.database.errorFile("[KWWK] cannot read the conversation rows for the list of deletions: \(error.logCode)")
             }
             rowState = .some(read)
             return read
@@ -524,7 +524,7 @@ public enum ConversationDeletion {
             }
             let id = entry.conversationId
             guard isValidMarkerConversationId(id) else {
-                Logger.database.errorFile("[KWWK] ignoring invalid pending deletion id \(id)")
+                Logger.database.errorFile("[KWWK] ignoring invalid pending deletion id \(SyncLog.name(id))")
                 try? FDConvStore.removePendingDeletion(entry, in: list)
                 continue
             }
@@ -551,7 +551,7 @@ public enum ConversationDeletion {
                     SyncLog.deleted(id, deletedAt: entry.deletedAt ?? nowMs, isWritten: isWritten)
                     result.markersWritten.append(id)
                 } catch {
-                    Logger.database.errorFile("[KWWK] cannot write the deletion marker of conversation \(id): \(error)")
+                    Logger.database.errorFile("[KWWK] cannot write the deletion marker of conversation \(id): \(error.logCode)")
                     result.stillListed.append(id)
                     continue
                 }
@@ -575,7 +575,7 @@ public enum ConversationDeletion {
                         try ConversationConflicts.resolve(package: package)
                         contents = ConversationFileContents.parse(try DataAreaFiles.read(ConversationPackage.jsonlURL(package: package)))
                     } catch {
-                        Logger.database.errorFile("[KWWK] cannot read the file of deleted conversation \(id), it stays: \(error)")
+                        Logger.database.errorFile("[KWWK] cannot read the file of deleted conversation \(id), it stays: \(error.logCode)")
                         return (nil, nil)
                     }
                     if hasRecords(after: deletedAt, in: contents) {
@@ -584,7 +584,7 @@ public enum ConversationDeletion {
                             Logger.database.infoFile("[KWWK] conversation \(id) has records written after its delete: it stays, its deletion marker goes")
                             return (nil, id)
                         } catch {
-                            Logger.database.errorFile("[KWWK] cannot remove the deletion marker of conversation \(id), which came back: \(error)")
+                            Logger.database.errorFile("[KWWK] cannot remove the deletion marker of conversation \(id), which came back: \(error.logCode)")
                             return (nil, nil)
                         }
                     }
@@ -594,7 +594,7 @@ public enum ConversationDeletion {
                         if FDConvStore.existingPackage(conversationId: id, root: root) == nil { FDConvStore.removeReplyDrafts(conversationId: id, root: root) }
                         return (package, nil)
                     } catch {
-                        Logger.database.errorFile("[KWWK] cannot remove the file of deleted conversation \(id): \(error)")
+                        Logger.database.errorFile("[KWWK] cannot remove the file of deleted conversation \(id): \(error.logCode)")
                         return (nil, nil)
                     }
                 }) ?? (nil, nil)
@@ -628,7 +628,7 @@ public enum ConversationDeletion {
                 )
             }
             do { try FDConvStore.removePendingDeletion(entry, in: list) } catch {
-                Logger.database.errorFile("[KWWK] cannot take conversation \(id) off the list of deletions: \(error)")
+                Logger.database.errorFile("[KWWK] cannot take conversation \(id) off the list of deletions: \(error.logCode)")
             }
         }
         if !result.removed.isEmpty || !result.cameBack.isEmpty || !result.markersWritten.isEmpty {

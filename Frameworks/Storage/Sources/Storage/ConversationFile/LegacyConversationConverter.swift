@@ -366,7 +366,7 @@ public enum LegacyConversationConverter {
     }
 
     static func thinkingMilliseconds(_ seconds: Double) -> Int64? {
-        guard seconds.isFinite, seconds != 0 else { return nil }
+        guard ConversationTimestamp.isPossible(seconds), seconds != 0 else { return nil }
         return Int64((seconds * 1000).rounded())
     }
 
@@ -1071,7 +1071,7 @@ public enum LegacyConversationConverter {
                 "numberOfWebsites": .int(Int64(status.numberOfWebsites)),
                 "numberOfResults": .int(Int64(status.numberOfResults)),
                 // Permille, an integer: the file avoids fractional numbers (`webSearchStatus(_:)` converts back).
-                "proccessProgressPermille": .int(status.proccessProgress.isFinite ? Int64((status.proccessProgress * 1000).rounded()) : 0),
+                "proccessProgressPermille": .int(ConversationTimestamp.isPossible(status.proccessProgress) ? Int64((status.proccessProgress * 1000).rounded()) : 0),
                 "searchResults": .array(status.searchResults.map { .object(["title": .string($0.title), "url": .string($0.url.absoluteString)]) }),
             ])
         }

@@ -48,6 +48,20 @@ public enum SmallFileKind: String, CaseIterable, Codable, Hashable, Sendable {
         area.deletedURL.appendingPathComponent(fileName(for: id), isDirectory: false)
     }
 
+    init?(fileExtension: String) {
+        guard let kind = Self.allCases.first(where: { $0.fileExtension == fileExtension.lowercased() }) else { return nil }
+        self = kind
+    }
+
+    /// When the item in the file was changed last. Nil when it cannot be decoded.
+    func modifiedMs(of data: Data) -> Int64? {
+        switch self {
+        case .model: (try? CloudModelFile.decode(from: data))?.effectiveModifiedMs
+        case .mcp: (try? MCPServerFile.decode(from: data))?.effectiveModifiedMs
+        case .template: (try? ChatTemplateFile.decode(from: data))?.effectiveModifiedMs
+        }
+    }
+
     /// Extracts `<objectId>` from `<objectId>.<ext>` when the filename matches this kind and has a valid object id.
     public func parseFileName(_ name: String) -> String? {
         let suffix = "." + fileExtension
@@ -754,30 +768,6 @@ public enum CloudModelSecretSanitizer {
         if urlHasPlaintextSecrets(file.model_list_endpoint, knownSecretValues: knownValues) { return true }
         if bodyFieldsHasPlaintextSecrets(file.bodyFields, knownSecretValues: knownValues) { return true }
         return false
-    }
-
-    /// Strips URL userinfo, credential query params, and credential fragments before logging.
-    /// Fails closed to `"<redacted-url>"` for non-empty unparseable strings.
-    public static func redactURLForLogging(_ urlString: String) -> String {
-        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "" }
-        guard var components = URLComponents(string: trimmed) else {
-            return "<redacted-url>"
-        }
-        components.percentEncodedUser = nil
-        components.percentEncodedPassword = nil
-        if let items = components.queryItems {
-            let kept = items.filter { item in
-                let value = item.value ?? ""
-                if value == secretPlaceholder { return false }
-                return !isCredentialKey(item.name)
-            }
-            components.queryItems = kept.isEmpty ? nil : kept
-        }
-        if let fragment = components.fragment, fragmentHasCredentialParams(fragment) {
-            components.fragment = nil
-        }
-        return components.string ?? "<redacted-url>"
     }
 
     // MARK: Private Helpers

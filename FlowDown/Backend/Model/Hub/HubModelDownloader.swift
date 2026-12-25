@@ -63,7 +63,7 @@ struct HubDownloadSnapshot: Equatable {
 }
 
 /// Downloads one repository from any `ModelHub` into
-/// `Models.Local.Temp/<sha1(repository)>/` and installs it into `Models.Local/<uuid>/`
+/// `Models.Local.Temp/<sha1(repository)>/` and installs it into `Models.Local/<folderName>/`
 /// with the existing `content/` + `manifest/info.plist` layout.
 ///
 /// Staging layout:
@@ -96,6 +96,8 @@ final class HubModelDownloader {
     let stagingDir: URL
     let modelsDir: URL
     let configuration: Configuration
+    /// What the folder of the installed model is called.
+    let folderName: (LocalModel) throws -> String
 
     /// Called on an arbitrary thread whenever the snapshot changes (throttled while downloading).
     var onUpdate: ((HubDownloadSnapshot) -> Void)?
@@ -108,13 +110,14 @@ final class HubModelDownloader {
 
     var snapshot: HubDownloadSnapshot { lock.withLock { current } }
 
-    init(hub: any ModelHub, repository: String, transport: HubTransport, stagingDir: URL, modelsDir: URL, configuration: Configuration = .init()) {
+    init(hub: any ModelHub, repository: String, transport: HubTransport, stagingDir: URL, modelsDir: URL, configuration: Configuration = .init(), folderName: @escaping (LocalModel) throws -> String = { $0.id }) {
         self.hub = hub
         self.repository = repository
         self.transport = transport
         self.stagingDir = stagingDir
         self.modelsDir = modelsDir
         self.configuration = configuration
+        self.folderName = folderName
     }
 
     // MARK: Staging paths
@@ -324,7 +327,7 @@ final class HubModelDownloader {
                     if (length(of: partial) ?? 0) > offset { failures = 0 }
                     failures += 1
                     if failures >= configuration.maxAttempts { throw mapped }
-                    Logger.model.errorFile("download of \(file.path) failed (attempt \(failures)): \(error)")
+                    Logger.model.errorFile("download of \(file.path) failed (attempt \(failures)): \(error.logCode)")
                     try await sleep(configuration.retryDelay(failures))
                     continue
                 }
@@ -419,10 +422,9 @@ final class HubModelDownloader {
 
         let installedContent = installDir.appendingPathComponent("content", isDirectory: true)
         try fm.moveItem(at: contentDir, to: installedContent)
-        let target = modelsDir.appendingPathComponent(model.id, isDirectory: true)
         do {
             try fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
-            try fm.moveItem(at: installDir, to: target)
+            try fm.moveItem(at: installDir, to: modelsDir.appendingPathComponent(folderName(model), isDirectory: true))
         } catch {
             try? fm.moveItem(at: installedContent, to: contentDir)
             try? fm.removeItem(at: installDir)

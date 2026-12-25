@@ -21,10 +21,10 @@ extension SettingController.SettingContent {
                     .init(icon: "doc.richtext", title: "View Logs", explain: "Inspect recent application logs for troubleshooting.", ephemeralAnnotation: .page { LogViewerController() }),
                 ]),
                 ("Agreements", [
-                    .init(icon: "lock", title: "Privacy Policy", explain: "Tells you how we handle your data.", ephemeralAnnotation: .page { Self.bundledMarkdownController(resource: "PrivacyPolicy", title: "Privacy Policy", wrap: true) }),
+                    .init(icon: "lock", title: "Privacy Policy", explain: "Tells you how we handle your data.", ephemeralAnnotation: .page { Self.bundledMarkdownController(resource: "PrivacyPolicy", title: "Privacy Policy") }),
                 ]),
                 ("Software Resources", [
-                    .init(icon: "flag.filled.and.flag.crossed", title: "Open Source Licenses", explain: "These are the open-source licenses for the frameworks used in this app.", ephemeralAnnotation: .page { Self.bundledMarkdownController(resource: "OpenSourceLicenses", title: "Open Source Licenses", wrap: false) }),
+                    .init(icon: "scroll", title: "Open Source Licenses", explain: "These are the open-source licenses for the frameworks used in this app.", ephemeralAnnotation: .page { Self.bundledMarkdownController(resource: "OpenSourceLicenses", title: "Open Source Licenses") }),
                 ]),
             ]
 
@@ -34,12 +34,11 @@ extension SettingController.SettingContent {
             }
         }
 
-        private static func bundledMarkdownController(resource: String, title: String.LocalizationValue, wrap: Bool) -> CodeEditorController {
+        private static func bundledMarkdownController(resource: String, title: String.LocalizationValue) -> CodeEditorController {
             let text = Bundle.main.url(forResource: resource, withExtension: "md").flatMap { try? String(contentsOf: $0) }
                 ?? String(localized: "Resource not found, please check your installation.")
             let controller = CodeEditorController(language: "markdown", text: text)
             controller.title = String(localized: title)
-            controller.textView.isLineWrappingEnabled = wrap
             controller.textView.isEditable = false
             return controller
         }

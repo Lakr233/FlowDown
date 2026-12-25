@@ -53,7 +53,19 @@ struct ConversationListingCheck {
             }
             return try snapshot(isDownloaded: DataAreaItems.readStatus(of: jsonl) == .downloaded)
         } catch {
-            return .unknown("\(error)")
+            return .unknown(error.logCode)
+        }
+    }
+
+    /// Whether the package at `path` has other capitals in its name or its folders' by now: the disk of a Mac finds it under the
+    /// old name too.
+    func isRenamed(_ path: String) -> Bool {
+        let package = area.conversationsURL.appendingPathComponent(path, isDirectory: true)
+        let count = path.split(separator: "/").count
+        return [package, FilesCopy.placeholderURL(for: package)].contains { url in
+            guard let found = try? url.resourceValues(forKeys: [.canonicalPathKey]).canonicalPath else { return false }
+            let (now, old) = (URL(fileURLWithPath: found).pathComponents.suffix(count), url.pathComponents.suffix(count))
+            return now != old && now.map { $0.lowercased() } == old.map { $0.lowercased() }
         }
     }
 

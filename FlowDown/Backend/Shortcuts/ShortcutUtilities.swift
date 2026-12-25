@@ -10,8 +10,10 @@ extension IntentDialog {
 
 enum ShortcutEnvironmentGuard {
     static func ensureBootstrapped() throws {
-        // A first upgrade waits for "Continue" in the app, which a shortcut cannot wait for.
-        guard AppEnvironment.isBootstrapped, !DataAreaMigrationCoordinator.shared.isAwaitingFirstUpgradeConfirmation else {
+        // A first upgrade waits for "Continue" in the app, and a reset that was closed for an answer, which a shortcut cannot wait for.
+        guard AppEnvironment.isBootstrapped, !DataAreaMigrationCoordinator.shared.isAwaitingFirstUpgradeConfirmation,
+              !ICloudResetRun.holdsWhatIsHere
+        else {
             throw ShortcutError.appNotReady
         }
     }

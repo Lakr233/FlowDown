@@ -61,7 +61,7 @@ final class EvaluationSessionManager {
                 _ = try? save(session)
                 return session
             } catch {
-                logger.error("failed to decode evaluation session at \(url.lastPathComponent, privacy: .public): \(String(describing: error), privacy: .public)")
+                logger.error("failed to decode evaluation session at \(url.lastPathComponent, privacy: .public): \(error.logCode, privacy: .public)")
                 return nil
             }
         }.sorted { $0.createdAt > $1.createdAt }

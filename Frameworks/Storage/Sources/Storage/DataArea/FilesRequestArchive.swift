@@ -7,6 +7,8 @@ public enum FilesRequestArchive {
     public enum Outcome: Equatable, Sendable {
         /// The archive has it. `path`: where the item is, when that is not where Files put it (a restored conversation).
         case done(path: String?, conversationId: String?)
+        /// The import became a conversation of its own at `path`, and the one Files shows at the request's path is not touched.
+        case madeAnother(path: String, conversationId: String)
         /// The archive has something newer, or the item was deleted meanwhile: nothing changed, and nothing will.
         case superseded(String)
         /// Its item is not there and no marker says it was deleted. It may still come.
@@ -161,7 +163,10 @@ public enum FilesRequestArchive {
     ) throws -> Outcome {
         switch try FilesConversationChange.importPackage(payload, into: area, mayWrite: mayWrite) {
         case let .notDownloaded(url): return .waiting(url)
-        case let .imported(imported): return done(imported.package, id: imported.conversationId, request, in: area)
+        case let .imported(imported):
+            let outcome = done(imported.package, id: imported.conversationId, request, in: area)
+            guard imported.leavesOwn, case let .done(path?, _) = outcome else { return outcome }
+            return .madeAnother(path: path, conversationId: imported.conversationId)
         }
     }
 

@@ -22,7 +22,25 @@ public enum FilesCopy {
     public static func catalogURL(root: URL) -> URL { root.appendingPathComponent(catalogFileName, isDirectory: false) }
     public static func conversationsURL(root: URL) -> URL { root.appendingPathComponent(DataAreaLayout.conversations, isDirectory: true) }
     public static func modelsURL(root: URL) -> URL { root.appendingPathComponent(DataAreaLayout.models, isDirectory: true) }
+    static func wantedURL(root: URL) -> URL { root.appendingPathComponent("wanted.txt", isDirectory: false) }
     public static func stagingURL(root: URL) -> URL { root.appendingPathComponent(stagingName, isDirectory: true) }
+
+    /// The person opened a conversation in Files that is not downloaded. Only the app can ask iCloud for it.
+    public static func want(conversation path: String, root: URL) {
+        let file = open(wantedURL(root: root).path, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+        guard file >= 0 else { return }
+        defer { close(file) }
+        let line = Data((path + "\n").utf8)
+        _ = line.withUnsafeBytes { write(file, $0.baseAddress, $0.count) }
+    }
+
+    /// The conversations wanted since the last time, by path.
+    public static func takeWanted(root: URL) -> Set<String> {
+        let file = wantedURL(root: root)
+        guard let text = try? String(contentsOf: file, encoding: .utf8) else { return [] }
+        try? FileManager.default.removeItem(at: file)
+        return Set(text.split(separator: "\n").map(String.init))
+    }
 
     /// Clones a file, sharing its blocks. Copies the bytes where the file system cannot clone (another volume).
     public static func clone(_ source: URL, to destination: URL) throws {

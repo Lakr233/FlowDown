@@ -246,7 +246,7 @@ public enum SmallFileStore {
                 loadAllOnQueue(type, in: area, secretStore: secretStore)
             }
         } catch {
-            Logger.database.errorFile("[SmallFiles] cannot load \(T.kind.folderName): \(error)")
+            Logger.database.errorFile("[SmallFiles] cannot load \(T.kind.folderName): \(error.logCode)")
             return SmallFileLoadResult()
         }
     }
@@ -299,7 +299,7 @@ public enum SmallFileStore {
         in area: any DataArea,
         secretStore: SecretStore? = nil,
     ) throws -> SmallFileConflictResolution<T> {
-        try DataAreaQueue.smallFiles(T.kind).run("resolve conflicts of \(url.lastPathComponent)") {
+        try DataAreaQueue.smallFiles(T.kind).run("resolve conflicts of \(SyncLog.file(url.lastPathComponent))") {
             try resolveConflictsOnQueue(at: url, as: type, in: area, secretStore: secretStore)
         }
     }
@@ -334,9 +334,9 @@ public enum SmallFileStore {
                         if T.kind == .model {
                             SmallFileContentHashTracker.remove(kind: .model, id: idFromName, in: area)
                         }
-                        Logger.database.infoFile("[SmallFiles] removed late-synced deleted file \(item.name)")
+                        Logger.database.infoFile("[SmallFiles] removed late-synced deleted file \(SyncLog.file(item.name))")
                     } catch {
-                        Logger.database.errorFile("[SmallFiles] cannot remove deleted file \(item.name): \(error)")
+                        Logger.database.errorFile("[SmallFiles] cannot remove deleted file \(SyncLog.file(item.name)): \(error.logCode)")
                     }
                 }
                 continue
@@ -377,12 +377,12 @@ public enum SmallFileStore {
                     // Read-only data area: pick the best valid candidate in memory without writing.
                     decoded = bestReadableCandidate(type, at: item.url, in: area)
                     if decoded == nil {
-                        Logger.database.errorFile("[SmallFiles] unreadable file \(item.name) in read-only data area; left untouched")
+                        Logger.database.errorFile("[SmallFiles] unreadable file \(SyncLog.file(item.name)) in read-only data area; left untouched")
                         result.unreadableFiles.append(item.name)
                         continue
                     }
                 } catch {
-                    Logger.database.errorFile("[SmallFiles] conflict resolution failed for \(item.name): \(error)")
+                    Logger.database.errorFile("[SmallFiles] conflict resolution failed for \(SyncLog.file(item.name)): \(error.logCode)")
                     decoded = readSingleUnconflicted(
                         type,
                         at: item.url,
@@ -444,7 +444,7 @@ public enum SmallFileStore {
             guard let read = try DataAreaFiles.readIfPresent(url) else { return nil }
             data = read
         } catch {
-            Logger.database.errorFile("[SmallFiles] cannot read \(name): \(error)")
+            Logger.database.errorFile("[SmallFiles] cannot read \(SyncLog.file(name)): \(error.logCode)")
             unreadable.append(name)
             return nil
         }
@@ -452,7 +452,7 @@ public enum SmallFileStore {
         do {
             decoded = try type.decode(from: data)
         } catch {
-            Logger.database.errorFile("[SmallFiles] corrupt \(name), leaving untouched: \(error)")
+            Logger.database.errorFile("[SmallFiles] corrupt \(SyncLog.file(name)), leaving untouched: \(error.logCode)")
             unreadable.append(name)
             return nil
         }
@@ -494,7 +494,7 @@ public enum SmallFileStore {
                         return sanitized.file as? T
                     } catch {
                         try? LocalSecretFailures.recordFailure(kind: .model, id: modelFile.objectId, in: failureFile)
-                        Logger.database.errorFile("[SmallFiles] Keychain write failed while sanitizing \(name); keeping original file intact: \(error)")
+                        Logger.database.errorFile("[SmallFiles] Keychain write failed while sanitizing \(SyncLog.file(name)); keeping original file intact: \(error.logCode)")
                     }
                 }
             }
@@ -565,7 +565,7 @@ public enum SmallFileStore {
             }
             guard let winner = pickWinner(from: candidates) else {
                 // Corrupt file with NO valid version: NEVER overwrite or delete!
-                Logger.database.errorFile("[SmallFiles] corrupt \(actual.lastPathComponent) with no valid conflict version; left untouched")
+                Logger.database.errorFile("[SmallFiles] corrupt \(SyncLog.file(actual.lastPathComponent)) with no valid conflict version; left untouched")
                 return .unreadable
             }
 
@@ -586,7 +586,7 @@ public enum SmallFileStore {
                         try? LocalSecretFailures.clearFailure(kind: .model, id: winnerModel.objectId, in: failureFile)
                     } catch {
                         try? LocalSecretFailures.recordFailure(kind: .model, id: winnerModel.objectId, in: failureFile)
-                        Logger.database.errorFile("[SmallFiles] Keychain write failed during conflict resolution of \(actual.lastPathComponent); refusing to overwrite or propagate plaintext: \(error)")
+                        Logger.database.errorFile("[SmallFiles] Keychain write failed during conflict resolution of \(SyncLog.file(actual.lastPathComponent)); refusing to overwrite or propagate plaintext: \(error.logCode)")
                         throw error
                     }
                 }
@@ -610,7 +610,7 @@ public enum SmallFileStore {
                     in: area,
                 )
             }
-            Logger.database.infoFile("[SmallFiles] resolved \(merged.count) of \(conflicts.count) conflict version(s) of \(actual.lastPathComponent)")
+            Logger.database.infoFile("[SmallFiles] resolved \(merged.count) of \(conflicts.count) conflict version(s) of \(SyncLog.file(actual.lastPathComponent))")
             return .resolved(finalPayload)
         }
     }
@@ -771,7 +771,7 @@ public enum SmallFileStore {
                 try area.startDownloading(url)
                 result.downloadRequestsIssued += 1
             } catch {
-                Logger.database.errorFile("[SmallFiles] background download request failed for \(url.lastPathComponent): \(error)")
+                Logger.database.errorFile("[SmallFiles] background download request failed for \(SyncLog.file(url.lastPathComponent)): \(error.logCode)")
             }
         }
         result.hasMoreUndownloaded = candidates.count > result.downloadRequestsIssued
@@ -864,7 +864,7 @@ enum SmallFileContentHashTracker {
         } catch {
             let aside = LocalStateFiles.asideURL(for: file)
             try? FileManager.default.moveItem(at: file, to: aside)
-            Logger.database.errorFile("[SmallFiles] small-file hash cache corrupt (\(error)), moved aside as \(aside.lastPathComponent)")
+            Logger.database.errorFile("[SmallFiles] small-file hash cache corrupt (\(error.logCode)), moved aside as \(aside.lastPathComponent)")
         }
     }
 
@@ -880,7 +880,7 @@ enum SmallFileContentHashTracker {
             try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
             try LocalStateFiles.encoded(entries).write(to: file, options: .atomic)
         } catch {
-            Logger.database.errorFile("[SmallFiles] cannot persist small-file hash cache: \(error)")
+            Logger.database.errorFile("[SmallFiles] cannot persist small-file hash cache: \(error.logCode)")
         }
     }
 }

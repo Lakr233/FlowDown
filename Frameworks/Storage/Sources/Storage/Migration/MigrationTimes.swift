@@ -11,7 +11,7 @@ final class MigrationTimes: Sendable {
         case convert, queue, files, write, check
         /// `migration.json`.
         case save
-        /// On a queue of its own, besides all others.
+        /// On a queue of its own, besides all others. At the end the last ones may still be on it, and are not counted.
         case index
         case pause
     }
@@ -74,9 +74,7 @@ final class MigrationTimes: Sendable {
     /// `isSkipped`: there was nothing to move, or not yet.
     func conversationEnded(isSkipped: Bool) {
         let line = state.withLock { state -> String? in
-            let now = ContinuousClock.now
-            state.latest.all += state.countedUntil.duration(to: now)
-            state.countedUntil = now
+            Self.countTime(&state)
             if isSkipped { state.latest.skipped += 1 } else { state.latest.conversations += 1 }
             guard state.latest.conversations == Self.conversationsInALine else { return nil }
             defer { Self.close(&state) }
@@ -88,11 +86,19 @@ final class MigrationTimes: Sendable {
     /// The whole pass, however it ended.
     func ended() {
         let total = state.withLock { state in
+            // A pause, or one that was stopped in the middle, came after the last one that ended.
+            Self.countTime(&state)
             Self.close(&state)
             return state.total
         }
         guard total.conversations + total.skipped > 0 else { return }
         log("[Migration] times pass=\(pass) end \(Self.text(total))")
+    }
+
+    private static func countTime(_ state: inout State) {
+        let now = ContinuousClock.now
+        state.latest.all += state.countedUntil.duration(to: now)
+        state.countedUntil = now
     }
 
     private static func close(_ state: inout State) {

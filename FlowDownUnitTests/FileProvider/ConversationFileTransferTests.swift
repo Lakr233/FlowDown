@@ -180,7 +180,7 @@
 
                 // One this launch opens is not taken twice.
                 let again = try Self.share(item, d)
-                let opened = Task { @MainActor in try await manager.importConversationFile(at: again) }
+                let opened = Task { @MainActor in try await manager.openConversationFile(at: again) }
                 let left = Task { @MainActor in await manager.importConversationFilesLeftInInbox() }
                 await left.value
                 #expect(try await opened.value == item.id)
@@ -193,23 +193,116 @@
             }
         }
 
-        @Test
-        func `a launch clears what earlier ones left, not what is put there while it does`() async throws {
-            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("clears-\(UUID().uuidString)/Resources", isDirectory: true)
-            defer { try? FileManager.default.removeItem(at: folder.deletingLastPathComponent()) }
-            func put(_ name: String, in folder: URL) throws -> URL {
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                try Data("x".utf8).write(to: folder.appendingPathComponent(name))
-                return folder.appendingPathComponent(name)
+        @Test @MainActor
+        func `a shared file whose reading did not end is not read again by itself, and can be opened from Files`() async throws {
+            let saved = ConversationManager.inboxURL
+            defer { ConversationManager.inboxURL = saved }
+            try await Self.with("transfer-stopped") { d in
+                let manager = ConversationManager.shared
+                let item = try await Self.add("Huge", to: d)
+                let file = try Self.share(item, d), left = d.sandbox.folder.appendingPathComponent("left.fdconv", isDirectory: true)
+                let inFiles = d.sandbox.folder.appendingPathComponent("Files", isDirectory: true)
+                try FileManager.default.createDirectory(at: inFiles, withIntermediateDirectories: true)
+                await d.settle()
+                let package = item.url.standardizedFileURL.path
+                let hold = EraseInBackgroundTests.Hold { $0.standardizedFileURL.path == package && DataAreaSwitchCoordinator.shared.isTransitioning }
+                defer { hold.end() }
+                let opening = Task { try await manager.importConversationFile(at: file) }
+                try await hold.reached()
+                // What there is when the app ends now.
+                try FileManager.default.copyItem(at: file, to: left)
+                hold.end()
+                #expect(try await opening.value == item.id)
+                try #require(!DataAreaFixtures.exists(file))
+                manager.deleteConversation(identifier: item.id)
+                try DataAreaQueue.conversation(item.id).run {}
+                try FileManager.default.moveItem(at: left, to: file)
+
+                #expect(await manager.importConversationFilesLeftInInbox(visibleFolder: inFiles).map(\.fileName) == [file.lastPathComponent])
+                #expect(await manager.importConversationFilesLeftInInbox(visibleFolder: inFiles).isEmpty, "said once")
+                let kept = inFiles.appendingPathComponent(file.lastPathComponent, isDirectory: true)
+                #expect(d.area.map { FDConvStore.packages(root: $0.conversationsURL).isEmpty } == true)
+                #expect(DataAreaFixtures.exists(kept) && !DataAreaFixtures.exists(file))
+
+                let back = try await manager.importConversationFile(at: kept, visibleFolder: inFiles)
+                #expect(manager.conversation(identifier: back)?.title == "Huge")
+                #expect(DataAreaFixtures.exists(kept), "it is the person's now")
             }
-            let old = try put("old", in: folder)
-            let interrupted = try put("older", in: folder.deletingLastPathComponent().appendingPathComponent("Resources-1", isDirectory: true))
-            let cleared = clearDisposableResources(in: folder)
-            #expect(!DataAreaFixtures.exists(old), "out of the way before anything new comes")
-            let new = try put("new", in: folder)
-            await cleared.value
-            #expect(DataAreaFixtures.exists(new) && !DataAreaFixtures.exists(interrupted))
-            #expect(try FileManager.default.contentsOfDirectory(atPath: folder.deletingLastPathComponent().path) == ["Resources"])
+        }
+
+        @Test @MainActor
+        func `a shared file too large for the memory there is is not read, and can be opened from Files later`() async throws {
+            let saved = (ConversationManager.inboxURL, ConversationManager.availableMemory)
+            defer { (ConversationManager.inboxURL, ConversationManager.availableMemory) = saved }
+            try await Self.with("transfer-too-large") { d in
+                let manager = ConversationManager.shared
+                let item = try await Self.add("Huge", to: d)
+                let file = try Self.share(item, d)
+                let inFiles = d.sandbox.folder.appendingPathComponent("Files", isDirectory: true)
+                try FileManager.default.createDirectory(at: inFiles, withIntermediateDirectories: true)
+                manager.deleteConversation(identifier: item.id)
+                try DataAreaQueue.conversation(item.id).run {}
+                let size = try Data(contentsOf: ConversationPackage.jsonlURL(package: file)).count
+
+                ConversationManager.availableMemory = { size * 44 }
+                let kept = inFiles.appendingPathComponent(file.lastPathComponent, isDirectory: true)
+                let moved = await #expect(throws: ConversationFileKeptError.self) { try await manager.importConversationFile(at: file, visibleFolder: inFiles) }
+                #expect(moved?.fileName == file.lastPathComponent)
+                // Opened there it is the person's own and stays where it is.
+                let error = await #expect(throws: CocoaError.self) { try await manager.importConversationFile(at: kept, visibleFolder: inFiles) }
+                #expect(error?.code == .fileReadTooLarge && error?.localizedDescription.contains(file.lastPathComponent) == true)
+                #expect(DataAreaFixtures.exists(kept) && !DataAreaFixtures.exists(file))
+                #expect(d.area.map { FDConvStore.packages(root: $0.conversationsURL).isEmpty } == true)
+
+                ConversationManager.availableMemory = { size * 1000 }
+                let back = try await manager.importConversationFile(at: kept, visibleFolder: inFiles)
+                #expect(manager.conversation(identifier: back)?.title == "Huge")
+            }
+        }
+
+        /// What the person reads after `opening`. It is not shown.
+        @MainActor
+        private static func told(in scene: SceneDelegate, by opening: Task<Void, Never>) async -> [String] {
+            await opening.value
+            defer {
+                NSObject.cancelPreviousPerformRequests(withTarget: scene.mainController)
+                scene.mainController.bootAlertMessageQueue = []
+            }
+            return scene.mainController.bootAlertMessageQueue
+        }
+
+        @Test @MainActor
+        func `the person reads once that a shared file was too large, and where it is only when it is there`() async throws {
+            let saved = (ConversationManager.inboxURL, ConversationManager.availableMemory)
+            defer { (ConversationManager.inboxURL, ConversationManager.availableMemory) = saved }
+            try await Self.with("transfer-told") { d in
+                let scene = SceneDelegate()
+                let item = try await Self.add("Huge", to: d)
+                let inFiles = d.sandbox.folder.appendingPathComponent("Files", isDirectory: true)
+                try FileManager.default.createDirectory(at: inFiles, withIntermediateDirectories: true)
+                let noFolder = d.sandbox.folder.appendingPathComponent("no-folder")
+                try Data().write(to: noFolder)
+                ConversationManager.availableMemory = { 1 }
+
+                let file = try Self.share(item, d)
+                for folder in [nil, noFolder] {
+                    let texts = await Self.told(in: scene, by: scene.importConversation(from: file, visibleFolder: folder))
+                    #expect(texts.count == 1 && texts.first?.contains(CocoaError(.fileReadTooLarge, userInfo: [NSFilePathErrorKey: file.path]).localizedDescription) == true)
+                    #expect(await Self.told(in: scene, by: scene.importConversationsLeftInInbox(visibleFolder: folder)).isEmpty)
+                    #expect(DataAreaFixtures.exists(file))
+                }
+
+                #expect(await Self.told(in: scene, by: scene.importConversationsLeftInInbox(visibleFolder: inFiles)) == [Self.keptText("Shared.fdconv")])
+                #expect(await Self.told(in: scene, by: scene.importConversationsLeftInInbox(visibleFolder: inFiles)).isEmpty)
+                let again = try Self.share(item, d)
+                let texts = await Self.told(in: scene, by: scene.importConversation(from: again, visibleFolder: inFiles))
+                let second = try #require(FileManager.default.contentsOfDirectory(atPath: inFiles.path).first { $0 != "Shared.fdconv" })
+                #expect(texts == [Self.keptText(second)] && !DataAreaFixtures.exists(again))
+            }
+        }
+
+        private static func keptText(_ name: String) -> String {
+            String(localized: "“\(name)” could not be opened. It may be too large. It is now in the FlowDown folder in the Files app, where you can open it again or delete it.")
         }
 
         @Test

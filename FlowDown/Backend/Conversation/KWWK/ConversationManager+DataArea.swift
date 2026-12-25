@@ -324,6 +324,9 @@ final class ConversationFileList: @unchecked Sendable {
     /// conversations added, and those with a deletion marker left out, newest first. Passes rows through unchanged when
     /// no data area is in use.
     func merging(rows: [Conversation]) -> [Conversation] {
+        // A damaged old database can have a conversation in two rows, and the list has each once.
+        let newest = Dictionary(rows.map { ($0.id.lowercased(), $0) }) { $0.modified > $1.modified ? $0 : $1 }
+        let rows = newest.count == rows.count ? rows : rows.filter { newest[$0.id.lowercased()] === $0 }
         if Thread.isMainThread {
             let uncachedEmojis: Set<String> = lock.withLock {
                 guard inUse else { return [] }
@@ -681,6 +684,15 @@ final class ConversationFileList: @unchecked Sendable {
         lock.withLock { inUse && optimisticCreatedIds.contains(id.lowercased()) }
     }
 
+    /// Whether the conversation was made during a switch and has no file until that is over. One made before was in an index update,
+    /// also when no listing has had its file yet.
+    func isMadeDuringSwitch(_ id: String) -> Bool {
+        lock.withLock {
+            let key = id.lowercased()
+            return inUse && optimisticCreatedIds.contains(key) && !indexedCreatedIds.contains(key)
+        }
+    }
+
     /// Cached index entry metadata for `id`, if present (zero disk I/O).
     func entry(for id: String) -> Described? {
         lock.withLock {
@@ -753,13 +765,10 @@ final class ConversationFileList: @unchecked Sendable {
         }
     }
 
-    /// Known relative package path for `id` (from the index or a `fdconv-pending:` placeholder id).
+    /// Known relative package path for `id` (from the index, or from a `fdconv-pending:` placeholder id that has no row).
     func packagePath(for id: String) -> String? {
-        if let fromPlaceholder = ConversationIndex.packagePath(fromPlaceholderId: id) { return fromPlaceholder }
-        return lock.withLock {
-            guard inUse else { return nil }
-            return entries[id.lowercased()]?.packagePath
-        }
+        let listed = lock.withLock { inUse ? entries[id.lowercased()]?.packagePath : nil }
+        return listed ?? ConversationIndex.packagePath(fromPlaceholderId: id)
     }
 
     /// The conversation a temporary id stood for, once its package has arrived; nil while it has not, and for other ids.
@@ -768,9 +777,14 @@ final class ConversationFileList: @unchecked Sendable {
         guard let path = ConversationIndex.packagePath(fromPlaceholderId: key) else { return nil }
         return lock.withLock {
             guard inUse, entries[key] == nil else { return nil }
-            return entries.first { entry in
-                entry.value.problem == nil && !entry.key.hasPrefix(ConversationIndex.placeholderIdPrefix)
-                    && entry.value.packagePath?.lowercased() == path && !isDeletedLocked(entry.key)
+            var found = entries.filter { $0.value.packagePath == path }
+            if found.isEmpty {
+                // Up to 708 the id had the path without its capitals. With two such names it may be either.
+                found = entries.filter { $0.value.packagePath?.lowercased() == path }
+                guard found.count == 1 else { return nil }
+            }
+            return found.first { entry in
+                entry.value.problem == nil && !entry.key.hasPrefix(ConversationIndex.placeholderIdPrefix) && !isDeletedLocked(entry.key)
             }?.value.id
         }
     }
@@ -1295,7 +1309,7 @@ extension ConversationManager {
         let scannerFactory = makePackageScanner
         DispatchQueue.global(qos: .userInitiated).async {
             do { try prepare() } catch {
-                Logger.app.errorFile("[DataArea] cannot open the data area: \(error)")
+                Logger.app.errorFile("[DataArea] cannot open the data area: \(error.logCode)")
             }
             guard shared.files.isCurrentGeneration(token) else { return }
             guard let root = try? FDConvSession.packageRoot(), let area = DataAreaRegistry.area(containing: root) else {
@@ -1494,7 +1508,7 @@ extension ConversationManager {
         do {
             index = try ConversationIndex(fileURL: indexURL, rootIdentity: area.identity)
         } catch {
-            Logger.app.errorFile("[Index] cannot open conversation index at \(indexURL.path): \(error)")
+            Logger.app.errorFile("[Index] cannot open conversation index at \(indexURL.path): \(error.logCode)")
             DispatchQueue.main.async {
                 shared.files.adopt(indexEntries: nil, pendingEdits: [], generation: token) { shared.scanAll() }
                 finish.invokeOnce()
@@ -1638,7 +1652,7 @@ extension ConversationManager {
     private static func cleanUpBeforeFirstScan(_ area: any DataArea) {
         FDConvSession.removeDeletedPackages()
         AttachmentCleanup.didRemove = { FilesCopyKeeper.shared.changed(conversations: [$0]) }
-        AttachmentCleanup.lookAtLaunch(in: area)
+        AttachmentCleanup.lookAndConfirm(in: area)
     }
 
     /// Applies the whole index on the main thread (after it was made again).
@@ -1821,6 +1835,12 @@ extension ConversationManager {
         publish(ids)
     }
 
+    /// Main thread. Takes the row of a conversation out that the migration found deleted on another device.
+    func showDeletion(of id: String) {
+        guard files.isDataAreaInUse else { return }
+        publish([id], canWait: true)
+    }
+
     /// The conversations of the list the app can open, newest first: not the rows of damaged or duplicate packages.
     var usableConversations: [Conversation] {
         conversations.value.values.filter { ConversationIndex.packageProblem(ofRowId: $0.id) == nil }
@@ -1828,10 +1848,16 @@ extension ConversationManager {
 
     /// Looks once, metadata only, for what changed in the data area while the app was not active, and for the attachment
     /// files whose time was over meanwhile.
-    func checkForMissedConversationChanges() {
+    func checkForMissedConversationChanges(wasInBackground: Bool = false) {
         guard let reconciler = files.activeReconciler else { return }
         reconciler.scanner.checkForChanges()
-        DispatchQueue.global(qos: .utility).async { AttachmentCleanup.lookAtDue(in: reconciler.area) }
+        DispatchQueue.global(qos: .utility).async {
+            if wasInBackground {
+                AttachmentCleanup.lookAndConfirm(in: reconciler.area)
+            } else {
+                AttachmentCleanup.lookAtDue(in: reconciler.area)
+            }
+        }
     }
 
     /// Count of unreadable `.fdconv` packages observed in the active data area.
@@ -1985,7 +2011,9 @@ extension ConversationManager {
     /// queue (`FDConvStore.describe`). If the package is not downloaded yet (Ato 5738 item 1), the edit is recorded in
     /// `Local/pending-info-edits.json` immediately, download is requested off main, and the list shows the new value
     /// across relaunches until the package arrives and the records are written.
-    func editConversationInDataArea(identifier: Conversation.ID, root: URL?, chosenModelId: String? = nil, block: (inout Conversation) -> Void) {
+    func editConversationInDataArea(
+        identifier: Conversation.ID, root: URL?, chosenModelId: String? = nil, isAutomatic: Bool = false, block: (inout Conversation) -> Void,
+    ) {
         guard ConversationIndex.packageProblem(ofRowId: identifier) == nil else { return }
         if DataAreaMigrationCoordinator.shared.isFailedConversation(identifier) {
             Logger.app.infoFile("[Migration] refusing metadata edit on read-only failed conversation \(identifier)")
@@ -1996,33 +2024,33 @@ extension ConversationManager {
             SyncLog.error("\(SyncLog.name(identifier)) is not in the list, what was changed is not kept")
             return
         }
-        var edited = current.copy()
-        block(&edited)
-        if let chosenModelId { edited.update(\.modelId, to: chosenModelId) }
-        var change = ConversationInfo()
-        var picture: Data?
-        change.modelId = chosenModelId
-        if edited.title != current.title { change.title = edited.title }
-        if edited.icon != current.icon {
-            let icon = ConversationIcon.icon(of: edited.icon)
-            change.icon = icon.icon
-            picture = icon.picture
-        }
-        if edited.isFavorite != current.isFavorite { change.isFavorite = edited.isFavorite }
-        if edited.shouldAutoRename != current.shouldAutoRename { change.autoRename = edited.shouldAutoRename }
-        guard !change.isEmpty else {
-            if listed == nil { SyncLog.info("\(SyncLog.name(identifier)) is not in the list, nothing to keep of what was changed") }
-            return
-        }
-        let conversation = edited
         guard listed != nil else {
+            // What it is now is not known. What `block` sets differs from one of these two, also when it takes something back.
+            let edits = [false, true].map { isSet -> Edit in
+                let blank = current.copy()
+                blank.update(\.isFavorite, to: isSet)
+                blank.update(\.shouldAutoRename, to: isSet)
+                blank.update(\.icon, to: isSet ? Data([0]) : Data())
+                return Self.edit(blank, chosenModelId: chosenModelId, by: block)
+            }
+            let change = edits[0].change.applying(edits[1].change)
+            guard !change.isEmpty else {
+                SyncLog.info("\(SyncLog.name(identifier)) is not in the list, nothing to keep of what was changed")
+                return
+            }
             SyncLog.info("\(SyncLog.name(identifier)) is not in the list, what was changed is kept until it is")
-            keepEditOfConversationNotListed(change, iconPicture: picture, identifier: identifier, creation: conversation.creation, root: root)
+            keepEditOfConversationNotListed(
+                change, iconPicture: edits[1].picture, identifier: identifier, creation: current.creation, root: root,
+            )
             return
         }
+        let (conversation, change, picture) = Self.edit(current, chosenModelId: chosenModelId, by: block)
+        guard !change.isEmpty else { return }
         let packagePath = files.packagePath(for: identifier)
         let isNotDownloaded = files.isDownloading(identifier)
             || ConversationSessionManager.shared.cachedSession(for: identifier)?.engine?.isWaitingForDownload == true
+        // Its file may have a title that was chosen.
+        if isNotDownloaded, isAutomatic { return }
         FDConvSession.onMain { [self] in
             if isNotDownloaded {
                 recordPendingEditForNotDownloaded(
@@ -2058,10 +2086,13 @@ extension ConversationManager {
                 self.scheduleFileProviderTitleSnapshot(forceSignal: true)
             }
             let writeGen = files.markLocalInfoPending(identifier)
+            let replacedTitle = isAutomatic ? current.title : nil
+            // One opened during a switch is written to when that is over, in memory until then. Only one made during it has no file yet.
             if let engine = ConversationSessionManager.shared.cachedSession(for: identifier)?.engine,
+               !engine.waitsForSwitch || files.isMadeDuringSwitch(identifier),
                engine.isOpening || (engine.openError == nil && !engine.store.isClosed)
             {
-                guard engine.describe(change, iconPicture: picture, writeGeneration: writeGen) else {
+                guard engine.describe(change, iconPicture: picture, writeGeneration: writeGen, replacedTitle: replacedTitle) else {
                     files.clearLocalInfoPending(identifier, ifAtMost: writeGen)
                     return
                 }
@@ -2072,9 +2103,74 @@ extension ConversationManager {
                 applyOptimisticUpdate()
                 describeConversationOnQueue(
                     change, iconPicture: picture, conversationId: identifier, creation: conversation.creation,
-                    packagePath: packagePath, root: root, writeGeneration: writeGen,
+                    packagePath: packagePath, root: root, writeGeneration: writeGen, replacedTitle: replacedTitle,
                 )
             }
+        }
+    }
+
+    private typealias Edit = (conversation: Conversation, change: ConversationInfo, picture: Data?)
+
+    /// What `block` makes of `current`.
+    private static func edit(_ current: Conversation, chosenModelId: String?, by block: (inout Conversation) -> Void) -> Edit {
+        var edited = current.copy()
+        block(&edited)
+        if let chosenModelId { edited.update(\.modelId, to: chosenModelId) }
+        var change = ConversationInfo()
+        var picture: Data?
+        change.modelId = chosenModelId
+        if edited.title != current.title { change.title = edited.title }
+        if edited.icon != current.icon {
+            let icon = ConversationIcon.icon(of: edited.icon)
+            change.icon = icon.icon
+            picture = icon.picture
+        }
+        if edited.isFavorite != current.isFavorite { change.isFavorite = edited.isFavorite }
+        if edited.shouldAutoRename != current.shouldAutoRename { change.autoRename = edited.shouldAutoRename }
+        return (edited, change, picture)
+    }
+
+    /// An edit between two data areas (`isMovingConversationFiles`): in the held list, where the next edit looks, and stored on this
+    /// device at once, for the app may be closed before the switch is over. Then it goes into the file, or waits until a data area
+    /// has the conversation. `later` is the whole edit once more: for a conversation made during the switch, which has no file yet.
+    func editWhileFilesAreMoved(
+        identifier: Conversation.ID, chosenModelId: String? = nil, by block: @escaping (inout Conversation) -> Void, later: @escaping () -> Void,
+    ) {
+        FDConvSession.onMain { [self] in
+            var list = conversations.value
+            guard isMovingConversationFiles, let root = dataAreaConversationsRoot(), ConversationIndex.packageProblem(ofRowId: identifier) == nil,
+                  !DataAreaMigrationCoordinator.shared.isFailedConversation(identifier),
+                  let id = [identifier, identifier.lowercased()].first(where: { list[$0] != nil }), let shown = list[id]
+            else { return whenConversationFilesMoved(later) }
+            let (edited, change, picture) = Self.edit(shown, chosenModelId: chosenModelId, by: block)
+            guard !change.isEmpty else { return }
+            list[id] = edited
+            conversations.send(list)
+            storeEditUntilListed(change, iconPicture: picture, identifier: id, creation: edited.creation, root: root)
+            whenConversationFilesMoved { [self] in
+                if let path = files.packagePath(for: id), let reconciler = files.activeReconciler {
+                    writeStoredEdit(of: id, to: path, with: reconciler)
+                } else if conversation(identifier: id) != nil {
+                    // Of the old database: its file is made with the edit.
+                    later()
+                }
+            }
+        }
+    }
+
+    private func writeStoredEdit(of id: Conversation.ID, to path: String, with reconciler: ConversationIndexReconciler) {
+        let root = reconciler.area.conversationsURL
+        let fileList = files
+        DataAreaQueue.conversation(id.lowercased()).enqueue {
+            // The list may have been read before the edit was stored.
+            let pending = PendingConversationEdits.all(in: PendingConversationEdits.fileURL(root: root))
+            DispatchQueue.main.async {
+                fileList.refreshPendingEdits(pending)
+                ConversationManager.shared.scanAll()
+            }
+            let package = root.appendingPathComponent(path, isDirectory: true)
+            if FDConvStore.packageStatus(of: package) == .notDownloaded { try? reconciler.area.startDownloading(package) }
+            reconciler.reconcilePackage(at: package)
         }
     }
 
@@ -2097,12 +2193,20 @@ extension ConversationManager {
                 packagePath: path, root: try root ?? FDConvSession.packageRoot(),
             )
         }
-        // Its file may not be in this data area at all: written once it is listed again, by its id.
+        storeEditUntilListed(change, iconPicture: iconPicture, identifier: identifier, creation: creation, root: root)
+    }
+
+    /// The file may not be in this data area at all: written once it is listed, by its id, or by its path while it has none.
+    private func storeEditUntilListed(_ change: ConversationInfo, iconPicture: Data?, identifier: Conversation.ID, creation: Date, root: URL?) {
+        let path = ConversationIndex.packagePath(fromPlaceholderId: identifier)
         let edit = PendingConversationEdit(
-            conversationId: identifier, packagePath: nil, creationMs: ConversationTimestamp.milliseconds(of: creation), info: change, iconPicture: iconPicture,
+            conversationId: path == nil ? identifier : nil, packagePath: path, creationMs: ConversationTimestamp.milliseconds(of: creation),
+            info: change, iconPicture: iconPicture,
         )
+        // Now, not on the queue: a switch may be over by then, and the place of `root` not known any more.
+        let file = root.map(PendingConversationEdits.fileURL(root:))
         DataAreaQueue.conversation(identifier.lowercased()).enqueue {
-            do { try PendingConversationEdits.record(edit, in: PendingConversationEdits.fileURL(root: root ?? FDConvSession.packageRoot())) } catch {
+            do { try PendingConversationEdits.record(edit, in: file ?? PendingConversationEdits.fileURL(root: FDConvSession.packageRoot())) } catch {
                 SyncLog.error("\(SyncLog.name(identifier)) is not in the list, what was changed cannot be stored: \(error.logCode)")
             }
         }
@@ -2129,11 +2233,11 @@ extension ConversationManager {
         if let root {
             let file = PendingConversationEdits.fileURL(root: root)
             do {
-                try DataAreaQueue.timingMainThreadWait("record pending edit for conversation \(lowerId)") {
+                try DataAreaQueue.timingMainThreadWait("record pending edit for conversation \(SyncLog.id(lowerId))") {
                     try PendingConversationEdits.record(pendingEdit, in: file)
                 }
             } catch {
-                Logger.app.errorFile("[KWWK] cannot record pending edit for not-downloaded conversation \(lowerId): \(error)")
+                Logger.app.errorFile("[KWWK] cannot record pending edit for not-downloaded conversation \(SyncLog.id(lowerId)): \(error.logCode)")
             }
             DataAreaQueue.conversation(lowerId).enqueue {
                 let package = FDConvStore.locatePackage(conversationId: lowerId, creation: edited.creation, indexedPath: resolvedPath, root: root)
@@ -2166,6 +2270,8 @@ extension ConversationManager {
         packagePath: String?,
         root: URL?,
         writeGeneration: Int,
+        changedAt: Int64,
+        replacedTitle: String?,
         reconciler: ConversationIndexReconciler?,
         fileList: ConversationFileList,
         localModels: [String: String],
@@ -2173,7 +2279,8 @@ extension ConversationManager {
         FDConvStore.describe(
             change, iconPicture: iconPicture, conversationId: conversationId, creation: creation, packagePath: packagePath,
             root: try root ?? FDConvSession.packageRoot(), storage: legacyDB, localModels: localModels,
-            createIfMissing: FDConvSession.mayCreatePackage(conversationId),
+            createIfMissing: FDConvSession.mayCreatePackage(conversationId), changedAt: changedAt,
+            isAutomatic: replacedTitle != nil, replacedTitle: replacedTitle,
         ) { error in
             guard error == nil, let reconciler, let resolvedRoot = try? root ?? FDConvSession.packageRoot() else {
                 fileList.clearLocalInfoPending(conversationId, ifAtMost: writeGeneration)
@@ -2184,6 +2291,8 @@ extension ConversationManager {
             )
             let package = FDConvStore.locatePackage(conversationId: conversationId, creation: creation, indexedPath: relPath, root: resolvedRoot)
             if FDConvStore.packageStatus(of: package) == .downloaded {
+                // It may not be written: the list takes what the file says.
+                if replacedTitle != nil { fileList.clearLocalInfoPending(conversationId, ifAtMost: writeGeneration) }
                 reconciler.reconcilePackage(at: package) {
                     fileList.clearLocalInfoPending(conversationId, ifAtMost: writeGeneration)
                 }
@@ -2200,8 +2309,9 @@ extension ConversationManager {
 
     private func describeConversationOnQueue(
         _ change: ConversationInfo, iconPicture: Data?, conversationId: Conversation.ID, creation: Date,
-        packagePath: String?, root: URL?, writeGeneration: Int,
+        packagePath: String?, root: URL?, writeGeneration: Int, replacedTitle: String?,
     ) {
+        let changedAt = ConversationTimestamp.milliseconds(of: Date())
         let reconciler = files.activeReconciler
         let fileList = files
         let localModels = FDConvSession.localModelNames()
@@ -2243,14 +2353,14 @@ extension ConversationManager {
                 }
                 Self.enqueueStoreDescribe(
                     change, iconPicture: iconPicture, conversationId: conversationId, creation: creation,
-                    packagePath: packagePath, root: root, writeGeneration: writeGeneration,
+                    packagePath: packagePath, root: root, writeGeneration: writeGeneration, changedAt: changedAt, replacedTitle: replacedTitle,
                     reconciler: reconciler, fileList: fileList, localModels: localModels,
                 )
             }
         } else {
             Self.enqueueStoreDescribe(
                 change, iconPicture: iconPicture, conversationId: conversationId, creation: creation,
-                packagePath: packagePath, root: root, writeGeneration: writeGeneration,
+                packagePath: packagePath, root: root, writeGeneration: writeGeneration, changedAt: changedAt, replacedTitle: replacedTitle,
                 reconciler: reconciler, fileList: fileList, localModels: localModels,
             )
         }
@@ -2336,15 +2446,15 @@ extension ConversationManager {
             switch result {
             case let .success(package?):
                 FDConvSession.finishDuplicate(copyId, succeeded: true)
-                Logger.app.infoFile("[KWWK] duplicated \(sourceId) as \(copyId) in \(package.lastPathComponent)")
+                Logger.app.infoFile("[KWWK] duplicated \(SyncLog.id(sourceId)) as \(copyId) in \(SyncLog.package(package))")
                 reconciler?.reconcilePackage(at: package)
             case .success(nil):
                 FDConvSession.finishDuplicate(copyId, succeeded: false)
-                Logger.app.errorFile("[KWWK] cannot copy the file of \(sourceId): it has none")
+                Logger.app.errorFile("[KWWK] cannot copy the file of \(SyncLog.id(sourceId)): it has none")
                 DispatchQueue.main.async { ConversationManager.shared.duplicateFailed(copyId, creation: creation) }
             case let .failure(error):
                 FDConvSession.finishDuplicate(copyId, succeeded: false)
-                Logger.app.errorFile("[KWWK] cannot copy the file of \(sourceId): \(error)")
+                Logger.app.errorFile("[KWWK] cannot copy the file of \(SyncLog.id(sourceId)): \(error.logCode)")
                 DispatchQueue.main.async { ConversationManager.shared.duplicateFailed(copyId, creation: creation) }
             }
         }
@@ -2413,12 +2523,12 @@ extension ConversationManager {
         // write that takes longer than 100 ms is logged.
         if deletedInFilesAt == nil {
             do {
-                try DataAreaQueue.timingMainThreadWait("list conversation \(id) for deletion") {
+                try DataAreaQueue.timingMainThreadWait("list conversation \(SyncLog.id(id)) for deletion") {
                     // The edits waiting for its package stay until the marker is written (`ConversationDeletion.delete`).
                     try FDConvStore.addPendingDeletion(pendingEntry, in: list)
                 }
             } catch {
-                Logger.app.errorFile("[KWWK] cannot list conversation \(identifier) for deletion, its marker decides: \(error)")
+                Logger.app.errorFile("[KWWK] cannot list conversation \(SyncLog.id(identifier)) for deletion, its marker decides: \(error.logCode)")
             }
         }
         session?.engine?.close()
@@ -2444,7 +2554,7 @@ extension ConversationManager {
                         try ConversationDeletion.delete(conversationId: id, package: package, root: root, deletedAt: effectiveDeletedAt)
                         Logger.app.infoFile("[KWWK] deleted conversation \(id): marker written, file removed")
                     } catch {
-                        Logger.app.errorFile("[KWWK] cannot finish the delete of conversation \(id), the next launch does: \(error)")
+                        Logger.app.errorFile("[KWWK] cannot finish the delete of conversation \(id), the next launch does: \(error.logCode)")
                     }
                 }
             }
@@ -2714,7 +2824,7 @@ private final class FileProviderConversationBridge: @unchecked Sendable {
                     s.lastWrittenEntries = entries
                 }
             } catch {
-                Logger.app.errorFile("[FileProvider] cannot write titles.json: \(error)")
+                Logger.app.errorFile("[FileProvider] cannot write titles.json: \(error.logCode)")
             }
         }
 

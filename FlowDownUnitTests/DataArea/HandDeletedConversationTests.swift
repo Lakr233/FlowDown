@@ -228,6 +228,7 @@ struct HandDeletedConversationTests {
                 try FileManager.default.moveItem(at: renamed == .knownFromBefore ? newPlace : package, to: inICloud)
                 _ = try F.placeholder(for: newPlace)
             }
+            await Self.waitForListing(device)
             try #require(ConversationManager.shared.files.downloadingCount == 1)
             try #require(ConversationManager.shared.isConversationDownloading(Self.older) == (renamed == .knownFromBefore))
             if renamed == .downloadedInTime {
@@ -250,6 +251,7 @@ struct HandDeletedConversationTests {
             let area = try await Self.launch(device)
             let package = try Self.package(Self.newest, in: area)
             _ = await Self.start(device) { try Self.evict(package) }
+            await Self.waitForListing(device)
             try #require(ConversationManager.shared.isConversationDownloading(Self.newest))
 
             let moved = F.newId()
@@ -416,6 +418,13 @@ struct HandDeletedConversationTests {
         }
         if let failure { Issue.record(failure) }
         return Start(selected: selected, listed: listed)
+    }
+
+    /// The first look at the disk is made on the scanner's own queue, which `settle` does not know.
+    @MainActor
+    private static func waitForListing(_ device: SyncedDevice) async {
+        await ConversationManager.shared.files.activeReconciler?.waitForListing(timeout: 30)
+        await device.settle()
     }
 
     @MainActor

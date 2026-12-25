@@ -22,7 +22,7 @@
         static var folderURL: URL? {
             guard let url = SharedFiles.folderURL() else { return nil }
             do { return try SharedFiles.prepareFolder(at: url) } catch {
-                logger.errorFile("Cannot make the shared files folder: \(error)")
+                logger.errorFile("Cannot make the shared files folder: \(error.logCode)")
                 return nil
             }
         }
@@ -37,7 +37,7 @@
             }
             NSFileProviderManager.add(domain) { error in
                 if let error {
-                    logger.errorFile("Failed to register Files location: \(error.localizedDescription)")
+                    logger.errorFile("Failed to register Files location: \(error.logCode)")
                     return
                 }
                 signalChanges()

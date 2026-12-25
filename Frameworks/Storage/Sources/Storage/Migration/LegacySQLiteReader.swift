@@ -18,14 +18,21 @@ public protocol LegacyDatabaseReading: AnyObject {
     var databaseLocation: URL { get }
 
     func close()
+    /// Looks at the database again after it could not be read (`LegacySQLiteError.isTemporary`).
+    func forgetError()
 
     // MARK: Core Migration Queries
+
+    /// What is lost of the database, and nil when it is whole. The rows that can be read are then in the answers of the other
+    /// queries.
+    func legacyDamage() throws -> LegacyDatabaseDamage?
 
     func legacyAllCloudModels() throws -> [LegacyCloudModelRow]
     func legacyAllMCPServers() throws -> [LegacyMCPServerRow]
     func legacyAllChatTemplates() throws -> [LegacyChatTemplateRow]
     func legacyAllConversationSummaries() throws -> [LegacyConversationSummary]
     func legacyConversationIdentifiers() throws -> [Conversation.ID]
+    func legacyConversationChangeDates() throws -> [Conversation.ID: Date]
     func legacyConversationSnapshot(identifier: Conversation.ID) throws -> LegacyConversationSnapshot?
     func legacyModelLookup(localModels: [String: String]) throws -> LegacyConversationConverter.ModelLookup
     func legacyConversationLowerIds(forMessageLowerIds lowerIds: Set<String>) -> Set<String>
@@ -62,6 +69,9 @@ public extension LegacyDatabaseReading {
     var isReadOnly: Bool { true }
     var hasLegacyDatabase: Bool { hasBackingDatabase }
 
+    func forgetError() {}
+    func legacyDamage() throws -> LegacyDatabaseDamage? { nil }
+
     func legacyModelLookup() throws -> LegacyConversationConverter.ModelLookup {
         try legacyModelLookup(localModels: [:])
     }
@@ -77,6 +87,24 @@ public enum LegacySQLiteError: Error, LocalizedError, Equatable, Sendable {
     case missingTable(String)
     case missingColumn(table: String, column: String)
     case snapshotCopyFailed(String)
+
+    /// The database could not be read now: the device was locked, or without free space for the copy to read from. That says
+    /// nothing about what is in it.
+    public var isTemporary: Bool {
+        switch self {
+        case .snapshotCopyFailed: true
+        case let .openFailed(code, _), let .queryFailed(code, _): LegacySQLiteReader.isTemporaryCode(code)
+        case .corruptDatabase, .missingTable, .missingColumn: false
+        }
+    }
+
+    /// The database is not as it should be, which is not what a mistake in a query looks like.
+    var saysDamaged: Bool {
+        switch self {
+        case .corruptDatabase, .missingTable, .missingColumn: true
+        case .openFailed, .queryFailed, .snapshotCopyFailed: false
+        }
+    }
 
     public var errorDescription: String? {
         switch self {
@@ -103,6 +131,7 @@ public enum LegacySQLiteError: Error, LocalizedError, Equatable, Sendable {
 ///   the isolated copy with `PRAGMA query_only = ON`, and removes the temporary directory on `close()` / `deinit`.
 /// - Supports historical schemas V1 through V8 via `sqlite_master` + `PRAGMA table_info` dynamic projection, while
 ///   strictly throwing on corrupt headers, failed `PRAGMA quick_check(1)`, or missing core V1/V2 tables.
+/// - With `readsDamaged` such a database is read as far as that goes, from a private copy: `legacyDamage` says what is lost.
 public final class LegacySQLiteReader: LegacyDatabaseReading, @unchecked Sendable {
     private static let sqliteHeaderSize = 100
     private static let sqliteHeaderMagic = Data("SQLite format 3\0".utf8)
@@ -207,6 +236,10 @@ public final class LegacySQLiteReader: LegacyDatabaseReading, @unchecked Sendabl
         var handle: OpaquePointer?
         var snapshotDir: URL?
         var usedSnapshotCopy = false
+        /// Set when it is damaged, and read as far as that goes (`readsDamaged`).
+        var damage: LegacyDatabaseDamage?
+        /// Why nothing at all can be read of a damaged one. Queries then find it empty.
+        var unreadableError: (any Error)?
         var schema: SchemaInfo?
         var openError: (any Error)?
         var hasAttemptedOpen = false
@@ -221,30 +254,34 @@ public final class LegacySQLiteReader: LegacyDatabaseReading, @unchecked Sendabl
     public let hasBackingDatabase: Bool
     public let databaseDir: URL
     public let databaseLocation: URL
+    /// Whether a damaged database is read as far as that goes, and not refused.
+    let readsDamaged: Bool
 
     let stateLock = OSAllocatedUnfairLock<ConnectionState>(initialState: ConnectionState())
 
     /// Opens a read-only reader targeting `<databaseDir>/database.db`.
     /// Never creates `databaseDir` or any files on disk; actual SQLite opening is deferred until first query.
-    public init(databaseDir: URL) {
+    public init(databaseDir: URL, readsDamaged: Bool = false) {
         let standardizedDir = databaseDir.standardizedFileURL
         let location = standardizedDir.appendingPathComponent("database.db", isDirectory: false)
         self.databaseDir = standardizedDir
         self.databaseLocation = location
+        self.readsDamaged = readsDamaged
         var isDirectory: ObjCBool = false
         let exists = FileManager.default.fileExists(atPath: location.path, isDirectory: &isDirectory)
         hasBackingDatabase = exists && !isDirectory.boolValue
     }
 
     /// Convenience initializer matching `Storage(documentsDirectory:baseName:)`.
-    public convenience init(documentsDirectory: URL, baseName: String) {
-        self.init(databaseDir: documentsDirectory.appendingPathComponent("\(baseName).db", isDirectory: true))
+    public convenience init(documentsDirectory: URL, baseName: String, readsDamaged: Bool = false) {
+        self.init(databaseDir: documentsDirectory.appendingPathComponent("\(baseName).db", isDirectory: true), readsDamaged: readsDamaged)
     }
 
-    /// Returns a read-only reader for the app's default legacy `Documents/Objects(+Debug).db` directory.
+    /// Returns a read-only reader for the app's default legacy `Documents/Objects(+Debug).db` directory. 5.x never looked for
+    /// damage, so people can have some without knowing.
     public static func main() -> LegacySQLiteReader {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        return LegacySQLiteReader(documentsDirectory: documents, baseName: Storage.databaseBaseName)
+        return LegacySQLiteReader(documentsDirectory: documents, baseName: Storage.databaseBaseName, readsDamaged: true)
     }
 
     deinit {
@@ -255,6 +292,10 @@ public final class LegacySQLiteReader: LegacyDatabaseReading, @unchecked Sendabl
     /// Safe to call multiple times (for example when migration finishes with zero failures or before resetting data).
     public func close() {
         stateLock.withLock { Self.closeLocked(&$0) }
+    }
+
+    public func forgetError() {
+        stateLock.withLock { if $0.openError != nil { Self.closeLocked(&$0) } }
     }
 
     // MARK: Active Snapshot Protection (DataMaintenance Clean Up)
@@ -305,7 +346,8 @@ public final class LegacySQLiteReader: LegacyDatabaseReading, @unchecked Sendabl
     // MARK: Connection Management
 
     /// Executes `body` under the reader's serialization lock with an opened, integrity-checked read-only handle.
-    /// Returns `nil` when no backing `database.db` exists; throws when the backing database is corrupt or unreadable.
+    /// Returns `nil` when no backing `database.db` exists, or nothing of a damaged one can be read (`readsDamaged`); throws when
+    /// the backing database is corrupt or unreadable.
     func withConnection<T>(_ body: (OpaquePointer, SchemaInfo, inout ConnectionState) throws -> T) throws -> T? {
         guard hasBackingDatabase else { return nil }
         let waited = MigrationTimes.wait(for: .lock)
@@ -313,6 +355,11 @@ public final class LegacySQLiteReader: LegacyDatabaseReading, @unchecked Sendabl
             waited?()
             guard let (db, schema) = try ensureOpenLocked(&state) else { return nil }
             do {
+                return try body(db, schema, &state)
+            } catch let error as LegacySQLiteError where readsDamaged && state.damage == nil && error.saysDamaged {
+                // The check does not see everything, for example an index that does not fit its table.
+                Self.closeLocked(&state)
+                guard let (db, schema) = try openDamagedLocked(&state) else { return nil }
                 return try body(db, schema, &state)
             } catch let error as LegacySQLiteError {
                 if case let .queryFailed(code, message) = error, Self.isCorruptionCode(code) {
@@ -329,6 +376,7 @@ public final class LegacySQLiteReader: LegacyDatabaseReading, @unchecked Sendabl
         if let cachedError = state.openError {
             throw cachedError
         }
+        if state.unreadableError != nil { return nil }
         if let handle = state.handle, let schema = state.schema {
             return (handle, schema)
         }
@@ -375,10 +423,70 @@ public final class LegacySQLiteReader: LegacyDatabaseReading, @unchecked Sendabl
             return (openedHandle, schema)
         } catch {
             Self.closeLocked(&state)
+            if readsDamaged, (error as? LegacySQLiteError)?.isTemporary == false {
+                return try openDamagedLocked(&state)
+            }
             state.openError = error
             state.hasAttemptedOpen = true
             throw error
         }
+    }
+
+    /// Opens a private copy of a damaged database without the check, with what can be read of it (`salvage`). Nil when that is
+    /// nothing.
+    private func openDamagedLocked(_ state: inout ConnectionState) throws -> (OpaquePointer, SchemaInfo)? {
+        do {
+            return try openDamagedCopyLocked(&state)
+        } catch {
+            Self.closeLocked(&state)
+            state.hasAttemptedOpen = true
+            guard (error as? LegacySQLiteError)?.isTemporary == false else {
+                state.openError = error
+                throw error
+            }
+            Logger.database.errorFile("[LegacySQLite] nothing can be read of a damaged database: \(error.logCode)")
+            state.unreadableError = error
+            state.damage = LegacyDatabaseDamage(hasUnknownLoss: true, isUnreadable: true)
+            return nil
+        }
+    }
+
+    private func openDamagedCopyLocked(_ state: inout ConnectionState) throws -> (OpaquePointer, SchemaInfo) {
+        let manager = FileManager.default
+        let folderName = "\(Self.snapshotPrefix)\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString)"
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true).appendingPathComponent(folderName, isDirectory: true)
+        _ = Self.liveSnapshotNames.withLock { $0.insert(folderName) }
+        state.snapshotDir = folder
+        state.usedSnapshotCopy = true
+        let copy = folder.appendingPathComponent("database.db", isDirectory: false)
+        do {
+            try manager.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try manager.copyItem(at: databaseLocation, to: copy)
+            for suffix in ["-wal", "-journal"] where Self.nonEmptyFileSize(at: URL(fileURLWithPath: databaseLocation.path + suffix)) > 0 {
+                try manager.copyItem(atPath: databaseLocation.path + suffix, toPath: copy.path + suffix)
+            }
+            try Self.makeWritableForSnapshotRecovery(in: folder)
+            // Without the number of pages in the header (at byte 28) the size of the file counts: otherwise nothing is read of
+            // one that ends too early.
+            let file = try FileHandle(forUpdating: copy)
+            defer { try? file.close() }
+            try file.seek(toOffset: 28)
+            try file.write(contentsOf: Data(count: 4))
+        } catch {
+            throw LegacySQLiteError.snapshotCopyFailed(error.localizedDescription)
+        }
+
+        var handle: OpaquePointer?
+        let rc = sqlite3_open_v2(copy.path, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, nil)
+        state.handle = handle
+        guard rc == SQLITE_OK, let db = handle else {
+            throw LegacySQLiteError.openFailed(code: rc, message: handle.map { String(cString: sqlite3_errmsg($0)) } ?? "code \(rc)")
+        }
+        let (schema, damage) = try Self.salvage(db, schema: Self.loadSchema(db))
+        try Self.execPragma(db, "PRAGMA query_only = ON")
+        state.schema = schema
+        state.damage = damage
+        return (db, schema)
     }
 
     private static func closeLocked(_ state: inout ConnectionState) {
@@ -408,6 +516,8 @@ public final class LegacySQLiteReader: LegacyDatabaseReading, @unchecked Sendabl
         state.openError = nil
         state.hasAttemptedOpen = false
         state.usedSnapshotCopy = false
+        state.damage = nil
+        state.unreadableError = nil
         state.v1Cache = V1Cache()
     }
 
@@ -418,7 +528,7 @@ public final class LegacySQLiteReader: LegacyDatabaseReading, @unchecked Sendabl
             defer { try? fileHandle.close() }
             header = try fileHandle.read(upToCount: Self.sqliteHeaderSize) ?? Data()
         } catch {
-            throw LegacySQLiteError.corruptDatabase("cannot read header: \(error.localizedDescription)")
+            throw LegacySQLiteError.openFailed(code: SQLITE_CANTOPEN, message: "cannot read header: \(error.localizedDescription)")
         }
         guard header.count == Self.sqliteHeaderSize,
               header.prefix(Self.sqliteHeaderMagic.count) == Self.sqliteHeaderMagic
@@ -595,10 +705,17 @@ public final class LegacySQLiteReader: LegacyDatabaseReading, @unchecked Sendabl
         let rc = sqlite3_step(stmt)
         guard rc == SQLITE_ROW else {
             let message = String(cString: sqlite3_errmsg(db))
+            if isTemporaryCode(rc) { throw LegacySQLiteError.queryFailed(code: rc, message: message) }
             throw LegacySQLiteError.corruptDatabase("quick_check failed (\(rc)): \(message)")
         }
         let result = columnString(stmt, 0)
         guard result == "ok" else {
+            // A page that cannot be read now is reported like one that is damaged, with the code of the error.
+            if let code = result.components(separatedBy: "error code=").dropFirst().first.flatMap({ Int32($0.prefix { $0.isNumber }) }),
+               isTemporaryCode(code)
+            {
+                throw LegacySQLiteError.queryFailed(code: code, message: result)
+            }
             throw LegacySQLiteError.corruptDatabase("quick_check reported: \(result)")
         }
     }
@@ -644,23 +761,28 @@ public final class LegacySQLiteReader: LegacyDatabaseReading, @unchecked Sendabl
             return true
         }
         guard shouldRun else { return }
+        removeStaleSnapshots()
+    }
 
+    /// Deletes the private copies of databases that nobody reads any more: the app was closed before it could.
+    public static func removeStaleSnapshots() {
         let tempDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
         guard let entries = try? FileManager.default.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil) else {
             return
         }
         let currentPID = ProcessInfo.processInfo.processIdentifier
+        // After the folder was listed: a copy has its name here before it is made.
         let active = liveSnapshotNames.withLock { $0 }
         for entry in entries {
             let name = entry.lastPathComponent
             guard name.hasPrefix(snapshotPrefix), !active.contains(name) else { continue }
             let suffix = name.dropFirst(snapshotPrefix.count)
             guard let dashIndex = suffix.firstIndex(of: "-"),
-                  let pid = Int32(suffix[..<dashIndex]),
-                  pid != currentPID
+                  let pid = Int32(suffix[..<dashIndex])
             else { continue }
-            // Only remove snapshots left behind by processes that are no longer running.
-            if kill(pid, 0) != 0, errno == ESRCH {
+            // Only remove snapshots left behind by processes that are no longer running. One of those may have had the id of
+            // this one, whose own are all in `active`.
+            if pid == currentPID || kill(pid, 0) != 0 && errno == ESRCH {
                 try? FileManager.default.removeItem(at: entry)
             }
         }
@@ -677,6 +799,13 @@ public final class LegacySQLiteReader: LegacyDatabaseReading, @unchecked Sendabl
 
     static func isCorruptionCode(_ code: Int32) -> Bool {
         code == SQLITE_CORRUPT || code == SQLITE_NOTADB || code == SQLITE_FORMAT
+    }
+
+    static func isTemporaryCode(_ code: Int32) -> Bool {
+        [
+            SQLITE_PERM, SQLITE_BUSY, SQLITE_LOCKED, SQLITE_NOMEM, SQLITE_READONLY, SQLITE_INTERRUPT, SQLITE_IOERR, SQLITE_FULL,
+            SQLITE_CANTOPEN, SQLITE_PROTOCOL, SQLITE_AUTH,
+        ].contains(code & 0xFF)
     }
 
     static func queryError(_ db: OpaquePointer, code: Int32) -> LegacySQLiteError {
@@ -769,18 +898,22 @@ public final class LegacySQLiteReader: LegacyDatabaseReading, @unchecked Sendabl
 
     static func columnDouble(_ stmt: OpaquePointer, _ index: Int32, default defaultValue: Double) -> Double {
         guard sqlite3_column_type(stmt, index) != SQLITE_NULL else { return defaultValue }
-        return sqlite3_column_double(stmt, index)
+        let value = sqlite3_column_double(stmt, index)
+        return ConversationTimestamp.isPossible(value) ? value : defaultValue
     }
 
-    /// Reads a SQLite Unix-seconds `Date` column, returning `nil` on `NULL`, non-numeric values, or NaN/Infinity.
+    /// Reads a SQLite Unix-seconds `Date` column, returning `nil` on `NULL`, non-numeric values, NaN/Infinity, or a number that
+    /// no date has: in a damaged database it can be any.
     static func optionalDate(_ stmt: OpaquePointer, _ index: Int32) -> Date? {
         switch sqlite3_column_type(stmt, index) {
         case SQLITE_FLOAT:
             let seconds = sqlite3_column_double(stmt, index)
-            guard seconds.isFinite else { return nil }
+            guard ConversationTimestamp.isPossible(seconds) else { return nil }
             return Date(timeIntervalSince1970: seconds)
         case SQLITE_INTEGER:
-            return Date(timeIntervalSince1970: Double(sqlite3_column_int64(stmt, index)))
+            let seconds = Double(sqlite3_column_int64(stmt, index))
+            guard ConversationTimestamp.isPossible(seconds) else { return nil }
+            return Date(timeIntervalSince1970: seconds)
         default:
             return nil
         }

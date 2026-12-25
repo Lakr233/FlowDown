@@ -29,6 +29,11 @@ extension Date {
     }
 }
 
+extension Sequence<String> {
+    /// The details of a row on one line, with the comma of the app's language.
+    func joinedWithLocalizedComma() -> String { joined(separator: String(localized: ", ")) }
+}
+
 extension NSNumber {
     var isBool: Bool { CFBooleanGetTypeID() == CFGetTypeID(self) }
     var isInteger: Bool { !isBool && floor(doubleValue) == doubleValue }

@@ -59,7 +59,7 @@ enum AudioTranscoder {
         let sourceURL = try await resolveSourceURL(for: data, originalURL: inputURL, providedExtension: provided, workingDirectory: directory)
         if output == .compressedQualityWAV {
             do { return try convertToWAVInOnePass(sourceURL, sampleRate: output.targetSampleRate) } catch {
-                Logger.app.errorFile("one-pass WAV conversion failed, falling back to the asset reader: \(error.localizedDescription)")
+                Logger.app.errorFile("one-pass WAV conversion failed, falling back to the asset reader: \(error.logCode)")
             }
         }
 

@@ -98,48 +98,37 @@ enum ModelMenuExecutor {
         }
     }
 
-    /// Serializes dropped `.fdmodel`, `.zip`, and `.plist` model file imports while awaiting
-    /// completion so temporary drop files are removed only after import finishes.
+    /// Serializes dropped `.fdmodel`, `.fdlm`, `.zip`, and `.plist` model file imports while awaiting
+    /// completion so temporary drop files are removed only after import finishes. Cancel ends the whole drop; what was
+    /// imported by then stays.
     static func importDroppedModelFiles(urls: [URL], from controller: UIViewController) async {
-        guard !urls.isEmpty else { return }
-        let result: (count: Int, firstError: String?) = await withCheckedContinuation { outerContinuation in
-            let alert = AlertProgressIndicatorViewController(title: "Importing Model", message: "")
-            let presented = controller.presentOnTop(alert, animated: true) {
-                Task.detached(priority: .userInitiated) {
-                    var successCount = 0
-                    var errors: [String] = []
-                    for url in urls {
-                        switch url.pathExtension.lowercased() {
-                        case "zip":
-                            switch ModelManager.shared.unpackAndImport(modelAt: url) {
-                            case .success:
-                                successCount += 1
-                            case let .failure(error):
-                                errors.append(error.localizedDescription)
-                            }
-                        case "plist", "fdmodel":
-                            do {
-                                _ = try ModelManager.shared.importCloudModel(at: url)
-                                successCount += 1
-                            } catch {
-                                errors.append(error.localizedDescription)
-                            }
-                        default:
-                            errors.append(url.lastPathComponent)
-                        }
+        guard !urls.isEmpty, controller.topPresentableController != nil else { return }
+        let result: (count: Int, firstError: String?) = await Indicator.cancellable(title: "Importing Model", on: controller) { canceller in
+            var successCount = 0
+            var errors: [String] = []
+            for url in urls where !canceller.isCancelled {
+                switch url.pathExtension.lowercased() {
+                case "zip", LocalModel.packageExtension:
+                    switch ModelManager.shared.unpackAndImport(modelAt: url, canceller: canceller) {
+                    case .success:
+                        successCount += 1
+                    case .failure(is CancellationError):
+                        break
+                    case let .failure(error):
+                        errors.append(error.localizedDescription)
                     }
-                    let firstError = errors.first
-                    let importedCount = successCount
-                    await MainActor.run {
-                        alert.dismiss(animated: true) {
-                            outerContinuation.resume(returning: (importedCount, firstError))
-                        }
+                case "plist", "fdmodel":
+                    do {
+                        _ = try ModelManager.shared.importCloudModel(at: url)
+                        successCount += 1
+                    } catch {
+                        errors.append(error.localizedDescription)
                     }
+                default:
+                    errors.append(url.lastPathComponent)
                 }
             }
-            if !presented {
-                outerContinuation.resume(returning: (0, nil))
-            }
+            return (successCount, errors.first)
         }
 
         if let firstError = result.firstError {
@@ -494,7 +483,7 @@ enum EvaluationMenuExecutor {
                 try EvaluationSessionManager.shared.delete(id: ref.id)
                 onDidDelete?(ref.id)
             } catch {
-                Logger.app.errorFile("failed to delete evaluation session: \(error)")
+                Logger.app.errorFile("failed to delete evaluation session: \(error.logCode)")
             }
         default:
             break

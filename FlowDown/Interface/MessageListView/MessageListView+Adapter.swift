@@ -100,6 +100,16 @@ extension MessageListView {
                     }
                 }
             makeRow(
+                AiMessageView.self,
+                match: { if case let .previousVersions(id, count) = $0 { (id, count) } else { nil } },
+                height: { list, p, _ in AiMessageView.previousVersionsFooterHeight(count: p.1, isStreaming: false, font: list.theme.fonts.body) },
+                configure: { list, row, p in
+                    row.setMarkdownPackage(nil, for: p.0, isStreaming: false)
+                    row.setPreviousVersionCount(p.1, isStreaming: false)
+                    row.onOpenPreviousVersions = { [weak list] in list?.presentPreviousVersions(for: p.0) }
+                },
+            )
+            makeRow(
                 HintMessageView.self,
                 match: { if case let .hint(_, content) = $0 { content } else { nil } },
                 height: { list, content, width in HintMessageView.height(for: content, font: list.theme.fonts.footnote, width: width) },
@@ -306,7 +316,11 @@ extension MessageListView {
         guard let message = session.message(for: messageID) else { return }
         let versions = session.previousVersions(of: message)
         guard !versions.isEmpty else { return }
-        let controller = PreviousVersionsController(versions: versions, theme: theme) { [weak self] in
+        // A look at what was there: its menus change nothing, so they do not add to the input either.
+        var context = attachmentMenuContext(for: messageID)
+        context.onAddToInput = nil
+        context.findFile = { [weak self] in await self?.session?.engine?.lookAgain(for: $0, inVersionsOf: messageID) ?? .here(nil) }
+        let controller = PreviousVersionsController(versions: versions, theme: theme, attachmentMenuContext: context) { [weak self] in
             self?.session.restorePreviousVersion(id: $0, for: messageID)
         }
         let initial = session.versionAttachments(for: messageID) { [weak controller] loaded in

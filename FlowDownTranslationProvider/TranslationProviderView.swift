@@ -292,7 +292,7 @@ final class TranslationProviderViewController: UIViewController {
         if !enabled {
             emptyStateLabel.text = inputText.isEmpty
                 ? String(localized: "Please select text to translate")
-                : (models.isEmpty ? String(localized: "No models available for translation. Add a cloud model or enable Apple Intelligence PCC in FlowDown.") : nil)
+                : (models.isEmpty ? String(localized: "No models available for translation. Add a cloud model or enable Private Cloud Compute in FlowDown.") : nil)
         }
         for button in [modelMenuButton, languageMenuButton, retryButton, copyButton] { button.isEnabled = enabled }
         let apply = { (self.dividerView.alpha, self.buttonsRow.alpha) = (enabled ? 1 : 0, enabled ? 1 : 0.25) }

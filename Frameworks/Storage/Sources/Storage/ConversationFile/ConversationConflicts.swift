@@ -318,7 +318,7 @@ public final class ConversationPackageWatcher: NSObject, NSFilePresenter, @unche
         followPackage(to: package)
         if let versions {
             do { try ConversationConflicts.resolve(package: package, versions: versions) } catch {
-                Logger.database.errorFile("[KWWK] cannot merge the conflict versions of \(package.lastPathComponent): \(error)")
+                Logger.database.errorFile("[KWWK] cannot merge the conflict versions of \(SyncLog.package(package)): \(error.logCode)")
             }
         }
         guard FDConvStore.packageStatus(of: package) == .downloaded else { return }
@@ -327,7 +327,7 @@ public final class ConversationPackageWatcher: NSObject, NSFilePresenter, @unche
             guard !state.withLock({ $0.stopped }) else { return }
             changed(ConversationFileContents.parse(data))
         } catch {
-            Logger.database.errorFile("[KWWK] cannot read \(package.lastPathComponent) after a change: \(error)")
+            Logger.database.errorFile("[KWWK] cannot read \(SyncLog.package(package)) after a change: \(error.logCode)")
         }
     }
 

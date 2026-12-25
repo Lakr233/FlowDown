@@ -75,12 +75,12 @@ final class ConversationSessionManager {
     private func refreshSafely(_ session: Session) {
         if session.engine != nil, session.currentTask != nil {
             // The 6.0 path: a send still ending (stopped, not done) writes its last rows; rebuilding now would drop them.
-            logger.debugFile("Defer refresh for session \(String(describing: session.id)) until its send ends")
+            logger.debugFile("Defer refresh for session \(SyncLog.id(session.id)) until its send ends")
             if pendingRefresh.insert(session.id).inserted { SyncLog.info("\(session.id) change from outside waits for the reply to end") }
             return
         }
         if let task = session.currentTask, !task.isCancelled {
-            logger.debugFile("Defer refresh for session \(String(describing: session.id)) due to active task")
+            logger.debugFile("Defer refresh for session \(SyncLog.id(session.id)) due to active task")
             pendingRefresh.insert(session.id)
             return
         }
@@ -96,7 +96,7 @@ final class ConversationSessionManager {
 
     func resolvePendingRefresh(for sessionID: Conversation.ID) {
         guard pendingRefresh.remove(sessionID) != nil, let session = sessions[sessionID] else { return }
-        logger.infoFile("Executing pending refresh for session \(String(describing: sessionID))")
+        logger.infoFile("Executing pending refresh for session \(SyncLog.id(sessionID))")
         session.refreshContentsFromDatabase()
     }
 

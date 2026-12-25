@@ -114,6 +114,24 @@ struct FDConvReviewTenNetworkTests {
         #expect(server.requests.map(\.reused) == [false, false, false, false])
     }
 
+    /// A long conversation goes out as it is, once, as today's: not every server reads a compressed request.
+    @Test
+    func `a long request goes out uncompressed`() async throws {
+        let server = KWWKIdleClosingServer()
+        try server.start()
+        defer { server.stop() }
+        let url = try #require(URL(string: server.endpoint("/v1/chat/completions")))
+        let long = Data(#"{"messages":[{"role":"user","content":"\#(String(repeating: "A long question. ", count: 4096))"}]}"#.utf8)
+        let (_, body) = try await KWWKPerRequestHTTPClient().stream(
+            url: url, method: "POST", headers: ["Content-Type": "application/json"], body: long, cancellation: nil,
+        )
+        for try await _ in body {}
+
+        let requests = server.requests
+        #expect(requests.map { $0.headers["content-encoding"] } == [nil])
+        #expect(requests.map(\.body) == [long])
+    }
+
     /// The session is today's: the headers today's session adds reach the server the same (a request's own header wins),
     /// and both timeouts are the app's for a streaming request (`ModelManager.streamingTimeout`).
     @Test

@@ -174,6 +174,58 @@ struct MigrationPageTests {
         #expect(offline.steps.map(\.status) == [.completed, .completed, .skippedOffline])
     }
 
+    @Test @MainActor
+    func `finished without the previous iCloud the page says that this was not read, and shows no checkmark there`() throws {
+        let leftOut = Self.finished { ($0.isHistoryLeftOut, $0.legacyCloudPullCompleted, $0.addedConversationCount) = (true, false, nil) }
+        let state = MigrationProgressViewState.make(from: leftOut)
+        #expect(state.title == String(localized: "All Moved"))
+        #expect(state.subtitle == Self.notRead)
+        #expect(state.steps.map(\.status) == [.completed, .completed, .pending])
+        #expect(state.steps.map(\.result) == [nil, Self.count(312), String(localized: "Not read")])
+        #expect(state.actionBar == MigrationProgressViewState.make(from: Self.finished()).actionBar)
+
+        // Read, with nothing new in it.
+        let read = MigrationProgressViewState.make(from: Self.finished { $0.addedConversationCount = 0 })
+        #expect(read.subtitle == String(localized: "Everything from the earlier version is now in this version."))
+        #expect(read.steps[2] == MigrationStepItem(kind: .legacyCloud, status: .completed, result: String(localized: "Nothing new")))
+
+        // What could not be moved is more important than that.
+        let failed = MigrationProgressViewState.make(from: Self.finished {
+            ($0.isHistoryLeftOut, $0.legacyCloudPullCompleted, $0.conversationFailedCount, $0.totalFailedCount) = (true, false, 1, 1)
+        })
+        #expect(failed.subtitle == String(localized: "Your original data is untouched. 1 item could not be updated and remains readable."))
+        #expect(failed.steps[2].status == .pending)
+
+        let page = Self.makePage()
+        page.canDeleteOldData = { LegacyDataCleanup.isMigrationFullyCompleted($0, persisted: .live) }
+        page.apply(snapshot: leftOut)
+        page.view.layoutIfNeeded()
+        #expect(page.subtitleLabel.text == Self.notRead)
+        #expect(!Self.texts(in: page.tableView).contains(String(localized: "Delete Old Data…")))
+        let cell = MigrationStepCell(style: .default, reuseIdentifier: nil)
+        cell.show(state.steps[2])
+        #expect(cell.detailLabel.text == String(localized: "Not read") && cell.icon.isHidden && cell.spinner.isHidden)
+        #expect(cell.nameLabel.textColor == .tertiaryLabel)
+        #expect(cell.accessibilityValue == String(localized: "Not read"))
+    }
+
+    private static let notReadKey = "The data on this device has been moved. Previous iCloud history has not been read. It will be read automatically after you sign in to iCloud and turn on iCloud Sync."
+    private static let notRead = String(localized: .init(notReadKey))
+
+    /// The sentence names the switch the person has to turn on.
+    @Test
+    func `in every language it is said what to turn on to have the previous iCloud read`() throws {
+        // Where it is not the name of the switch, word for word.
+        let names = ["de": "iCloud-Synchronisation", "es": "sincronización con iCloud", "fr": "synchronisation iCloud"]
+        for language in ["en", "de", "es", "fr", "ja", "ko", "zh-Hans", "zh-Hant"] {
+            let path = try #require(Bundle(for: MainController.self).path(forResource: language, ofType: "lproj"))
+            let bundle = try #require(Bundle(path: path))
+            let sentence = bundle.localizedString(forKey: Self.notReadKey, value: nil, table: nil)
+            #expect(sentence.contains(names[language] ?? bundle.localizedString(forKey: "iCloud Sync", value: nil, table: nil)), "\(language)")
+            #expect(language == "en" || sentence != Self.notReadKey && bundle.localizedString(forKey: "Not read", value: nil, table: nil) != "Not read", "\(language)")
+        }
+    }
+
     @Test
     func `old data is only offered for deletion when everything was moved`() {
         #expect(MigrationProgressViewState.make(from: Self.finished(), deletion: .offered).deletion == .offered)
@@ -553,6 +605,7 @@ struct MigrationPageTests {
             Shown("retry, history", snapshot(.conversations, 1, of: 46, both(failed, moving)), working: history),
             Shown("Migrate Data", snapshot(.smallFiles, 0, of: 0) { $0.isReimportMode = true }, working: models),
             Shown("finished", finished(), working: nil),
+            Shown("finished without iCloud", finished { ($0.isHistoryLeftOut, $0.legacyCloudPullCompleted) = (true, false) }, working: nil),
 
             Shown("checking", finished(), deletion: .running, working: String(localized: "Checking…")),
             Shown("checking while models are moved", snapshot(.smallFiles, 1, of: 4), deletion: .running, working: models),

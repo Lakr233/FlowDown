@@ -113,7 +113,9 @@ struct MenuStage5CommandsAndDuoTests {
         #expect(resolved.accessibilityLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
         #expect(resolved.duoPriority == expectedPriority)
         if let expectedSymbol {
-            #expect(resolved.image == UIImage(systemName: expectedSymbol))
+            // Which symbol it is, not its color: the check mark is white where system glass fills it with the accent color.
+            let uncolored: (UIImage?) -> UIImage? = { $0?.withTintColor(.black, renderingMode: .alwaysOriginal) }
+            #expect(uncolored(resolved.image) == uncolored(UIImage(systemName: expectedSymbol)))
         }
         #if FLOWDOWN_HAS_RESERVED_REGIONS && !targetEnvironment(macCatalyst)
             if #available(iOS 27.1, *) {

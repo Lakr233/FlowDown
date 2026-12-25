@@ -205,6 +205,49 @@ struct MigrationLoadTests {
         }
     }
 
+    /// The old iCloud is read once this device is done. It says that one conversation is gone, and has another one.
+    @Test(arguments: [true, false]) @MainActor
+    func `one that was deleted on another device leaves the list before the next one is moved`(oneFailed: Bool) async throws {
+        let failing = ManyOldConversations.id(2)
+        try await SyncedDevice.with(
+            "load-deleted-\(oneFailed)", puller: DeletedElsewhere(), oldDatabase: { try ManyOldConversations.seed(3, messages: 1, into: $0) },
+        ) { device in
+            let seen = OSAllocatedUnfairLock(initialState: [(overlay: ConversationManager.LegacyOverlay, titles: [String: String])]())
+            Self.coordinator.itemFailureHook = { if oneFailed, $0.id == failing { throw CocoaError(.fileReadCorruptFile) } }
+            Self.coordinator.beforeItemHook = { key, _ in
+                guard key.id == Self.elsewhere else { return }
+                let now = DispatchQueue.main.sync {
+                    MainActor.assumeIsolated { (Self.manager.legacyOverlay(in: FDConvDataArea.activeArea), Self.titles) }
+                }
+                seen.withLock { $0.append(now) }
+            }
+            let area = try await device.launch()
+            #expect(device.conversationIds(in: area).contains(Self.elsewhere))
+            let atNext = try #require(seen.withLock { $0.last })
+            #expect(atNext.overlay == (oneFailed ? .failed([failing]) : .none))
+            #expect(Set(atNext.titles.keys) == [ManyOldConversations.id(1), failing])
+            #expect(Set(Self.titles.keys) == [ManyOldConversations.id(1), failing, Self.elsewhere])
+        }
+    }
+
+    private struct DeletedElsewhere: LegacyCloudKitPulling {
+        func pull(sinceChangeToken _: Data?, force _: Bool, timeout _: TimeInterval) async -> LegacyCloudKitPullResult {
+            var delta = LegacyPullDelta()
+            delta.deletedRecordKeys = [LegacyDeletedRecordKey(tableName: Conversation.tableName, objectId: ManyOldConversations.id(0))]
+            // Older than all others: it is moved last.
+            let date = OldAppData.date.addingTimeInterval(-3600)
+            delta.conversations = [LegacyConversationRow(
+                objectId: MigrationLoadTests.elsewhere, title: "Elsewhere", creation: date, shouldAutoRename: false, modified: date,
+            )]
+            delta.messages = [LegacyPulledMessage(conversationId: MigrationLoadTests.elsewhere, row: LegacyMessageRow(
+                objectId: "e0e0e0e0-0000-4000-8000-0000000000a1", creation: date, modified: date,
+                role: Message.Role.user.rawValue, document: "Hello",
+            ))]
+            delta.nextChangeToken = Data("elsewhere".utf8)
+            return .completed(delta)
+        }
+    }
+
     /// Four old conversations, none of them moved yet, with everything else of the launch done.
     @MainActor
     private static func whileMoving(
@@ -317,29 +360,42 @@ struct MigrationLoadTests {
         }
     }
 
+    enum Asked: CaseIterable, Sendable { case tryAgain, deleteOldData }
+
+    /// The sidebar stands still until these are over.
+    @Test(arguments: Asked.allCases) @MainActor
+    func `what a person asked for and waits for does not rest`(asked: Asked) async throws {
+        try await Self.onDevice("load-asked-\(asked)", heat: .critical, took: 0.05) { device, moves in
+            let slow = Self.coordinator.itemFailureHook
+            Self.coordinator.itemFailureHook = { if $0.kind == .conversation { throw CocoaError(.fileReadCorruptFile) } }
+            let area = try await device.launch()
+            try #require(Self.coordinator.failedItems.value.count == 3)
+            Self.coordinator.itemFailureHook = slow
+            moves.withLock { $0 = Moves() }
+
+            switch asked {
+            case .tryAgain: _ = try await Self.coordinator.retryFailedItems()
+            case .deleteOldData:
+                // Everything is moved, but there is no old iCloud history here that could be read.
+                await #expect(throws: LegacyDataCleanupError.notChecked) {
+                    try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
+                        try await Self.coordinator.moveOldDataBeforeDeletion()
+                    }
+                }
+            }
+            #expect(device.conversationIds(in: area).count == 3)
+            let (begun, looks) = moves.withLock { ($0.begun, $0.looksAtHeat) }
+            #expect(begun.count == 3 && looks == 0)
+        }
+    }
+
     enum Interruption: CaseIterable, Sendable { case background, stopped, somebodyWaits }
 
     /// Without it the rest is five seconds long.
     @Test(arguments: Interruption.allCases) @MainActor
     func `the rest is over as soon as somebody waits or time is short`(interruption: Interruption) async throws {
         try await Self.onDevice("load-rest-\(interruption)", heat: .critical, took: 2) { device, moves in
-            if interruption == .somebodyWaits {
-                // "Try Again" keeps a switch waiting until it is over.
-                Self.coordinator.heatProvider = { (.nominal, false) }
-                let slow = Self.coordinator.itemFailureHook
-                Self.coordinator.itemFailureHook = { if $0.kind == .conversation { throw CocoaError(.fileReadCorruptFile) } }
-                _ = try await device.launch()
-                try #require(Self.coordinator.failedItems.value.count == 3)
-                Self.coordinator.itemFailureHook = slow
-                Self.coordinator.heatProvider = {
-                    moves.withLock { $0.looksAtHeat += 1 }
-                    return (.critical, false)
-                }
-                moves.withLock { $0 = Moves() }
-            }
-            let run = Task {
-                if interruption == .somebodyWaits { _ = try? await Self.coordinator.retryFailedItems() } else { Self.coordinator.startAtLaunch() }
-            }
+            Self.coordinator.startAtLaunch()
             try await ConvTest.waitUntil(timeout: .seconds(30)) { moves.withLock { $0.looksAtHeat > 0 } }
             #expect(moves.withLock { $0.begun.count } == 1)
             let start = ContinuousClock.now
@@ -351,13 +407,17 @@ struct MigrationLoadTests {
                 await Self.coordinator.stopAndWait()
                 #expect(moves.withLock { $0.begun.count } == 1)
             case .somebodyWaits:
+                let (untilMoved, end) = AsyncStream<Void>.makeStream()
+                let holding = Task { await DataAreaSwitchCoordinator.shared.runSerializedOperation { for await _ in untilMoved {} } }
+                try await ConvTest.waitUntil { DataAreaSwitchCoordinator.shared.isTransitioning }
                 let waiting = Task { await DataAreaSwitchCoordinator.shared.runSerializedOperation {} }
+                defer { end.finish() }
                 try await ConvTest.waitUntil(timeout: .seconds(20)) { moves.withLock { $0.begun.count } == 2 }
-                #expect(start.duration(to: .now) < .seconds(3))
+                end.finish()
+                await holding.value
                 await waiting.value
             }
-            if interruption != .somebodyWaits { #expect(start.duration(to: .now) < .seconds(3)) }
-            await run.value
+            #expect(start.duration(to: .now) < .seconds(3))
             await device.settle()
             if let area = FDConvDataArea.activeArea { device.sandbox.track(area) }
         }

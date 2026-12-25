@@ -203,6 +203,33 @@ struct EraseInBackgroundTests {
         }
     }
 
+    enum Away: CaseIterable, Sendable { case whileModelsAreErased, whileChatsAreErased }
+
+    @Test(arguments: Away.allCases) @MainActor
+    func `when the account is away for a moment the erase goes on once it is back, without a new start`(_ away: Away) async throws {
+        try await Self.withChats(8, "moment-\(away)", isSynced: true) { device, area, old in
+            let models = area.modelsURL.path
+            let hold = away == .whileChatsAreErased ? Hold(at: old, after: 3)
+                : Hold { $0.path.hasPrefix(models) && DataEraser.shared.latest?.step == .models }
+            defer { hold.end() }
+            let erase = Task { try await DataMaintenance.eraseAllData() }
+            try await hold.reached()
+            let accountA = device.account.withLock { now in
+                defer { now = .init(container: nil, token: nil) }
+                return now
+            }
+            hold.end()
+            await #expect(throws: (any Error).self) { try await erase.value }
+            #expect(!old.left(in: area).isEmpty)
+
+            let back = try await device.changeAccount(container: accountA.container, token: accountA.token)
+            #expect(back === area, "the same data area is still in use")
+            #expect(old.left(in: back).isEmpty && device.modelFiles(in: back).isEmpty)
+            #expect(DataEraser.shared.latest?.step == .finished)
+            #expect(!F.exists(EraseRecordStore.fileURL(for: back)))
+        }
+    }
+
     @Test @MainActor
     func `while the list of what is left cannot be read nothing is erased`() async throws {
         try await Self.withChats(6, "unreadable", isSynced: false) { device, _, old in
@@ -488,7 +515,9 @@ struct EraseInBackgroundTests {
         init(of device: SyncedDevice) throws {
             let copies = device.sandbox.folder.appendingPathComponent("closed-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: copies, withIntermediateDirectories: true)
-            folders = [device.sandbox.directories.applicationSupport, device.sandbox.container].enumerated().map { index, place in
+            // The erase deletes the old database last.
+            let oldDatabase = [AppEnvironment.current.legacyDatabase.databaseDir].filter(F.exists)
+            folders = ([device.sandbox.directories.applicationSupport, device.sandbox.container] + oldDatabase).enumerated().map { index, place in
                 (place, copies.appendingPathComponent("\(index)", isDirectory: true))
             }
             for folder in folders { try FileManager.default.copyItem(at: folder.place, to: folder.copy) }
@@ -497,15 +526,34 @@ struct EraseInBackgroundTests {
         func putBack() {
             do {
                 for folder in folders {
-                    try FileManager.default.removeItem(at: folder.place)
+                    if F.exists(folder.place) { try FileManager.default.removeItem(at: folder.place) }
                     try FileManager.default.moveItem(at: folder.copy, to: folder.place)
                 }
+                AppEnvironment.lookAgainForLegacyDatabase()
             } catch { failure = error }
         }
 
         func check() throws {
             if let failure { throw failure }
         }
+    }
+
+    /// "Erase All Data", with the app closed before the first file goes: what is on the disk then, once a list is kept that `isIt`.
+    @MainActor
+    static func closedAfterTheTap(_ device: SyncedDevice, _ isIt: (EraseRecord) -> Bool = { _ in true }) async throws -> Disk {
+        let area = try #require(FDConvDataArea.activeArea)
+        // It waits for every queue before it makes the list it erases by.
+        let goOn = DispatchSemaphore(value: 0)
+        DataAreaQueue.conversation("held").enqueue { _ = goOn.wait(timeout: .now() + 120) }
+        defer { goOn.signal() }
+        let erase = Task { try await DataMaintenance.eraseAllData() }
+        try await ConvTest.waitUntil(timeout: .seconds(30)) { (try? EraseRecordStore.record(for: area, token: nil)).flatMap(\.self).map(isIt) ?? false }
+        let kept = try #require(try EraseRecordStore.record(for: area, token: nil))
+        try #require(kept.isOnlyAskedFor == true)
+        let disk = try Disk(of: device)
+        goOn.signal()
+        try await erase.value
+        return disk
     }
 
     /// Stops whoever first gets to one of the old chats once `after` of them are gone, or to `place`.
@@ -546,10 +594,10 @@ struct EraseInBackgroundTests {
     /// `isSignedIn` iCloud is not there.
     @MainActor
     static func withChats(
-        _ count: Int, _ label: String, isSynced: Bool, isSignedIn: Bool = true,
+        _ count: Int, _ label: String, isSynced: Bool, isSignedIn: Bool = true, puller: (any LegacyCloudKitPulling)? = nil,
         _ body: @MainActor (SyncedDevice, any DataArea, Old) async throws -> Void,
     ) async throws {
-        try await SyncedDevice.with("erase-\(label)-\(isSynced)", oldDatabase: OldAppData.seed) { device in
+        try await SyncedDevice.with("erase-\(label)-\(isSynced)", puller: puller, oldDatabase: OldAppData.seed) { device in
             let probe = DataAreaFiles.accessProbe
             defer { DataAreaFiles.accessProbe = probe }
             SyncSettings.setSyncEnabled(isSynced)

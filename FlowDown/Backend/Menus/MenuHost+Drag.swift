@@ -375,7 +375,7 @@ extension MenuHost {
         }
     }
 
-    /// Copies dropped files (or raw package data) into a temporary directory, passes the copied URLs
+    /// Copies dropped files (or the raw data of a small one) into a temporary directory, passes the copied URLs
     /// to `handler` serially through `sharedDropImportQueue`, and cleans up temporary copies afterwards.
     static func enqueueDroppedFiles(
         providers: [NSItemProvider],
@@ -390,7 +390,7 @@ extension MenuHost {
             do {
                 try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
             } catch {
-                Logger.app.errorFile("failed to create temporary drop directory: \(error)")
+                Logger.app.errorFile("failed to create temporary drop directory: \(error.logCode)")
                 return
             }
             defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -448,10 +448,10 @@ extension MenuHost {
         for typeID in typeIdentifiers where provider.hasItemConformingToTypeIdentifier(typeID) {
             let preferredExt = UTType(typeID)?.preferredFilenameExtension ?? fallbackExtension
             let suggestedName = provider.suggestedName
-            let copied: URL? = await withCheckedContinuation { continuation in
+            let (copied, hadFile): (URL?, Bool) = await withCheckedContinuation { continuation in
                 _ = provider.loadFileRepresentation(forTypeIdentifier: typeID) { sourceURL, _ in
                     guard let sourceURL else {
-                        continuation.resume(returning: nil)
+                        continuation.resume(returning: (nil, false))
                         return
                     }
                     let originalName = sourceURL.lastPathComponent
@@ -461,16 +461,19 @@ extension MenuHost {
                     let dest = directory.appendingPathComponent("\(index)-\(sanitizedBase)").appendingPathExtension(ext)
                     do {
                         try FileManager.default.copyItem(at: sourceURL, to: dest)
-                        continuation.resume(returning: dest)
+                        continuation.resume(returning: (dest, true))
                     } catch {
-                        continuation.resume(returning: nil)
+                        Logger.app.errorFile("failed to copy a dropped file: \(error.logCode)")
+                        continuation.resume(returning: (nil, true))
                     }
                 }
             }
             if let copied {
                 return copied
             }
-            if typeID != UTType.fileURL.identifier {
+            // A model is gigabytes, too much for the memory.
+            let type = UTType(typeID)
+            if !hadFile, type != .fileURL, type?.conforms(to: .archive) != true, type?.conforms(to: .package) != true {
                 let rawData: Data? = await withCheckedContinuation { continuation in
                     _ = provider.loadDataRepresentation(forTypeIdentifier: typeID) { data, _ in
                         continuation.resume(returning: data)

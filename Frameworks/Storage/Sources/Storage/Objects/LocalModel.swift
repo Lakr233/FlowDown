@@ -53,3 +53,21 @@ public struct LocalModel: Codable, Equatable, Hashable, Identifiable {
         try c.encode(temperature_preference, forKey: .temperature_preference)
     }
 }
+
+/// A folder `<name>.fdlm` with `manifest` and `content` inside is one model, which Files and Finder show as one item.
+public extension LocalModel {
+    static let packageExtension = "fdlm"
+    static let packageTypeIdentifier = "wiki.qaq.fdlm"
+
+    static func isPackageName(_ name: String) -> Bool {
+        (name as NSString).pathExtension.lowercased() == packageExtension
+    }
+
+    /// A link in a package from somewhere else could show files of this app as part of the model.
+    static func hasSymbolicLinks(in folder: URL) -> Bool {
+        func isLink(_ url: URL) -> Bool { (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink ?? true }
+        guard !isLink(folder), let items = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [.isSymbolicLinkKey]) else { return true }
+        for case let item as URL in items where isLink(item) { return true }
+        return false
+    }
+}

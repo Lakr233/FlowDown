@@ -678,27 +678,7 @@ struct CloudModelSecretSanitizerTests {
         }
     }
 
-    // MARK: 5. URL Redaction for Logging
-
-    @Test
-    func `redactURLForLogging strips userinfo, credential query params, and credential fragments while keeping safe parts`() {
-        let raw = "https://alice:s3cr3t@api.example.invalid:8443/v1/models?api_key=sk-123&api-version=2025-01&token=tok-99&limit=20#access_token=frag-88"
-        let redacted = CloudModelSecretSanitizer.redactURLForLogging(raw)
-        #expect(!redacted.contains("alice"))
-        #expect(!redacted.contains("s3cr3t"))
-        #expect(!redacted.contains("sk-123"))
-        #expect(!redacted.contains("tok-99"))
-        #expect(!redacted.contains("frag-88"))
-        #expect(redacted == "https://api.example.invalid:8443/v1/models?api-version=2025-01&limit=20")
-
-        let onlySecretQuery = "https://user:pw@api.example.invalid/v1/models?key=sk-only"
-        #expect(CloudModelSecretSanitizer.redactURLForLogging(onlySecretQuery) == "https://api.example.invalid/v1/models")
-
-        #expect(CloudModelSecretSanitizer.redactURLForLogging("ht tp://user:pw@bad url?api_key=sk-bad") == "<redacted-url>")
-        #expect(CloudModelSecretSanitizer.redactURLForLogging("") == "")
-    }
-
-    // MARK: 6. Conflict Resolution, Manual Hand-Edit Bump, DataAreaMerger, Migration & PublicFolder
+    // MARK: 5. Conflict Resolution, Manual Hand-Edit Bump, DataAreaMerger, Migration & PublicFolder
 
     @Test
     func `conflict resolution never writes raw plaintext secrets and hand edits bump modifiedMs`() throws {

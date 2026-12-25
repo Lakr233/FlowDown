@@ -14,6 +14,10 @@ import KWWKAI
 /// (its header and body streams, cancellation, redirects followed as today), one made for each request on the session:
 /// dropped once the response arrives, it lets the request run to its end and then invalidates the session
 /// (`finishTasksAndInvalidate`, in its `deinit`), so no session outlives its request.
+///
+/// The body goes out as it is, as today. kwwk would compress one of 4 KB or more with gzip and, on an error a server that
+/// cannot read it may give, send the request again; what it learns about a server ends with the client, here with the
+/// request, so such a server would be asked twice every time.
 struct KWWKPerRequestHTTPClient: HTTPClient {
     /// Tests watch each request's session.
     let opened: (@Sendable (URLSession) -> Void)?
@@ -52,7 +56,7 @@ struct KWWKPerRequestHTTPClient: HTTPClient {
     private func client() -> URLSessionHTTPClient {
         let donor = URLSession(configuration: Self.configuration())
         defer { donor.invalidateAndCancel() }
-        let client = URLSessionHTTPClient(session: donor)
+        let client = URLSessionHTTPClient(session: donor, compressRequestBodies: false)
         opened?(client.session)
         return client
     }

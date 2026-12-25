@@ -68,10 +68,7 @@ class ChatTemplateEditorController: SettingPageController, UITextViewDelegate {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        let doneItem = UIBarButtonItem.duoItem(title: String(localized: "Done"), symbol: "checkmark", priority: .high)
-        doneItem.style = .done
-        doneItem.target = self
-        doneItem.action = #selector(checkTapped)
+        let doneItem = UIBarButtonItem.duoDoneItem(target: self, action: #selector(checkTapped))
         // Trailing, so the leading top of the bar stays free for a vertical bar.
         let rewriteItem = UIBarButtonItem.duoItem(title: String(localized: "Rewrite"), symbol: "sparkles", priority: .standard)
         rewriteItem.target = self

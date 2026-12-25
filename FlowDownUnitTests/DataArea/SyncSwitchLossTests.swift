@@ -1149,12 +1149,14 @@ struct SyncSwitchLossTests {
             return id
         }
 
-        /// Every write is on disk, the index has it, and the main thread took what was published.
+        /// Every write is on disk, the index has it, and the list shows it.
         func settle() async {
             await DataAreaQueue.drainAllQueues()
             await SmallFilesCoordinator.shared.waitForPendingWrites()
             await ConversationManager.shared.files.activeReconciler?.waitUntilIdle()
             await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+            // An unfinished migration shows what it moved up to a second later.
+            await MainActor.run { ConversationManager.shared.showWaitingChanges() }
         }
     }
 }

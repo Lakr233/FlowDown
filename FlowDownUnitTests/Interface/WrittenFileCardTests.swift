@@ -25,6 +25,7 @@ struct WrittenFileCardTests {
             case .activity: "activity"
             case .error: "error"
             case let .hint(id, text): id.hasPrefix("message.") ? "hint \(text)" : "date"
+            case .previousVersions: "versions"
             case .activityReporting: "running"
             }
         }.filter { $0 != "date" }
@@ -294,6 +295,80 @@ struct WrittenFileCardTests {
         }
     }
 
+    // MARK: Previous Versions
+
+    /// The files of a version that is not shown have no row in the chat: one that is not here yet is looked for in the records.
+    @Test
+    func `previous versions show the files each of them wrote, which open and are shared, and change nothing`() async throws {
+        typealias W = FDConvWrittenFileTests
+        typealias Script = FDConvSessionTests.Script
+        let script = try Script([
+            .stream(W.running(W.adding("page.html", "<p>old</p>") + W.adding("notes.md", "# Old"))), .stream(W.running("1 + 1", id: "call_2")), .stream(Script.text("Old.")),
+            .stream(W.running(W.adding("page.html", "<p>new</p>"), id: "call_3")), .stream(Script.text("New.")),
+            .stream(Script.text("No page.")),
+        ])
+        try await FDConvSessionTests.run(tools: [W.tool], script: script) { h in
+            try await h.sendAndWait("A page.", tools: true)
+            for _ in 0 ..< 2 { try await FDConvPromptCacheTests.retry(h, #require(h.session.messages.last { $0.role == .assistant })) }
+            try await h.settle()
+            // The old page is not here yet as the conversation is opened.
+            let file = ConversationPackage.attachmentURL(package: h.store.packageURL, fileName: W.fileName("<p>old</p>"))
+            let aside = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.moveItem(at: file, to: aside)
+            await h.reopen()
+            let (list, records) = (W.list(h), try Data(contentsOf: h.store.jsonlURL))
+            #expect(list == ["user A page.", "reply No page."], "\(list)")
+
+            try await withAsyncWindow { window, controller in
+                window.windowScene = try #require(UIApplication.shared.connectedScenes.first { $0 is UIWindowScene } as? UIWindowScene)
+                let listView = MessageListView()
+                listView.frame = controller.view.bounds
+                controller.view.addSubview(listView)
+                listView.session = h.session
+                try await ConvTest.waitUntil(timeout: .seconds(30)) {
+                    listView.layoutIfNeeded()
+                    return Self.subview(of: listView, AiMessageView.self) { $0.onOpenPreviousVersions != nil && $0.window != nil } != nil
+                }
+                try #require(Self.subview(of: listView, AiMessageView.self) { $0.onOpenPreviousVersions != nil }).onOpenPreviousVersions?()
+                let versions = try #require(controller.presentedViewController.flatMap { Self.descendant(of: $0, PreviousVersionsController.self) })
+                versions.loadViewIfNeeded()
+                versions.view.layoutIfNeeded()
+                @MainActor func bars() -> [AttachmentsBar] { Self.subviews(of: versions.view, AttachmentsBar.self).filter { !$0.isHidden } }
+                @MainActor func cards() -> [[String]] { bars().map { $0.attachments.map { "\($0.value.name): \($0.value.textRepresentation)" } } }
+                try? await ConvTest.waitUntil(timeout: .seconds(5)) { cards().first == ["page.html: <p>new</p>"] }
+                #expect(cards() == [["page.html: <p>new</p>"], ["page.html: ", "notes.md: # Old"]], "\(cards())")
+
+                let bar = try #require(bars().last)
+                let page = try #require(bar.attachments.map(\.value).first)
+                #expect(bar.isDeletable == false && bar.contextMenuConfigurationProvider?(page, IndexPath(item: 0, section: 0)) != nil)
+                let actions = bar.accessibilityCustomActionsProvider?(page).map(\.name) ?? []
+                #expect(actions.contains(String(localized: "Share")) && !actions.contains(String(localized: "Add to Input")), "\(actions)")
+
+                // Here now: the tap opens it, running, over the versions.
+                try FileManager.default.moveItem(at: aside, to: file)
+                bar.presentPreview(for: page)
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { versions.presentedViewController != nil }
+                let preview = try #require(versions.presentedViewController.flatMap { Self.descendant(of: $0, HTMLPreviewController.self) })
+                #expect(preview.title == "page.html")
+                preview.loadViewIfNeeded()
+                let webView = try #require(preview.webView)
+                var text = ""
+                try await ConvTest.waitUntil(timeout: .seconds(30)) {
+                    webView.evaluateJavaScript("document.body.textContent") { value, _ in text = value as? String ?? "" }
+                    return !text.isEmpty
+                }
+                #expect(text == "old")
+                controller.dismiss(animated: false)
+            }
+            try await h.settle()
+            #expect(try W.list(h) == list && Data(contentsOf: h.store.jsonlURL) == records)
+        }
+    }
+
+    private static func subviews<T: UIView>(of view: UIView, _: T.Type) -> [T] {
+        ((view as? T).map { [$0] } ?? []) + view.subviews.flatMap { subviews(of: $0, T.self) }
+    }
+
     private static func subview<T: UIView>(of view: UIView, _: T.Type, where matches: (T) -> Bool) -> T? {
         if let found = view as? T, matches(found) { return found }
         return view.subviews.compactMap { subview(of: $0, T.self, where: matches) }.first
@@ -317,6 +392,8 @@ struct WrittenFileCardTests {
         #expect(outline() == "\u{AB}page.html\u{BB} [Quick Look|Share|Add to Input]")
         ref.canExport = true
         #expect(outline() == "\u{AB}page.html\u{BB} [Quick Look|Share|Export Document|Add to Input]")
+        ref.canAddToInput = false
+        #expect(outline() == "\u{AB}page.html\u{BB} [Quick Look|Share|Export Document]")
     }
 
     @Test

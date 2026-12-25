@@ -125,7 +125,7 @@ class CloudModelEditorController: SettingPageController {
         headerInfoView = addInfoRow(icon: "pencil", title: "Header", description: "This value will be added to the request as additional header.", value: headerDisplayValue(for: model), tap: { [weak self] view in
             guard let self, !presentAddressQuestion(), let current = ModelManager.shared.cloudModel(identifier: identifier) else { return }
             let raw = (try? JSONSerialization.data(withJSONObject: current.headers, options: [.prettyPrinted, .sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? ""
-            (view.parentViewController ?? self).presentJsonMapEditor(title: "Edit Header", text: raw) { object in
+            (view.parentViewController ?? self).presentJsonMapEditor(title: "Edit Header", text: raw) { object, _ in
                 self.editModel(updatesSecrets: true) { $0.update(\.headers, to: object) }
                 self.refreshSecretIndicators()
             }
@@ -212,7 +212,7 @@ class CloudModelEditorController: SettingPageController {
             do {
                 try ModelManager.shared.confirmEndpointOriginChange(mismatch, for: identifier)
             } catch {
-                Logger.model.errorFile("[SmallFiles] failed to bind the new address of model \(identifier): \(error)")
+                Logger.model.errorFile("[SmallFiles] failed to bind the new address of model \(identifier): \(error.logCode)")
                 presentSettingAlert(title: "Error", message: "Your choice could not be saved. Please try again.")
                 return
             }

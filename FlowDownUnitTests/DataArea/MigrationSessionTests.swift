@@ -750,8 +750,8 @@ struct MigrationSessionTests {
             let page = await DataPage()
             try #require(await page.text(with: .synced).hasPrefix(DataPage.unread))
 
-            try await DataMaintenance.eraseAllData()
-            await device.settle()
+            // Of an earlier version: there is still an old database.
+            try await device.eraseKeepingOldDatabase()
             try #require(AppEnvironment.current.legacyDatabase.hasLegacyDatabase)
             #expect(await page.text(with: .synced).hasPrefix(DataPage.synced))
             history.setOffline(false)
@@ -2049,6 +2049,76 @@ struct MigrationSessionTests {
         }
     }
 
+    /// Asks for the old history when the app does: `LegacyCloudKitPuller` leaves it out with sync off, unless the person asked for
+    /// it, and where there is no iCloud, as on a simulator.
+    private final class AsInTheApp: LegacyCloudKitPulling, Sendable {
+        let hasICloud = OSAllocatedUnfairLock(initialState: true)
+
+        func pull(sinceChangeToken _: Data?, force _: Bool, timeout _: TimeInterval) async -> LegacyCloudKitPullResult { .skipped }
+
+        func pull(_ request: LegacyPullRequest) async -> LegacyCloudKitPullResult {
+            guard request.force || SyncSettings.isSyncEnabled || LegacyPullStage.wasRequested(at: request.stageFolder),
+                  hasICloud.withLock({ $0 })
+            else { return .skipped }
+            return await History.first.pull(request)
+        }
+    }
+
+    enum NotRead: CaseIterable, Sendable {
+        case syncTurnedOff, withoutICloud
+    }
+
+    @Test(arguments: NotRead.allCases) @MainActor
+    func `an old history that was left out is not shown as read, and is read by itself later`(why: NotRead) async throws {
+        let puller = AsInTheApp()
+        try await SyncedDevice.with("session-left-out-\(why)", puller: puller, oldDatabase: OldAppData.seed) { device in
+            let history = try History.reset(chats: Self.chats)
+            if why == .syncTurnedOff { history.setOffline(true) } else { puller.hasICloud.withLock { $0 = false } }
+            _ = try await device.launch()
+            try await Self.waitUntilOver(device)
+            if why == .syncTurnedOff {
+                try #require(Self.coordinator.currentState?.hasUnreadLegacyHistory == true)
+                try #require(Self.page().historyStatus == .skippedOffline)
+                history.setOffline(false)
+                let local = try await device.setSync(false)
+                try #require(local.kind == .local)
+                try await Self.waitUntilOver(device)
+            }
+
+            #expect(history.takeRequests().isEmpty)
+            #expect(Self.coordinator.currentState?.pendingLegacyCloudPull == false, "nothing says any more that it is due")
+            #expect(Self.coordinator.currentState?.legacyPullCompletedOnce == false)
+            let page = Self.page()
+            #expect(page.title == String(localized: "All Moved"))
+            #expect(page.subtitle == String(localized: "The data on this device has been moved. Previous iCloud history has not been read. It will be read automatically after you sign in to iCloud and turn on iCloud Sync."))
+            #expect(page.steps[1] == Self.deviceDone)
+            #expect(page.steps.last == MigrationStepItem(kind: .legacyCloud, status: .pending, result: String(localized: "Not read")))
+            #expect(page.actionBar.primaryAction == .getStarted)
+            try await Self.expectNoDeletion(device)
+
+            if why == .syncTurnedOff {
+                await device.startAgain()
+                try await Self.waitUntilOver(device)
+                #expect(history.takeRequests().isEmpty)
+                try await Self.expectNoDeletion(device)
+                _ = try await device.setSync(true)
+            } else {
+                puller.hasICloud.withLock { $0 = true }
+                await device.startAgain()
+            }
+            try await Self.waitUntilOver(device)
+            #expect(history.takeRequests() == Self.wholeRead)
+            let area = try #require(FDConvDataArea.activeArea)
+            #expect(area.kind == .iCloud)
+            #expect(Self.old(in: area, device) == (OldAppData.chatIds + History.ids(Self.chats)).sorted())
+            #expect(Self.coordinator.currentState?.legacyPullCompletedOnce == true)
+            #expect(Self.page().steps.last == MigrationStepItem(
+                kind: .legacyCloud, status: .completed, result: String(localized: "3 conversations added"),
+            ))
+            #expect(Self.page().subtitle == String(localized: "Everything from the earlier version is now in this version."))
+        }
+    }
+
     @Test(arguments: [false, true]) @MainActor
     func `Retry brings back what failed, and nothing that was deleted in Files since`(isInHistory: Bool) async throws {
         struct Broken: Error {}
@@ -2342,6 +2412,7 @@ struct MigrationSessionTests {
                 #expect(Self.coordinator.currentSession == .init(phase: .finished, isRequested: true))
                 #expect(Self.coordinator.failedItems.value.isEmpty)
                 #expect(try Self.canDelete(device) && deleted.all.isEmpty)
+                #expect(!run.showsFailureOnOwnPage(), "the row asks whether to delete, and does not say again that something is left")
             }
         }
     }
@@ -2370,10 +2441,18 @@ struct MigrationSessionTests {
                 try #require(Self.coordinator.currentSession == .init(phase: .finished, isRequested: true))
                 _ = history.takeRequests()
 
-                page.actionBar.primaryButton.sendActions(for: .touchUpInside)
+                if reason == .failed {
+                    // Or with "Later" and the row.
+                    page.handleAction(.dismissLater)
+                    try await ConvTest.waitUntil(timeout: .seconds(20)) { settings.presentedViewController == nil }
+                    MigrationFlow.present(from: settings, entry: .reimport)
+                } else {
+                    page.actionBar.primaryButton.sendActions(for: .touchUpInside)
+                }
                 try await ConvTest.waitUntil(timeout: .seconds(20)) {
                     (settings.presentedViewController as? UINavigationController)?.topViewController is MigrationProgressPage
                 }
+                #expect(!run.showsFailureOnOwnPage(), "out of date")
                 try await Self.waitUntilOver(device)
                 let shown = MigrationProgressViewState.make(from: Self.coordinator.uiSnapshot.value)
                 #expect(shown.title != String(localized: "All Moved"))

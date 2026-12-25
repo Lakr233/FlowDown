@@ -445,7 +445,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                     try self.reconcileSinglePackage(path: relPath, replacing: replacingPlaceholderId?.lowercased())
                 }
             } catch {
-                Logger.database.errorFile("[Index] cannot refresh single package \(relPath): \(error)")
+                Logger.database.errorFile("[Index] cannot refresh single package \(SyncLog.package(relPath)): \(error.logCode)")
             }
         }
     }
@@ -483,7 +483,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             defer { for completion in writes.completions { completion() } }
             guard let self, !isStopped else { return }
             do { _ = try reconcileSinglePackage(path: path, replacing: nil, isWritten: writes.isWritten, isOwnWrite: !writes.isListed) } catch {
-                Logger.database.errorFile("[Index] cannot refresh single package \(path): \(error)")
+                Logger.database.errorFile("[Index] cannot refresh single package \(SyncLog.package(path)): \(error.logCode)")
             }
             queue.asyncAfter(deadline: .now() + Self.ownWriteInterval) { [weak self] in self?.ownWriteIntervalEnded(path) }
         }
@@ -567,7 +567,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             do {
                 try index.upsert(entry, messages: nil, replaceFTS: false)
             } catch {
-                Logger.database.errorFile("[Index] cannot upsert optimistic entry \(entry.id): \(error)")
+                Logger.database.errorFile("[Index] cannot upsert optimistic entry \(SyncLog.id(entry.id)): \(error.logCode)")
             }
         }
     }
@@ -585,7 +585,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                     try index.recordDeletedId(id)
                 }
             } catch {
-                Logger.database.errorFile("[Index] cannot remove optimistic entry \(id): \(error)")
+                Logger.database.errorFile("[Index] cannot remove optimistic entry \(SyncLog.id(id)): \(error.logCode)")
             }
         }
     }
@@ -660,7 +660,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             Logger.database.infoFile("[Index] requesting \(packages.count) not downloaded packages from the cached index")
             requestDownloadsNewestFirst(from: packages)
         } catch {
-            Logger.database.errorFile("[Index] cannot read the cached index for downloads: \(error)")
+            Logger.database.errorFile("[Index] cannot read the cached index for downloads: \(error.logCode)")
         }
     }
 
@@ -689,7 +689,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                 do {
                     try area.startDownloading(markerURL)
                 } catch {
-                    Logger.database.errorFile("[Index] cannot request download for deletion marker \(id): \(error)")
+                    Logger.database.errorFile("[Index] cannot request download for deletion marker \(id): \(error.logCode)")
                 }
             }
         }
@@ -730,7 +730,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                     }
                     Logger.database.infoFile("[Index] conversation \(id) has records written after its delete: removed marker and keeping conversation")
                 } catch {
-                    Logger.database.errorFile("[Index] cannot remove deletion marker of resurrected conversation \(id): \(error)")
+                    Logger.database.errorFile("[Index] cannot remove deletion marker of resurrected conversation \(id): \(error.logCode)")
                 }
                 effectiveDeletedIds.remove(id)
                 resurrectedIds.insert(id)
@@ -861,7 +861,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
     }
 
     /// Whether a package still stands for its row: on the disk, or not known to be gone.
-    private func isPresent(_ path: String) -> Bool { presence(of: path) != .absent }
+    private func isPresent(_ path: String) -> Bool { presence(of: path) != .absent && !ConversationListingCheck(area: area).isRenamed(path) }
 
     /// The package's folder is here without its jsonl: a row it has stays, with a red dot. False when it has none.
     private func keepIncompletePackage(at path: String, in pass: Pass) throws -> Bool {
@@ -885,7 +885,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             return
         }
         let isAwaited = !isMarked && isAwaitingListing(packagePath: path)
-        switch presence(of: path) {
+        switch ConversationListingCheck(area: area).isRenamed(path) ? .absent : presence(of: path) {
         case let .present(package):
             pass.keptOnDisk += 1
             _ = try process(package, in: pass)
@@ -895,7 +895,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         case .incomplete:
             if try keepIncompletePackage(at: path, in: pass), pass.schedulesRechecks { scheduleRecheck(of: path) }
         case let .unknown(reason):
-            if pass.keptUnchecked == 0 { Logger.database.errorFile("[Index] cannot check \(path), keeping its row: \(reason)") }
+            if pass.keptUnchecked == 0 { Logger.database.errorFile("[Index] cannot check \(SyncLog.package(path)), keeping its row: \(reason)") }
             pass.keptUnchecked += 1
             if isUnreadable(path, in: pass) { pass.noteUnreadable(path) }
             if pass.schedulesRechecks { scheduleRecheck(of: path) }
@@ -941,7 +941,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             }
             if merged { pass.forced.insert(listed.relativePath) }
         } catch {
-            Logger.database.errorFile("[Index] cannot merge the conflict versions of \(listed.relativePath), they stay: \(error)")
+            Logger.database.errorFile("[Index] cannot merge the conflict versions of \(SyncLog.package(listed.relativePath)), they stay: \(error.logCode)")
         }
     }
 
@@ -1021,7 +1021,19 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                 try ConversationDeletion.removeOvertakenPendingDeletion(conversationId: id, contents: contents, root: area.conversationsURL)
             }
         } catch {
-            Logger.database.errorFile("[Index] cannot take the delete of conversation \(id), which came back, off the list: \(error)")
+            Logger.database.errorFile("[Index] cannot take the delete of conversation \(id), which came back, off the list: \(error.logCode)")
+        }
+    }
+
+    /// Up to 708, what was changed in a conversation that is not downloaded was stored under its path without the capitals, as
+    /// the id of its row was made. The row still has both paths: before it is replaced, the changes go to the real one, unless
+    /// another package has the other.
+    private func takeOldEdits(of row: ConversationIndexEntry, in pass: Pass) throws {
+        guard row.isPlaceholderId, row.id != ConversationIndex.placeholderId(forPackagePath: row.packagePath) else { return }
+        let old = String(row.id.dropFirst(ConversationIndex.placeholderIdPrefix.count))
+        guard try pass.editor.entry(path: old) == nil, pass.discoveredPaths?.contains(old) != true else { return }
+        do { try PendingConversationEdits.move(from: old, to: row.packagePath, in: pass.pendingFile) } catch {
+            Logger.database.errorFile("[Index] cannot store what was changed in \(SyncLog.package(row.packagePath)) under its path: \(error.logCode)")
         }
     }
 
@@ -1030,6 +1042,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         let path = pkg.relativePath
         let editor = pass.editor
         let current = try editor.entry(path: path)
+        if let current { try takeOldEdits(of: current, in: pass) }
 
         func removeCurrent() throws {
             guard let current else { return }
@@ -1085,7 +1098,8 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                 return .waiting
             }
             pass.stats.placeholderCount += 1
-            if var known = current, known.problem == nil {
+            // An earlier version made the id of a placeholder without the capitals of its path.
+            if var known = current, known.problem == nil, !known.isPlaceholderId || known.id == ConversationIndex.placeholderId(forPackagePath: path) {
                 guard known.isDownloaded || known.jsonlSize != -1 || known.jsonlMtimeMs != -1 else {
                     pass.stats.skippedUnchangedCount += 1
                     return .placeholder
@@ -1178,7 +1192,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                     ), in: pass)
                 }
             } catch {
-                Logger.database.errorFile("[Index] cannot flush pending edit for \(parsedEntry.id), keeping local record: \(error)")
+                Logger.database.errorFile("[Index] cannot flush pending edit for \(parsedEntry.id), keeping local record: \(error.logCode)")
             }
         }
 
@@ -1236,8 +1250,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
     ) -> ConversationIndexEntry {
         let prefix = problem == .duplicate ? ConversationIndex.duplicateIdPrefix : ConversationIndex.brokenIdPrefix
         return ConversationIndexEntry(
-            // Ids are looked up in lower case; the real name is in `packagePath`.
-            id: prefix + path.lowercased(),
+            id: ConversationIndex.rowId(prefix, forPackagePath: path),
             originalId: conversationId?.lowercased(),
             packagePath: path,
             createdMs: createdMs,
@@ -1305,12 +1318,12 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             } else if Self.isPreferred(entry, over: main) {
                 try editor.put(entry, messages: messages, replaceFTS: true)
                 try editor.put(Self.duplicateEntry(of: main), replaceFTS: false)
-                Logger.database.infoFile("[Index] two packages of conversation \(entry.id): using \(path), \(main.packagePath) is a duplicate")
+                Logger.database.infoFile("[Index] two packages of conversation \(entry.id): using \(SyncLog.package(path)), \(SyncLog.package(main.packagePath)) is a duplicate")
             } else {
                 let duplicate = Self.duplicateEntry(of: entry)
                 try editor.put(duplicate, replaceFTS: false)
                 for (old, new) in pass.replaced where new == entry.id { pass.replaced[old] = duplicate.id }
-                Logger.database.infoFile("[Index] two packages of conversation \(entry.id): using \(main.packagePath), \(path) is a duplicate")
+                Logger.database.infoFile("[Index] two packages of conversation \(entry.id): using \(SyncLog.package(main.packagePath)), \(SyncLog.package(path)) is a duplicate")
                 return duplicate.id
             }
             return entry.id
@@ -1342,7 +1355,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                         try editor.put(Self.problemEntry(.unreadable, package: broken), replaceFTS: false)
                     }
                 }
-                Logger.database.infoFile("[Index] conversation \(id) now uses its other package \(best.packagePath)")
+                Logger.database.infoFile("[Index] conversation \(id) now uses its other package \(SyncLog.package(best.packagePath))")
                 return
             case let .parsed(entry, messages):
                 // The file holds another conversation now.
@@ -1475,7 +1488,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                 }
             }
         } catch {
-            Logger.database.errorFile("[Index] cannot look for icon pictures that arrived: \(error)")
+            Logger.database.errorFile("[Index] cannot look for icon pictures that arrived: \(error.logCode)")
         }
     }
 
@@ -1625,7 +1638,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                         try area.startDownloading(markerURL)
                         result.markerDownloadRequestsIssued += 1
                     } catch {
-                        Logger.database.errorFile("[Index] background marker download request failed for \(markerId): \(error)")
+                        Logger.database.errorFile("[Index] background marker download request failed for \(markerId): \(error.logCode)")
                     }
                 }
             }
@@ -1646,7 +1659,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                         try downloadAction(packageURL)
                         result.downloadRequestsIssued += 1
                     } catch {
-                        Logger.database.errorFile("[Index] background package download request failed for \(ConversationDownloadRequester.name(packageURL)): \(error)")
+                        Logger.database.errorFile("[Index] background package download request failed for \(ConversationDownloadRequester.name(packageURL)): \(error.logCode)")
                     }
                 }
             }
@@ -1654,11 +1667,11 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             return result
         } catch let error as ConversationIndex.IndexError where error.isCorruption {
             // Never wipe and trigger a full rebuild inside a background task; defer to foreground launch.
-            Logger.database.errorFile("[Index] background incremental pass aborted on corrupt index (\(error)); deferring rebuild to foreground")
+            Logger.database.errorFile("[Index] background incremental pass aborted on corrupt index (\(error.logCode)); deferring rebuild to foreground")
             result.skippedNeedsFullRebuild = true
             return result
         } catch {
-            Logger.database.errorFile("[Index] background incremental pass failed: \(error)")
+            Logger.database.errorFile("[Index] background incremental pass failed: \(error.logCode)")
             return result
         }
     }
@@ -1711,7 +1724,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         } catch let error as ConversationIndex.IndexError where error.isCorruption {
             return rebuildAfterCorruption(error, discovery: scanner.scan(), isScannerListing: area.kind == .local)
         } catch {
-            Logger.database.errorFile("[Index] reconcile failed: \(error)")
+            Logger.database.errorFile("[Index] reconcile failed: \(error.logCode)")
             return ReconcileStats()
         }
     }
@@ -1832,7 +1845,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         } catch let error as ConversationIndex.IndexError where error.isCorruption && allowCorruptionRetry {
             return rebuildAfterCorruption(error, discovery: listed, isScannerListing: isScannerListing, dropsAbsent: dropsAbsent)
         } catch {
-            Logger.database.errorFile("[Index] reconcile failed: \(error)")
+            Logger.database.errorFile("[Index] reconcile failed: \(error.logCode)")
             deliverInitialBatchIfNeeded()
             return stats
         }
@@ -1842,11 +1855,11 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
     private func rebuildAfterCorruption(
         _ error: ConversationIndex.IndexError, discovery: DataAreaDiscovery, isScannerListing: Bool = true, dropsAbsent: Bool = true,
     ) -> ReconcileStats {
-        Logger.database.errorFile("[Index] index corrupted during reconcile (\(error)); deleting and rebuilding")
+        Logger.database.errorFile("[Index] index corrupted during reconcile (\(error.logCode)); deleting and rebuilding")
         do {
             try index.wipeAndRecreate()
         } catch {
-            Logger.database.errorFile("[Index] cannot recreate index after corruption: \(error)")
+            Logger.database.errorFile("[Index] cannot recreate index after corruption: \(error.logCode)")
             deliverInitialBatchIfNeeded()
             return ReconcileStats()
         }

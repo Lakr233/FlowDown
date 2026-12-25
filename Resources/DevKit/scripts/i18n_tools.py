@@ -10,9 +10,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-DEFAULT_KEEP_LANGUAGES = {"ja", "de", "fr", "es", "ko", "zh-Hans"}
-# Languages that carry only a few strings (e.g. zh-Hant has only the product name), excluded from completeness checks.
-PARTIAL_LANGUAGES = {"zh-Hant"}
+DEFAULT_KEEP_LANGUAGES = {"ja", "de", "fr", "es", "ko", "zh-Hans", "zh-Hant"}
 # Xcode writes positional specifiers into the English value of multi-argument keys (%1$@ for %@).
 POSITIONAL_SPECIFIER = re.compile(r"%(\d+)\$")
 
@@ -143,7 +141,7 @@ def find_incomplete_translations(
 ) -> tuple[list[str], list[tuple[str, str, str]], list[str]]:
     removed = prune_stale_strings(data)
     translatable = {k: v for k, v in data["strings"].items() if should_translate(v)}
-    languages = sorted(collect_languages(translatable) - PARTIAL_LANGUAGES)
+    languages = sorted(collect_languages(translatable))
     incomplete: list[tuple[str, str, str]] = []
     for key, value in translatable.items():
         locs = value.get("localizations", {})

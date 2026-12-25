@@ -118,6 +118,20 @@ struct DataControlLegacyDataTests {
             "Old Data Deleted",
             "Old Data",
             "Clean Up and Reset",
+            "Try Recovering Database",
+            "Recover This Database?",
+            "Recovering...",
+            "Unable to Open This Database",
+            "This database is damaged or isn't a FlowDown database. Nothing was changed.",
+            "Add the conversations in a database that FlowDown set aside earlier. Your current data will not be changed.",
+            "This database is damaged. Some messages may be missing or incomplete.",
+            "1 conversation was not added because it is still in the old data. Try Migrate Data in Maintenance first.",
+            "%lld conversations were not added because they are still in the old data. Try Migrate Data in Maintenance first.",
+            "This can't be undone. If iCloud Sync is on, the data is also deleted on your other devices. Databases that FlowDown set aside earlier are deleted too.",
+            "This can't be undone. If iCloud Sync is on, the data is also deleted on your other devices. The data an earlier version of FlowDown kept on this device is deleted too.",
+            "This can't be undone. If iCloud Sync is on, the data is also deleted on your other devices. The data an earlier version of FlowDown kept on this device and the databases FlowDown set aside are deleted too.",
+            "The data an earlier version of FlowDown kept in iCloud is still there. To delete it, use Delete Old Data in Maintenance.",
+            "Remove the data an earlier version of FlowDown kept on this device and in iCloud. Databases that FlowDown set aside are not deleted. You can still get their conversations back with Try Recovering Database.",
         ]
         for lang in ["en", "zh-Hans", "zh-Hant", "ja", "ko", "de", "es", "fr"] {
             let path = try #require(bundle.path(forResource: lang, ofType: "lproj"), "Missing \(lang).lproj")
@@ -188,6 +202,46 @@ struct DataControlLegacyDataTests {
         #expect(LegacyDataCleanup.hasLegacyData(hasLegacyDatabase: true, state: nil))
         #expect(!LegacyDataCleanup.hasLegacyData(hasLegacyDatabase: false, state: MigrationState()))
         #expect(LegacyDataCleanup.hasLegacyData(hasLegacyDatabase: false, state: MigrationState(completedConversations: ["a": 1])))
+    }
+
+    /// The history cannot be read then, and is not deleted. Everything on this device counts as before.
+    @Test
+    func signedOutOnlyWhatIsOnThisDeviceHasToBeMoved() {
+        var persisted = Self.completedPersisted
+        persisted.isSignedOut = true
+        persisted.state?.legacyPullCompletedOnce = false
+        persisted.state?.pendingLegacyCloudPull = true
+        var snapshot = Self.completedSnapshot
+        snapshot.legacyCloudPullCompleted = false
+        #expect(Self.fullyCompleted(snapshot, persisted))
+        (snapshot.legacyCloudPullDeferred, snapshot.isUnfinished) = (true, true)
+        #expect(Self.fullyCompleted(snapshot, persisted), "only the history keeps it open")
+
+        for change in [
+            { $0.legacyCloudPullDeferred = false },
+            { $0.smallFilesCompleted = false },
+            { $0.conversationsCompleted = false },
+            { $0.totalFailedCount = 1 },
+            { $0.progress = MigrationProgress(phase: .conversations, completed: 1, total: 3) },
+            { $0.progress = MigrationProgress(phase: .stopped) },
+        ] as [(inout MigrationFlowSnapshot) -> Void] {
+            var changed = snapshot
+            change(&changed)
+            #expect(!Self.fullyCompleted(changed, persisted))
+        }
+        for change in [
+            { $0?.smallFilesCompleted = false },
+            { $0?.conversationsCompleted = false },
+            { $0?.itemsNotDownloaded = ["conversation:a"] },
+            { $0?.targetAreaIdentity = "another-area" },
+            { $0 = nil },
+        ] as [(inout MigrationState?) -> Void] {
+            var changed = persisted
+            change(&changed.state)
+            #expect(!Self.fullyCompleted(snapshot, changed))
+        }
+        persisted.isSignedOut = false
+        #expect(!Self.fullyCompleted(snapshot, persisted))
     }
 
     /// #523: conversations can be migrated while the previous iCloud history is still unread (deferred pull, or
@@ -399,6 +453,8 @@ struct DataControlLegacyDataTests {
         controller.legacyCleanupDependencies = fixture.dependencies()
         controller.hasLegacyDatabaseProvider = { hasLegacyDatabase }
         controller.persistedMigrationProvider = { persisted }
+        controller.setAsideDatabasesProvider = { [] }
+        controller.isMovingOldDataProvider = { false }
         controller.loadViewIfNeeded()
         return controller
     }
@@ -446,6 +502,9 @@ struct DataControlLegacyDataTests {
         // The two old-data rows form their own "Old Data" section at the top; Clean Up, Erase All Data and Reset
         // follow under "Clean Up and Reset".
         #expect(migrateIndex < deleteIndex)
+        let setAsideIndex = try #require(rows.firstIndex { $0 === maintenance.setAsideDatabasesContainer })
+        #expect(migrateIndex < setAsideIndex && setAsideIndex < deleteIndex)
+        #expect(maintenance.setAsideDatabasesContainer?.isHidden == true)
         let headerIndex = try #require(rows.firstIndex { $0 === maintenance.legacyDataHeaderContainer })
         #expect(headerIndex < migrateIndex)
         #expect(maintenance.legacyDataHeaderContainer?.isHidden == false)
@@ -493,6 +552,16 @@ struct DataControlLegacyDataTests {
         #expect(controller.deleteLegacyDataContainer?.isHidden == true)
         #expect(controller.legacyDataHeaderContainer?.isHidden == true)
         #expect(controller.legacyDataHeaderSeparator?.isHidden == true)
+
+        // A database that was set aside is not old data that was deleted: its row stays, with the header.
+        controller.setAsideDatabasesProvider = { [SetAsideDatabase(directory: URL(fileURLWithPath: "/nowhere"), date: .now, size: 1)] }
+        await controller.loadSetAsideDatabases()
+        controller.applyLegacyDataRows(Self.completedSnapshot)
+        #expect(controller.setAsideDatabasesContainer?.isHidden == false)
+        #expect(controller.legacyDataHeaderContainer?.isHidden == false)
+        controller.setAsideDatabasesProvider = { [] }
+        await controller.loadSetAsideDatabases()
+        controller.applyLegacyDataRows(Self.completedSnapshot)
 
         // "Clean Up and Reset" is always shown with its rows.
         let rows = controller.stackView.arrangedSubviews

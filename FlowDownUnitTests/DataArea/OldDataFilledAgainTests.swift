@@ -199,7 +199,8 @@ struct OldDataFilledAgainTests {
             defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: package.path) }
 
             let settings = try SettingsPage(device)
-            await #expect(throws: LegacyDataCleanupError.migrationNotFinished) { try await settings.deleteOldData() }
+            // Not that something is still to be moved: "Migrate Data" would find nothing.
+            await #expect(throws: LegacyDataCleanupError.notChecked) { try await settings.deleteOldData() }
             await device.settle()
             #expect(settings.isOldDataUntouched)
             #expect(try Data(contentsOf: file) == damaged)
@@ -239,7 +240,7 @@ struct OldDataFilledAgainTests {
             if isBackInTime {
                 try await settings.deleteOldData()
             } else {
-                await #expect(throws: LegacyDataCleanupError.migrationNotFinished) { try await settings.deleteOldData() }
+                await #expect(throws: LegacyDataCleanupError.notChecked) { try await settings.deleteOldData() }
                 #expect(settings.isOldDataUntouched)
                 ReadableAtTheWrite.makeReadable(package)
             }

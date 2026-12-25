@@ -33,10 +33,11 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             confirmClosureWhileConversationsRun(in: windowScene)
         #endif
         for urlContext in connectionOptions.urlContexts { handleIncomingURL(urlContext.url, sourceApplication: urlContext.options.sourceApplication) }
+        mainController.showLeftoverPackages(opening: connectionOptions.urlContexts.map(\.url))
         guard !Self.lookedInInbox else { return }
         Self.lookedInInbox = true
         // Behind the files this launch opens.
-        Task { @MainActor in await ConversationManager.shared.importConversationFilesLeftInInbox() }
+        importConversationsLeftInInbox()
     }
 
     func scene(_: UIScene, openURLContexts contexts: Set<UIOpenURLContext>) {
@@ -106,6 +107,7 @@ private extension SceneDelegate {
         guard url.scheme == "file" else { return }
         switch url.pathExtension.lowercased() {
         case "fdmodel", "plist": importModel(from: url)
+        case LocalModel.packageExtension: mainController.importOpenedPackage(from: url)
         case "fdtemplate": importTemplate(from: url)
         case "fdmcp": importMCPServer(from: url)
         case "fdconv": importConversation(from: url)
@@ -193,13 +195,26 @@ private extension SceneDelegate {
 
 extension SceneDelegate {
     @discardableResult
-    func importConversation(from url: URL) -> Task<Void, Never> {
+    func importConversation(from url: URL, visibleFolder: URL? = ModelManager.visibleFolder) -> Task<Void, Never> {
         Task { @MainActor in
             do {
-                let id = try await ConversationManager.shared.openConversationFile(at: url)
+                let id = try await ConversationManager.shared.openConversationFile(at: url, visibleFolder: visibleFolder)
                 FlowDownLinkRouter.open(ConversationLink.Target(conversationID: id), referencingView: window)
+            } catch is CancellationError {
+                // Everything was erased meanwhile.
+            } catch let error as ConversationFileKeptError {
+                mainController.queueBootMessage(text: "\(error.localizedDescription)")
             } catch {
                 mainController.queueBootMessage(text: "Failed to import conversation: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    @discardableResult
+    func importConversationsLeftInInbox(visibleFolder: URL? = ModelManager.visibleFolder) -> Task<Void, Never> {
+        Task { @MainActor in
+            for kept in await ConversationManager.shared.importConversationFilesLeftInInbox(visibleFolder: visibleFolder) {
+                mainController.queueBootMessage(text: "\(kept.localizedDescription)")
             }
         }
     }

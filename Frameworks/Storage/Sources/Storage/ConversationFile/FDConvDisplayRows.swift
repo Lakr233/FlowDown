@@ -33,6 +33,8 @@ public enum FDConvDisplayRows {
     public enum Key {
         public static let promptTimestamp = "prompt_timestamp"
         public static let previousVersions = "previous_versions"
+        /// On a version in `previous_versions`: `BranchSwitch.needsButton`. Only on the rows, never in the file.
+        public static let holdsMessages = "holds_messages"
         public static let versionCreatedAt = "version_created_at"
         public static let modelId = "model_id"
         public static let toolRequest = "tool_request"
@@ -371,61 +373,44 @@ public enum FDConvDisplayRows {
     /// (`ConversationTree.branchPoints`, and the roots when there are two or more), the reply row it goes on and the other
     /// branches there, newest first. The row is the last reply the branch shows for the turn that starts below the fork
     /// (up to the next message the user wrote; a branch that starts with the user's message is that message's turn), as
-    /// today's versions go on the last reply of the turn; a turn with no reply row left has no switcher. Each other branch
-    /// is a version in `previous_versions`' shape: `id` is the leaf to select to open it, the rest is the reply it shows
-    /// for the same turn (or, with none, the message its turn starts with), so a branch made by retrying or by writing a
-    /// message again reads as today's version.
+    /// today's versions go on the last reply of the turn. Each other branch is a version in `previous_versions`' shape:
+    /// `id` is the leaf to select to open it, the rest is the reply it shows for the same turn (or, with none, the message
+    /// its turn starts with), so a branch made by retrying or by writing a message again reads as today's version.
+    ///
+    /// Where only replies are at a fork, that is all: a turn with no reply row left has no switcher, and a branch with
+    /// nothing to show for the turn is no version. Where a message of the user is on one of the branches (they wrote on two
+    /// devices, one of them offline), each can be opened from the others: see `versionsRow` and `firstShown`.
     public static func branchVersions(of tree: ConversationTree, leafId: String? = nil, emptyMessage: String = "Empty message.") -> [String: [[String: Any]]] {
-        let path = tree.path(to: leafId ?? tree.activeLeafId)
-        var forks: [(start: Int, branches: [ConversationTree.Branch])] = []
-        let roots = tree.rootBranches()
-        if roots.count >= 2, !path.isEmpty { forks.append((0, roots)) }
-        for (index, entry) in path.enumerated().dropLast() {
-            let branches = tree.branches(at: entry.id)
-            if branches.count >= 2 { forks.append((index + 1, branches)) }
-        }
         var result: [String: [[String: Any]]] = [:]
-        // The latest context edits of a branch are worked out once per branch, not once per entry asked about: a long
-        // conversation with many forks would otherwise walk its whole path for every entry of every turn.
-        let pathEdits = ConversationTree.latestEdits(path)
-        // A branch's path is the active path up to its fork, then its own entries: only those are walked (from its
-        // leaf up to the fork), and the edits of the shared part are carried along the forks in order.
-        var sharedEdits: [String: ConversationEntry] = [:]
-        var sharedEnd = 0
-        for fork in forks {
-            sharedEdits.merge(ConversationTree.latestEdits(Array(path[sharedEnd ..< fork.start]))) { $1 }
-            sharedEnd = fork.start
-            let child = path[fork.start].id
-            guard fork.branches.contains(where: { $0.entryId == child }),
-                  let target = turnReply(path[fork.start...], tree: tree, edits: pathEdits, emptyMessage: emptyMessage)
-            else { continue }
-            let versions = fork.branches.filter { $0.entryId != child }.reversed().compactMap { branch -> [String: Any]? in
-                guard let segment = tree.segment(from: branch.entryId, to: branch.leafId) else { return nil }
-                let entries = segment[...]
-                let edits = sharedEdits.merging(ConversationTree.latestEdits(segment)) { $1 }
-                if let reply = turnReply(entries, tree: tree, edits: edits, emptyMessage: emptyMessage) {
-                    var item: [String: Any] = [
-                        "id": branch.leafId, "document": reply.row.document, "reasoningContent": reply.row.reasoningContent,
-                        "thinkingDuration": reply.row.thinkingDuration, "createdAt": Double(reply.timestamp),
-                    ]
+        for fork in branchSwitches(of: tree, leafId: leafId, emptyMessage: emptyMessage) {
+            result[fork.rowId, default: []] += fork.versions.map { version in
+                var item: [String: Any] = ["id": version.leafId, "reasoningContent": "", "thinkingDuration": 0.0]
+                switch version.shows {
+                case let .reply(reply):
+                    item["document"] = reply.row.document
+                    item["reasoningContent"] = reply.row.reasoningContent
+                    item["thinkingDuration"] = reply.row.thinkingDuration
+                    item["createdAt"] = Double(reply.timestamp)
                     let imageCount = attachmentCount(reply.message.content)
                     if imageCount > 0 { item["imageCount"] = imageCount }
-                    return item
+                case let .message(_, user):
+                    item["document"] = texts(user.content.blocks)
+                    item["createdAt"] = Double(user.timestamp)
+                case let .note(entry, text):
+                    item["document"] = text
+                    item["createdAt"] = Double(ConversationTimestamp.milliseconds(of: entry.timestamp) ?? 0)
                 }
-                // The branch's message: the user's message its turn starts with (edits carried to the branch and a system
-                // record can come before it). A branch whose turn starts otherwise (a reply deleted, a hint) has none: a
-                // message after that is the next turn's (review of commit 11, L-a).
-                guard let user = turnMessage(entries, tree: tree, edits: edits) else { return nil }
-                return ["id": branch.leafId, "document": texts(user.content.blocks), "reasoningContent": "", "thinkingDuration": 0.0, "createdAt": Double(user.timestamp)]
+                if fork.needsButton { item[Key.holdsMessages] = true }
+                return item
             }
-            guard !versions.isEmpty else { continue }
-            result[target.row.objectId, default: []] += versions
         }
         return result
     }
 
     /// Attachments for every previous version of `messageId` (keyed by version id — branch leaf id from
-    /// `branchVersions`, or migrated `fd.versionOf` entry id).
+    /// `branchVersions`, or migrated `fd.versionOf` entry id): the images of its reply (the files of the message where
+    /// that stands for it), then the files the model wrote for the user in its turn, which the chat shows below the reply.
+    /// A file's `messageId` is the tool result that holds it.
     public static func versionAttachments(
         of tree: ConversationTree,
         forMessage messageId: String,
@@ -439,6 +424,55 @@ public enum FDConvDisplayRows {
             let list = attachments(of: message.content, rowId: version.id, creation: date(of: version), data: attachmentData)
             if !list.isEmpty { result[version.id] = list }
         }
+        for fork in branchSwitches(of: tree, leafId: leafId, emptyMessage: emptyMessage) where fork.rowId == messageId {
+            for version in fork.versions {
+                let shown: ConversationEntry
+                var list: [Attachment] = []
+                switch version.shows {
+                case let .reply(reply):
+                    shown = reply.entry
+                    list = attachments(of: reply.message.content, rowId: shown.id, creation: date(of: shown), data: attachmentData)
+                case let .message(entry, user):
+                    shown = entry
+                    list = attachments(of: user.content.blocks, rowId: shown.id, creation: date(of: shown), data: attachmentData)
+                case let .note(entry, _):
+                    shown = entry
+                }
+                for entry in turn(of: shown.id, on: tree.path(to: version.leafId)) where ConversationTree.isInContext(entry) {
+                    guard case let .message(.toolResult(result)) = entry.body, holdsWrittenFile(result) else { continue }
+                    list += attachments(of: result.content, rowId: entry.id, creation: date(of: entry), data: attachmentData)
+                }
+                if !list.isEmpty { result[version.leafId] = list }
+            }
+        }
+        return result
+    }
+
+    typealias ReplyRow = (entry: ConversationEntry, message: PIAssistantMessage, row: Message, timestamp: Int64)
+
+    /// A fork of the shown branch: the row its button goes with, and the other branches there, newest first.
+    struct BranchSwitch {
+        struct Version {
+            enum Shows {
+                case reply(ReplyRow)
+                case message(ConversationEntry, PIUserMessage)
+                /// Neither: a hint, or steps with no words.
+                case note(ConversationEntry, String)
+            }
+
+            /// The leaf to select to open the branch.
+            let leafId: String
+            let shows: Shows
+        }
+
+        let rowId: String
+        let versions: [Version]
+        /// One of the branches here, the shown one included, has a message of the user (not only replies made by Retry), and
+        /// the row is no answer, which has the button anyway: the list shows it where the turn ends.
+        let needsButton: Bool
+    }
+
+    static func branchSwitches(of tree: ConversationTree, leafId: String?, emptyMessage: String) -> [BranchSwitch] {
         let path = tree.path(to: leafId ?? tree.activeLeafId)
         var forks: [(start: Int, branches: [ConversationTree.Branch])] = []
         let roots = tree.rootBranches()
@@ -447,26 +481,108 @@ public enum FDConvDisplayRows {
             let branches = tree.branches(at: entry.id)
             if branches.count >= 2 { forks.append((index + 1, branches)) }
         }
+        guard !forks.isEmpty else { return [] }
+        var result: [BranchSwitch] = []
+        let aboveMessages = entriesAboveMessages(in: tree)
+        lazy var rows = shownRows(on: path, tree: tree)
+        // The latest context edits of a branch are worked out once per branch, not once per entry asked about: a long
+        // conversation with many forks would otherwise walk its whole path for every entry of every turn.
         let pathEdits = ConversationTree.latestEdits(path)
+        // A branch's path is the active path up to its fork, then its own entries: only those are walked (from its
+        // leaf up to the fork), and the edits of the shared part are carried along the forks in order.
         var sharedEdits: [String: ConversationEntry] = [:]
         var sharedEnd = 0
         for fork in forks {
             sharedEdits.merge(ConversationTree.latestEdits(Array(path[sharedEnd ..< fork.start]))) { $1 }
             sharedEnd = fork.start
             let child = path[fork.start].id
-            guard fork.branches.contains(where: { $0.entryId == child }),
-                  let target = turnReply(path[fork.start...], tree: tree, edits: pathEdits, emptyMessage: emptyMessage),
-                  target.row.objectId == messageId
-            else { continue }
-            for branch in fork.branches where branch.entryId != child {
-                guard let segment = tree.segment(from: branch.entryId, to: branch.leafId) else { continue }
+            guard fork.branches.contains(where: { $0.entryId == child }) else { continue }
+            let holdsMessages = fork.branches.contains { aboveMessages.contains($0.entryId) }
+            let target = turnReply(path[fork.start...], tree: tree, edits: pathEdits, emptyMessage: emptyMessage)
+            guard let rowId = target?.row.objectId ?? (holdsMessages ? versionsRow(from: fork.start, rows: rows) : nil) else { continue }
+            var opened: Set<String> = []
+            func version(from entryId: String, to leafId: String) -> BranchSwitch.Version? {
+                guard opened.insert(leafId).inserted, let segment = tree.segment(from: entryId, to: leafId) else { return nil }
                 let edits = sharedEdits.merging(ConversationTree.latestEdits(segment)) { $1 }
-                guard let reply = turnReply(segment[...], tree: tree, edits: edits, emptyMessage: emptyMessage) else { continue }
-                let list = attachments(of: reply.message.content, rowId: reply.entry.id, creation: date(of: reply.entry), data: attachmentData)
-                if !list.isEmpty { result[branch.leafId] = list }
+                var shows: BranchSwitch.Version.Shows?
+                // The branch's message: the user's message its turn starts with (edits carried to the branch and a system
+                // record can come before it). A branch whose turn starts otherwise (a reply deleted, a hint) has none: a
+                // message after that is the next turn's (review of commit 11, L-a).
+                if let user = turnMessage(segment[...], tree: tree, edits: edits) {
+                    shows = turnReply(segment[...], tree: tree, edits: edits, emptyMessage: emptyMessage, answersOnly: true).map { .reply($0) }
+                        ?? .message(user.entry, user.message)
+                } else {
+                    shows = turnReply(segment[...], tree: tree, edits: edits, emptyMessage: emptyMessage).map { .reply($0) }
+                }
+                if shows == nil, holdsMessages { shows = firstShown(segment[...], tree: tree, edits: edits, emptyMessage: emptyMessage) }
+                // A deleted message or reply can leave steps that make no row: nothing to go to.
+                if case .note = shows, !shownRows(on: tree.path(to: leafId), tree: tree).contains(where: { $0.index >= fork.start }) { shows = nil }
+                if let shows { return .init(leafId: leafId, shows: shows) }
+                // It opens where nothing is shown (a version was opened there last, and its reply is deleted): the newest
+                // branch beside that, with a message of the user, stands for it.
+                for (entry, next) in zip(segment, segment.dropFirst()).reversed() {
+                    for beside in tree.branches(at: entry.id).reversed() where beside.entryId != next.id && aboveMessages.contains(beside.entryId) {
+                        if let version = version(from: entryId, to: beside.leafId) { return version }
+                    }
+                }
+                return nil
             }
+            let versions = fork.branches.filter { $0.entryId != child }.reversed().compactMap { version(from: $0.entryId, to: $0.leafId) }
+            guard !versions.isEmpty else { continue }
+            result.append(.init(rowId: rowId, versions: versions, needsButton: holdsMessages && target.map { isAnswer($0.message) } != true))
         }
         return result
+    }
+
+    /// The entries that are a message of the user, not deleted, or have one below them.
+    static func entriesAboveMessages(in tree: ConversationTree) -> Set<String> {
+        var result: Set<String> = []
+        for entry in tree.entries where !entry.isErased && isUserMessage(entry) {
+            var current: ConversationEntry? = entry
+            while let node = current, result.insert(node.id).inserted { current = node.parentId.flatMap { tree.entry(id: $0) } }
+        }
+        return result
+    }
+
+    /// A row the list shows, by its record's place on the branch.
+    typealias ShownRow = (index: Int, id: String, startsTurn: Bool, isReply: Bool)
+
+    static func shownRows(on path: [ConversationEntry], tree: ConversationTree) -> [ShownRow] {
+        let places = Dictionary(path.enumerated().map { ($1.id, $0) }) { first, _ in first }
+        return tree.displayItems(leafId: path.last?.id).compactMap { item in
+            guard let index = places[item.entry.id], let role = rowRole(of: item), role != .system else { return nil }
+            return (index, item.entry.id, isUserMessage(item.entry), role == .assistant)
+        }
+    }
+
+    /// The row the button goes with when the turn below a fork shows no reply (it was not answered, stopped before the
+    /// first word, ended after its tools, or its reply was deleted). It is taken from the first turn that shows something
+    /// below the fork (the last one above it when nothing does): its last reply, else the message it starts with.
+    /// - Parameter start: where the shown branch goes on below the fork.
+    static func versionsRow(from start: Int, rows: [ShownRow]) -> String? {
+        guard let place = rows.firstIndex(where: { $0.index >= start }) ?? rows.indices.last else { return nil }
+        let first = rows[...place].lastIndex(where: \.startsTurn) ?? rows.startIndex
+        let end = rows[place...].dropFirst().firstIndex(where: \.startsTurn) ?? rows.endIndex
+        return (rows[first ..< end].last(where: \.isReply) ?? rows[first]).id
+    }
+
+    /// What stands for a branch that shows nothing for the turn below its fork (the reply it starts with was deleted, or it
+    /// was stopped before the first word): the first answer it shows, or the user's message when that has none; else what
+    /// is left there. Nil when it shows nothing of its own (only a select): there is nothing to go to.
+    static func firstShown(_ entries: ArraySlice<ConversationEntry>, tree: ConversationTree, edits: [String: ConversationEntry], emptyMessage: String) -> BranchSwitch.Version.Shows? {
+        var rest: BranchSwitch.Version.Shows?
+        for (index, entry) in zip(entries.indices, entries) where ConversationTree.isInContext(entry) && beginsTurn(entry) {
+            let turn = entries[index...]
+            if let reply = turnReply(turn, tree: tree, edits: edits, emptyMessage: emptyMessage, answersOnly: true) { return .reply(reply) }
+            if let user = turnMessage(turn, tree: tree, edits: edits) { return .message(user.entry, user.message) }
+            if rest == nil { rest = turnReply(turn, tree: tree, edits: edits, emptyMessage: emptyMessage).map { .reply($0) } }
+            if rest == nil {
+                var text = emptyMessage
+                if case let .custom(ConversationFileFormat.CustomType.hint, data) = entry.body { text = data?["text"]?.stringValue ?? text }
+                rest = .note(entry, text)
+            }
+        }
+        return rest
     }
 
     /// The last reply row `entries` (a branch from a fork down) show for the turn below the fork: up to the next message
@@ -476,10 +592,12 @@ public enum FDConvDisplayRows {
     /// record that `beginsTurn` (a reply deleted, or a hint, too), and a message of the user after it, deleted or not, is
     /// the next turn (review of commit 11, L-a: a retry stopped, a message sent and answered below its stop hint, then the
     /// stopped reply deleted; the walk went past the deleted reply and the message, and the first turn's switcher went on
-    /// the next turn's reply). Nil when the turn has no reply row left: it shows no switcher, as a turn with no reply.
-    /// - Parameter edits: the latest context edits of the branch (`ConversationTree.latestEdits` of its path).
-    static func turnReply(_ entries: ArraySlice<ConversationEntry>, tree: ConversationTree, edits: [String: ConversationEntry], emptyMessage: String) -> (entry: ConversationEntry, message: PIAssistantMessage, row: Message, timestamp: Int64)? {
-        var found: (entry: ConversationEntry, message: PIAssistantMessage, row: Message, timestamp: Int64)?
+    /// the next turn's reply). Nil when the turn has no reply row left.
+    /// - Parameters:
+    ///   - edits: the latest context edits of the branch (`ConversationTree.latestEdits` of its path).
+    ///   - answersOnly: leaves out the replies that say nothing (`isAnswer`).
+    static func turnReply(_ entries: ArraySlice<ConversationEntry>, tree: ConversationTree, edits: [String: ConversationEntry], emptyMessage: String, answersOnly: Bool = false) -> ReplyRow? {
+        var found: ReplyRow?
         var started = false
         for entry in entries {
             guard ConversationTree.isInContext(entry), let shown = tree.shownMessage(of: entry.id, edits: edits) else {
@@ -494,7 +612,7 @@ public enum FDConvDisplayRows {
                 started = true
             case "assistant":
                 started = true
-                guard let reply = try? ConversationJSONCoding.decode(PIAssistantMessage.self, from: shown),
+                guard let reply = try? ConversationJSONCoding.decode(PIAssistantMessage.self, from: shown), !answersOnly || isAnswer(reply),
                       let row = assistantRow(reply, entry: entry, tree: tree, conversationId: "", emptyMessage: emptyMessage)
                 else { continue }
                 found = (entry, reply, row, reply.timestamp)
@@ -508,11 +626,18 @@ public enum FDConvDisplayRows {
     /// The message of the user a branch from a fork down starts its turn with (`turnReply`'s turn): the first record that
     /// `beginsTurn`, when it is a message of the user it shows. Nil when the turn starts otherwise (a reply, deleted or
     /// not, or a hint): a message after that is the next turn's.
-    static func turnMessage(_ entries: ArraySlice<ConversationEntry>, tree: ConversationTree, edits: [String: ConversationEntry]) -> PIUserMessage? {
+    static func turnMessage(_ entries: ArraySlice<ConversationEntry>, tree: ConversationTree, edits: [String: ConversationEntry]) -> (entry: ConversationEntry, message: PIUserMessage)? {
         guard let first = entries.first(where: beginsTurn), ConversationTree.isInContext(first),
               let shown = tree.shownMessage(of: first.id, edits: edits), shown["role"]?.stringValue == "user"
         else { return nil }
-        return try? ConversationJSONCoding.decode(PIUserMessage.self, from: shown)
+        return (try? ConversationJSONCoding.decode(PIUserMessage.self, from: shown)).map { (first, $0) }
+    }
+
+    /// Whether a reply says something: text or files, not only thinking, and not the text of an error.
+    static func isAnswer(_ reply: PIAssistantMessage) -> Bool {
+        guard !hasAttachments(reply.content) else { return true }
+        let text = texts(reply.content)
+        return LegacyConversationConverter.nilIfEmpty(text) != nil && reply.fd?.placeholder == nil && LegacyConversationConverter.errorDescription(in: text) == nil
     }
 
     /// Whether a record starts the turn below a fork when it is the first of its branch to: a message of the user, a reply
@@ -540,6 +665,19 @@ public enum FDConvDisplayRows {
         case let .message(.unknown(raw)): raw["role"]?.stringValue == "user"
         default: false
         }
+    }
+
+    /// The records of the turn `entryId` is in: on `path`, from the message of the user above it (or that message itself)
+    /// up to the next one.
+    static func turn(of entryId: String, on path: [ConversationEntry]) -> ArraySlice<ConversationEntry> {
+        guard let index = path.firstIndex(where: { $0.id == entryId }) else { return [] }
+        let start = path[...index].lastIndex(where: isUserMessage) ?? path.startIndex
+        return path[start ..< (path[index...].dropFirst().firstIndex(where: isUserMessage) ?? path.endIndex)]
+    }
+
+    /// Whether a tool's result holds a file the model wrote for the user.
+    static func holdsWrittenFile(_ result: PIToolResultMessage) -> Bool {
+        result.content.contains { if case let .text(text) = $0 { text.fd?.kind == "document" } else { false } }
     }
 
     // MARK: Helpers

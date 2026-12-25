@@ -677,6 +677,43 @@ jobs:
             violations,
         )
 
+    def test_log_privacy(self) -> None:
+        bad = "Frameworks/Storage/Sources/Storage/Sample.swift"
+        write_file(
+            self.root,
+            bad,
+            """
+            Logger.app.errorFile("cannot read: \\(error)")
+            Logger.app.errorFile(
+                "cannot write \\(names.map { "\\($0)" }.joined(separator: ", ")): \\(error.localizedDescription)",
+            )
+            logger.error("failed: \\(String(describing: readError), privacy: .public)")
+            SyncLog.error("cannot upload: \\(state.uploadError, privacy: .public)")
+            Logger.app.infoFile("opened \\(package.lastPathComponent) from \\(relPath)")
+            Logger.app.infoFile("using \\(main.packagePath)")
+            log(.error, "folder keeps its name: \\(error)")
+            """,
+        )
+        good = "FlowDown/Backend/Sample.swift"
+        write_file(
+            self.root,
+            good,
+            """
+            func errorFile(_ message: String) {}
+            // Logger.app.errorFile("cannot read: \\(error)")
+            Logger.app.errorFile("cannot read \\(SyncLog.package(relPath)): \\(error.logCode)")
+            logger.error("failed: \\(error.code) \\(error.domain, privacy: .public)")
+            Logger.app.infoFile("moved \\(packages.count) of \\(SyncLog.package(package)), errors: \\(report.errors)")
+            Logger.app.infoFile("not on disk")
+            show("This file cannot be opened: \\(error.localizedDescription)")
+            throw Failure.unreadable("\\(package.lastPathComponent): \\(error)")
+            """,
+        )
+        test = "FlowDownUnitTests/SampleTests.swift"
+        write_file(self.root, test, 'logger.error("\\(error)")\n')
+        violations = cri.check_log_privacy(self.root, [bad, good, test])
+        self.assertEqual([int(v.split(":")[1]) for v in violations], [2, 4, 6, 7, 8, 8, 9, 10], violations)
+
     def test_current_repository_passes_all_invariants(self) -> None:
         violations = cri.run_all_checks(cri.default_repo_root())
         self.assertEqual(violations, [])

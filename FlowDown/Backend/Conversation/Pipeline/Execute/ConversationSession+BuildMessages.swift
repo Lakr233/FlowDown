@@ -307,7 +307,15 @@ extension ConversationSession {
     }
 
     func previousVersions(of message: Message) -> [AssistantReplyVersion] {
-        message.role == .assistant ? AssistantReplyVersion.decodeJSONArray(metadataDictionary(of: message)?[Self.previousVersionsMetadataKey]) : []
+        AssistantReplyVersion.decodeJSONArray(metadataDictionary(of: message)?[Self.previousVersionsMetadataKey])
+    }
+
+    /// The versions to offer even where the turn shows no reply to put the button below: messages the user wrote are
+    /// behind them (`FDConvDisplayRows.BranchSwitch.needsButton`), not only replies made by Retry.
+    func versionsHoldingMessages(of message: Message) -> [AssistantReplyVersion] {
+        let items = metadataDictionary(of: message)?[Self.previousVersionsMetadataKey]
+        guard (items as? [[String: Any]])?.contains(where: { $0[FDConvDisplayRows.Key.holdsMessages] as? Bool == true }) == true else { return [] }
+        return AssistantReplyVersion.decodeJSONArray(items)
     }
 
     func encodePreviousVersions(_ versions: [AssistantReplyVersion], on message: Message) {
@@ -477,7 +485,7 @@ enum ConversationAttachmentRenderer {
                 let caption = attachment.textRepresentation.nilIfEmpty.map(namedText) ?? "[\(attachment.name)]"
                 return .user(content: .parts([.audioBase64(content.data.base64EncodedString(), format: "wav"), .text(caption)]))
             } catch {
-                logger.errorFile("[-] audio attachment transcoding failed: \(error.localizedDescription)")
+                logger.errorFile("[-] audio attachment transcoding failed: \(error.logCode)")
                 return .user(content: .text("Audio attachment \"\(attachment.name)\" was skipped because transcoding failed."))
             }
         }

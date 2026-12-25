@@ -76,7 +76,7 @@ extension ConversationSession {
         let resending = resendsLastMessage ?? resendsLastMessageOnNextSend
         resendsLastMessageOnNextSend = false
         cancelCurrentTask { [self] in
-            Logger.app.infoFile("do infere called: \(id) chat=\(ModelManager.shared.modelName(identifier: models.chat)) task=\(ModelManager.shared.modelName(identifier: models.auxiliary))")
+            Logger.app.infoFile("do infere called: \(id) chat=\(models.chat ?? "-") task=\(models.auxiliary ?? "-")")
             var backgroundTask: UIBackgroundTaskIdentifier = .invalid
             backgroundTask = UIApplication.shared.beginBackgroundTask { [weak self] in
                 Logger.app.errorFile("background task expired for conversation: \(self?.id.description ?? "unknown")")
@@ -517,7 +517,7 @@ extension ConversationSession {
                 let ext = audio.mimeType.flatMap { UTType(mimeType: $0)?.preferredFilenameExtension }
                 let transcoded = try await AudioTranscoder.transcode(data: audio.data, fileExtension: ext)
                 objects.append(try await RichEditorView.Object.Attachment.makeAudioAttachment(transcoded: transcoded, storage: nil, suggestedName: audio.name))
-            } catch { Logger.model.errorFile("failed to process audio attachment from tool \(interfaceName): \(error.localizedDescription)") }
+            } catch { Logger.model.errorFile("failed to process audio attachment from tool \(interfaceName): \(error.logCode)") }
         }
         return objects
     }

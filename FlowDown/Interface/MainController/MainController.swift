@@ -285,8 +285,9 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
         chatView.onSuggestNewChat = { ChatSelection.shared.select($0, options: [.collapseSidebar, .focusEditor]) }
         chatView.snp.makeConstraints { $0.edges.equalToSuperview() }
         sidebar.snp.makeConstraints { $0.edges.equalToSuperview() }
-        sidebar.conversationSelectionView.tableView.gestureRecognizers?
-            .compactMap { $0 as? UIPanGestureRecognizer }.forEach { $0.cancelsTouchesInView = false }
+        // Only the one that scrolls. The table has another for the swipe buttons: when that one does not take the touch
+        // away from the row, the row stays highlighted and the next tap, wherever it is, opens it.
+        sidebar.conversationSelectionView.tableView.panGestureRecognizer.cancelsTouchesInView = false
         #if !targetEnvironment(macCatalyst)
             contentView.keyboardLayoutGuide.usesBottomSafeArea = false
             sidebarLayoutView.keyboardLayoutGuide.usesBottomSafeArea = false
@@ -314,7 +315,7 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
     }
 
     func load(_ conv: Conversation.ID?) {
-        Logger.ui.debugFile("load called with conversation: \(conv ?? "-1")")
+        Logger.ui.debugFile("load called with conversation: \(conv.map(SyncLog.id) ?? "-1")")
         // Not sent on a later visit. The one a Shortcut opens to send in is kept, also when it is open already.
         if let left = chatView.conversationIdentifier, left != conv {
             ShortcutPendingSendCoordinator.shared.consumePendingSend(for: left)
@@ -682,6 +683,7 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
 
         guard !hasScheduledLaunchExperience else { return }
         hasScheduledLaunchExperience = true
+        ICloudResetRun.shared.findClosed()
 
         launchExperienceCancellable = DataAreaMigrationCoordinator.shared.launchDecision
             .receive(on: DispatchQueue.main)
@@ -697,13 +699,16 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
         case .notNeeded:
             launchExperienceCancellable = nil
             clearPendingLaunchMigration()
-            scheduleWelcomeIfNeeded()
+            guard ICloudResetRun.shared.wasClosed, !hasPresentedLaunchMigration else { return scheduleWelcomeIfNeeded() }
+            hasScheduledWelcome = true
+            pendingLaunchMigrationEntry = .deletion(.reset)
+            schedulePendingLaunchMigrationAttempt(delay: launchMigrationPresentationDelay)
         case .intro, .resumeProgress:
             launchExperienceCancellable = nil
             // Mutually exclusive with `WelcomeFlow`: suppress onboarding for this launch while `MigrationFlow` runs.
             hasScheduledWelcome = true
             guard !hasPresentedLaunchMigration else { return }
-            let entry: MigrationFlow.Entry = decision == .intro ? .intro : .progress
+            let entry: MigrationFlow.Entry = ICloudResetRun.shared.wasClosed ? .deletion(.reset) : decision == .intro ? .intro : .progress
             pendingLaunchMigrationEntry = entry
             schedulePendingLaunchMigrationAttempt(delay: launchMigrationPresentationDelay)
         }

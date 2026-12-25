@@ -116,15 +116,7 @@ class HubModelDetailController: SettingPageController {
 
     func updateBarItems() {
         if ModelManager.shared.localModelExists(repoIdentifier: model.id) {
-            let item = UIBarButtonItem.duoItem(
-                title: String(localized: "Done"),
-                symbol: "checkmark",
-                priority: .high,
-            )
-            item.style = .done
-            item.target = self
-            item.action = #selector(download)
-            navigationItem.rightBarButtonItem = item
+            navigationItem.rightBarButtonItem = .duoDoneItem(target: self, action: #selector(download))
         } else if let downloadSize {
             let staged = ModelManager.shared.stagedHubDownloadBytes(source: model.source, repository: model.id)
             let title = staged != nil
@@ -155,7 +147,7 @@ class HubModelDetailController: SettingPageController {
             downloadSize = UInt64(max(0, files.totalSize))
         } catch {
             if Task.isCancelled { return }
-            Logger.model.errorFile("failed to check model size: \(error)")
+            Logger.model.errorFile("failed to check model size: \(error.logCode)")
             downloadSize = 0
         }
     }

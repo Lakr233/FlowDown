@@ -44,7 +44,8 @@ class ConversationManager: NSObject {
     /// Goes on while the device sleeps, and does not follow a clock that is set back. Tests move it.
     static var missedChangesClock: () -> ContinuousClock.Instant = { ContinuousClock.now }
     private var lastMissedChangesCheck: ContinuousClock.Instant?
-    private var wasInBackground = false
+    /// True at first: the system may have launched the app in the background, and nothing says that it slept there.
+    private var wasInBackground = true
 
     override private init() {
         super.init()
@@ -64,13 +65,16 @@ class ConversationManager: NSObject {
     @objc private func applicationDidBecomeActive() {
         let now = Self.missedChangesClock()
         if !wasInBackground, let last = lastMissedChangesCheck, last.duration(to: now) < Self.missedChangesInterval { return }
+        // Some looks are taken in the background, too.
+        if wasInBackground { AttachmentCleanup.appWasAway() }
+        checkForMissedConversationChanges(wasInBackground: wasInBackground)
         wasInBackground = false
         lastMissedChangesCheck = now
-        checkForMissedConversationChanges()
     }
 
     @objc private func applicationDidEnterBackground() {
         wasInBackground = true
+        AttachmentCleanup.appWasAway()
         // The app may be suspended before their time comes.
         showWaitingChanges()
         Task { await Self.finishFileProviderTitles() }
@@ -323,19 +327,25 @@ class ConversationManager: NSObject {
         return legacyConversationOverlayRow(identifier: identifier)
     }
 
-    func editConversation(identifier: Conversation.ID, block: @escaping (inout Conversation) -> Void) {
-        if isMovingConversationFiles { return whenConversationFilesMoved { [self] in editConversation(identifier: identifier, block: block) } }
+    /// `isAutomatic`: the app makes it up itself, and what was chosen on any device stays (`FDConvStore.describe(automatic:)`).
+    func editConversation(identifier: Conversation.ID, isAutomatic: Bool = false, block: @escaping (inout Conversation) -> Void) {
+        if isMovingConversationFiles {
+            let later = { [self] in editConversation(identifier: identifier, isAutomatic: isAutomatic, block: block) }
+            return isAutomatic ? whenConversationFilesMoved(later) : editWhileFilesAreMoved(identifier: identifier, by: block, later: later)
+        }
         // A dialog may have been opened on the temporary id of a conversation that arrived since.
         let identifier = files.arrivedConversationId(for: identifier) ?? identifier
-        if let root = dataAreaConversationsRoot() { return editConversationInDataArea(identifier: identifier, root: root, block: block) }
-        if isOpeningDataArea { return editConversationInDataArea(identifier: identifier, root: nil, block: block) }
-        Logger.database.errorFile("[KWWK] data area unavailable; refusing conversation edit for \(identifier)")
+        if let root = dataAreaConversationsRoot() { return editConversationInDataArea(identifier: identifier, root: root, isAutomatic: isAutomatic, block: block) }
+        if isOpeningDataArea { return editConversationInDataArea(identifier: identifier, root: nil, isAutomatic: isAutomatic, block: block) }
+        Logger.database.errorFile("[KWWK] data area unavailable; refusing conversation edit for \(SyncLog.id(identifier))")
     }
 
     /// Keeps `modelId` in the conversation's file as the model chosen for it. A conversation without one follows the default
     /// model.
     func chooseModel(_ modelId: ModelManager.ModelIdentifier, for identifier: Conversation.ID) {
-        if isMovingConversationFiles { return whenConversationFilesMoved { [self] in chooseModel(modelId, for: identifier) } }
+        if isMovingConversationFiles, !modelId.isEmpty {
+            return editWhileFilesAreMoved(identifier: identifier, chosenModelId: modelId, by: { _ in }, later: { [self] in chooseModel(modelId, for: identifier) })
+        }
         let root = dataAreaConversationsRoot()
         guard !modelId.isEmpty, root != nil || isOpeningDataArea else { return }
         editConversationInDataArea(identifier: identifier, root: root, chosenModelId: modelId) { _ in }

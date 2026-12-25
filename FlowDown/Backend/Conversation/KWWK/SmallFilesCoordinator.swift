@@ -55,7 +55,7 @@ final class SmallFilesCoordinator: @unchecked Sendable {
         let prepare = ConversationManager.prepareDataAreaAtLaunch
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do { try prepare() } catch {
-                Logger.app.errorFile("[SmallFiles] cannot open data area at launch: \(error)")
+                Logger.app.errorFile("[SmallFiles] cannot open data area at launch: \(error.logCode)")
             }
             guard let self, isCurrentGeneration(token) else { return }
             guard let root = try? FDConvSession.packageRoot(), let area = DataAreaRegistry.area(containing: root) else {

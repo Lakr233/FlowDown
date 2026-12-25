@@ -211,8 +211,8 @@ extension ChatView: RichEditorView.Delegate {
     @objc func printModelInfomation() {
         guard let id = conversationIdentifier, let session = ConversationSessionManager.shared.cachedSession(for: id) else { return }
         Logger.model.infoFile("offloaded model to session: \(id)")
-        Logger.model.debugFile("chat: \(ModelManager.shared.modelName(identifier: session.models.chat))")
-        Logger.model.debugFile("task: \(ModelManager.shared.modelName(identifier: session.models.auxiliary))")
+        Logger.model.debugFile("chat: \(session.models.chat ?? "-")")
+        Logger.model.debugFile("task: \(session.models.auxiliary ?? "-")")
     }
 }
 

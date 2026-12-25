@@ -372,4 +372,121 @@ struct UnfinishedListingTests {
         let info = try Self.applyOfflineRename("control, an hour newer", otherAt: -3_600_000)
         #expect(info.title == "Name from here", "the title is \"\(info.title ?? "nil")\"")
     }
+
+    // MARK: Offline Changes Written Before Another Device's Arrive
+
+    private static let hour: Int64 = 3_600_000
+
+    /// Named and given a model here offline two hours after it was made, and made a favourite two hours later. Its package has
+    /// arrived, without what another device did meanwhile.
+    private struct Offline {
+        var id: String
+        var area: ICloudDataArea
+        var package: URL
+        var renamedAt = F.creationMs + 2 * UnfinishedListingTests.hour
+
+        /// What was changed here is written into the package.
+        func write() throws {
+            let root = area.conversationsURL
+            let path = try #require(FDConvStore.relativePath(ofPackage: package, root: root))
+            #expect(try PendingConversationEdits.flushIfDownloaded(conversationId: id, packagePath: path, root: root))
+            #expect(PendingConversationEdits.all(in: PendingConversationEdits.fileURL(root: root)).isEmpty)
+        }
+    }
+
+    private static func withOfflineChanges(_ label: String, _ body: (Offline) throws -> Void) throws {
+        try DataAreaSandbox.with(label) { sandbox in
+            let area = try ConvArea.iCloudArea(sandbox, downloads: DataAreaNotes<String>())
+            let root = area.conversationsURL
+            let id = F.newId()
+            let package = try ConversationIndexTests.writeConversation(
+                id: id, title: "First name", messages: [("u1", "user", "question")], creationMs: F.creationMs, root: root,
+            )
+            let offline = Offline(id: id, area: area, package: package)
+            let changes = [
+                (ConversationInfo(title: "Name from here", modelId: "model-from-here"), offline.renamedAt),
+                (ConversationInfo(isFavorite: true), offline.renamedAt + 2 * hour),
+            ]
+            for (info, ms) in changes {
+                let edit = PendingConversationEdit(
+                    conversationId: id, packagePath: FDConvStore.relativePath(ofPackage: package, root: root), creationMs: F.creationMs, info: info, updatedAtMs: ms,
+                )
+                try PendingConversationEdits.record(edit, in: PendingConversationEdits.fileURL(root: root))
+            }
+            try body(offline)
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func `the last change wins when an offline one was written before another device's arrived`(otherIsLater: Bool) throws {
+        try Self.withOfflineChanges("offline-first") { offline in
+            // The other device has the package as it was, and changes it an hour after or before.
+            let other = offline.area.rootURL.deletingLastPathComponent().appendingPathComponent("other", isDirectory: true)
+            let path = try #require(FDConvStore.relativePath(ofPackage: offline.package, root: offline.area.conversationsURL))
+            let package = other.appendingPathComponent(path, isDirectory: true)
+            try ConversationPackage.write(jsonl: Data(contentsOf: ConversationPackage.jsonlURL(package: offline.package)), attachments: [:], to: package)
+            let clock = ConvArea.Clock(offline.renamedAt + (otherIsLater ? Self.hour : -Self.hour))
+            let store = try FDConvStore.open(conversationId: offline.id, creation: ConvArea.creation(), root: other, packageOverride: package, now: { clock.date })
+            try store.describe(ConversationInfo(title: "Name from the other device", modelId: "model-from-the-other-device"))
+            try store.synchronize()
+            store.close()
+
+            try offline.write()
+            let files = try [offline.package, package].map { try Data(contentsOf: ConversationPackage.jsonlURL(package: $0)) }
+            for merged in try [ConversationMerge.merge(files), ConversationMerge.merge(files.reversed())] {
+                let info = ConversationInfo(contents: merged.contents)
+                #expect(info.title == (otherIsLater ? "Name from the other device" : "Name from here"))
+                #expect(info.modelId == (otherIsLater ? "model-from-the-other-device" : "model-from-here"))
+                #expect(info.isFavorite == true)
+                #expect(ConversationTree(contents: merged.contents).activeLeafId == "u1")
+            }
+        }
+    }
+
+    /// Its deletion arrives after the offline changes were written.
+    @Test(arguments: [true, false])
+    func `offline changes bring a conversation back only when it was deleted before them`(deletedAfter: Bool) throws {
+        try Self.withOfflineChanges("offline-deleted") { offline in
+            let index = try ConversationIndex(fileURL: ConversationIndex.defaultFileURL(for: offline.area), rootIdentity: offline.area.identity)
+            let reconciler = ConversationIndexReconciler(area: offline.area, index: index)
+            defer {
+                reconciler.stopAndWait()
+                index.close()
+            }
+            _ = reconciler.reconcileNow()
+            let written = try #require(try index.entry(id: offline.id))
+            #expect(written.title == "Name from here" && written.isFavorite)
+            #expect(PendingConversationEdits.all(in: PendingConversationEdits.fileURL(root: offline.area.conversationsURL)).isEmpty)
+
+            // The favourite is the last change, two hours after the name.
+            let deletedAt = offline.renamedAt + (deletedAfter ? 3 : 1) * Self.hour
+            let marker = ConversationDeletion.markerURL(root: offline.area.conversationsURL, conversationId: offline.id)
+            try ConversationDeletion.writeMarker(at: marker, deletedAt: deletedAt)
+            _ = reconciler.reconcileNow()
+            #expect(try (index.entry(id: offline.id) == nil) == deletedAfter)
+            #expect(F.exists(marker) == deletedAfter)
+        }
+    }
+
+    @Test
+    func `a change that waits for its turn has the time it was made`() throws {
+        try DataAreaSandbox.with("change-waits") { sandbox in
+            let area = try ConvArea.iCloudArea(sandbox, downloads: DataAreaNotes<String>())
+            let root = area.conversationsURL
+            let id = F.newId()
+            _ = try F.placeholder(for: ConversationPackage.packageURL(root: root, conversationId: id, creationMilliseconds: F.creationMs))
+
+            let goOn = DispatchSemaphore(value: 0), isStored = DispatchSemaphore(value: 0)
+            DataAreaQueue.conversation(id).enqueue { _ = goOn.wait(timeout: .now() + 60) }
+            FDConvStore.describe(ConversationInfo(title: "Name from here"), conversationId: id, creation: ConvArea.creation(), root: root, createIfMissing: false) { _ in
+                isStored.signal()
+            }
+            let madeBy = ConversationTimestamp.milliseconds(of: Date())
+            while ConversationTimestamp.milliseconds(of: Date()) <= madeBy { usleep(1000) }
+            goOn.signal()
+            try #require(isStored.wait(timeout: .now() + 60) == .success)
+            let edit = try #require(PendingConversationEdits.all(in: PendingConversationEdits.fileURL(root: root)).first)
+            #expect(edit.title == "Name from here" && edit.updatedAtMs <= madeBy)
+        }
+    }
 }
