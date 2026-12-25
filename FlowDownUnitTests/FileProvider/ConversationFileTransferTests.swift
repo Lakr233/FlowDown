@@ -186,10 +186,51 @@
                 #expect(try await opened.value == item.id)
                 #expect(!DataAreaFixtures.exists(again))
 
-                let broken = try Self.share(item, d)
-                try Data("nothing".utf8).write(to: ConversationPackage.jsonlURL(package: broken))
-                await manager.importConversationFilesLeftInInbox()
-                #expect(!DataAreaFixtures.exists(broken), "it can never be taken in")
+                // It can never be taken in, and nobody is told as when it is opened.
+                let inFiles = d.sandbox.folder.appendingPathComponent("Files", isDirectory: true)
+                try FileManager.default.createDirectory(at: inFiles, withIntermediateDirectories: true)
+                let breaks: [(URL) throws -> Void] = [
+                    { try Data("nothing".utf8).write(to: $0) },
+                    {
+                        try FileManager.default.removeItem(at: $0)
+                        try FileManager.default.createDirectory(at: $0, withIntermediateDirectories: true)
+                    },
+                ]
+                for damage in breaks {
+                    let broken = try Self.share(item, d)
+                    try damage(ConversationPackage.jsonlURL(package: broken))
+                    let kept = await manager.importConversationFilesLeftInInbox(visibleFolder: inFiles)
+                    #expect(kept.count == 1 && !DataAreaFixtures.exists(broken))
+                    #expect(try DataAreaFixtures.exists(inFiles.appendingPathComponent(#require(kept.first).fileName)), "it is the person's")
+                    #expect(await manager.importConversationFilesLeftInInbox(visibleFolder: inFiles).isEmpty, "said once")
+                }
+            }
+        }
+
+        @Test @MainActor
+        func `a shared file with a folder among its attachments is taken in without that`() async throws {
+            let saved = ConversationManager.inboxURL
+            defer { ConversationManager.inboxURL = saved }
+            try await Self.with("transfer-folder") { d in
+                let manager = ConversationManager.shared
+                let item = try await Self.add("Shared", to: d)
+                let file = try Self.share(item, d)
+                manager.deleteConversation(identifier: item.id)
+                try DataAreaQueue.conversation(item.id).run {}
+                let named = "\(String(repeating: "a", count: 64)).png", ms = FilesRequestTests.base + 3
+                let holds = PIContentBlock.text(PITextContent(text: "", fd: BlockFD(kind: "document", file: named, name: "a.md")))
+                try ConversationFileWriter.append(ConversationEntry(
+                    id: "b", parentId: "a", timestamp: ConversationTimestamp.string(milliseconds: ms),
+                    body: .message(.user(PIUserMessage(content: .blocks([holds]), timestamp: ms))),
+                ), toFileAt: ConversationPackage.jsonlURL(package: file))
+                for name in [named, "folder"] {
+                    let folder = ConversationPackage.attachmentURL(package: file, fileName: name)
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                }
+                let back = try await manager.importConversationFile(at: file)
+                #expect(manager.conversation(identifier: back)?.title == "Shared" && !DataAreaFixtures.exists(file))
+                let package = try #require(FDConvStore.packages(root: d.area.conversationsURL).first)
+                #expect(ConversationConflictTests.attachments(package).isEmpty)
             }
         }
 

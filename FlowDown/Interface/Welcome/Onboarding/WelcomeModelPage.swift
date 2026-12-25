@@ -42,7 +42,8 @@ final class WelcomeModelPage: UIViewController, UITableViewDelegate {
             $0.register(UITableViewCell.self, forCellReuseIdentifier: "model")
             $0.dataSource = dataSource
         }
-        let actionBar = WelcomeActionBar(title: String(localized: "Next")) { [weak self] in self?.flow.showSync() }
+        let actionBar = WelcomeActionBar(title: String(localized: "Next")) {}
+        actionBar.update(title: String(localized: "Next")) { [weak self, weak actionBar] in self?.flow.showSync(from: actionBar) }
         [tableView, actionBar].forEach(view.addSubview)
         tableView.snp.makeConstraints { make in
             make.top.leading.trailing.equalToSuperview()

@@ -129,8 +129,8 @@ struct DeletionViewState: Equatable {
 
     static func makeOldData(_ phase: OldDataDeletionRun.Phase, _ progress: OldDataDeletionRun.Progress) -> DeletionViewState? {
         let itemsRead = MigrationProgressViewState.itemsRead(progress.itemsRead)
-        var check = MigrationStepItem(kind: .check, status: .completed, result: itemsRead)
-        let kinds: [MigrationStepKind] = progress.isOnlyOnDevice ? [.device] : [.device, .previousCloud]
+        var check: MigrationStepItem? = progress.isHistoryErased ? nil : MigrationStepItem(kind: .check, status: .completed, result: itemsRead)
+        let kinds: [MigrationStepKind] = progress.isOnlyOnDevice ? [.device] : progress.isOnlyInICloud ? [.previousCloud] : [.device, .previousCloud]
         let failure: (any Error)?
         switch phase {
         case .none:
@@ -138,7 +138,7 @@ struct DeletionViewState: Equatable {
         case .done:
             return DeletionViewState(
                 title: String(localized: "Old Data Deleted"), subtitle: String(localized: "Your data in this version is not affected."),
-                rows: [check] + steps(kinds, done: kinds.count), actionBar: .deletionFinished,
+                rows: [check].compactMap(\.self) + steps(kinds, done: kinds.count), actionBar: .deletionFinished,
             )
         case .running:
             failure = nil
@@ -146,16 +146,19 @@ struct DeletionViewState: Equatable {
             failure = error
         }
         var title = String(localized: "Deleting Old Data")
-        var subtitle = String(localized: "The data an earlier version of FlowDown kept on this device and in iCloud is being deleted. Your data in this version is not affected.")
+        var subtitle = progress.isOnlyInICloud
+            ? String(localized: "Your data in this version is not affected.")
+            : String(localized: "The data an earlier version of FlowDown kept on this device and in iCloud is being deleted. Your data in this version is not affected.")
         let done: Int?
         switch progress.step {
+        case .checking where progress.isHistoryErased: done = failure == nil ? 0 : nil
         case .checking:
             title = String(localized: "Checking Old Data")
             subtitle = String(localized: "Before anything is deleted, the old data is read once more to make sure everything in it has been moved.")
             check = MigrationStepItem(kind: .check, status: failure == nil ? .running(detail: itemsRead) : .warning(count: 0))
             done = nil
         case .device: done = 0
-        case .cloud: done = 1
+        case .cloud: done = kinds.count - 1
         }
         var actionBar = MigrationActionBarState.deletingInBackground
         if let failure {
@@ -166,7 +169,7 @@ struct DeletionViewState: Equatable {
         }
         return DeletionViewState(
             title: title, subtitle: subtitle,
-            rows: [check] + steps(kinds, done: done, isFailed: failure != nil), actionBar: actionBar,
+            rows: [check].compactMap(\.self) + steps(kinds, done: done, isFailed: failure != nil), actionBar: actionBar,
         )
     }
 
@@ -307,6 +310,10 @@ final class DeletionPage: StepsPage, UITableViewDelegate {
             // First the page: it closes by itself when there is nothing to tell.
             flow.dismiss()
             kind.endFinished()
+        case .tryAgain where kind == .oldData && OldDataDeletionRun.shared.asksAgain:
+            SettingController.SettingContent.MaintenanceController.presentDeleteLegacyDataConfirmation(from: self) {
+                OldDataDeletionRun.shared.startAgain(asked: $0)
+            }
         case .tryAgain:
             kind.tryAgain()
         case .migrateData:

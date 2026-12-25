@@ -30057,54 +30057,54 @@
         }
       }
     },
-    "No data collection. Your chats and keys stay on your device." : {
+    "No data collection. Your chats and keys stay on your devices and in your own iCloud." : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Keine Datenerfassung. Deine Chats und Schlüssel bleiben auf deinem Gerät."
+            "value" : "Keine Datenerfassung. Deine Chats und Schlüssel bleiben auf deinen Geräten und in deiner eigenen iCloud."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "No data collection. Your chats and keys stay on your device."
+            "value" : "No data collection. Your chats and keys stay on your devices and in your own iCloud."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Sin recopilación de datos. Tus chats y claves permanecen en tu dispositivo."
+            "value" : "Sin recopilación de datos. Tus chats y claves permanecen en tus dispositivos y en tu propio iCloud."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Aucune collecte de données. Vos conversations et clés restent sur votre appareil."
+            "value" : "Aucune collecte de données. Vos conversations et vos clés restent sur vos appareils et dans votre propre iCloud."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "データ収集は行いません。チャットとキーはデバイスに残ります。"
+            "value" : "データ収集は行いません。チャットとキーは、お使いのデバイスとご自身の iCloud にのみ保存されます。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "데이터를 수집하지 않습니다. 채팅과 키는 기기에만 저장됩니다."
+            "value" : "데이터를 수집하지 않습니다. 채팅과 키는 사용자의 기기와 사용자의 iCloud에만 저장됩니다."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "不收集数据。你的聊天和密钥都留在本地设备。"
+            "value" : "不收集数据。你的聊天和密钥只保存在你的设备和你自己的 iCloud 中。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "不收集資料。你的對話與授權權杖都保留在裝置上。"
+            "value" : "不收集資料。你的對話和金鑰只儲存在你的裝置和你自己的 iCloud 中。"
           }
         }
       }
@@ -78729,54 +78729,54 @@
         }
       }
     },
-    "%lld more were deleted by you and were not moved again." : {
+    "%lld more were deleted on this or another device and were not moved again." : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%lld more were deleted by you and were not moved again."
+            "value" : "%lld more were deleted on this or another device and were not moved again."
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%lld weitere hast du gelöscht, sie wurden nicht erneut übertragen."
+            "value" : "%lld weitere wurden auf diesem oder einem anderen Gerät gelöscht und nicht erneut übertragen."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Otras %lld las eliminaste tú y no se han vuelto a mover."
+            "value" : "Otras %lld se eliminaron en este dispositivo o en otro y no se han vuelto a mover."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%lld autres ont été supprimées par vous et n'ont pas été transférées de nouveau."
+            "value" : "%lld autres ont été supprimées sur cet appareil ou un autre et n’ont pas été transférées de nouveau."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "ほかに、削除済みの %lld 件は移行していません。"
+            "value" : "ほかに、このデバイスまたはほかのデバイスで削除済みの %lld 件は移行していません。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "그 밖에 삭제하신 %lld개는 다시 이전하지 않았습니다."
+            "value" : "그 밖에 이 기기 또는 다른 기기에서 삭제된 %lld개는 다시 이전하지 않았습니다."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "另有 %lld 个对话已由你删除，未再次迁移。"
+            "value" : "另有 %lld 个对话已在这台或其他设备上删除，未再次迁移。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "另有 %lld 個對話已由你刪除，未再次遷移。"
+            "value" : "另有 %lld 個對話已在這台或其他裝置上刪除，未再次遷移。"
           }
         }
       }
@@ -78885,54 +78885,54 @@
         }
       }
     },
-    "1 more was deleted by you and was not moved again." : {
+    "1 more was deleted on this or another device and was not moved again." : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "1 more was deleted by you and was not moved again."
+            "value" : "1 more was deleted on this or another device and was not moved again."
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "1 weitere hast du gelöscht, sie wurde nicht erneut übertragen."
+            "value" : "1 weitere wurde auf diesem oder einem anderen Gerät gelöscht und nicht erneut übertragen."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Otra la eliminaste tú y no se ha vuelto a mover."
+            "value" : "Otra se eliminó en este dispositivo o en otro y no se ha vuelto a mover."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "1 autre a été supprimée par vous et n'a pas été transférée de nouveau."
+            "value" : "1 autre a été supprimée sur cet appareil ou un autre et n’a pas été transférée de nouveau."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "ほかに、削除済みの 1 件は移行していません。"
+            "value" : "ほかに、このデバイスまたはほかのデバイスで削除済みの 1 件は移行していません。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "그 밖에 삭제하신 1개는 다시 이전하지 않았습니다."
+            "value" : "그 밖에 이 기기 또는 다른 기기에서 삭제된 1개는 다시 이전하지 않았습니다."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "另有 1 个对话已由你删除，未再次迁移。"
+            "value" : "另有 1 个对话已在这台或其他设备上删除，未再次迁移。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "另有 1 個對話已由你刪除，未再次遷移。"
+            "value" : "另有 1 個對話已在這台或其他裝置上刪除，未再次遷移。"
           }
         }
       }
@@ -82209,6 +82209,58 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "이전 버전 FlowDown이 iCloud에 보관한 데이터는 그대로 남아 있습니다. 삭제하려면 ‘유지 관리’의 ‘이전 데이터 삭제’를 사용하세요."
+          }
+        }
+      }
+    },
+    "Anything other devices added with an earlier version of FlowDown since you erased all data has not been moved to this version and will be deleted too." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Anything other devices added with an earlier version of FlowDown since you erased all data has not been moved to this version and will be deleted too."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清空所有数据后，如果其他设备使用旧版浮望添加了新内容，这些内容尚未迁移到当前版本，也将一并删除。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清空所有資料後，如果其他裝置使用舊版浮望加入了新內容，這些內容尚未遷移至目前版本，也將一併刪除。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "すべてのデータを消去した後に、ほかのデバイスで以前のバージョンの FlowDown を使って追加した内容がある場合、その内容は現在のバージョンに移行されていません。これも削除されます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "모든 데이터를 지운 후 다른 기기에서 이전 버전 FlowDown으로 추가한 내용이 있다면, 현재 버전으로 이전되지 않았으며 함께 삭제됩니다."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inhalte, die andere Geräte nach dem Löschen aller Daten mit einer früheren Version von FlowDown hinzugefügt haben, wurden nicht in diese Version übertragen und werden ebenfalls gelöscht."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El contenido que otros dispositivos hayan añadido con una versión anterior de FlowDown después de borrar todos los datos no se ha movido a esta versión y también se eliminará."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Les contenus ajoutés sur d’autres appareils avec une version antérieure de FlowDown après l’effacement de toutes les données n’ont pas été transférés dans cette version et seront également supprimés."
           }
         }
       }

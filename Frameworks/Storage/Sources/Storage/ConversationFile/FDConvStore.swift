@@ -1331,7 +1331,7 @@ public final class FDConvStore {
     /// is not in the file any more: iCloud may have replaced the file since it was read.
     private func completeInterruptedReply(_ interrupted: ConversationEntry, with reply: PIAssistantMessage) throws -> ConversationEntry? {
         var entry = interrupted
-        let rev = max(ConversationTimestamp.milliseconds(of: now()), (interrupted.fd?.rev).map { $0 + 1 } ?? .min)
+        let rev = max(ConversationTimestamp.milliseconds(of: now()), (interrupted.fd?.rev).map(ConversationTimestamp.after) ?? .min)
         entry.fd = EntryFD(rev: rev, pts: interrupted.fd?.pts)
         entry.body = .message(.assistant(reply))
         let line = try ConversationLine(encoding: entry)
@@ -1735,7 +1735,7 @@ public final class FDConvStore {
 
     /// The packages of a folder of conversations, listed once and asked for many conversations (`existingPackage` for one,
     /// a migration run for all of its own). Listed when first asked.
-    final class PackageListing: @unchecked Sendable {
+    public final class PackageListing: @unchecked Sendable {
         private let lock = NSLock()
         private let root: URL
         /// By the 8 characters a name the app gives ends in, and those the user named.
@@ -1743,9 +1743,9 @@ public final class FDConvStore {
         /// The ids of the packages the user named, read when one is first needed.
         private var renamedIds: [String: URL]?
 
-        init(root: URL) { self.root = root }
+        public init(root: URL) { self.root = root }
 
-        func package(of conversationId: String) -> URL? {
+        public func package(of conversationId: String) -> URL? {
             let lower = conversationId.lowercased()
             return lock.withLock {
                 let listed = listing()

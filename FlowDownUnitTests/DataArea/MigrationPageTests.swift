@@ -145,8 +145,8 @@ struct MigrationPageTests {
             return MigrationProgressViewState.make(from: snapshot).groups.map(\.footer)
         }
         #expect(footers(0) == [nil, nil])
-        #expect(footers(1) == [String(localized: "1 more was deleted by you and was not moved again."), nil])
-        #expect(footers(3) == [String(format: String(localized: "%lld more were deleted by you and were not moved again."), 3), nil])
+        #expect(footers(1) == [String(localized: "1 more was deleted on this or another device and was not moved again."), nil])
+        #expect(footers(3) == [String(format: String(localized: "%lld more were deleted on this or another device and were not moved again."), 3), nil])
         #expect(footers(3, in: Self.snapshot(.conversations, 1, of: 2)) == [nil, nil])
     }
 

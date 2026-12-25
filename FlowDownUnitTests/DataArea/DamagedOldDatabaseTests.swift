@@ -31,10 +31,13 @@ struct DamagedOldDatabaseTests {
         case messagePage
         case everyConversation, everyMessage
         case indexes
+        /// The index of the messages does not fit their table, which the check does not see. That is found halfway: until then the
+        /// messages of the first and of the last conversation are not found, and nothing says so.
+        case messageIndex
         case header, cutInHalf, empty
 
         /// The conversations that are there then, and how many are said to be lost.
-        var isEveryConversationThere: Bool { [.conversationPage, .messagePage, .everyConversation, .everyMessage, .indexes].contains(self) }
+        var isEveryConversationThere: Bool { [.conversationPage, .messagePage, .everyConversation, .everyMessage, .indexes, .messageIndex].contains(self) }
         var isNothingThere: Bool { [.header, .empty].contains(self) }
     }
 
@@ -62,7 +65,7 @@ struct DamagedOldDatabaseTests {
             case .everyConversation: #expect(texts.count == Self.ids.count)
             case .everyMessage: #expect(texts.isEmpty && titles.count == Self.ids.count)
             case .messagePage: #expect((1 ..< Self.ids.count).contains(texts.count) && titles.count == Self.ids.count)
-            case .indexes: #expect(texts.count == Self.ids.count && titles.count == Self.ids.count)
+            case .indexes, .messageIndex: #expect(texts.count == Self.ids.count && titles.count == Self.ids.count)
             case .conversationAndMessagePages, .cutInHalf, .header, .empty: break
             }
 
@@ -121,6 +124,164 @@ struct DamagedOldDatabaseTests {
         #expect(page().groups[0].footer == nil, "iCloud may still bring them")
     }
 
+    // MARK: Found Halfway
+
+    @Test @MainActor
+    func `what was read before the damage was found is read once more, also after the app was closed, and then no more`() async throws {
+        try await Self.with("damaged-halfway", .messageIndex) { device, _, _ in
+            let read = OSAllocatedUnfairLock(initialState: [String]())
+            // Each start forgets it.
+            func count() {
+                Self.coordinator.beforeItemHook = { key, _ in
+                    guard key.kind == .conversation else { return }
+                    let count = read.withLock { read in
+                        read.append(key.id)
+                        return read.count
+                    }
+                    if count == 80 { throw CocoaError(.userCancelled) }
+                }
+            }
+            count()
+            defer { Self.coordinator.beforeItemHook = nil }
+            let area = try await device.launch()
+            try #require(read.withLock { $0.count } == 80, "the app is closed after the damage was found")
+            #expect(try Self.record(in: area)?.moved == nil)
+
+            await device.startAgain(beforeOpening: count)
+            #expect(device.conversationIds(in: area) == Self.ids)
+            #expect(try Self.texts(in: area) == Self.ids.map(Self.message))
+            #expect(Self.page.title == Self.text("All Set") && Self.page.subtitle == Self.text(Self.damagedNote))
+            #expect(Self.page.steps[1] == .init(kind: .conversations, status: .warning(count: 0), result: "\(Self.ids.count)"))
+            #expect(read.withLock { $0.count } == 80 + Self.ids.count, "each of them once")
+
+            Self.coordinator.endFinishedSession()
+            for _ in 1 ... 2 { await device.startAgain(beforeOpening: count) }
+            #expect(read.withLock { $0.count } == 80 + Self.ids.count && device.oldDatabaseOpenCount == 0)
+            try await Self.migrateData(device)
+            #expect(read.withLock { $0.count } == 80 + 2 * Self.ids.count)
+            #expect(Self.page.title == Self.text("All Set") && Self.page.subtitle == Self.text(Self.damagedNote))
+        }
+    }
+
+    @Test @MainActor
+    func `one that is opened before the migration goes on has its messages, too`() async throws {
+        try await Self.with("damaged-opened", .messageIndex) { device, file, _ in
+            let count = OSAllocatedUnfairLock(initialState: 0)
+            Self.coordinator.beforeItemHook = { key, _ in
+                guard key.kind == .conversation else { return }
+                let count = count.withLock { count in
+                    count += 1
+                    return count
+                }
+                if count == 40 { throw CocoaError(.userCancelled) }
+            }
+            defer { Self.coordinator.beforeItemHook = nil }
+            let area = try await device.launch()
+            Self.coordinator.beforeItemHook = nil
+            let last = Self.ids[59]
+            try #require(try !device.conversationIds(in: area).contains(last) && Self.record(in: area)?.hiddenDamage != nil)
+
+            // The app was started again since: its reader knows nothing of the damage.
+            _ = try await DataAreaQueue.conversation(last).perform {
+                let reader = LegacySQLiteReader(databaseDir: file.deletingLastPathComponent(), readsDamaged: true)
+                defer { reader.close() }
+                return try DataAreaMigrationOrchestrator.migrateSingleConversationOnQueue(id: last, area: area, legacyReader: reader)
+            }
+            #expect(try Self.texts(in: area).contains(Self.message(last)))
+            await device.startAgain()
+            #expect(try Self.texts(in: area) == Self.ids.map(Self.message))
+        }
+    }
+
+    @Test @MainActor
+    func `what was done here since is not undone when damage is found later`() async throws {
+        try await Self.with("damaged-later", nil) { device, file, _ in
+            let area = try await device.launch()
+            try #require(Self.page.title == Self.text("All Moved"))
+            Self.coordinator.endFinishedSession()
+            let (deleted, renamed) = (Self.ids[0], Self.ids[59])
+            ConversationManager.shared.deleteConversation(identifier: deleted)
+            ConversationManager.shared.editConversation(identifier: renamed) { $0.update(\.title, to: "Renamed here") }
+            let shorter = ConversationSessionManager.shared.session(for: Self.ids[58])
+            await shorter.waitUntilOpen()
+            shorter.delete(messageIdentifier: Self.messageId(Self.ids[58]))
+            shorter.save()
+            await device.settle()
+            let left = Self.ids.filter { $0 != deleted }
+            let texts = left.filter { $0 != Self.ids[58] }.map(Self.message)
+            try #require(Self.texts(in: area) == texts)
+
+            var damaged: Result<Void, any Error> = .success(())
+            await device.startAgain { damaged = Result { try Self.damage(file, .messageIndex) } }
+            try damaged.get()
+            #expect(device.conversationIds(in: area) == left)
+            #expect(try Self.texts(in: area) == texts)
+            #expect(device.titlesInApp.contains("Renamed here") && !device.titlesInApp.contains(Self.title(renamed)))
+            #expect(Self.page.title == Self.text("All Set") && Self.page.subtitle == Self.text(Self.damagedNote))
+            #expect(try Self.record(in: area)?.moved == nil)
+        }
+    }
+
+    /// Where the message is that is left out until the damage is found.
+    enum LeftOut: CaseIterable, Sendable {
+        case start, middle, end
+
+        /// When the two others were written.
+        var seconds: [TimeInterval] {
+            switch self {
+            case .start: [2, 3]
+            case .middle: [0.5, 2]
+            case .end: [0.25, 0.5]
+            }
+        }
+
+        func texts(of id: String) -> [String] {
+            var texts = others
+            texts.insert(message(id), at: seconds.count { $0 < 1 })
+            return texts
+        }
+    }
+
+    @Test(arguments: LeftOut.allCases) @MainActor
+    func `a message that was left out at first is back at its place in the chat`(_ leftOut: LeftOut) async throws {
+        try await Self.with("damaged-place-\(leftOut)", .messageIndex, adding: Self.addOthers(at: leftOut.seconds)) { device, _, _ in
+            let area = try await device.launch()
+            for id in [Self.ids[0], Self.ids[59]] {
+                let chat = try Self.chat(id, in: area)
+                #expect(chat.texts == leftOut.texts(of: id) && chat.otherVersions == 0)
+            }
+        }
+    }
+
+    @Test(arguments: [LeftOut.start, .middle]) @MainActor
+    func `what was written here meanwhile stays the last message when one that was left out comes back`(_ leftOut: LeftOut) async throws {
+        try await Self.with("damaged-written-\(leftOut)", nil, adding: Self.addOthers(at: leftOut.seconds)) { device, file, whole in
+            try Self.leaveMessageIndexBehind(in: file, isFound: false)
+            let area = try await device.launch(), id = Self.ids[0]
+            try #require(Self.page.title == Self.text("All Moved"))
+            try #require(Self.chat(id, in: area).texts == Self.others)
+            Self.coordinator.endFinishedSession()
+            let session = ConversationSessionManager.shared.session(for: id)
+            await session.waitUntilOpen()
+            session.appendNewMessage(role: .user) { $0.update(\.document, to: "Written here") }
+            session.save()
+            await device.settle()
+            try #require(Self.chat(id, in: area).texts == Self.others + ["Written here"])
+
+            var damaged: Result<Void, any Error> = .success(())
+            await device.startAgain {
+                damaged = Result {
+                    try whole.write(to: file)
+                    try Self.damage(file, .messageIndex)
+                }
+            }
+            try damaged.get()
+            #expect(Self.page.title == Self.text("All Set") && Self.page.subtitle == Self.text(Self.damagedNote))
+            let chat = try Self.chat(id, in: area)
+            #expect(chat.texts == leftOut.texts(of: id) + ["Written here"] && chat.otherVersions == 0)
+        }
+    }
+
     // MARK: Whole Copies
 
     @Test(arguments: [Damage.conversationPage, .conversationAndMessagePages, .messagePage, .everyConversation, .everyMessage, .header]) @MainActor
@@ -158,7 +319,7 @@ struct DamagedOldDatabaseTests {
         }
     }
 
-    @Test(arguments: [Damage.conversationPage, .conversationAndMessagePages, .everyMessage, .cutInHalf, .header]) @MainActor
+    @Test(arguments: [Damage.conversationPage, .conversationAndMessagePages, .everyMessage, .messageIndex, .cutInHalf, .header]) @MainActor
     func `Migrate Data makes no duplicates and brings nothing back, and a repaired database brings the rest once`(_ damage: Damage) async throws {
         try await Self.with("damaged-again-\(damage)", damage) { device, file, whole in
             let area = try await device.launch()
@@ -403,10 +564,14 @@ struct DamagedOldDatabaseTests {
 
     // MARK: Deleting It
 
-    @Test(arguments: [Damage.conversationPage, .indexes, .header]) @MainActor
-    func `both questions say that it cannot be read, and Delete Old Data does nothing before`(_ damage: Damage) async throws {
-        try await Self.with("damaged-delete-\(damage)", damage, puller: Cloud(ids: [])) { device, file, _ in
+    @Test(arguments: [Damage.conversationPage, .indexes, .messageIndex, .header], [false, true]) @MainActor
+    func `both questions say that it cannot be read, and Delete Old Data does nothing before`(_ damage: Damage, isStartedAgain: Bool) async throws {
+        try await Self.with("damaged-delete-\(damage)-\(isStartedAgain)", damage, puller: Cloud(ids: [])) { device, file, _ in
             let area = try await device.launch()
+            if isStartedAgain {
+                Self.coordinator.endFinishedSession()
+                await device.startAgain()
+            }
             let there = device.conversationIds(in: area)
             #expect(await LegacyDataCleanup.conversationsNotInThisVersion() == nil)
             #expect(await LegacyDataCleanup.eraseMessage(hasSetAsideDatabases: false).hasPrefix(Self.text(Self.unreadable) + "\n\n"))
@@ -446,6 +611,37 @@ struct DamagedOldDatabaseTests {
             let known = ids.map(message) + ["Written here"]
             return known.flatMap { Array(repeating: $0, count: text.components(separatedBy: $0).count - 1) }
         }.sorted()
+    }
+
+    private static let others = ["The earlier one", "The later one"]
+
+    /// Two more messages in the first and in the last conversation, whose own is one second old when the damage is found.
+    private static func addOthers(at seconds: [TimeInterval]) -> (SQLiteTestSeeder) throws -> Void {
+        { seeder in
+            for id in [ids[0], ids[59]] {
+                for (second, text) in zip(seconds, others) {
+                    _ = try seeder.makeMessage(with: id) {
+                        $0.update(\.role, to: .user)
+                        $0.update(\.document, to: text)
+                        $0.update(\.creation, to: OldAppData.date.addingTimeInterval(second))
+                        $0.markModified(OldAppData.date.addingTimeInterval(second))
+                    }
+                }
+            }
+        }
+    }
+
+    /// What the chat shows, and how many other versions of it one can switch to.
+    private static func chat(_ id: String, in area: any DataArea) throws -> (texts: [String], otherVersions: Int) {
+        let package = try #require(FDConvStore.existingPackage(conversationId: id, root: area.conversationsURL))
+        let tree = try ConversationTree(contents: ConversationFileContents.parse(ConversationPackage.read(package: package).jsonl))
+        let path = tree.activePath, known = others + [message(id), "Written here"]
+        let texts = path.compactMap { entry -> String? in
+            guard let line = tree.line(id: entry.id) else { return nil }
+            let text = String(decoding: line.raw, as: UTF8.self)
+            return known.first { text.contains($0) }
+        }
+        return (texts, tree.branchPoints(on: path).count + tree.rootBranches().count - 1)
     }
 
     @MainActor
@@ -525,6 +721,7 @@ struct DamagedOldDatabaseTests {
         case .everyMessage: try overwriteRoot(of: Message.tableName, in: file)
         case .indexes:
             try SetAsideDatabaseAppTests.damagePages(of: file) { $0.first == 0x0A && $0.range(of: Data(ids[30].utf8)) != nil }
+        case .messageIndex: try leaveMessageIndexBehind(in: file)
         case .header:
             var data = try Data(contentsOf: file)
             data.replaceSubrange(0 ..< 16, with: Data(repeating: 0xFF, count: 16))
@@ -536,16 +733,45 @@ struct DamagedOldDatabaseTests {
         }
     }
 
+    /// Puts the index of the messages back to how it was before their table was changed for the last time. A conversation it does not
+    /// have has no messages then, and to look for one that is somewhere else by now is an error. Without one (`isFound`) nothing says so.
+    private static func leaveMessageIndexBehind(in file: URL, isFound: Bool = true) throws {
+        func run(_ sql: String) throws -> Int {
+            var handle: OpaquePointer?
+            defer { sqlite3_close(handle) }
+            try #require(sqlite3_open_v2(file.path, &handle, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+            try #require(sqlite3_exec(handle, "PRAGMA journal_mode = DELETE; \(sql)", nil, nil, nil) == SQLITE_OK)
+            return try rootPage(of: "_message_conversationId_idx", handle)
+        }
+        let ends = "WHERE objectId IN ('\(messageId(ids[0]))', '\(messageId(ids[59]))')"
+        let page = try run("UPDATE Message SET conversationId = '99999999-7777-4777-8777-777777777777' \(ends)")
+        var data = try Data(contentsOf: file)
+        let size = Int(data[16]) << 8 | Int(data[17]), place = (page - 1) * size ..< page * size
+        let index = Data(data[place])
+        // All of it is on one page.
+        try #require(index.first == 0x0A)
+        let known = ids.map { "WHEN '\(messageId($0))' THEN '\($0)'" }.joined(separator: " ")
+        let moved = isFound ? "UPDATE Message SET rowid = rowid + 1000 WHERE objectId = '\(messageId(ids[30]))'" : ""
+        _ = try run("UPDATE Message SET conversationId = CASE objectId \(known) END \(ends); \(moved)")
+        data = try Data(contentsOf: file)
+        data.replaceSubrange(place, with: index)
+        try data.write(to: file)
+    }
+
+    private static func rootPage(of name: String, _ handle: OpaquePointer?) throws -> Int {
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        try #require(sqlite3_prepare_v2(handle, "SELECT rootpage FROM sqlite_master WHERE name = '\(name)'", -1, &statement, nil) == SQLITE_OK)
+        try #require(sqlite3_step(statement) == SQLITE_ROW)
+        return Int(sqlite3_column_int64(statement, 0))
+    }
+
     /// Without it no row of the table can be found.
     private static func overwriteRoot(of table: String, in file: URL) throws {
         var handle: OpaquePointer?
         defer { sqlite3_close(handle) }
         try #require(sqlite3_open_v2(file.path, &handle, SQLITE_OPEN_READONLY, nil) == SQLITE_OK)
-        var statement: OpaquePointer?
-        defer { sqlite3_finalize(statement) }
-        try #require(sqlite3_prepare_v2(handle, "SELECT rootpage FROM sqlite_master WHERE type = 'table' AND name = '\(table)'", -1, &statement, nil) == SQLITE_OK)
-        try #require(sqlite3_step(statement) == SQLITE_ROW)
-        let page = Int(sqlite3_column_int64(statement, 0))
+        let page = try rootPage(of: table, handle)
         var data = try Data(contentsOf: file)
         let size = Int(data[16]) << 8 | Int(data[17])
         data.replaceSubrange((page - 1) * size ..< page * size, with: Data(repeating: 0xFF, count: size))

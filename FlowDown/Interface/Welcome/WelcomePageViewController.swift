@@ -5,7 +5,7 @@ import UIKit
 
 final class WelcomePageViewController: UIViewController {
     private static let features: [(String, String.LocalizationValue, String.LocalizationValue)] = [
-        ("lock.shield.fill", "Privacy First", "No data collection. Your chats and keys stay on your device."),
+        ("lock.shield.fill", "Privacy First", "No data collection. Your chats and keys stay on your devices and in your own iCloud."),
         ("icloud.fill", "iCloud Sync", "Seamlessly sync conversations across iPhone, iPad, and Mac (requires iOS 17+)."),
         ("cpu.fill", "Local Intelligence", "Run private, offline MLX models directly on Apple Silicon."),
         ("network", "Universal Cloud", "Connect to any OpenAI-compatible API or custom endpoint."),

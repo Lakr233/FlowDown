@@ -597,6 +597,12 @@ public enum CloudModelSecretSanitizer {
             candidateSecret.boundEndpointOrigin = existingBoundOrigin
             candidateSecret.boundModelListOrigin = existingBoundListOrigin
         }
+        // What only this device keeps stays that, unless a key was entered.
+        if let existingSecret, !isInAppEdit, !didExtractSecrets || existingSecret.isKeyLeftBlank == true && resolvedToken.isEmpty {
+            (candidateSecret.keptForMs, candidateSecret.waitsForKey) = (existingSecret.keptForMs, existingSecret.waitsForKey)
+            candidateSecret.keptBeside = existingSecret.keptBeside
+            candidateSecret.isKeyLeftBlank = existingSecret.isKeyLeftBlank
+        }
         let mismatch = originMismatch(of: cleaned, secret: candidateSecret)
 
         let finalSecret: CloudModelSecret? = candidateSecret.isEmpty ? nil : candidateSecret
@@ -632,6 +638,13 @@ public enum CloudModelSecretSanitizer {
             actualOrigin: mismatch?.actualOrigin ?? currentOrigin,
             hasUnsanitizableContent: hasUnsanitizableContent,
         )
+    }
+
+    /// Whether an address or the body has a place for a secret that `secret` does not have. The placeholder must not be sent.
+    public static func lacksSecret(for file: CloudModelFile, in secret: CloudModelSecret?) -> Bool {
+        guard [file.endpoint, file.model_list_endpoint, file.bodyFields].contains(where: { $0.contains(secretPlaceholder) }) else { return false }
+        let model = restore(file: file, secret: secret, allowUnboundOrigin: true).model
+        return [model.endpoint, model.model_list_endpoint, model.bodyFields].contains { $0.contains(secretPlaceholder) }
     }
 
     /// Restores Keychain credentials into a runtime `CloudModel`.
@@ -1560,7 +1573,8 @@ public struct ChatTemplateFile: SmallFilePayload {
             if let intValue = try? c.decode(Int.self, forKey: .sortIndex) {
                 sortIndex = intValue
             } else {
-                sortIndex = Int((try c.decode(Double.self, forKey: .sortIndex)).rounded())
+                // A number that does not fit counts as no place in the order, it must not stop the app.
+                sortIndex = try Int(exactly: c.decode(Double.self, forKey: .sortIndex).rounded())
             }
         } else {
             sortIndex = nil

@@ -1,3 +1,4 @@
+import AlertController
 import Combine
 @preconcurrency @testable import FlowDown
 import Foundation
@@ -217,6 +218,78 @@ struct KeptToolServerTests {
             chatView.onRichEditorRequestAutomaticModelSelection()
             #expect(ModelManager.ModelIdentifier.defaultModelForConversation == candidate)
         }
+    }
+
+    /// It said that a model has to be added.
+    @Test @MainActor
+    func `sending with only Private Cloud Compute to choose opens the menu of the models, and chooses nothing`() async throws {
+        try await SyncedDevice.with("only-private-cloud") { device in
+            try await device.open()
+            let manager = ModelManager.shared
+            let (cloud, local) = (manager.privateCloudComputeEnabled, manager.appleIntelligenceEnabled)
+            setenv(PrivateCloudComputeFixture.environmentKey, PrivateCloudComputeFixture.available.rawValue, 1)
+            defer {
+                unsetenv(PrivateCloudComputeFixture.environmentKey)
+                (manager.privateCloudComputeEnabled, manager.appleIntelligenceEnabled) = (cloud, local)
+            }
+            try #require(PrivateCloudComputeCenter.shared.isAvailable, "needs iOS 27")
+            try #require(manager.cloudModels.value.isEmpty && manager.localModels.value.isEmpty)
+            manager.appleIntelligenceEnabled = false
+            ModelManager.ModelIdentifier.defaultModelForConversation = ""
+            let conversation = ConversationManager.shared.createNewConversation().id
+
+            /// Sends "Hello" as the button does. The titles in the menu that is open then, and whether an alert is.
+            func send() async throws -> (menu: [String]?, hasAlert: Bool) {
+                try await withAsyncWindow(size: CGSize(width: 390, height: 844), makeKey: true) { window, controller in
+                    window.windowScene = try #require(UIApplication.shared.connectedScenes.first { $0 is UIWindowScene } as? UIWindowScene)
+                    let chatView = ChatView()
+                    chatView.frame = controller.view.bounds
+                    controller.view.addSubview(chatView)
+                    chatView.use(conversation: conversation)
+                    let editor = chatView.editor
+                    var menu: [String]?
+                    func look() {
+                        editor.quickSettingBar.modelPicker.contextMenuInteraction?.updateVisibleMenu {
+                            menu = Self.titles(in: $0)
+                            return $0
+                        }
+                    }
+                    try await Task.sleep(for: .seconds(1))
+                    look()
+                    try #require(menu == nil && controller.presentedViewController == nil)
+                    editor.refill(withText: "Hello", attachments: [])
+                    editor.submitValues()
+                    try await ConvTest.waitUntil(timeout: .seconds(10)) {
+                        look()
+                        return editor.isUserInteractionEnabled && (menu?.isEmpty == false || controller.presentedViewController != nil)
+                    }
+                    #expect(editor.collectObject().text == "Hello")
+                    #expect(manager.automaticSelectionCandidate() == nil && chatView.modelIdentifier()?.isEmpty != false)
+                    let hasAlert = controller.presentedViewController is AlertViewController
+                    editor.quickSettingBar.modelPicker.contextMenuInteraction?.dismissMenu()
+                    controller.dismiss(animated: false)
+                    return (menu, hasAlert)
+                }
+            }
+
+            manager.privateCloudComputeEnabled = true
+            let shown = try await send()
+            #expect(shown.menu?.contains(AppleIntelligenceModelNames.privateCloudComputeModel) == true && !shown.hasAlert, "\(shown)")
+
+            // Without that choice a model has to be added.
+            manager.privateCloudComputeEnabled = false
+            let off = try await send()
+            #expect(off.menu == nil && off.hasAlert)
+            manager.privateCloudComputeEnabled = true
+            setenv(PrivateCloudComputeFixture.environmentKey, PrivateCloudComputeFixture.systemNotReady.rawValue, 1)
+            let notReady = try await send()
+            #expect(notReady.menu == nil && notReady.hasAlert)
+        }
+    }
+
+    @MainActor
+    private static func titles(in menu: UIMenu) -> [String] {
+        menu.children.flatMap { ($0 as? UIMenu).map(titles) ?? [$0.title] }
     }
 
     @Test @MainActor

@@ -2567,13 +2567,16 @@ struct MigrationSessionTests {
             let keys = device.idsInKeychain
 
             try await Self.withDeletion(device) { settings, deleted in
-                try await settings.performLegacyDataDeletion()
+                let (_, asked) = await LegacyDataCleanup.confirmation(), run = OldDataDeletionRun.shared
+                try #require(asked.isHistoryErased)
+                await run.start(onOwnPage: true, asked: asked) { try await settings.performLegacyDataDeletion() }?.value
+                #expect(!run.hasFailed)
                 await device.settle()
                 #expect(device.modelFiles(in: local).isEmpty && ModelManager.shared.cloudModels.value.isEmpty)
                 #expect(device.conversationIds(in: local).isEmpty && device.titlesInApp.isEmpty)
                 #expect(device.idsInKeychain == keys)
                 #expect(history.takeRequests().isEmpty)
-                #expect(deleted.all.map(\.what) == (erased == .withDatabaseOfAnother ? ["device", "iCloud"] : ["iCloud"]))
+                #expect(deleted.all.map(\.what) == ["iCloud"], "the database of somebody else stays for them")
             }
         }
     }

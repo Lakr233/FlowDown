@@ -403,6 +403,8 @@ public enum AttachmentCleanup {
             }
             try ConversationConflicts.resolve(package: package, versions: area.versions)
             let isICloud = area.kind == .iCloud
+            // Read first: when the network goes away from here on, this look does not count for the connection after it.
+            let connection = network.connection
             guard !isICloud || network.isOnline else { return .offline }
             guard !isICloud || isUpToDate(package) else { return .notUpToDate }
             guard let files = try DataAreaFiles.reading(package, { try Files(in: $0, of: conversationId, area: area) }) else { return .notWhole }
@@ -413,7 +415,7 @@ public enum AttachmentCleanup {
             if isICloud {
                 let since = firstLook(at: path, root: root).map { ms - $0 } ?? .max
                 if !(0 ... confirmation.upperBound).contains(since) {
-                    let look = (at: ms, connection: network.connection)
+                    let look = (at: ms, connection: connection)
                     firstLooks.withLock { $0[lookKey(path, root: root)] = look }
                 }
                 guard confirmation.contains(since) else { return .counted }

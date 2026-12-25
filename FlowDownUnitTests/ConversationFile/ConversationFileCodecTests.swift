@@ -258,4 +258,38 @@ struct ConversationFileCodecTests {
         try ConversationPackage.write(jsonl: first, attachments: [:], to: damagedPackage)
         #expect(try ConversationPackage.read(package: damagedPackage).jsonl == repaired)
     }
+
+    /// The Files extension reads this way.
+    @Test
+    func `a file read in parts says what it says when it is read at once`() throws {
+        let long = String(repeating: "很長 long ", count: 40)
+        let entries = [("a", 1), ("b", 9_000_000), ("c", 3)].map { ConversationMergeTests.message($0.0, parent: nil, ms: Int64($0.1), text: long) }
+        let whole = try ConversationMergeTests.file(entries)
+        let header = Data((ConversationMergeTests.header + "\n").utf8)
+        let files: [Data] = [
+            whole, whole.dropLast(), whole + Data("{\"broken".utf8), Data("\n\n".utf8) + whole, whole + header + Data("no json\n".utf8) + whole.dropFirst(header.count),
+            Data(whole.dropFirst(header.count)), Data("no json\n".utf8) + whole, header, Data(),
+        ]
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("parts-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: url) }
+        for (index, file) in files.enumerated() {
+            try Data(file).write(to: url)
+            let expected = ConversationFileContents.parse(Data(file))
+            for size in [1, 7, 64, 1000, 1 << 18] {
+                var header: ConversationLine?, lines: [ConversationLine] = []
+                try ConversationFileContents.readParts(ofFileAt: url, size: size) { part in
+                    header = header ?? part.header
+                    lines += part.lines
+                }
+                #expect(header?.raw == expected.header?.raw && lines.map(\.raw) == expected.lines.map(\.raw), "file \(index), \(size) at once")
+            }
+            let outline = try FilesConversationChange.Outline(ofFileAt: url)
+            let times = expected.lines.compactMap(\.timestampMilliseconds) + [expected.header?.timestampMilliseconds].compactMap(\.self)
+            #expect(outline.latestMs == times.max() && outline.header?.id == expected.header?.id)
+        }
+        // The latest line is not the last one.
+        try whole.write(to: url)
+        let latest = 1_765_756_800_000 + 9_000_000 as Int64
+        #expect(try FilesConversationChange.time(ofChangeTo: .init(ofFileAt: url), nowMs: 5) == latest + 1)
+    }
 }

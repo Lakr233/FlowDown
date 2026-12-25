@@ -117,7 +117,8 @@ extension ConversationManager {
 
     /// Takes in what could not be when it was shared, while something was still in iCloud: nobody else can reach it there. After
     /// the files this launch opens. Not into an iCloud that was emptied while a reset waits for an answer: the next launch does.
-    /// What the app was reading when it ended goes to `visibleFolder`: it may have ended because of that. Gives what is there now.
+    /// What the app was reading when it ended goes to `visibleFolder`: it may have ended because of that. So does what is damaged: the
+    /// person is not there to be told, as when opening it. Gives what is there now.
     @discardableResult
     func importConversationFilesLeftInInbox(visibleFolder: URL? = ModelManager.visibleFolder) async -> [ConversationFileKeptError] {
         #if targetEnvironment(macCatalyst)
@@ -140,7 +141,7 @@ extension ConversationManager {
                     if let moved = await Task.detached(operation: { Self.moveToFiles(file, visibleFolder) }).value { kept.append(moved) }
                     continue
                 }
-                do { _ = try await importConversationFile(at: file, opening: opening, visibleFolder: visibleFolder) } catch {
+                do { _ = try await importConversationFile(at: file, opening: opening, isLeft: true, visibleFolder: visibleFolder) } catch {
                     Logger.app.errorFile("a conversation file left in the inbox cannot be taken in: \(error.logCode)")
                     if let error = error as? ConversationFileKeptError { kept.append(error) }
                 }
@@ -195,7 +196,7 @@ extension ConversationManager {
         try await importConversationFile(at: url, opening: Self.nextOpening(), visibleFolder: visibleFolder)
     }
 
-    private func importConversationFile(at url: URL, opening: Int, visibleFolder: URL?) async throws -> Conversation.ID {
+    private func importConversationFile(at url: URL, opening: Int, isLeft: Bool = false, visibleFolder: URL?) async throws -> Conversation.ID {
         Self.filesBeingOpened.insert(url.lastPathComponent)
         defer { Self.filesBeingOpened.remove(url.lastPathComponent) }
         let isInInbox = Self.isInInbox(url)
@@ -239,7 +240,9 @@ extension ConversationManager {
                 guard isInInbox else { return nil }
                 switch error {
                 // It never can be taken in.
-                case is FilesChangeError, is ConversationMerge.MergeError: try? FileManager.default.removeItem(at: url)
+                case is FilesChangeError, is ConversationMerge.MergeError:
+                    if isLeft { return Self.moveToFiles(url, visibleFolder) }
+                    try? FileManager.default.removeItem(at: url)
                 case CocoaError.fileReadTooLarge: return Self.moveToFiles(url, visibleFolder)
                 // Whoever shared it may have no other.
                 default: Self.removeMark(from: url)

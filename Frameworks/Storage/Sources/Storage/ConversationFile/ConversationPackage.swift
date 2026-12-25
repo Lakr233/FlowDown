@@ -124,7 +124,9 @@ public enum ConversationPackage {
                 let writingId = ConversationFileContents.parse(jsonl).header?.id
                 if let existingId, let writingId, existingId != writingId { throw WriteError.sessionMismatch(existing: existingId, writing: writingId) }
                 inputs = [data, jsonl]
-                output = try ConversationMerge.merge(inputs).data
+                let merged = try ConversationMerge.merge(inputs)
+                // Going through old data again must not write, and upload, every file 6.0.1 made once more.
+                output = ConversationInfo.onlyDatesDiffer(merged.contents, from: existingContents) ? data : merged.data
             }
         }
         try manager.createDirectory(at: package, withIntermediateDirectories: true)

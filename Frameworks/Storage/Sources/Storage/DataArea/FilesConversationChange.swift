@@ -18,7 +18,8 @@ public enum FilesConversationChange {
     /// What a package from Files says. Throws when its lines are not whole.
     public static func contents(ofPackage package: URL) throws -> (data: Data, contents: ConversationFileContents, id: String) {
         let url = ConversationPackage.jsonlURL(package: package)
-        guard FileManager.default.fileExists(atPath: url.path) else {
+        var isFolder: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isFolder), !isFolder.boolValue else {
             throw FilesChangeError.invalidDocument("the .fdconv package has no conversation.jsonl")
         }
         let data = try Data(contentsOf: url)
@@ -138,11 +139,28 @@ public enum FilesConversationChange {
         return result
     }
 
-    /// The time of a change made at `nowMs` by someone looking at `contents`: later than all of it, also when another
+    /// What the extension has to know of a conversation to change it. All of a very large one does not fit into the memory it has.
+    public struct Outline: Sendable {
+        public private(set) var header: ConversationLine?
+        /// The latest time in it.
+        public private(set) var latestMs: Int64?
+
+        /// Every line is looked at: the latest one is not always the last.
+        public init(ofFileAt url: URL) throws {
+            var outline = (header: ConversationLine?.none, latestMs: Int64?.none)
+            try ConversationFileContents.readParts(ofFileAt: url) { part in
+                outline.header = outline.header ?? part.header
+                let times = part.lines.compactMap(\.timestampMilliseconds) + [part.header?.timestampMilliseconds, outline.latestMs].compactMap(\.self)
+                outline.latestMs = times.max()
+            }
+            (header, latestMs) = outline
+        }
+    }
+
+    /// The time of a change made at `nowMs` by someone looking at `outline`: later than all of it, also when another
     /// device's clock is ahead.
-    public static func time(ofChangeTo contents: ConversationFileContents, nowMs: Int64) -> Int64 {
-        let times = contents.lines.compactMap(\.timestampMilliseconds) + [contents.header?.timestampMilliseconds].compactMap(\.self)
-        return max(nowMs, times.max().map { $0 + 1 } ?? nowMs)
+    public static func time(ofChangeTo outline: Outline, nowMs: Int64) -> Int64 {
+        max(nowMs, outline.latestMs.map(ConversationTimestamp.after) ?? nowMs)
     }
 
     private static func hasTitle(after ms: Int64, in contents: ConversationFileContents) -> Bool {
@@ -265,7 +283,7 @@ public enum FilesConversationChange {
                     title = ConversationInfo(contents: here).title
                     return
                 case let .merge(new):
-                    title = ConversationInfo(contents: new).title
+                    title = ConversationInfo(lines: here.lines + new.lines).title
                     jsonl = new.serialized()
                 }
             } else {
@@ -281,8 +299,10 @@ public enum FilesConversationChange {
             try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
             try addAttachments(names.filter { !unused.contains($0) }, of: source, to: package) { file in
                 let name = file.lastPathComponent
-                let isGood = try !AttachmentCleanup.isContentName(name)
-                    || ConversationAttachmentFile.sha256Hex(Data(contentsOf: file, options: .mappedIfSafe)) == name.prefix(64).lowercased()
+                // A folder is no attachment, whatever its name is. Reading it would fail each time.
+                let isFile = try FileManager.default.attributesOfItem(atPath: file.path)[.type] as? FileAttributeType == .typeRegular
+                let isGood = try isFile && (!AttachmentCleanup.isContentName(name)
+                    || ConversationAttachmentFile.sha256Hex(Data(contentsOf: file, options: .mappedIfSafe)) == name.prefix(64).lowercased())
                 if !isGood { Logger.database.errorFile("[KWWK] an attachment of the opened conversation \(id) is not what its name says, left out") }
                 return isGood
             }

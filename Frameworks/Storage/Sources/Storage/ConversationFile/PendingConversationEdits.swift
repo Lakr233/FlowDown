@@ -29,7 +29,12 @@ public struct PendingConversationEdit: Codable, Equatable, Sendable {
     public var earlierMs: [String: Int64]?
 
     /// What an edit can change, as `earlierMs` names it.
-    enum Field: String, CaseIterable { case title, icon, isFavorite, autoRename, modelId }
+    enum Field: String, CaseIterable {
+        case title, icon, isFavorite, autoRename, modelId
+
+        /// Its name in the records of the file.
+        var key: String { self == .title ? "name" : rawValue }
+    }
 
     public init(
         conversationId: String?,
@@ -100,7 +105,7 @@ public struct PendingConversationEdit: Codable, Equatable, Sendable {
         var kept = self
         for field in Field.allCases where changes(field) {
             let time = time(of: field)
-            guard ConversationInfo(lines: lines.filter { ($0.timestampMilliseconds ?? .min) > time }).has(field) else { continue }
+            guard ConversationInfo(lines: lines.filter { ConversationInfo.time(of: field.key, in: $0) > time }).has(field) else { continue }
             switch field {
             case .title: kept.title = nil
             case .icon: (kept.iconKind, kept.iconValue, kept.iconPicture) = (nil, nil, nil)

@@ -332,7 +332,7 @@ extension ModelManager {
             let key = item.objectId.lowercased()
             guard !result.deletedIds.contains(key) else { continue }
 
-            let existingSecret = store.readModelSecret(for: item.objectId)
+            let existingSecret = store.readModelSecret(for: item)
             let sanitized = CloudModelSecretSanitizer.sanitize(item, existingSecret: existingSecret, isInAppEdit: false)
 
             if CloudModelSecretSanitizer.hasPlaintextSecrets(in: item) {
@@ -429,7 +429,7 @@ extension ModelManager {
             let key = item.objectId.lowercased()
             guard !result.deletedIds.contains(key) else { return true }
             guard !CloudModelSecretSanitizer.hasPlaintextSecrets(in: item), let model = shown[key] else { return false }
-            return CloudModelSecretSanitizer.restore(file: item, secret: store.readModelSecret(for: item.objectId), allowUnboundOrigin: false).model == model
+            return CloudModelSecretSanitizer.restore(file: item, secret: store.readModelSecret(for: item), allowUnboundOrigin: false).model == model
         }
     }
 
@@ -448,7 +448,9 @@ extension ModelManager {
             return .available
         }
 
-        if let secret = secretStore.readModelSecret(for: file.objectId), !secret.isEmpty {
+        let secret = secretStore.readModelSecret(for: file)
+        let isIncomplete = CloudModelSecretSanitizer.lacksSecret(for: file, in: secret)
+        if let secret, !secret.isEmpty, secret.waitsForKey != true || secret.expectsSecret, !isIncomplete {
             if let area {
                 let failureFile = LocalSecretFailures.fileURL(for: area)
                 if LocalSecretFailures.hasFailure(kind: .model, id: file.objectId, in: failureFile) {
@@ -463,7 +465,7 @@ extension ModelManager {
         if let area, LocalSecretFailures.hasFailure(kind: .model, id: file.objectId, in: LocalSecretFailures.fileURL(for: area)) {
             return .saveFailed
         }
-        if file.hasSecret == true {
+        if file.hasSecret == true || isIncomplete {
             return .missingOnDevice
         }
         return .available
@@ -486,7 +488,7 @@ extension ModelManager {
         let store = secretStore
         var mismatched: Set<String> = []
         for (key, file) in snapshot.files where !snapshot.deletedIds.contains(key) {
-            let liveSecret = store.readModelSecret(for: file.objectId)
+            let liveSecret = store.readModelSecret(for: file)
             let restored = CloudModelSecretSanitizer.restore(file: file, secret: liveSecret, allowUnboundOrigin: false)
             if restored.originMismatch {
                 mismatched.insert(key)
@@ -502,7 +504,7 @@ extension ModelManager {
         cloudDataArea.syncAreaIfNeeded(area)
         let lookup = cloudDataArea.file(for: identifier, areaRootPath: area?.rootURL.standardizedFileURL.path)
         guard !lookup.isDeleted, let file = lookup.file else { return nil }
-        let liveSecret = secretStore.readModelSecret(for: file.objectId)
+        let liveSecret = secretStore.readModelSecret(for: file)
         let mismatch = CloudModelSecretSanitizer.originMismatch(of: file, secret: liveSecret)
         cloudDataArea.updateEndpointOriginMismatch(id: file.objectId, isMismatched: mismatch != nil)
         return mismatch.map {
@@ -522,7 +524,7 @@ extension ModelManager {
         cloudDataArea.syncAreaIfNeeded(area)
         let lookup = cloudDataArea.file(for: identifier, areaRootPath: area?.rootURL.standardizedFileURL.path)
         guard !lookup.isDeleted, let file = lookup.file else { return }
-        guard let stored = secretStore.readModelSecret(for: file.objectId), !stored.isEmpty else { return }
+        guard let stored = secretStore.readModelSecret(for: file), !stored.isEmpty else { return }
         let liveSecret = CloudModelSecretSanitizer.confirmingOrigin(of: file, secret: stored)
         try secretStore.writeModelSecret(liveSecret, for: file.objectId)
         if let area {
@@ -604,7 +606,7 @@ extension ModelManager {
         // Data-area `.fdmodel` files override DB rows by objectId and hydrate live from Keychain (enforcing origin binding).
         var mismatchedIds: Set<String> = []
         for (key, file) in snapshot.files where !snapshot.deletedIds.contains(key) {
-            let liveSecret = store.readModelSecret(for: file.objectId)
+            let liveSecret = store.readModelSecret(for: file)
             let restored = CloudModelSecretSanitizer.restore(file: file, secret: liveSecret, allowUnboundOrigin: false)
             if restored.originMismatch { mismatchedIds.insert(key) }
             mergedByLowerId[key] = restored.model
@@ -622,7 +624,7 @@ extension ModelManager {
         let lookup = cloudDataArea.file(for: identifier, areaRootPath: area?.rootURL.standardizedFileURL.path)
         guard !lookup.isDeleted else { return nil }
         if let file = lookup.file {
-            let liveSecret = secretStore.readModelSecret(for: file.objectId)
+            let liveSecret = secretStore.readModelSecret(for: file)
             if let liveSecret, !liveSecret.isEmpty, let area {
                 let failureFile = LocalSecretFailures.fileURL(for: area)
                 if LocalSecretFailures.hasFailure(kind: .model, id: file.objectId, in: failureFile) {
@@ -642,6 +644,8 @@ extension ModelManager {
     func saveCloudModelInDataArea(
         _ model: CloudModel,
         secretPolicy: SmallFileSecretSavePolicy = .updateFromModel,
+        replacing row: CloudModelFile? = nil,
+        waitsForKey: Bool = false,
     ) {
         model.repairEmptyObjectIdIfNeeded()
         let area = dataAreaForCloudModels
@@ -659,12 +663,14 @@ extension ModelManager {
         let now = dateProvider()
         let nowMs = ConversationTimestamp.milliseconds(of: now)
         let previousMs = cloudDataArea.existingModifiedMs(for: model.objectId)
-        let modifiedMs = previousMs.map { max($0 + 1, nowMs) } ?? nowMs
+        let modifiedMs = previousMs.map { max(ConversationTimestamp.after($0), nowMs) } ?? nowMs
         model.markModified(now)
         model.update(\.removed, to: false)
 
         let rawFile = CloudModelFile(cloudModel: model, modifiedMs: modifiedMs, hasSecret: nil, stripSecrets: false)
         let store = secretStore
+        // The secret in use is the one that goes with the version that is replaced.
+        let replaced = existingFile ?? row ?? rawFile
 
         let file: CloudModelFile
         let expectsSecret: Bool
@@ -673,30 +679,62 @@ extension ModelManager {
         let hasUnsanitizableContent: Bool
 
         switch secretPolicy {
+        case .updateFromModel where waitsForKey:
+            // The entry for all devices has the key, and is not here to be changed. Only what was entered here is known.
+            let sanitized = CloudModelSecretSanitizer.sanitize(rawFile, isInAppEdit: true)
+            var cleaned = sanitized.file
+            cleaned.hasSecret = true
+            do {
+                if var entered = sanitized.secret {
+                    (entered.keptForMs, entered.waitsForKey) = (modifiedMs, true)
+                    try store.writeModelSecret(entered, for: model.objectId)
+                } else {
+                    try store.deleteLocalFallbackModelSecret(for: model.objectId)
+                }
+            } catch {
+                Logger.model.errorFile("[SmallFiles] cannot keep what was entered for model \(model.objectId): \(error.logCode)")
+                secretStateChangedPublisher.send(())
+                return
+            }
+            file = cleaned
+            secretPayload = nil
+            expectsSecret = true
+            shouldUpdateKeychain = false
+            hasUnsanitizableContent = sanitized.hasUnsanitizableContent
         case .updateFromModel:
-            let existingSecret = store.readModelSecret(for: model.objectId)
+            let existingSecret = store.readModelSecret(for: replaced)
             let sanitized = CloudModelSecretSanitizer.sanitize(rawFile, existingSecret: existingSecret, isInAppEdit: true)
-            file = sanitized.file
-            secretPayload = sanitized.secret
-            expectsSecret = sanitized.file.hasSecret == true
+            let saved = sanitized.secret ?? (existingSecret?.keptForMs == nil ? nil : ModelSecret())
+            secretPayload = saved.flatMap { existingSecret?.goingOn(with: $0, from: replaced.effectiveModifiedMs, to: modifiedMs) } ?? sanitized.secret
+            var cleaned = sanitized.file
+            // The other devices have one.
+            if secretPayload?.isKeyLeftBlank == true { cleaned.hasSecret = true }
+            file = cleaned
+            expectsSecret = cleaned.hasSecret == true
             shouldUpdateKeychain = true
             hasUnsanitizableContent = sanitized.hasUnsanitizableContent
         case let .preserveExisting(preservedHasSecret):
             let sanitized = CloudModelSecretSanitizer.sanitize(rawFile, existingSecret: nil, isInAppEdit: false)
             if sanitized.didExtractSecrets {
                 // Plaintext credentials were introduced during an edit: never write them to disk; move to Keychain.
-                let existingSecret = store.readModelSecret(for: model.objectId)
+                let existingSecret = store.readModelSecret(for: replaced)
                 let merged = CloudModelSecretSanitizer.sanitize(rawFile, existingSecret: existingSecret, isInAppEdit: false)
-                // An edit in the app: bound to the addresses as they are now.
+                // An edit in the app: bound to the addresses as they are now, unless the person has yet to be asked about them.
                 var mergedSecret = merged.secret
-                if mergedSecret?.expectsSecret == true {
+                if mergedSecret?.expectsSecret == true, CloudModelSecretSanitizer.originMismatch(of: replaced, secret: existingSecret) == nil {
                     let origin = CloudModelSecretSanitizer.normalizedEndpointOrigin(of: merged.file.endpoint)
                     mergedSecret?.boundEndpointOrigin = origin
                     mergedSecret?.boundModelListOrigin = CloudModelSecretSanitizer.trustedModelListOrigin(of: merged.file, endpointOrigin: origin)
                 }
-                file = merged.file
+                if let saved = mergedSecret, let own = existingSecret?.goingOn(with: saved, from: replaced.effectiveModifiedMs, to: modifiedMs) {
+                    mergedSecret = own
+                }
                 secretPayload = mergedSecret
                 expectsSecret = merged.file.hasSecret == true || preservedHasSecret
+                // The headers every model has are moved too: without a key beside them, there still is one on the other devices.
+                var preservedFile = merged.file
+                preservedFile.hasSecret = expectsSecret
+                file = preservedFile
                 // An unchanged secret is not written again: that could replace a newer one another device just saved.
                 shouldUpdateKeychain = mergedSecret != existingSecret
                 hasUnsanitizableContent = merged.hasUnsanitizableContent
@@ -707,6 +745,7 @@ extension ModelManager {
                 secretPayload = nil
                 expectsSecret = preservedHasSecret
                 shouldUpdateKeychain = false
+                store.goOnWithOwnModelSecret(from: replaced, to: modifiedMs)
                 hasUnsanitizableContent = sanitized.hasUnsanitizableContent
             }
         }
@@ -731,7 +770,8 @@ extension ModelManager {
                 }
             } else {
                 try? LocalSecretFailures.clearFailure(kind: .model, id: model.objectId, in: failureFile)
-                cloudDataArea.updateEndpointOriginMismatch(id: model.objectId, isMismatched: false)
+                let mismatch = CloudModelSecretSanitizer.originMismatch(of: file, secret: secretPayload)
+                cloudDataArea.updateEndpointOriginMismatch(id: model.objectId, isMismatched: mismatch != nil)
             }
         }
 
@@ -833,8 +873,9 @@ extension ModelManager {
         let existing: CloudModel
         let liveSecret: ModelSecret?
         let hadOriginMismatch: Bool
+        var replacedRow: CloudModelFile?
         if let file = lookup.file {
-            liveSecret = secretStore.readModelSecret(for: file.objectId)
+            liveSecret = secretStore.readModelSecret(for: file)
             if let liveSecret, !liveSecret.isEmpty, let area {
                 let failureFile = LocalSecretFailures.fileURL(for: area)
                 if LocalSecretFailures.hasFailure(kind: .model, id: file.objectId, in: failureFile) {
@@ -852,6 +893,12 @@ extension ModelManager {
             else { return }
             liveSecret = nil
             existing = row
+            var file = CloudModelFile(cloudModel: row, stripSecrets: false)
+            // Only the token and the headers were looked at.
+            file.hasSecret = nil
+            // Another device's key may be stored already.
+            _ = try? secretStore.keepModelSecretBesideAnother(of: file)
+            replacedRow = file
             hadOriginMismatch = false
         }
 
@@ -868,16 +915,23 @@ extension ModelManager {
             in: CloudModelFile(cloudModel: editable, stripSecrets: false),
         )
 
+        // The key is another device's, and was not entered here: what is written now would take its place everywhere.
+        let waitsForKey = {
+            guard sameObjectId, let file = lookup.file, file.hasSecret == true, !hadOriginMismatch, editable.token.isEmpty,
+                  liveSecret?.isEmpty != false || (liveSecret?.waitsForKey == true && liveSecret?.token.isEmpty == true)
+            else { return false }
+            return area.map { LocalSecretFailures.hasFailure(kind: .model, id: file.objectId, in: LocalSecretFailures.fileURL(for: $0)) } != true
+        }()
+
         let secretPolicy: SmallFileSecretSavePolicy
-        if !sameObjectId || updatesSecrets {
+        if waitsForKey {
+            let hasEntered = editableHasPlaintext || !editable.headers.isEmpty || liveSecret?.isEmpty == false
+            secretPolicy = secretFieldsChanged && hasEntered ? .updateFromModel : .preserveExisting(hasSecret: true)
+        } else if sameObjectId, hadOriginMismatch, editable.token.isEmpty {
+            // The key was withheld, not taken away: it stays, and so does the question about the address.
+            secretPolicy = .preserveExisting(hasSecret: lookup.file?.hasSecret == true || liveSecret?.expectsSecret == true)
+        } else if !sameObjectId || updatesSecrets {
             secretPolicy = .updateFromModel
-        } else if hadOriginMismatch {
-            // Never clobber an existing Keychain secret just because origin mismatch withheld hydration during edit.
-            if editableHasPlaintext {
-                secretPolicy = .updateFromModel
-            } else {
-                secretPolicy = .preserveExisting(hasSecret: lookup.file?.hasSecret == true || liveSecret?.expectsSecret == true)
-            }
         } else if let existingFile = lookup.file {
             let hasLocalFailure: Bool = if let area {
                 LocalSecretFailures.hasFailure(kind: .model, id: existing.objectId, in: LocalSecretFailures.fileURL(for: area))
@@ -889,7 +943,7 @@ extension ModelManager {
                 if liveKeychainMissing {
                     secretPolicy = .preserveExisting(hasSecret: existingFile.hasSecret == true || hasLocalFailure)
                 } else {
-                    secretPolicy = .preserveExisting(hasSecret: liveSecret?.expectsSecret == true)
+                    secretPolicy = .preserveExisting(hasSecret: liveSecret?.expectsSecret == true || liveSecret?.isKeyLeftBlank == true)
                 }
             } else if liveKeychainMissing, !tokenOrHeadersChanged, !editableHasPlaintext {
                 // Editing endpoint/body without pasting secrets on a device before Keychain arrived: keep remote Keychain intact.
@@ -901,7 +955,7 @@ extension ModelManager {
             secretPolicy = .updateFromModel
         }
 
-        saveCloudModelInDataArea(editable, secretPolicy: secretPolicy)
+        saveCloudModelInDataArea(editable, secretPolicy: secretPolicy, replacing: replacedRow, waitsForKey: waitsForKey)
     }
 
     func removeCloudModelInDataArea(identifier: CloudModelIdentifier) {

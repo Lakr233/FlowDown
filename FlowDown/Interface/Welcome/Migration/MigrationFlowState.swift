@@ -245,9 +245,9 @@ struct MigrationProgressViewState: Equatable, Sendable {
         let footer: String? = if deleted <= 0 {
             nil
         } else if deleted == 1 {
-            String(localized: "1 more was deleted by you and was not moved again.")
+            String(localized: "1 more was deleted on this or another device and was not moved again.")
         } else {
-            String(format: String(localized: "%lld more were deleted by you and were not moved again."), deleted)
+            String(format: String(localized: "%lld more were deleted on this or another device and were not moved again."), deleted)
         }
         return MigrationStepGroup(
             place: .device,

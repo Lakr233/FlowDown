@@ -26,6 +26,11 @@ public protocol LegacyDatabaseReading: AnyObject {
     /// What is lost of the database, and nil when it is whole. The rows that can be read are then in the answers of the other
     /// queries.
     func legacyDamage() throws -> LegacyDatabaseDamage?
+    /// Whether `legacyDamage` is what the check of the database does not see: it was found while it was read, and what was read
+    /// before may not be all there is.
+    var hasHiddenDamage: Bool { get }
+    /// Reads it as damaged from the beginning, as that was found when the database was like this. Nothing when it is another one by now.
+    func expectHiddenDamage(_ found: OldDatabaseFingerprint?)
 
     func legacyAllCloudModels() throws -> [LegacyCloudModelRow]
     func legacyAllMCPServers() throws -> [LegacyMCPServerRow]
@@ -34,6 +39,8 @@ public protocol LegacyDatabaseReading: AnyObject {
     func legacyConversationIdentifiers() throws -> [Conversation.ID]
     func legacyConversationChangeDates() throws -> [Conversation.ID: Date]
     func legacyConversationSnapshot(identifier: Conversation.ID) throws -> LegacyConversationSnapshot?
+    /// The same without attachments and with nothing of the messages but their ids, dates and whether they are removed.
+    func legacyConversationDates(identifier: Conversation.ID) throws -> LegacyConversationSnapshot?
     func legacyModelLookup(localModels: [String: String]) throws -> LegacyConversationConverter.ModelLookup
     func legacyConversationLowerIds(forMessageLowerIds lowerIds: Set<String>) -> Set<String>
     func legacyMessageLowerIds(forAttachmentLowerIds lowerIds: Set<String>) -> Set<String>
@@ -71,6 +78,11 @@ public extension LegacyDatabaseReading {
 
     func forgetError() {}
     func legacyDamage() throws -> LegacyDatabaseDamage? { nil }
+    var hasHiddenDamage: Bool { false }
+    func expectHiddenDamage(_: OldDatabaseFingerprint?) {}
+    func legacyConversationDates(identifier: Conversation.ID) throws -> LegacyConversationSnapshot? {
+        try legacyConversationSnapshot(identifier: identifier)
+    }
 
     func legacyModelLookup() throws -> LegacyConversationConverter.ModelLookup {
         try legacyModelLookup(localModels: [:])
@@ -238,6 +250,11 @@ public final class LegacySQLiteReader: LegacyDatabaseReading, @unchecked Sendabl
         var usedSnapshotCopy = false
         /// Set when it is damaged, and read as far as that goes (`readsDamaged`).
         var damage: LegacyDatabaseDamage?
+        /// The database as it was when it turned out to be damaged where the check sees nothing. Kept when it is closed.
+        var hiddenDamage: OldDatabaseFingerprint?
+        /// How much older than it is a message or an attachment of a damaged one counts (`damagedAge`). Where the check sees nothing, what
+        /// can be read is whole, and may have been moved before without the message it hangs under: as old as then, it goes back to that one.
+        var damagedRowAge: TimeInterval { hiddenDamage == nil ? LegacySQLiteReader.damagedAge : 0 }
         /// Why nothing at all can be read of a damaged one. Queries then find it empty.
         var unreadableError: (any Error)?
         var schema: SchemaInfo?
@@ -296,6 +313,19 @@ public final class LegacySQLiteReader: LegacyDatabaseReading, @unchecked Sendabl
 
     public func forgetError() {
         stateLock.withLock { if $0.openError != nil { Self.closeLocked(&$0) } }
+    }
+
+    public var hasHiddenDamage: Bool {
+        stateLock.withLock { $0.hiddenDamage != nil && $0.damage != nil }
+    }
+
+    public func expectHiddenDamage(_ found: OldDatabaseFingerprint?) {
+        guard readsDamaged, let found, found == OldDatabaseFingerprint(databaseAt: databaseLocation) else { return }
+        stateLock.withLock { state in
+            guard state.hiddenDamage != found else { return }
+            if state.damage == nil { Self.closeLocked(&state) }
+            state.hiddenDamage = found
+        }
     }
 
     // MARK: Active Snapshot Protection (DataMaintenance Clean Up)
@@ -359,6 +389,7 @@ public final class LegacySQLiteReader: LegacyDatabaseReading, @unchecked Sendabl
             } catch let error as LegacySQLiteError where readsDamaged && state.damage == nil && error.saysDamaged {
                 // The check does not see everything, for example an index that does not fit its table.
                 Self.closeLocked(&state)
+                state.hiddenDamage = OldDatabaseFingerprint(databaseAt: databaseLocation)
                 guard let (db, schema) = try openDamagedLocked(&state) else { return nil }
                 return try body(db, schema, &state)
             } catch let error as LegacySQLiteError {
@@ -393,6 +424,9 @@ public final class LegacySQLiteReader: LegacyDatabaseReading, @unchecked Sendabl
 
         do {
             try validateHeader(at: databaseLocation)
+            if let hidden = state.hiddenDamage, hidden == OldDatabaseFingerprint(databaseAt: databaseLocation) {
+                throw LegacySQLiteError.corruptDatabase("found while it was read")
+            }
 
             let walURL = URL(fileURLWithPath: databaseLocation.path + "-wal")
             let journalURL = URL(fileURLWithPath: databaseLocation.path + "-journal")

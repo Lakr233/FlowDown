@@ -31,6 +31,10 @@ final class OldDataDeletionRun {
         var itemsRead = 0
         /// Nobody is signed in to iCloud: nothing is deleted there.
         var isOnlyOnDevice = false
+        /// The old database is another iCloud account's, and stays on this device.
+        var isOnlyInICloud = false
+        /// Everything was erased: the old iCloud history goes unread, and nothing is moved first.
+        var isHistoryErased = false
     }
 
     /// What the question said.
@@ -41,6 +45,8 @@ final class OldDataDeletionRun {
         var isDatabaseUnreadable = false
         /// The old database as it was when what 5.x wrote to it after everything was erased was counted: that goes, too.
         var writtenSinceErase: OldDatabaseFingerprint?
+        /// Everything was erased: what other devices added to the old iCloud data since goes unread.
+        var isHistoryErased = false
     }
 
     /// `failed` until a page has said so, `done` until that page was ended with its button.
@@ -73,6 +79,11 @@ final class OldDataDeletionRun {
         phase.send(.none)
     }
 
+    /// Whether to ask again before the one that failed is tried once more: what the question said may no longer be all there is to say.
+    var asksAgain: Bool {
+        if case let .failed(error) = phase.value { error as? LegacyDataCleanupError == .notChecked } else { false }
+    }
+
     /// Whether the last one failed and no page has said so, or its own page still does. That page is for it from now on.
     func showsFailureOnOwnPage() -> Bool {
         guard case .failed = phase.value else { return false }
@@ -95,7 +106,7 @@ final class OldDataDeletionRun {
         self.hasOwnPage = hasOwnPage
         self.asked = asked
         self.delete = delete
-        progress.send(Progress())
+        progress.send(Progress(isHistoryErased: asked.isHistoryErased))
         phase.send(.running)
         return Task {
             do {
@@ -109,9 +120,9 @@ final class OldDataDeletionRun {
         }
     }
 
-    /// The one that failed, once more.
-    func startAgain() {
+    /// The one that failed, once more. `answer` is what the question said when it was asked again.
+    func startAgain(asked answer: Asked? = nil) {
         guard let delete else { return }
-        start(onOwnPage: hasOwnPage, asked: asked, delete)
+        start(onOwnPage: hasOwnPage, asked: answer ?? asked, delete)
     }
 }

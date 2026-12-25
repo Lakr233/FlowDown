@@ -232,7 +232,8 @@ class CloudModelEditorController: SettingPageController {
             message: "This token is sent as a Bearer credential in the Authorization header. Leave it blank if the endpoint does not require authentication.",
             placeholder: "Bearer token", text: currentModel.token,
         ) { [weak self] newToken in
-            guard let self else { return }
+            // An empty field that stays empty says nothing: the key may not be on this device yet.
+            guard let self, !newToken.isEmpty || !oldToken.isEmpty else { return }
             ModelManager.shared.editCloudModel(identifier: currentModel.id, updatesSecrets: true) { $0.update(\.token, to: newToken) }
             refreshSecretIndicators()
             if let updated = ModelManager.shared.cloudModel(identifier: currentModel.id) { _ = serverModelListLoader.load(.init(model: updated)) }

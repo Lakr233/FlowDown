@@ -661,7 +661,7 @@ final class FilesCopyKeeper: @unchecked Sendable {
                 }
             }
             // The key never gets into the App Group, not for a moment: only what is safe to hand out is written.
-            switch FilesModelFile(data: data, storedSecret: ModelManager.shared.secretStore.readModelSecret(for: id)) {
+            switch FilesModelFile(data: data, storedSecrets: ModelManager.shared.secretStore.allModelSecrets(for: id)) {
             case let .usable(_, data, isCleaned):
                 putModel(name, data, isCleaned ? .cleaned : .copied, stamp: stamp, &pass)
             case let .unusable(keepsKey, payload, shown):

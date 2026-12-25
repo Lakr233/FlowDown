@@ -19,6 +19,7 @@ struct DeleteOldDataConfirmationTests {
     private static let usual = "This deletes the data an earlier version of FlowDown kept on this device and in iCloud. It can't be undone. Devices still using an earlier version of FlowDown will no longer see this data. Your data in this version is not affected."
     private static let onlyDevice = "This deletes the data an earlier version of FlowDown kept on this device. It can't be undone. Your data in this version is not affected."
     private static let unreadable = "The old data can't be read. Conversations in it may not be in this version, and they can't be recovered after this."
+    private static let unread = "Anything other devices added with an earlier version of FlowDown since you erased all data has not been moved to this version and will be deleted too."
     private static let one = "The old data still has 1 conversation that is not in this version. It can't be recovered after this."
     private static let many = "The old data still has %lld conversations that are not in this version. They can't be recovered after this."
 
@@ -95,7 +96,7 @@ struct DeleteOldDataConfirmationTests {
             try await device.eraseKeepingOldDatabase()
             try #require(device.conversationIds(in: area).isEmpty && AppEnvironment.current.legacyDatabase.hasLegacyDatabase)
             #expect(await LegacyDataCleanup.conversationsNotInThisVersion() == 0)
-            #expect(await LegacyDataCleanup.confirmation().message == Self.usualText)
+            #expect(await LegacyDataCleanup.confirmation().message == String(localized: String.LocalizationValue(Self.unread)) + "\n\n" + Self.usualText)
         }
     }
 
@@ -181,7 +182,7 @@ struct DeleteOldDataConfirmationTests {
             let onlyDevice = strings.localizedString(forKey: Self.onlyDevice, value: "", table: nil)
             #expect(language == "en" ? onlyDevice == Self.onlyDevice : !onlyDevice.isEmpty && onlyDevice != Self.onlyDevice, "\(language)")
             #expect(!onlyDevice.contains("iCloud") && !onlyDevice.contains("\u{2014}"), "\(language): \(onlyDevice)")
-            for key in [Self.one, Self.many, Self.unreadable] {
+            for key in [Self.one, Self.many, Self.unreadable, Self.unread] {
                 let text = strings.localizedString(forKey: key, value: "", table: nil)
                 #expect(language == "en" ? text == key : !text.isEmpty && text != key, "\(language): \(text)")
                 #expect(text.contains("%lld") == (key == Self.many), "\(language): \(text)")

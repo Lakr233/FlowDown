@@ -7,7 +7,9 @@ FlowDown respects your privacy and is committed to protecting your personal info
 ## FlowDown Team Privacy Policy
 
 - **No Data Collection**: FlowDown developers do not collect, store, or transmit any of your personal information or usage data.
-- **All Data Stays Local**: All content and configurations you create remain entirely on your device.
+- **Data Stays on Your Device**: The content and configurations you create stay on your device unless you turn on iCloud Sync or send content to a model service or tool yourself.
+- **Optional iCloud Sync**: iCloud Sync is off by default. When it is on, your conversations with their images and files, your model and MCP server settings, and your chat templates are stored in your own iCloud. We cannot access them. You can turn it off in Settings at any time.
+- **API Keys**: API keys are stored in the system Keychain. If you use iCloud Keychain, Apple syncs them to your other devices, whether or not iCloud Sync is on.
 - **No Telemetry**: We do not track your usage, behavior patterns, or any other analytical data.
 - **No Crash Reports**: We do not collect crash reports or any diagnostic information.
 
@@ -25,4 +27,4 @@ We may update this privacy policy from time to time. Updates will be posted in t
 
 If you have any questions or suggestions regarding this privacy policy, please contact us through the application.
 
-_Last updated: August 12, 2026_
+_Last updated: December 25, 2026_

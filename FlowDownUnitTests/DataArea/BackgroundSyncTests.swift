@@ -315,7 +315,7 @@ struct BackgroundSyncTests {
             let modes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String] ?? []
             #expect(modes.contains("fetch"))
             #expect(modes.contains("processing"))
-            #expect(modes.contains("remote-notification"))
+            #expect(!modes.contains("remote-notification"), "nothing asks for remote pushes")
             #expect(!modes.contains("audio"))
 
             let permitted = Bundle.main.object(forInfoDictionaryKey: "BGTaskSchedulerPermittedIdentifiers") as? [String] ?? []

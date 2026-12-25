@@ -141,7 +141,7 @@ public enum SmallFileStore {
                previous.sha256 != currentHash,
                modelFile.effectiveModifiedMs <= previous.modifiedMs
             {
-                let bumpedMs = max(previous.modifiedMs + 1, ConversationTimestamp.milliseconds(of: Date()))
+                let bumpedMs = max(ConversationTimestamp.after(previous.modifiedMs), ConversationTimestamp.milliseconds(of: Date()))
                 modelFile.modifiedMs = bumpedMs
                 modelFile.modified = Date(timeIntervalSince1970: Double(bumpedMs) / 1000.0)
                 data = try modelFile.encode()
@@ -467,7 +467,7 @@ public enum SmallFileStore {
             && previous!.sha256 != currentHash
             && modelFile.effectiveModifiedMs <= previous!.modifiedMs
         if handEditedWithoutTimestampBump, let previous {
-            let bumpedMs = max(previous.modifiedMs + 1, ConversationTimestamp.milliseconds(of: Date()))
+            let bumpedMs = max(ConversationTimestamp.after(previous.modifiedMs), ConversationTimestamp.milliseconds(of: Date()))
             modelFile.modifiedMs = bumpedMs
             modelFile.modified = Date(timeIntervalSince1970: Double(bumpedMs) / 1000.0)
         }
@@ -475,7 +475,7 @@ public enum SmallFileStore {
         let hasSecrets = CloudModelSecretSanitizer.hasPlaintextSecrets(in: modelFile)
         if hasSecrets {
             if let secretStore, !area.access.isReadOnly {
-                let existing = secretStore.readModelSecret(for: modelFile.objectId)
+                let existing = secretStore.readModelSecret(for: modelFile)
                 let sanitized = CloudModelSecretSanitizer.sanitize(modelFile, existingSecret: existing, isInAppEdit: false)
                 if !sanitized.hasUnsanitizableContent, sanitized.didExtractSecrets {
                     let failureFile = LocalSecretFailures.fileURL(for: area)
@@ -577,7 +577,7 @@ public enum SmallFileStore {
                CloudModelSecretSanitizer.hasPlaintextSecrets(in: winner.data)
                || CloudModelSecretSanitizer.hasPlaintextSecrets(in: winnerModel)
             {
-                let existing = secretStore?.readModelSecret(for: winnerModel.objectId)
+                let existing = secretStore?.readModelSecret(for: winnerModel)
                 let sanitized = CloudModelSecretSanitizer.sanitize(winnerModel, existingSecret: existing, isInAppEdit: false)
                 if let secretStore, sanitized.didExtractSecrets || sanitized.secretChanged {
                     let failureFile = LocalSecretFailures.fileURL(for: area)
