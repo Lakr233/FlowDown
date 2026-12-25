@@ -91,7 +91,7 @@ struct FDConvReviewFourteenTests {
         ]
         try Self.withStore(records) { store, root throws in
             #expect(R10.shown(store) == ["u1", "s3", "b3"], "\(what): \(R10.shown(store))")
-            #expect(FDConvDisplayRows.branchVersions(of: store.tree)["b3"]?.map { $0["document"] as? String } == ["first"], "\(what)")
+            #expect(FDConvDisplayRows.branchVersions(of: store.tree)["b3"]?.map { $0["document"] as? String } == ["two", "first"], "\(what)")
             let written = try Self.selectsWritten(store) { try Self.delete("b3", way, in: store) }
             let kept = ["u1", "s2"] + newer.records.map(\.id) + ["u2", "x2"]
             #expect(R10.shown(store) == kept, "\(what): \(R10.shown(store))")
@@ -105,7 +105,7 @@ struct FDConvReviewFourteenTests {
 
     /// The PM's Medium 1 in the session: "Read my notes." answered (A), retried with tools on and stopped after the call
     /// (or at the tool round limit): C, with no reply row. "Continue." answered below C, then a retry B from "Read my
-    /// notes.", whose switcher lists A only. B deleted (either way): commit 14 opened A, and "Continue." and its answer
+    /// notes.", whose switcher lists A, and C for what was written below it. B deleted (either way): commit 14 opened A, and "Continue." and its answer
     /// were gone. Now C's branch stays with "Continue." and its answer, after a reopen too, and the next message goes on
     /// below that answer, its request carrying C's tool step.
     @Test(arguments: R12.Ending.allCases, R12.Setup.all) @MainActor
@@ -137,7 +137,7 @@ struct FDConvReviewFourteenTests {
 
             try await R12.retry(h, from: "user Read my notes.") { h.rows.contains("assistant B.") }
             #expect(E.rows(h) == ["user Read my notes.", "assistant B."], "\(h.rows)")
-            #expect(try A.versions(h, "assistant B.") == ["A."], "C has no reply row in its turn: no version")
+            #expect(try A.versions(h, "assistant B.") == ["Two.", "A."], "C has no reply row in its turn, but the user wrote below it")
             let b = try A.row(h, "assistant B.").objectId
 
             setup.way.run(b, h)

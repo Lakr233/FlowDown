@@ -288,7 +288,7 @@ enum MenuPlanner {
         if ref.canExport {
             group1.append(.item(MenuLayout.item(.exportAttachment)))
         }
-        if !readOnly {
+        if !readOnly, ref.canAddToInput {
             group1.append(.item(MenuLayout.item(.addAttachmentToInput)))
         }
         return MenuPlan(header: ref.fileName, sections: [group1])

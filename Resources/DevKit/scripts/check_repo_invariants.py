@@ -452,17 +452,19 @@ def check_product_name_localization(root: Path, tracked_files: list[str]) -> lis
                         f"'{PRODUCT_NAME_EN}' [{lang}] must be '{PRODUCT_NAME_EN}', got {val!r}"
                     )
 
-    zh_privacy = root / "FlowDown/BundledResources/zh-Hans.lproj/PrivacyPolicy.md"
-    if zh_privacy.is_file():
+    for lang in ZH_LOCALES:
+        zh_privacy = root / f"FlowDown/BundledResources/{lang}.lproj/PrivacyPolicy.md"
+        if not zh_privacy.is_file():
+            continue
         for i, line in enumerate(zh_privacy.read_text(encoding="utf-8").splitlines(), 1):
             if f" {PRODUCT_NAME_ZH}" in line or f"{PRODUCT_NAME_ZH} " in line:
                 violations.append(
-                    f"FlowDown/BundledResources/zh-Hans.lproj/PrivacyPolicy.md:{i}: "
+                    f"FlowDown/BundledResources/{lang}.lproj/PrivacyPolicy.md:{i}: "
                     f"[product_name_localization] spaces around '{PRODUCT_NAME_ZH}'"
                 )
             if FLOWDOWN_WORD_RE.search(_strip_allowed_prose_tokens(line)):
                 violations.append(
-                    f"FlowDown/BundledResources/zh-Hans.lproj/PrivacyPolicy.md:{i}: "
+                    f"FlowDown/BundledResources/{lang}.lproj/PrivacyPolicy.md:{i}: "
                     f"[product_name_localization] uses '{PRODUCT_NAME_EN}' instead of '{PRODUCT_NAME_ZH}'"
                 )
 
@@ -1708,6 +1710,55 @@ def check_menu_unification_guards(
     return violations
 
 
+LOG_CALL_RE = re.compile(
+    r"(?<!func )\b(?:debugFile|infoFile|errorFile)\s*\(|\bSyncLog\.(?:info|error)\s*\(|"
+    r"\blog\s*\((?=\s*\.(?:debug|info|error)\b)|"
+    r"\b[lL]ogger(?:\.\w+)?\.(?:log|debug|info|notice|warning|error|fault|critical)\s*\("
+)
+LOG_PRIVACY_RE = re.compile(r"\s*,\s*privacy\s*:.*\Z", re.S)
+LOG_ERROR_TEXT_RE = re.compile(
+    r"\A(?:\w+\.)*(?:e|error|\w+Error)\Z|\.localizedDescription\b|"
+    r"\bString\(\s*(?:describing|reflecting)\s*:\s*(?:\w+\.)*(?:e|error|\w+Error)\b"
+)
+LOG_FILE_NAME_RE = re.compile(
+    r"\A(?:path|(?:\w+\.)*(?:relPath|relativePath|packagePath|package|packageURL))\Z|"
+    r"\A(?:\w+\.)*(?:package|packageURL)\.(?:path|lastPathComponent)\Z"
+)
+
+
+def check_log_privacy(root: Path, tracked_files: list[str]) -> list[str]:
+    """A person sends the log with a report: no error's own text and no name a person gave to a conversation's file."""
+    violations: list[str] = []
+    for rel in tracked_files:
+        if not (rel.startswith(("FlowDown/", "FlowDownFileProvider/", "Frameworks/Storage/Sources/")) and rel.endswith(".swift")):
+            continue
+        path = root / rel
+        if not path.is_file():
+            continue
+        code = path.read_text(encoding="utf-8")
+        for call in LOG_CALL_RE.finditer(code):
+            if code[code.rfind("\n", 0, call.start()) + 1 : call.start()].lstrip().startswith("//"):
+                continue
+            extracted = _extract_balanced_parens(code, call.end() - 1)
+            if not extracted:
+                continue
+            args, _ = extracted
+            for opening in re.finditer(r"\\\(", args):
+                inner = _extract_balanced_parens(args, opening.end() - 1)
+                if not inner:
+                    continue
+                value = LOG_PRIVACY_RE.sub("", inner[0]).strip()
+                if LOG_ERROR_TEXT_RE.search(value):
+                    advice = "log the error's code (`error.logCode`), its text may hold a name or an address"
+                elif LOG_FILE_NAME_RE.search(value):
+                    advice = "log `SyncLog.package(...)`, a person may have named the file or its folder"
+                else:
+                    continue
+                line_no = line_number_for_offset(code, call.end() + opening.start())
+                violations.append(f"{rel}:{line_no}: [log_privacy] `{value}` in a log line: {advice}")
+    return violations
+
+
 CHECKS = [
     ("product_name_localization", check_product_name_localization),
     ("no_api_key_text", check_no_api_key_text),
@@ -1724,6 +1775,7 @@ CHECKS = [
     ("structural_hygiene", check_structural_hygiene),
     ("english_code_text", check_english_code_text),
     ("menu_unification_guards", check_menu_unification_guards),
+    ("log_privacy", check_log_privacy),
 ]
 
 

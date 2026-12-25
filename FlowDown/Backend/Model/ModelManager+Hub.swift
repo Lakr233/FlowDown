@@ -12,6 +12,7 @@ extension ModelManager {
             transport: transport,
             stagingDir: tempDirForDownloadLocalModel(model_identifier: repository),
             modelsDir: localModelDir,
+            folderName: { [localModelFolders] in try localModelFolders.folderName(for: $0) },
         )
     }
 

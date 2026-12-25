@@ -6,6 +6,7 @@ import ConfigurableKit
 import Foundation
 import KWWKAgent
 import KWWKAI
+import OrderedCollections
 import os
 @testable import Storage
 import Testing
@@ -428,6 +429,210 @@ struct SwitchedWhileInUseTests {
         }
     }
 
+    @Test(arguments: Switch.allCases) @MainActor
+    func `what is changed during the switch is there when the app is closed before it is over`(_ change: Switch) async throws {
+        try await Self.withDevice("changed-closed", before: change) { device in
+            let manager = ConversationManager.shared
+            let id = await Self.makeChat("Bread", on: device).id
+            manager.editConversation(identifier: id) { $0.update(\.isFavorite, to: true) }
+            await device.settle()
+            if change != .off { _ = await Self.makeModel(on: device) }
+            let hold = change == .off ? Hold { $0.path.contains("/LocalData/Conversations/") } : Hold(at: device.placeAfterConversations)
+            defer { hold.end() }
+            let switching = Task { try await change.make(on: device) }
+            try await hold.reached()
+            manager.editConversation(identifier: id) { $0.update(\.title, to: "Rye bread") }
+            manager.editConversation(identifier: id) { $0.update(\.isFavorite, to: false) }
+
+            // The files as they are now, and the stored choice.
+            let sandbox = device.sandbox, isSyncOn = SyncSettings.isSyncEnabled
+            let places = [("closed-support", sandbox.directories.applicationSupport), ("closed-container", sandbox.container)]
+            for (name, place) in places { try FileManager.default.copyItem(at: place, to: sandbox.folder.appendingPathComponent(name)) }
+            hold.end()
+            _ = try await switching.value
+            var failure: Error?
+            await device.startAgain {
+                do {
+                    for (name, place) in places {
+                        try FileManager.default.removeItem(at: place)
+                        try FileManager.default.copyItem(at: sandbox.folder.appendingPathComponent(name), to: place)
+                    }
+                    SyncSettings.setSyncEnabled(isSyncOn)
+                } catch { failure = error }
+            }
+            if let failure { throw failure }
+            await DataAreaSwitchCoordinator.shared.runSerializedOperation {}
+            await device.settle()
+
+            let area = try #require(FDConvDataArea.activeArea)
+            try #require(area.kind == .iCloud)
+            let shown = try #require(manager.conversation(identifier: id))
+            #expect(shown.title == "Rye bread" && !shown.isFavorite)
+            let package = try #require(FDConvStore.existingPackage(conversationId: id, root: area.conversationsURL))
+            let isWaiting = { !PendingConversationEdits.all(in: PendingConversationEdits.fileURL(root: area.conversationsURL)).isEmpty }
+            try? await ConvTest.waitUntil(timeout: .seconds(15)) { !isWaiting() }
+            #expect(!isWaiting())
+            let info = try ConversationInfo(contents: ConvArea.contents(package))
+            #expect(info.title == "Rye bread" && info.isFavorite == false)
+        }
+    }
+
+    /// `duringSwitch`: while the account changes, or in a menu that is still open after it. The conversation is not in the list then.
+    @Test(arguments: [true, false]) @MainActor
+    func `a favourite and an icon taken back while the account changes are gone once the conversation is back`(duringSwitch: Bool) async throws {
+        try await Self.withDevice("taken-back-\(duringSwitch)", before: .off) { device in
+            let manager = ConversationManager.shared
+            let id = await Self.makeChat("Bread", on: device).id
+            manager.editConversation(identifier: id) {
+                $0.update(\.isFavorite, to: true)
+                $0.update(\.icon, to: ConversationIcon.data(emoji: "🍞"))
+            }
+            await device.settle()
+            func takeBack() {
+                manager.editConversation(identifier: id) { $0.update(\.isFavorite, to: false) }
+                manager.editConversation(identifier: id) { $0.update(\.icon, to: .init()) }
+            }
+
+            let other = device.containerB
+            let hold = Hold { $0.path.contains("/containerB/") }
+            defer { hold.end() }
+            let switching = Task { try await device.changeAccount(container: other, token: DataAreaSandbox.tokenB) }
+            try await hold.reached()
+            if duringSwitch { takeBack() }
+            hold.end()
+            _ = try await switching.value
+            try #require(manager.conversation(identifier: id) == nil)
+            if !duringSwitch { takeBack() }
+            await device.settle()
+
+            let own = try await device.changeAccount(container: device.sandbox.container, token: DataAreaSandbox.tokenA)
+            let package = try #require(FDConvStore.existingPackage(conversationId: id, root: own.conversationsURL))
+            try? await ConvTest.waitUntil(timeout: .seconds(15)) { (try? ConversationInfo(contents: ConvArea.contents(package)).isFavorite) == false }
+            await device.settle()
+            let shown = try #require(manager.conversation(identifier: id))
+            #expect(shown.title == "Bread" && !shown.isFavorite && shown.icon.isEmpty)
+            let info = try ConversationInfo(contents: ConvArea.contents(package))
+            #expect(info.isFavorite == false && info.icon == .removed)
+        }
+    }
+
+    @Test(arguments: Switch.allCases, [false, true]) @MainActor
+    func `a conversation deleted during the switch stays deleted, also when the app is closed before it is over`(_ change: Switch, isClosed: Bool) async throws {
+        try await Self.withDevice("deleted-meanwhile-\(isClosed)", before: change) { device in
+            let id = await Self.makeChat("Bread", on: device).id, kept = await Self.makeChat("Milk", on: device).id
+            _ = await Self.makeModel(on: device)
+            let path = try #require(ConversationManager.shared.files.packagePath(for: id))
+            let hold = change == .off ? Hold { $0.path.contains("/LocalData/Models/") } : Hold(at: device.placeAfterConversations)
+            defer { hold.end() }
+            let switching = Task { try await change.make(on: device) }
+            try await hold.reached()
+            let sandbox = device.sandbox
+            let next = change == .off ? sandbox.directories.localData : sandbox.container.appendingPathComponent("FlowDown", isDirectory: true)
+            // Not read: the queue is held.
+            let copy = next.appendingPathComponent("Conversations/\(path)", isDirectory: true)
+            try #require(FileManager.default.fileExists(atPath: copy.path), "control: it is in the next data area")
+            ConversationManager.shared.deleteConversation(identifier: id)
+            #expect(Array(ConversationManager.shared.conversations.value.keys) == [kept])
+
+            let isSyncOn = SyncSettings.isSyncEnabled
+            let places = [("closed-support", sandbox.directories.applicationSupport), ("closed-container", sandbox.container)]
+            if isClosed {
+                for (name, place) in places { try FileManager.default.copyItem(at: place, to: sandbox.folder.appendingPathComponent(name)) }
+            }
+            hold.end()
+            _ = try await switching.value
+            await device.settle()
+            var failure: Error?
+            if isClosed {
+                await device.startAgain {
+                    do {
+                        for (name, place) in places {
+                            try FileManager.default.removeItem(at: place)
+                            try FileManager.default.copyItem(at: sandbox.folder.appendingPathComponent(name), to: place)
+                        }
+                        SyncSettings.setSyncEnabled(isSyncOn)
+                    } catch { failure = error }
+                }
+            }
+            if let failure { throw failure }
+            try await Self.expectDeleted(id, kept: kept, on: device)
+            await device.startAgain()
+            try await Self.expectDeleted(id, kept: kept, on: device)
+            // Turned off, the iCloud data still has it until sync is on again.
+            if change == .off, !isClosed {
+                _ = try await device.setSync(true)
+                try await Self.expectDeleted(id, kept: kept, on: device)
+            }
+        }
+    }
+
+    @Test @MainActor
+    func `a conversation deleted while the account changes stays deleted in its account, and the other one gets nothing of it`() async throws {
+        try await Self.withDevice("deleted-other-account", before: .off) { device in
+            let id = await Self.makeChat("Bread", on: device).id, kept = await Self.makeChat("Milk", on: device).id
+            let hold = Hold { $0.path.contains("/containerB/") }
+            defer { hold.end() }
+            let switching = Task { try await device.changeAccount(container: device.containerB, token: DataAreaSandbox.tokenB) }
+            try await hold.reached()
+            ConversationManager.shared.deleteConversation(identifier: id)
+            hold.end()
+            let other = try await switching.value
+            try #require(other.kind == .iCloud)
+            #expect(DataAreaSandbox.snapshot(of: device.containerB).keys.filter { $0.contains(id) } == [])
+            _ = try await device.changeAccount(container: device.sandbox.container, token: DataAreaSandbox.tokenA)
+            try await Self.expectDeleted(id, kept: kept, on: device)
+        }
+    }
+
+    @MainActor
+    private static func expectDeleted(
+        _ id: Conversation.ID, kept: Conversation.ID, on device: SyncedDevice, sourceLocation: SourceLocation = #_sourceLocation,
+    ) async throws {
+        await DataAreaSwitchCoordinator.shared.runSerializedOperation {}
+        await device.settle()
+        let area = try #require(FDConvDataArea.activeArea, sourceLocation: sourceLocation)
+        #expect(Array(ConversationManager.shared.conversations.value.keys) == [kept], sourceLocation: sourceLocation)
+        #expect(device.conversationIds(in: area) == [kept], sourceLocation: sourceLocation)
+        let root = area.conversationsURL
+        #expect(ConversationDeletion.marker(at: ConversationDeletion.markerURL(root: root, conversationId: id)) != nil, sourceLocation: sourceLocation)
+        #expect(FDConvStore.pendingDeletions(in: FDConvStore.pendingDeletionsURL(root: root)).isEmpty, sourceLocation: sourceLocation)
+    }
+
+    /// The switch waits for a reply to stop, and the conversation opened meanwhile for the switch. It is new: its file is there, and
+    /// iCloud has not listed it yet.
+    @Test @MainActor
+    func `what is changed in a conversation opened before the files are moved does not wait for the switch`() async throws {
+        let makeScanner = ConversationManager.makePackageScanner
+        defer { ConversationManager.makePackageScanner = makeScanner }
+        ConversationManager.makePackageScanner = { area in
+            if area.kind == .iCloud { ConversationIndexTests.FakeScanner() } else { LocalDirectoryPackageScanner(area: area) }
+        }
+        try await Self.withUnstoppableReply("changed-early", before: .off) { device, _, reply in
+            let id = await Self.makeChat("Butter", on: device).id
+            try #require(ConversationManager.shared.files.isMadeHere(id))
+            ConversationSessionManager.shared.invalidateSession(for: id)
+            await DataAreaQueue.drainAllQueues()
+            let area = try #require(FDConvDataArea.activeArea)
+            let package = try #require(FDConvStore.existingPackage(conversationId: id, root: area.conversationsURL))
+
+            let switching = Task { try await device.setSync(false) }
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { DataAreaSwitchCoordinator.shared.isHoldingChats }
+            try #require(ConversationSessionManager.shared.session(for: id).engine?.waitsForSwitch == true)
+            ConversationManager.shared.editConversation(identifier: id) { $0.update(\.title, to: "Salted butter") }
+            try #require(!ConversationManager.shared.isMovingConversationFiles, "control: before the files are moved")
+            try? await ConvTest.waitUntil(timeout: .seconds(5)) { (try? ConversationInfo(contents: ConvArea.contents(package)).title) == "Salted butter" }
+            let isOver = !DataAreaSwitchCoordinator.shared.isHoldingChats
+            #expect(try !isOver && ConversationInfo(contents: ConvArea.contents(package)).title == "Salted butter")
+
+            reply.door.open()
+            let local = try await switching.value
+            await device.settle()
+            #expect(ConversationManager.shared.conversation(identifier: id)?.title == "Salted butter")
+            let copy = try #require(FDConvStore.existingPackage(conversationId: id, root: local.conversationsURL))
+            #expect(try ConversationInfo(contents: ConvArea.contents(copy)).title == "Salted butter")
+        }
+    }
+
     /// The person names it. A title the app made up arrives right after, too late.
     @MainActor
     private static func renameAndFavorite(_ id: Conversation.ID) {
@@ -484,7 +689,7 @@ struct SwitchedWhileInUseTests {
 
     /// The draft as it is on this device when the app is closed now, the text first.
     @MainActor
-    private static func stored(_ id: Conversation.ID) async -> [String] {
+    static func stored(_ id: Conversation.ID) async -> [String] {
         await ConversationManager.shared.saveRichEditorObjectsNow()
         guard let draft = StoredDrafts().objects[id], !draft.hasEmptyContent else { return [] }
         return [draft.text] + draft.attachments.map(\.name)

@@ -27,7 +27,7 @@
                 do {
                     try FileManager.default.createDirectory(at: container, withIntermediateDirectories: true)
                     try prepare(container, values)
-                } catch { Logger.app.errorFile("[FilesCopy] DEBUG: cannot prepare the iCloud folder: \(error)") }
+                } catch { Logger.app.errorFile("[FilesCopy] DEBUG: cannot prepare the iCloud folder: \(error.logCode)") }
             }
             return DataAreaEnvironment(ubiquityContainer: container, ubiquityIdentityToken: Data("debug-account".utf8), syncEnabled: syncEnabled, isDebug: true)
         }

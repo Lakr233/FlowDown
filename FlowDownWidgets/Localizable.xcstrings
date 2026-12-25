@@ -44,6 +44,12 @@
             "state" : "translated",
             "value" : "所有对话已完成。"
           }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "所有對話已完成。"
+          }
         }
       }
     },
@@ -89,6 +95,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "正在流式传输 %lld 个对话。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在串流傳輸 %lld 個對話。"
           }
         }
       }

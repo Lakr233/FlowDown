@@ -165,6 +165,9 @@ struct SyncLogTests {
             try FileManager.default.copyItem(at: arrived, to: marker)
             try FileManager.default.removeItem(at: package)
             await device.startAgain()
+            // The first look at the disk is made on the scanner's own queue, which `settle` does not know.
+            await ConversationManager.shared.files.activeReconciler?.waitForListing(timeout: 30)
+            await device.settle()
 
             #expect(second.sync.contains("\(id) file removed, marker deletedAt=\(time)"))
             let why = second.sync.filter { $0.contains(" removed: ") || $0.contains(" removed from list: ") }
@@ -430,6 +433,44 @@ struct SyncLogTests {
 
     // MARK: Names and Errors
 
+    /// The lines that are not `[Sync]` too. A downloaded one of the two is open, the other one waits for iCloud.
+    @Test @MainActor
+    func `no line tells the name a person gave to a conversation's file or folder, nor what a reply says`() async throws {
+        let log = Log()
+        try await SyncedDevice.with("sync-log-names") { device in
+            let area = try await device.launch()
+            let session = await Self.makeChat()
+            await device.settle()
+            let package = try #require(FDConvStore.existingPackage(conversationId: session.id, root: area.conversationsURL))
+            let folder = package.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(Private.title, isDirectory: true)
+            let named = folder.appendingPathComponent("\(Private.file).fdconv", isDirectory: true)
+            try await ConvTest.runOffMain {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                try FileManager.default.moveItem(at: package, to: named)
+                try FileManager.default.copyItem(at: named, to: folder.appendingPathComponent("\(Private.file) 2.fdconv", isDirectory: true))
+                // A row that waits has its path as its id. Small letters are the same in both, so a line with the id is found too.
+                let away = folder.deletingLastPathComponent().appendingPathComponent(Private.file.lowercased(), isDirectory: true)
+                try F.placeholder(for: away.appendingPathComponent("\(Private.error.lowercased()).fdconv", isDirectory: true))
+            }
+            let reconciler = try #require(ConversationManager.shared.files.activeReconciler)
+            try await ConvTest.runOffMain { _ = reconciler.reconcileNow() }
+            ConvTest.append(session, .assistant, Private.reply)
+            session.save()
+            await device.settle()
+            let waiting = try #require(ConversationManager.shared.conversations.value.keys.first { $0.hasPrefix(ConversationIndex.placeholderIdPrefix) })
+            await ConversationSessionManager.shared.session(for: waiting).waitUntilOpen()
+            await device.startAgain()
+            await ConversationSessionManager.shared.session(for: session.id).waitUntilOpen()
+            #expect(ConversationSession.resolveReferences(in: "\(Private.reply) [^Quokka1].", with: [:]) == "\(Private.reply).")
+
+            // Each of them was said.
+            for part in [" moved from ", "two packages of conversation ", "is not downloaded yet", "cannot request opened conversation ", "removing unresolved reference"] {
+                try await ConvTest.waitUntil(timeout: .seconds(20), pollInterval: .milliseconds(100)) { log.all.contains { $0.contains(part) } }
+            }
+        }
+        log.expectNothingPrivate()
+    }
+
     @Test
     func `an error is its domain and code, and what a person named is a hash that is the same everywhere`() {
         let room = NSError(domain: NSPOSIXErrorDomain, code: 28)
@@ -442,6 +483,23 @@ struct SyncLogTests {
         #expect(named == SyncLog.package("2025-12/\(Private.title)/Cafe\u{301}.fdconv"))
         #expect(named.wholeMatch(of: #/2025-12/named-[0-9a-f]{8}/named-[0-9a-f]{8}\.fdconv/#) != nil, "\(named)")
         #expect(SyncLog.time(.max) == "none")
+    }
+
+    @Test
+    func `an id without a conversation is its file, and a file is only told by a name the app gave`() {
+        let id = "0A1B2C3D-1111-4111-8111-111111111111"
+        #expect(SyncLog.id(id) == id)
+        let waiting = SyncLog.id("fdconv-pending:2025-12/2025-12-15/\(Private.file).fdconv")
+        #expect(waiting.wholeMatch(of: #/2025-12/2025-12-15/named-[0-9a-f]{8}\.fdconv/#) != nil, "\(waiting)")
+
+        let hash = String(repeating: "a1", count: 32)
+        for own in ["Models/\(id).fdmodel", "Conversations/2025-12/2025-12-15/08-04-27-0a1b2c3d.fdconv/conversation.jsonl", "\(hash).png", "Deleted/\(id)"] {
+            #expect(SyncLog.file(own) == own)
+        }
+        let model = SyncLog.file("Models/\(Private.title).fdmodel")
+        #expect(model.wholeMatch(of: #/Models/named-[0-9a-f]{8}\.fdmodel/#) != nil, "\(model)")
+        let picture = SyncLog.file("\(Private.title)/\(Private.file).png")
+        #expect(picture.wholeMatch(of: #/named-[0-9a-f]{8}/named-[0-9a-f]{8}/#) != nil, "\(picture)")
     }
 
     // MARK: Share

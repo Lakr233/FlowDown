@@ -331,6 +331,8 @@ public struct LegacyPullRequest: Sendable {
     public var stageFolder: URL
     /// CloudKit users whose history was merged before: read again only when `force` is set.
     public var completedAccounts: Set<String>
+    /// CloudKit users whose history was erased here: it counts as read, with nothing in it.
+    public var erasedAccounts: Set<String> = []
     /// Called with `true` when records start being read from iCloud and with `false` when that ends, however it ends.
     public var onFetching: @Sendable (Bool) -> Void
     /// Called while records are being read with how many were read so far, earlier launches included.
@@ -365,9 +367,13 @@ public protocol LegacyCloudKitPulling: Sendable {
     func pull(sinceChangeToken: Data?, force: Bool, timeout: TimeInterval) async -> LegacyCloudKitPullResult
     /// Pull that resumes from, and saves its progress to, `request.stageFolder`.
     func pull(_ request: LegacyPullRequest) async -> LegacyCloudKitPullResult
+    /// The CloudKit user signed in now. Nil when that cannot be told in `timeout` seconds.
+    func account(timeout: TimeInterval) async -> String?
 }
 
 public extension LegacyCloudKitPulling {
+    func account(timeout _: TimeInterval) async -> String? { nil }
+
     /// For pullers without saved progress: the whole call counts as reading from iCloud.
     func pull(_ request: LegacyPullRequest) async -> LegacyCloudKitPullResult {
         request.onFetching(true)
@@ -567,6 +573,14 @@ public final class LegacyCloudKitPuller: LegacyCloudKitPulling, @unchecked Senda
         return await pull(LegacyPullRequest(sinceChangeToken: sinceChangeToken, force: force, timeout: timeout, stageFolder: folder))
     }
 
+    public func account(timeout: TimeInterval) async -> String? {
+        guard cloudSyncSupportedProvider(), ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return nil }
+        let folder = FileManager.default.temporaryDirectory
+        return try? await LegacyCloudKitZoneFetcher(
+            container: CKContainer(identifier: containerIdentifier), incomingFolder: folder, onRecord: {},
+        ).prepare(timeout: timeout)
+    }
+
     /// `request.sinceChangeToken` is not used: it belongs to a pull that was merged, and what a new pull still has to
     /// read is known only from its own stage.
     public func pull(_ request: LegacyPullRequest) async -> LegacyCloudKitPullResult {
@@ -591,6 +605,7 @@ public final class LegacyCloudKitPuller: LegacyCloudKitPulling, @unchecked Senda
             stageFolder: request.stageFolder,
             force: request.force,
             completedAccounts: request.completedAccounts,
+            erasedAccounts: request.erasedAccounts,
             onFetching: request.onFetching,
             countsIncompleteAttempt: request.countsIncompleteAttempt,
             counter: counter,
@@ -600,11 +615,6 @@ public final class LegacyCloudKitPuller: LegacyCloudKitPulling, @unchecked Senda
 
 /// `LegacyZoneFetching` over CloudKit's private database (`CKFetchRecordZoneChangesOperation` only).
 private struct LegacyCloudKitZoneFetcher: LegacyZoneFetching {
-    private struct Waiting<T> {
-        var continuation: CheckedContinuation<T, Error>?
-        var result: Result<T, Error>?
-    }
-
     let container: CKContainer
     /// Where payloads that come as files are kept until their batch is saved.
     let incomingFolder: URL
@@ -646,7 +656,7 @@ private struct LegacyCloudKitZoneFetcher: LegacyZoneFetching {
 
     func prepare(timeout: TimeInterval) async throws -> String {
         let container = container
-        return try await withTimeout(timeout) {
+        return try await CloudKitTimeLimit.run(timeout, timedOut: Self.failure("Timed out waiting for iCloud.")) {
             let status = try await container.accountStatus()
             guard status == .available else {
                 Logger.syncEngine.infoFile("[MigrationPull] deferred because iCloud accountStatus=\(status.rawValue)")
@@ -711,7 +721,7 @@ private struct LegacyCloudKitZoneFetcher: LegacyZoneFetching {
                     fetched = try Self.received(record, incomingFolder: incomingFolder)
                 } catch {
                     // For example no space left: the batch is not complete, but not because of iCloud.
-                    Logger.syncEngine.errorFile("[MigrationPull] cannot keep the payload of \(recordID.recordName): \(error)")
+                    Logger.syncEngine.errorFile("[MigrationPull] cannot keep the payload of \(recordID.recordName): \(error.logCode)")
                     collected.withLockUnchecked { $0.localError = error }
                     return
                 }
@@ -823,13 +833,19 @@ private struct LegacyCloudKitZoneFetcher: LegacyZoneFetching {
     private static func failure(_ reason: String) -> NSError {
         NSError(domain: "LegacyCloudKitPuller", code: -1001, userInfo: [NSLocalizedDescriptionKey: reason])
     }
+}
 
-    private func withTimeout<T: Sendable>(
-        _ timeout: TimeInterval,
-        _ operation: @escaping @Sendable () async throws -> T,
+/// Waits for CloudKit, but never longer than `timeout` seconds, and throws `timedOut` then. Not a task group: that waits for
+/// `operation` even when CloudKit does not react to cancellation, and an area switch or an erase would wait with it.
+public enum CloudKitTimeLimit {
+    private struct Waiting<T> {
+        var continuation: CheckedContinuation<T, Error>?
+        var result: Result<T, Error>?
+    }
+
+    public static func run<T: Sendable>(
+        _ timeout: TimeInterval, timedOut: any Error, _ operation: @escaping @Sendable () async throws -> T,
     ) async throws -> T {
-        // Not a task group: that waits for `operation` even when CloudKit does not react to cancellation, and an area switch
-        // or an erase would wait with it.
         let waiting = OSAllocatedUnfairLock(uncheckedState: Waiting<T>())
         let finish: @Sendable (Result<T, Error>) -> Void = { result in
             let continuation = waiting.withLockUnchecked { w -> CheckedContinuation<T, Error>? in
@@ -845,7 +861,7 @@ private struct LegacyCloudKitZoneFetcher: LegacyZoneFetching {
         }
         let timer = Task {
             try await Task.sleep(nanoseconds: UInt64(max(timeout, 0) * 1_000_000_000))
-            finish(.failure(Self.failure("Timed out waiting for iCloud.")))
+            finish(.failure(timedOut))
         }
         defer {
             work.cancel()

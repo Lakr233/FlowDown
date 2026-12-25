@@ -3,8 +3,14 @@ import Foundation
 /// ISO 8601 UTC timestamps with milliseconds (`2026-12-15T08:04:27.123Z`), computed without calendars or formatters so
 /// every device writes the same text for the same millisecond.
 public enum ConversationTimestamp {
+    /// Whether `seconds` can be a date or a duration. `Int64` traps on their milliseconds when they do not fit, and what comes
+    /// from a damaged file can be any number.
+    static func isPossible(_ seconds: Double) -> Bool { seconds.isFinite && abs(seconds) < limit }
+    private static let limit = 1e15
+
+    /// One that is not possible counts as the limit: a date in JSON was not looked at before.
     public static func milliseconds(of date: Date) -> Int64 {
-        Int64((date.timeIntervalSince1970 * 1000).rounded())
+        Int64((max(-limit, min(limit, date.timeIntervalSince1970)) * 1000).rounded())
     }
 
     public static func string(milliseconds ms: Int64) -> String {

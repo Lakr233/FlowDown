@@ -85,7 +85,7 @@ public final class DataAreaStorageQuotaTracker: @unchecked Sendable {
         let key = area.rootURL.standardizedFileURL.path
         let changed = state.withLock { $0.writeQuotaRoots.insert(key).inserted }
         if changed {
-            Logger.database.errorFile("[DataArea] iCloud storage quota error on write: \(error)")
+            Logger.database.errorFile("[DataArea] iCloud storage quota error on write: \(error.logCode)")
             postChanged()
         }
     }

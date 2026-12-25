@@ -26,7 +26,7 @@ extension ModelExchangeCapability {
 
     static func summary(from capabilities: [ModelExchangeCapability]) -> String {
         let names = capabilities.map(\.displayName)
-        return names.isEmpty ? String(localized: "None") : names.joined(separator: ", ")
+        return names.isEmpty ? String(localized: "None") : names.joinedWithLocalizedComma()
     }
 }
 
@@ -96,15 +96,7 @@ final class ModelExchangeSelectionController: UIViewController, UITableViewDataS
         cancelItem.action = #selector(cancelTapped)
         navigationItem.leftBarButtonItem = cancelItem
 
-        let doneItem = UIBarButtonItem.duoItem(
-            title: String(localized: "Done"),
-            symbol: "checkmark",
-            priority: .high,
-        )
-        doneItem.style = .done
-        doneItem.target = self
-        doneItem.action = #selector(confirmTapped)
-        navigationItem.rightBarButtonItem = doneItem
+        navigationItem.rightBarButtonItem = .duoDoneItem(target: self, action: #selector(confirmTapped))
 
         let icon = UIImageView(image: UIImage(systemName: "square.and.arrow.up.badge.clock")).with {
             $0.preferredSymbolConfiguration = .init(pointSize: 32, weight: .regular)
@@ -223,7 +215,7 @@ final class ModelExchangeSelectionController: UIViewController, UITableViewDataS
         let cell = tableView.dequeueReusableCell(withIdentifier: "cell") ?? UITableViewCell(style: .subtitle, reuseIdentifier: "cell")
         var content = cell.defaultContentConfiguration()
         content.text = model.modelDisplayName
-        content.secondaryText = model.tags.joined(separator: ", ")
+        content.secondaryText = model.tags.joinedWithLocalizedComma()
         content.secondaryTextProperties.color = .secondaryLabel
         cell.contentConfiguration = content
         cell.accessoryType = selectedIds.contains(model.id) ? .checkmark : .none

@@ -60,15 +60,16 @@ final class PrivateCloudComputeRequestLog: Sendable {
         }
     #endif
 
+    /// Its type and codes: what an error says of itself may hold what was asked or answered.
     static func describe(_ error: any Error) -> String {
-        var parts = ["\(type(of: error))", String(reflecting: error).replacingOccurrences(of: "\n", with: " ")]
+        var parts = ["\(type(of: error))"]
         appendNSErrorDetail(error as NSError, to: &parts, depth: 0)
         if let failure = PrivateCloudComputeCenter.shared.failure(from: error) { parts.append("mapped=\(failure)") }
         return parts.joined(separator: " | ")
     }
 
     private static func appendNSErrorDetail(_ error: NSError, to parts: inout [String], depth: Int) {
-        parts.append("\(String(repeating: ">", count: depth))domain=\(error.domain) code=\(error.code) description=\(error.localizedDescription)")
+        parts.append("\(String(repeating: ">", count: depth))domain=\(error.domain) code=\(error.code)")
         guard depth < 4 else { return }
         if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError { appendNSErrorDetail(underlying, to: &parts, depth: depth + 1) }
         for underlying in (error.userInfo[NSMultipleUnderlyingErrorsKey] as? [NSError]) ?? [] { appendNSErrorDetail(underlying, to: &parts, depth: depth + 1) }

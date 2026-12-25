@@ -173,7 +173,7 @@ public final class FDConvStore {
                     try unwritten.write(to: ConversationPackage.jsonlURL(package: $0), filePresenter: storeRef.store?.ownFilePresenter)
                 }
             } catch {
-                Logger.database.errorFile("[KWWK] still cannot write \(unwritten.lines.count) records to the file of conversation \(id): \(error)")
+                Logger.database.errorFile("[KWWK] still cannot write \(unwritten.lines.count) records to the file of conversation \(id): \(error.logCode)")
                 if unwritten.error != nil, !location.isMissing { throw error }
             }
         }
@@ -336,7 +336,7 @@ public final class FDConvStore {
         // Not where it was expected (renamed or moved, or named after another creation time): the conversation's id finds it.
         // Never a second package for a conversation that has one.
         if packageStatus(of: package) == .missing, let existing = findExistingPackage(excluding: package) {
-            Logger.database.infoFile("[KWWK] conversation \(id) is not at \(package.lastPathComponent), using \(existing.lastPathComponent)")
+            Logger.database.infoFile("[KWWK] conversation \(id) is not at \(SyncLog.package(package)), using \(SyncLog.package(existing))")
             package = existing
         }
         // The package folders this open makes: removed again when it fails, wherever the conversion put them, so the next
@@ -405,7 +405,7 @@ public final class FDConvStore {
                         do {
                             try PendingConversationEdits.applyPending(pending, to: store, file: pendingFile)
                         } catch {
-                            Logger.database.errorFile("[KWWK] cannot flush pending local edits on open for conversation \(resolvedId): \(error)")
+                            Logger.database.errorFile("[KWWK] cannot flush pending local edits on open for conversation \(resolvedId): \(error.logCode)")
                         }
                     case .discardDeleted:
                         try? PendingConversationEdits.removeWritten(pending, conversationId: resolvedId, in: pendingFile)
@@ -444,10 +444,14 @@ public final class FDConvStore {
             }
         }
 
-        /// Removes the package folders with what is in them, then the month and day folders when they are empty (`rmdir`):
-        /// another package made there meanwhile stays.
+        /// Removes the package folders with what is in them, then the month and day folders.
         func remove() {
             for folder in packages { try? DataAreaFiles.remove(folder) }
+            removeParents()
+        }
+
+        /// Removes the month and day folders when they are empty (`rmdir`): another package made there meanwhile stays.
+        func removeParents() {
             for folder in parents { _ = try? DataAreaFiles.writing(folder, options: .forDeleting) { rmdir($0.path) } }
         }
     }
@@ -591,38 +595,46 @@ public final class FDConvStore {
     /// tree opens. `fileSteps` (`fileSteps(inTurnOf:)`) go with a turn's last reply, their calls included. Returns the
     /// records erased besides `ids`.
     @discardableResult
-    public func erase(deleting ids: Set<String>, fileSteps: Set<String> = []) throws -> Set<String> {
-        let ids = ids.union(fileSteps)
+    public func erase(deleting ids: Set<String>, fileSteps: FileSteps = FileSteps()) throws -> Set<String> {
+        let ids = ids.union(fileSteps.records)
         let left = leftBehind(erasing: ids)
         let erased = ids.union(left.records)
         let shown = tree.activePath
-        let edits = editsShown(on: shown, erasing: erased)
-        try eraseInFile(erased.union(pointersLeft(erasing: erased)), dropToolCalls: left.records.union(left.replies).union(fileSteps))
+        let edits = editsShown(on: shown, erasing: erased, without: fileSteps.calls)
+        try eraseInFile(
+            erased.union(pointersLeft(erasing: erased)), dropToolCalls: left.records.union(left.replies).union(fileSteps.records), calls: fileSteps.calls,
+        )
         let leaf = deepestShown(on: shown).map { tree.leafId(below: $0) ?? $0 } ?? tree.activeLeafId
         try settle(at: leaf, leaving: shown, edits: edits)
-        return left.records.union(fileSteps)
+        return left.records.union(fileSteps.records)
     }
 
-    /// The records behind the file cards of the turn `replyId` is in, on the branch shown through it: the tool results that
-    /// hold a file the model wrote for the user, and each reply that only made those calls, thinking before them included:
-    /// their arguments hold the file's text again. The cards show below the turn's last reply, so deleting that one takes
-    /// these too.
-    public func fileSteps(inTurnOf replyId: String) -> Set<String> {
-        let path = shownPath(through: replyId)
-        guard let index = path.firstIndex(where: { $0.id == replyId }) else { return [] }
-        let start = path[..<index].lastIndex(where: FDConvDisplayRows.isUserMessage) ?? path.startIndex
-        let end = path[index...].dropFirst().firstIndex(where: FDConvDisplayRows.isUserMessage) ?? path.endIndex
-        var steps: Set<String> = []
-        // The reply whose results follow, while all of them hold files.
+    /// What the files the model wrote in a turn leave behind them (`fileSteps(inTurnOf:)`): the records to erase, and the
+    /// calls to take out of the replies that stay, by the reply's id.
+    public struct FileSteps: Sendable {
+        public var records: Set<String> = []
+        public var calls: [String: Set<String>] = [:]
+
+        public init() {}
+    }
+
+    /// What is behind the file cards of the turn `replyId` is in, on the branch shown through it: the tool results that hold
+    /// a file the model wrote for the user, and the calls they answer, whose arguments hold the file's text again. A reply
+    /// that only made those calls goes whole, thinking before them included; one that says something or made other calls
+    /// loses only those. The cards show below the turn's last reply, so deleting that one takes these too.
+    public func fileSteps(inTurnOf replyId: String) -> FileSteps {
+        var steps = FileSteps()
+        // The reply whose results follow.
         var caller: String?
-        var files: [String] = []
-        var holdsOthers = false
+        var staysCaller = false
+        var files: [(result: String, call: String)] = []
         func endCaller() {
             guard !files.isEmpty else { return }
-            steps.formUnion(files)
-            if let caller, !holdsOthers { steps.insert(caller) }
+            steps.records.formUnion(files.map(\.result))
+            guard let caller else { return }
+            if staysCaller { steps.calls[caller] = Set(files.map(\.call)) } else { steps.records.insert(caller) }
         }
-        for entry in path[start ..< end] where ConversationTree.isInContext(entry) {
+        for entry in FDConvDisplayRows.turn(of: replyId, on: shownPath(through: replyId)) where ConversationTree.isInContext(entry) {
             switch entry.body {
             case let .message(.assistant(reply)):
                 endCaller()
@@ -633,10 +645,9 @@ public final class FDConvStore {
                     default: true
                     }
                 }
-                (caller, files, holdsOthers) = (saysMore && entry.id != replyId ? nil : entry.id, [], false)
+                (caller, staysCaller, files) = (entry.id, saysMore && entry.id != replyId, [])
             case let .message(.toolResult(result)):
-                let holdsFile = result.content.contains { if case let .text(text) = $0 { text.fd?.kind == "document" } else { false } }
-                if holdsFile { files.append(entry.id) } else { holdsOthers = true }
+                if FDConvDisplayRows.holdsWrittenFile(result) { files.append((entry.id, result.toolCallId)) } else { staysCaller = true }
             default:
                 break
             }
@@ -930,17 +941,17 @@ public final class FDConvStore {
     /// further up would be erased without what hangs below it.
     ///
     /// `fileSteps` (`fileSteps(inTurnOf:)`) go too, as with Delete, when the turn's last reply is among the records erased.
-    public func eraseSubtree(from recordId: String, with before: Set<String> = [], fileSteps: Set<String> = []) throws {
+    public func eraseSubtree(from recordId: String, with before: Set<String> = [], fileSteps: FileSteps = FileSteps()) throws {
         guard tree.entry(id: recordId) != nil else { throw StoreError.unknownEntry(recordId) }
         let below = subtree(of: recordId).filter { $0.id == recordId || !Self.describesConversation($0) }.map(\.id)
         let rows = before.isEmpty ? [] : before.intersection(supplementRows(before: recordId))
         if rows.count < before.count { ignoresBefore(before.subtracting(rows)) }
-        let ids = Set(below).union(rows).union(fileSteps)
+        let ids = Set(below).union(rows).union(fileSteps.records)
         let left = leftBehind(erasing: ids)
         let erased = ids.union(left.records)
         let shown = shownPath(through: recordId)
-        let edits = editsShown(on: shown, erasing: erased)
-        try eraseInFile(erased, dropToolCalls: erased)
+        let edits = editsShown(on: shown, erasing: erased, without: fileSteps.calls)
+        try eraseInFile(erased, dropToolCalls: erased, calls: fileSteps.calls)
         try settle(at: shownAncestor(of: recordId).map { tree.leafId(below: $0) ?? $0 }, leaving: shown, edits: edits)
     }
 
@@ -989,15 +1000,19 @@ public final class FDConvStore {
 
     /// The latest context edit, on `path`, of each message on it that erasing `ids` leaves, in the order of the path: what
     /// those messages show there, before the erase takes the edits in `ids` or below them, or the branch opens elsewhere.
-    /// An edit of a message `ids` erase is left out, as is one erased before.
-    func editsShown(on path: [ConversationEntry], erasing ids: Set<String>) -> [ConversationEntry] {
+    /// An edit of a message `ids` erase is left out, as is one erased before. They hold what the messages keep: not the
+    /// `calls` taken out of them, or writing an edit again (`keepEdits`) would bring those back.
+    func editsShown(on path: [ConversationEntry], erasing ids: Set<String>, without calls: [String: Set<String>] = [:]) -> [ConversationEntry] {
         let targets = Set(path.lazy.map(\.id).filter { !ids.contains($0) })
         var latest: [String: (index: Int, edit: ConversationEntry)] = [:]
         for (index, entry) in path.enumerated() where !entry.isErased {
             guard case let .contextEdit(targetId, _) = entry.body, targets.contains(targetId) else { continue }
             latest[targetId] = (index, entry)
         }
-        return latest.values.sorted { $0.index < $1.index }.map(\.edit)
+        return latest.values.sorted { $0.index < $1.index }.map(\.edit).map { edit in
+            guard case let .contextEdit(targetId, _) = edit.body, let calls = calls[targetId], let line = try? ConversationLine(encoding: edit) else { return edit }
+            return (try? ConversationErasure.line(line, without: calls, rev: 0).entry()) ?? edit
+        }
     }
 
     /// Writes `edits` (`editsShown`) again under `leaf`, one below the other, each whose message is still there, on the
@@ -1396,6 +1411,30 @@ public final class FDConvStore {
         }
     }
 
+    /// Writes again those of `files`, by name, that a deleted message had, another one still has, and that are gone: the
+    /// device that removed them did not know that this one, offline until now, had sent them again.
+    public func restoreAttachments(_ files: [String: Data]) {
+        let (location, id, marker) = (location, conversationId, ConversationDeletion.markerURL(root: root, conversationId: conversationId))
+        let storeRef = StoreBox(self)
+        queue.enqueue {
+            guard let package = try? location.resolve(), Self.packageStatus(of: package) == .downloaded, ConversationDeletion.marker(at: marker) == nil else { return }
+            let gone = files.keys.filter {
+                AttachmentCleanup.isContentName($0) && DataAreaItems.status(of: ConversationPackage.attachmentURL(package: package, fileName: $0)) == .missing
+            }
+            guard !gone.isEmpty else { return }
+            do {
+                try DataAreaRegistry.checkWritable(package)
+                let presenter = storeRef.store?.ownFilePresenter
+                let contents = try ConversationFileContents.parse(DataAreaFiles.read(ConversationPackage.jsonlURL(package: package), filePresenter: presenter))
+                let used = AttachmentCleanup.used(Set(gone).intersection(AttachmentCleanup.erased(in: contents).keys), in: contents)
+                for name in used { if let data = files[name] { try Self.writeAttachment(data, named: name, in: package, filePresenter: presenter) } }
+                if !used.isEmpty { SyncLog.info("\(id) attachments restored=\(used.count)") }
+            } catch {
+                Logger.database.errorFile("[KWWK] cannot store attachments of conversation \(id) again: \(error.logCode)")
+            }
+        }
+    }
+
     /// The bytes of an attachment file of the package; nil when there is none. Waits for the conversation's queue: off the
     /// main thread only (a request's projection); the main thread reads them with `loadAttachmentData`.
     public func attachmentData(_ fileName: String) -> Data? {
@@ -1580,7 +1619,9 @@ public final class FDConvStore {
                                 id: copy, conversationId: copy, creation: copyCreation, root: root,
                                 packageOverride: package, storage: nil, localModels: [:], createIfMissing: false, now: { Date() },
                             )
-                            try store.describe(change, iconPicture: iconPicture)
+                            // Not the time of now: the copy may have been renamed while it was made.
+                            let copiedAt = max(ConversationTimestamp.milliseconds(of: copyCreation), (read.lines.compactMap(\.timestampMilliseconds).max() ?? .min) + 1)
+                            try store.describe([(change, copiedAt)], iconPicture: iconPicture)
                         }
                     }
                     return package
@@ -1617,14 +1658,20 @@ public final class FDConvStore {
             let manager = FileManager.default
             let existed = manager.fileExists(atPath: package.path)
             do {
-                let data = try jsonl ?? wholeLines(of: Data(contentsOf: ConversationPackage.jsonlURL(package: source)))
+                let own = ConversationPackage.jsonlURL(package: source)
+                let data = try jsonl ?? wholeLines(of: Data(contentsOf: own))
                 try manager.createDirectory(at: package, withIntermediateDirectories: true)
                 let folder = source.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
                 if manager.fileExists(atPath: folder.path) {
                     let copy = package.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
                     try manager.createDirectory(at: copy, withIntermediateDirectories: false)
                     let files = try manager.contentsOfDirectory(atPath: folder.path)
-                    let unused = AttachmentCleanup.unused(files.map { DataAreaItems.placeholderTarget($0) ?? $0 }, in: .parse(data))
+                    var unused = AttachmentCleanup.unused(files.map { DataAreaItems.placeholderTarget($0) ?? $0 }, in: .parse(data))
+                    let whole = ConversationFileContents.parse((try? Data(contentsOf: own)) ?? Data())
+                    if !whole.skippedLineNumbers.isEmpty {
+                        // A line that cannot be read may name any of them: only those of deleted messages stay behind.
+                        unused.formIntersection(AttachmentCleanup.erased(in: whole).keys)
+                    }
                     for file in files where !unused.contains(DataAreaItems.placeholderTarget(file) ?? file) {
                         try manager.copyItem(at: folder.appendingPathComponent(file), to: copy.appendingPathComponent(file))
                     }
@@ -1946,7 +1993,7 @@ public final class FDConvStore {
     public static func pendingDeletions(in file: URL) -> [PendingDeletion] {
         pendingDeletionsLock.withLock {
             do { return try readPendingDeletions(file) } catch {
-                Logger.database.errorFile("[KWWK] cannot read the list of conversation files being deleted: \(error)")
+                Logger.database.errorFile("[KWWK] cannot read the list of conversation files being deleted: \(error.logCode)")
                 return []
             }
         }
@@ -2019,7 +2066,7 @@ public final class FDConvStore {
         do { return try JSONDecoder().decode([PendingDeletion].self, from: data) } catch {
             let aside = LocalStateFiles.asideURL(for: file)
             try manager.moveItem(at: file, to: aside)
-            Logger.database.errorFile("[KWWK] the list of conversation files being deleted cannot be decoded (\(error)), moved aside as \(aside.lastPathComponent)")
+            Logger.database.errorFile("[KWWK] the list of conversation files being deleted cannot be decoded (\(error.logCode)), moved aside as \(aside.lastPathComponent)")
             return []
         }
     }
@@ -2152,7 +2199,7 @@ public final class FDConvStore {
         guard Thread.isMainThread else { return try queue.run(operation, work) }
         queue.enqueue {
             do { try work() } catch {
-                Logger.database.errorFile("[KWWK] cannot \(operation): \(error)")
+                Logger.database.errorFile("[KWWK] cannot \(operation): \(error.logCode)")
             }
         }
     }
@@ -2282,7 +2329,7 @@ public final class FDConvStore {
                     } catch {
                         lastError = error
                         if attempt < totalAttempts {
-                            Logger.database.errorFile("[KWWK] cannot write \(entries.count) records to the file of conversation \(id) (attempt \(attempt)/\(totalAttempts)), retrying: \(error)")
+                            Logger.database.errorFile("[KWWK] cannot write \(entries.count) records to the file of conversation \(id) (attempt \(attempt)/\(totalAttempts)), retrying: \(error.logCode)")
                             if rules.retryDelay > 0 { Thread.sleep(forTimeInterval: rules.retryDelay) }
                         }
                     }
@@ -2292,7 +2339,7 @@ public final class FDConvStore {
                     let kept = zip(entries, entryLines).dropFirst(appended).filter { !Self.describesConversation($0.0) }.map(\.1)
                     unwritten.add(kept, error: error)
                     unwritten.keepReply(always: location.isMissing)
-                    Logger.database.errorFile("[KWWK] cannot write \(entries.count) records to the file of conversation \(id) after \(totalAttempts) attempts, reloading from file: \(error)")
+                    Logger.database.errorFile("[KWWK] cannot write \(entries.count) records to the file of conversation \(id) after \(totalAttempts) attempts, reloading from file: \(error.logCode)")
                     let stateAfter: (closed: Bool, hasLaterWrites: Bool, shouldNotify: Bool)? = storeRef.store?.runtimeState.withLock { state in
                         state.asyncWritesInFlight = max(0, state.asyncWritesInFlight - 1)
                         let later = state.asyncWriteGeneration > writeGen
@@ -2310,7 +2357,7 @@ public final class FDConvStore {
                     do {
                         diskContents = try Self.contents(at: location, with: unwritten, filePresenter: storeRef.store?.ownFilePresenter)
                     } catch {
-                        Logger.database.errorFile("[KWWK] reload from disk failed for conversation \(id) after write failure: \(error)")
+                        Logger.database.errorFile("[KWWK] reload from disk failed for conversation \(id) after write failure: \(error.logCode)")
                         diskContents = nil
                     }
                     DispatchQueue.main.async {
@@ -2477,7 +2524,7 @@ public final class FDConvStore {
         }
     }
 
-    private func eraseInFile(_ ids: Set<String>, dropToolCalls: Set<String>, keepingDraft: Bool = false) throws {
+    private func eraseInFile(_ ids: Set<String>, dropToolCalls: Set<String>, calls: [String: Set<String>] = [:], keepingDraft: Bool = false) throws {
         guard !isClosed else { throw StoreError.closed(conversationId) }
         guard !ids.isEmpty else { return }
         let rev = ConversationTimestamp.milliseconds(of: now())
@@ -2489,10 +2536,7 @@ public final class FDConvStore {
             // we retry at least once and otherwise reload from disk (Ato 5738 item 1).
             try DataAreaRegistry.checkWritable(location.url)
             var contents = contents
-            contents.lines = contents.lines.map { line in
-                guard let id = line.id, ids.contains(id) else { return line }
-                return ConversationErasure.erasedLine(line, rev: rev, keepToolCalls: !dropToolCalls.contains(id))
-            }
+            contents.lines = contents.lines.map { ConversationErasure.erased($0, ids: ids, rev: rev, dropToolCalls: dropToolCalls, calls: calls) }
             let id = conversationId
             let writeGen: UInt64 = runtimeState.withLock { state in
                 state.rewritesInFlight += 1
@@ -2512,7 +2556,7 @@ public final class FDConvStore {
                         try location.withPackage { package in
                             try unwritten.write(to: ConversationPackage.jsonlURL(package: package), filePresenter: done.store?.ownFilePresenter)
                             try DataAreaFiles.writing(ConversationPackage.jsonlURL(package: package), options: .forReplacing, filePresenter: done.store?.ownFilePresenter) { actual in
-                                let erased = ConversationErasure.erase(ids: ids, rev: rev, in: try Data(contentsOf: actual), dropToolCalls: dropToolCalls)
+                                let erased = ConversationErasure.erase(ids: ids, rev: rev, in: try Data(contentsOf: actual), dropToolCalls: dropToolCalls, calls: calls)
                                 try DataAreaFiles.replaceItem(at: actual, with: erased)
                             }
                         }
@@ -2522,14 +2566,14 @@ public final class FDConvStore {
                     } catch {
                         lastError = error
                         if attempt < totalAttempts {
-                            Logger.database.errorFile("[KWWK] cannot erase \(ids.count) records in the file of conversation \(id) (attempt \(attempt)/\(totalAttempts)), retrying: \(error)")
+                            Logger.database.errorFile("[KWWK] cannot erase \(ids.count) records in the file of conversation \(id) (attempt \(attempt)/\(totalAttempts)), retrying: \(error.logCode)")
                             if rules.retryDelay > 0 { Thread.sleep(forTimeInterval: rules.retryDelay) }
                         }
                     }
                 }
-                if lastError != nil, unwritten.erase(ids, rev: rev, dropToolCalls: dropToolCalls, keepingDraft: keepingDraft) { lastError = nil }
+                if lastError != nil, unwritten.erase(ids, rev: rev, dropToolCalls: dropToolCalls, calls: calls, keepingDraft: keepingDraft) { lastError = nil }
                 if let error = lastError {
-                    Logger.database.errorFile("[KWWK] cannot erase \(ids.count) records in the file of conversation \(id) after \(totalAttempts) attempts, reloading from file: \(error)")
+                    Logger.database.errorFile("[KWWK] cannot erase \(ids.count) records in the file of conversation \(id) after \(totalAttempts) attempts, reloading from file: \(error.logCode)")
                     let hasLaterWrites = done.store?.runtimeState.withLock { state in
                         state.asyncWriteGeneration > writeGen
                             || state.asyncWritesInFlight > 0
@@ -2542,7 +2586,7 @@ public final class FDConvStore {
                         do {
                             diskContents = try Self.contents(at: location, with: unwritten, filePresenter: done.store?.ownFilePresenter)
                         } catch {
-                            Logger.database.errorFile("[KWWK] reload from disk failed for conversation \(id) after erase failure: \(error)")
+                            Logger.database.errorFile("[KWWK] reload from disk failed for conversation \(id) after erase failure: \(error.logCode)")
                             diskContents = nil
                         }
                     }
@@ -2586,7 +2630,7 @@ public final class FDConvStore {
             let erased = try location.withPackage { package in
                 try unwritten.write(to: ConversationPackage.jsonlURL(package: package), filePresenter: storeRef.store?.ownFilePresenter)
                 return try DataAreaFiles.writing(ConversationPackage.jsonlURL(package: package), options: .forReplacing, filePresenter: storeRef.store?.ownFilePresenter) { actual in
-                    let erased = ConversationErasure.erase(ids: ids, rev: rev, in: try Data(contentsOf: actual), dropToolCalls: dropToolCalls)
+                    let erased = ConversationErasure.erase(ids: ids, rev: rev, in: try Data(contentsOf: actual), dropToolCalls: dropToolCalls, calls: calls)
                     try DataAreaFiles.replaceItem(at: actual, with: erased)
                     return erased
                 }
@@ -2622,7 +2666,7 @@ public final class FDConvStore {
             do {
                 diskContents = try Self.contents(at: location, with: store.unwritten, filePresenter: store.ownFilePresenter)
             } catch {
-                Logger.database.errorFile("[KWWK] tail reload from disk failed for conversation \(id): \(error)")
+                Logger.database.errorFile("[KWWK] tail reload from disk failed for conversation \(id): \(error.logCode)")
                 diskContents = nil
             }
             DispatchQueue.main.async {

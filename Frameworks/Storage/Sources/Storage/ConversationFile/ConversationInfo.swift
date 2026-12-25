@@ -167,13 +167,45 @@ public extension FDConvStore {
     /// under the name the record holds (`ConversationAttachmentFile.fileName`). Returns the records written.
     @discardableResult
     func describe(_ change: ConversationInfo, iconPicture: Data? = nil) throws -> [ConversationEntry] {
-        let records = change.records(parentId: activeLeafId)
-        guard !records.isEmpty else { return [] }
-        var prepare: (@Sendable (URL) throws -> Void)?
-        if case let .attachment(name) = change.icon, let iconPicture, !iconPicture.isEmpty {
-            prepare = { package in try Self.storePicture(iconPicture, named: name, in: package) }
+        try writeInfo(change.records(parentId: activeLeafId), icon: change.icon, iconPicture: iconPicture)
+    }
+
+    /// `describe` for what the app made up itself. The records are only a moment newer than what they replace here: what was chosen
+    /// on another device, and is not here yet, is newer than they are and stays, whichever version of the app reads the file.
+    /// `replacedTitle` is the title the app replaces. When the file has another one that was chosen, nothing is written.
+    @discardableResult
+    func describe(automatic change: ConversationInfo, replacing replacedTitle: String? = nil, iconPicture: Data? = nil) throws -> [ConversationEntry] {
+        // The list may not know yet that a title was chosen. A converted conversation has its default title in the file.
+        let known = ConversationInfo(contents: contents)
+        guard known.title == nil || known.autoRename != false || known.title == replacedTitle else { return [] }
+        return try describe(change, iconPicture: iconPicture) { replaced in
+            (replaced ?? contents.header?.timestampMilliseconds ?? ConversationTimestamp.milliseconds(of: Date())) + 1
         }
-        return try appendWithoutWaiting(records, prepare: prepare)
+    }
+
+    /// `describe` for what was changed at `changedAt` and may have waited since: what another device changed later stays. What
+    /// was there before is replaced, also when it comes from a clock that is ahead.
+    @discardableResult
+    func describe(_ change: ConversationInfo, changedAt: Int64, iconPicture: Data? = nil) throws -> [ConversationEntry] {
+        let now = ConversationTimestamp.milliseconds(of: Date())
+        return try describe(change, iconPicture: iconPicture) { replaced in
+            guard let replaced else { return changedAt }
+            // Several changes made here in the same moment follow each other, a millisecond apart.
+            let isNewer = replaced > changedAt + 100 && replaced <= now
+            return isNewer ? changedAt : max(changedAt, replaced + 1)
+        }
+    }
+
+    /// `time` gets the time of the last record that sets what is changed, and returns the one of the new record.
+    private func describe(_ change: ConversationInfo, iconPicture: Data?, time: (_ replaced: Int64?) -> Int64) throws -> [ConversationEntry] {
+        var others = change
+        others.title = nil
+        let changes = [ConversationInfo(title: change.title), others].filter { !$0.isEmpty }.map { info in
+            let fields = PendingConversationEdit.Field.allCases.filter(info.has)
+            let replaced = contents.lines.filter { line in fields.contains(where: ConversationInfo(lines: [line]).has) }.compactMap(\.timestampMilliseconds).max()
+            return (info: info, milliseconds: time(replaced))
+        }
+        return try describe(changes, iconPicture: iconPicture)
     }
 
     /// `describe` for a conversation no store is open for (the conversation list changes one that is not shown): on its
@@ -184,11 +216,13 @@ public extension FDConvStore {
     /// once it arrives and removed locally only after that write succeeds. `completion` runs on the queue once the file
     /// is written (or the edit is recorded locally for a not-downloaded package), with the error when it could not be.
     /// `root` is resolved there: while the app's data area is being opened (step 3, commit 3.5) the queue waits for it,
-    /// not the caller.
+    /// not the caller. `changedAt` is when the change was made, however long it waits. `isAutomatic`, `replacedTitle`: as in
+    /// `describe(automatic:)`; nothing is kept for a package that is not here.
     static func describe(
         _ change: ConversationInfo, iconPicture: Data? = nil, conversationId: String, creation: Date,
         packagePath: String? = nil, root: @autoclosure @escaping @Sendable () throws -> URL,
         storage: (any LegacyDatabaseReading)? = nil, localModels: [String: String] = [:], createIfMissing: Bool = true,
+        changedAt: Int64 = ConversationTimestamp.milliseconds(of: Date()), isAutomatic: Bool = false, replacedTitle: String? = nil,
         completion: (@Sendable (Error?) -> Void)? = nil,
     ) {
         guard !change.isEmpty else {
@@ -219,8 +253,13 @@ public extension FDConvStore {
                         describe(
                             change, iconPicture: iconPicture, conversationId: realId, creation: creation,
                             packagePath: resolvedPath, root: resolvedRoot, storage: rows.storage,
-                            localModels: localModels, createIfMissing: false, completion: completion,
+                            localModels: localModels, createIfMissing: false, changedAt: changedAt, isAutomatic: isAutomatic,
+                            replacedTitle: replacedTitle, completion: completion,
                         )
+                        return
+                    }
+                    guard !isAutomatic else {
+                        completion?(nil)
                         return
                     }
                     let edit = PendingConversationEdit(
@@ -229,12 +268,13 @@ public extension FDConvStore {
                         creationMs: creationMs,
                         info: change,
                         iconPicture: iconPicture,
+                        updatedAtMs: changedAt,
                     )
                     try PendingConversationEdits.record(edit, in: PendingConversationEdits.fileURL(root: resolvedRoot))
                     if status == .notDownloaded {
                         try? DataAreaRegistry.area(containing: package)?.startDownloading(package)
                     }
-                    Logger.database.infoFile("[KWWK] recorded pending info edit in Local/ for placeholder conversation \(resolvedPath)")
+                    Logger.database.infoFile("[KWWK] recorded pending info edit in Local/ for placeholder conversation \(SyncLog.package(resolvedPath))")
                     completion?(nil)
                     return
                 }
@@ -242,10 +282,18 @@ public extension FDConvStore {
                     id: id, conversationId: conversationId, creation: creation, root: resolvedRoot, packageOverride: package,
                     storage: rows.storage, localModels: localModels, createIfMissing: createIfMissing, now: { Date() },
                 )
-                try store.describe(change, iconPicture: iconPicture)
+                if isAutomatic {
+                    try store.describe(automatic: change, replacing: replacedTitle, iconPicture: iconPicture)
+                } else {
+                    try store.describe(change, changedAt: changedAt, iconPicture: iconPicture)
+                }
                 try store.synchronize()
                 completion?(nil)
             } catch let areaError as DataAreaError where { if case .notDownloaded = areaError { true } else { false } }() {
+                guard !isAutomatic else {
+                    completion?(nil)
+                    return
+                }
                 do {
                     let resolvedRoot = try root()
                     let resolvedPath = packagePath ?? ConversationPackage.relativePath(conversationId: id, creationMilliseconds: creationMs)
@@ -256,17 +304,18 @@ public extension FDConvStore {
                         creationMs: creationMs,
                         info: change,
                         iconPicture: iconPicture,
+                        updatedAtMs: changedAt,
                     )
                     try PendingConversationEdits.record(edit, in: PendingConversationEdits.fileURL(root: resolvedRoot))
                     try? DataAreaRegistry.area(containing: package)?.startDownloading(package)
-                    Logger.database.infoFile("[KWWK] recorded pending info edit in Local/ for not-downloaded conversation \(id)")
+                    Logger.database.infoFile("[KWWK] recorded pending info edit in Local/ for not-downloaded conversation \(SyncLog.id(id))")
                     completion?(nil)
                 } catch {
-                    Logger.database.errorFile("[KWWK] cannot record pending info edit for not-downloaded conversation \(id): \(error)")
+                    Logger.database.errorFile("[KWWK] cannot record pending info edit for not-downloaded conversation \(SyncLog.id(id)): \(error.logCode)")
                     completion?(error)
                 }
             } catch {
-                Logger.database.errorFile("[KWWK] cannot write the info of conversation \(id) to its file: \(error)")
+                Logger.database.errorFile("[KWWK] cannot write the info of conversation \(SyncLog.id(id)) to its file: \(error.logCode)")
                 completion?(error)
             }
         }
@@ -277,6 +326,32 @@ public extension FDConvStore {
     static func storePicture(_ data: Data, named name: String, in package: URL) throws {
         guard !name.isEmpty, !name.contains("/") else { return }
         try writeAttachment(data, named: name, in: package)
+    }
+}
+
+extension FDConvStore {
+    /// `describe` for what was changed at another time than now. The records have that time: what another device changed or
+    /// deleted later wins, also when it arrives after them. One that is older than its parent does not disturb the order
+    /// (`ConversationMerge.ordered`).
+    @discardableResult
+    func describe(_ changes: [(info: ConversationInfo, milliseconds: Int64)], iconPicture: Data?) throws -> [ConversationEntry] {
+        let records: [Record] = changes.flatMap { change in
+            change.info.records(parentId: activeLeafId).map { record in
+                var record = record
+                record.milliseconds = change.milliseconds
+                return record
+            }
+        }
+        return try writeInfo(records, icon: changes.last { $0.info.icon != nil }?.info.icon, iconPicture: iconPicture)
+    }
+
+    private func writeInfo(_ records: [Record], icon: ConversationInfo.Icon?, iconPicture: Data?) throws -> [ConversationEntry] {
+        guard !records.isEmpty else { return [] }
+        var prepare: (@Sendable (URL) throws -> Void)?
+        if case let .attachment(name) = icon, let iconPicture, !iconPicture.isEmpty {
+            prepare = { package in try Self.storePicture(iconPicture, named: name, in: package) }
+        }
+        return try appendWithoutWaiting(records, prepare: prepare)
     }
 }
 

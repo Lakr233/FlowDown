@@ -1489,7 +1489,7 @@
 			repositoryURL = "https://github.com/yellowplushq/kwwk.git";
 			requirement = {
 				kind = revision;
-				revision = 0781f7f48c0071105b7221d9d8830a13f3005b01;
+				revision = 7711a099f18f250668fdb561c07f9236a0d1af24;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */

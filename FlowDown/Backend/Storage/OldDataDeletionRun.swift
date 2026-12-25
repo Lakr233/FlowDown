@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Storage
 
 /// "Delete Old Data", of the migration page or on a page of its own. It goes on when that page is closed, and the next one
 /// shows what came of it.
@@ -28,6 +29,18 @@ final class OldDataDeletionRun {
         var step = Step.checking
         /// Of the old iCloud history, while it is checked.
         var itemsRead = 0
+        /// Nobody is signed in to iCloud: nothing is deleted there.
+        var isOnlyOnDevice = false
+    }
+
+    /// What the question said.
+    struct Asked: Equatable, Sendable {
+        /// Only what is on this device, because nobody was signed in to iCloud: nothing else is deleted, whoever is signed in by now.
+        var isOnlyForDevice = false
+        /// The old database cannot be read: it goes all the same.
+        var isDatabaseUnreadable = false
+        /// The old database as it was when what 5.x wrote to it after everything was erased was counted: that goes, too.
+        var writtenSinceErase: OldDatabaseFingerprint?
     }
 
     /// `failed` until a page has said so, `done` until that page was ended with its button.
@@ -35,6 +48,7 @@ final class OldDataDeletionRun {
     let progress = CurrentValueSubject<Progress, Never>(Progress())
     /// The migration page does not show this one.
     private(set) var hasOwnPage = false
+    private(set) var asked = Asked()
     private var delete: (() async throws -> Void)?
     /// Whether the last one failed, also after a page has said so.
     private(set) var hasFailed = false
@@ -55,7 +69,15 @@ final class OldDataDeletionRun {
     func forgetResult() {
         guard !isRunning else { return }
         hasFailed = false
+        asked = Asked()
         phase.send(.none)
+    }
+
+    /// Whether the last one failed and no page has said so, or its own page still does. That page is for it from now on.
+    func showsFailureOnOwnPage() -> Bool {
+        guard case .failed = phase.value else { return false }
+        hasOwnPage = true
+        return true
     }
 
     /// The finishing button of the page.
@@ -65,10 +87,13 @@ final class OldDataDeletionRun {
 
     /// Nil while one runs.
     @discardableResult
-    func start(onOwnPage hasOwnPage: Bool = false, _ delete: @escaping () async throws -> Void) -> Task<Void, Never>? {
+    func start(
+        onOwnPage hasOwnPage: Bool = false, asked: Asked = .init(), _ delete: @escaping () async throws -> Void,
+    ) -> Task<Void, Never>? {
         guard !isRunning else { return nil }
         hasFailed = false
         self.hasOwnPage = hasOwnPage
+        self.asked = asked
         self.delete = delete
         progress.send(Progress())
         phase.send(.running)
@@ -87,6 +112,6 @@ final class OldDataDeletionRun {
     /// The one that failed, once more.
     func startAgain() {
         guard let delete else { return }
-        start(onOwnPage: hasOwnPage, delete)
+        start(onOwnPage: hasOwnPage, asked: asked, delete)
     }
 }

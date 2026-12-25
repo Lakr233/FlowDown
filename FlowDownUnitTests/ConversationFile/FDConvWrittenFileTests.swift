@@ -33,13 +33,17 @@ struct FDConvWrittenFileTests {
         return "Chat.addFile('\(name)', \(literal));"
     }
 
-    /// A reply that runs `script`, with `text` or thinking before the call.
-    static func running(_ script: String, id: String = "call_1", saying text: String = "", thinking: String? = nil) throws -> [String] {
-        let arguments = try String(decoding: JSONSerialization.data(withJSONObject: ["script": script], options: .sortedKeys), as: UTF8.self)
-        let call: [String: Any] = ["index": 0, "id": id, "type": "function", "function": ["name": "flowdown_script", "arguments": arguments]]
+    /// A reply that runs `script`, with `text` or thinking before the call, and the scripts of `others` after it.
+    static func running(
+        _ script: String, id: String = "call_1", saying text: String = "", thinking: String? = nil, others: [(id: String, script: String)] = [],
+    ) throws -> [String] {
+        let calls = try ([(id: id, script: script)] + others).enumerated().map { index, call -> [String: Any] in
+            let arguments = try String(decoding: JSONSerialization.data(withJSONObject: ["script": call.script], options: .sortedKeys), as: UTF8.self)
+            return ["index": index, "id": call.id, "type": "function", "function": ["name": "flowdown_script", "arguments": arguments]]
+        }
         var first: [String: Any] = ["role": "assistant", "content": text]
         if let thinking { first["reasoning_content"] = thinking }
-        return [Script.chunk(first), Script.chunk(["tool_calls": [call]]), Script.chunk([:], finish: "tool_calls"), Script.done]
+        return [Script.chunk(first), Script.chunk(["tool_calls": calls]), Script.chunk([:], finish: "tool_calls"), Script.done]
     }
 
     /// The files shown on tool rows, as "name: text".
@@ -358,6 +362,83 @@ struct FDConvWrittenFileTests {
         }
     }
 
+    /// The text of a file is in the arguments of the call that made it too, and in every edit of a reply that called it. They
+    /// leave the conversation with the file; what the reply said and what else it ran stay.
+    @Test @MainActor
+    func `the text of a deleted file is not left in a reply that says something or runs something else`() async throws {
+        let notes = "Second file, second text."
+        let script = try Script([
+            .stream(Self.running(Self.adding("page.html", Self.page), saying: "First the page.", thinking: "Two files.", others: [("call_2", "1 + 1")])),
+            .stream(Self.running(Self.adding("notes.md", notes), id: "call_3", saying: "Now the notes.")),
+            .stream(Self.running(Self.adding("copy.html", Self.page), id: "call_4", others: [("call_5", "2 + 2")])),
+            .stream(Script.text("Both are there.")), .stream(Script.text("You are welcome.")),
+        ])
+        try await S.run(tools: [Self.tool], script: script) { h in
+            try await h.sendAndWait("Two files.", tools: true)
+            let first = try #require(h.session.messages.first { $0.document == "First the page." })
+            h.engine.edit(first.objectId, text: "The page first.")
+            try await h.settle()
+            let before = try Data(contentsOf: h.store.jsonlURL)
+            #expect(Self.occurrences(of: Self.marker, in: before) > 2 && Self.occurrences(of: notes, in: before) > 0)
+
+            let answer = try #require(h.session.messages.last { $0.document == "Both are there." })
+            h.session.delete(messageIdentifier: answer.objectId)
+            try await Self.cleanUp(h)
+            let list = Self.list(h)
+            #expect(list == ["user Two files.", "activity", "reply The page first.", "activity", "reply Now the notes.", "activity"], "\(list)")
+            #expect(Self.files(h).isEmpty)
+            let after = try Data(contentsOf: h.store.jsonlURL)
+            // Another device still has the file as it was.
+            for (name, data) in try [("here", after), ("merged", ConversationMerge.merge([before, after]).data), ("the other way", ConversationMerge.merge([after, before]).data)] {
+                #expect(Self.occurrences(of: Self.marker, in: data) == 0 && Self.occurrences(of: notes, in: data) == 0, "\(name)")
+                let tree = try ConversationTree(data: data)
+                #expect(FDConv.orphanToolResults(tree).isEmpty, "\(name)")
+                #expect(tree.projection().droppedToolCallIds.isEmpty && tree.projection().droppedToolResultIds.isEmpty, "\(name)")
+            }
+            #expect(h.records.filter { $0.hasPrefix("toolResult") } == ["toolResult call_2 Result: 2", "toolResult call_5 Result: 4"], "\(h.records)")
+            let replies = h.store.tree.entries.compactMap { entry in
+                if case let .message(.assistant(reply)) = entry.body { reply } else { nil }
+            }
+            let said = try #require(replies.first { $0.content.contains(.text(PITextContent(text: "Now the notes."))) })
+            #expect(said.content.count == 1 && said.stopReason == "stop" && said.fd?.toolCallGroup == nil, "nothing says it called a tool: \(said)")
+
+            // Opened again and sent on: each call with its result right after it.
+            await h.reopen()
+            #expect(Self.list(h) == list, "\(Self.list(h))")
+            try await h.sendAndWait("Thanks.", tools: true)
+            let body = try #require(h.script.bodies.last)
+            #expect(Self.occurrences(of: Self.marker, in: body) == 0 && Self.occurrences(of: notes, in: body) == 0)
+            let sent = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            let messages = try #require(sent["messages"] as? [[String: Any]]).filter { $0["role"] as? String != "system" }
+            let shape = messages.map { message in
+                let calls = (message["tool_calls"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+                return ([message["role"] as? String ?? "?"] + calls + [message["tool_call_id"] as? String].compactMap(\.self)).joined(separator: " ")
+            }
+            #expect(shape == ["user", "assistant call_2", "tool call_2", "assistant call_5", "tool call_5", "user"], "\(shape)")
+        }
+    }
+
+    @Test(arguments: [false, true]) @MainActor
+    func `nor in a reply deleted before the answer, which keeps its other calls`(_ andAfter: Bool) async throws {
+        let script = try Script([
+            .stream(Self.running(Self.adding("page.html", Self.page), saying: "The page.", others: [("call_2", "1 + 1")])), .stream(Script.text("Done.")),
+        ])
+        try await S.run(tools: [Self.tool], script: script) { h in
+            try await h.sendAndWait("A page.", tools: true)
+            try h.session.delete(messageIdentifier: #require(h.session.messages.first { $0.document == "The page." }).objectId)
+            try await h.settle()
+            #expect(Self.shown(h) == ["page.html: \(Self.page)"], "the answer it shows below is still there")
+            let answer = try #require(h.session.messages.last { $0.document == "Done." }).objectId
+            if andAfter { h.session.deleteCurrentAndAfter(messageIdentifier: answer) } else { h.session.delete(messageIdentifier: answer) }
+            try await Self.cleanUp(h)
+            #expect(Self.list(h) == ["user A page.", "activity"] && Self.files(h).isEmpty, "\(Self.list(h))")
+            let tree = try ConversationTree(data: Data(contentsOf: h.store.jsonlURL))
+            #expect(tree.lines.allSatisfy { Self.occurrences(of: Self.marker, in: $0.raw) == 0 })
+            #expect(tree.projection().droppedToolCallIds.isEmpty && FDConv.orphanToolResults(tree).isEmpty)
+            #expect(h.records.contains("toolResult call_2 Result: 2"), "\(h.records)")
+        }
+    }
+
     enum End: CaseIterable { case stopped, stoppedThinking, failed }
 
     /// A card has no Delete of its own, and here no answer it would go with.
@@ -475,6 +556,40 @@ struct FDConvWrittenFileTests {
                 guard case let .imported(imported) = try FilesConversationChange.importPackage(copy, into: ConvArea.area(other)) else { throw CocoaError(.fileReadUnknown) }
                 #expect(try holdsFile(imported.package))
             }
+        }
+    }
+
+    @Test @MainActor
+    func `a file another device removed with a deleted message is stored again while the chat is open and still has it`() async throws {
+        let script = try Script([
+            .stream(Self.running(Self.adding("one.md", "same"))), .stream(Script.text("First.")),
+            .stream(Self.running(Self.adding("two.md", "same"), id: "call_2")), .stream(Script.text("Second.")),
+        ])
+        try await S.run(tools: [Self.tool], script: script) { h in
+            try await h.sendAndWait("One.", tools: true)
+            try await h.sendAndWait("Two.", tools: true)
+            let name = Self.fileName("same"), file = ConversationPackage.attachmentURL(package: h.store.packageURL, fileName: name)
+            @MainActor func delete(_ answer: String) async throws {
+                try h.session.delete(messageIdentifier: #require(h.session.messages.first { $0.document == answer }).objectId)
+                try await h.settle()
+            }
+            @MainActor func removeElsewhere() async throws {
+                try FileManager.default.removeItem(at: file)
+                h.engine.watcher?.check()
+                try await h.settle()
+                // What the look found goes over the main thread.
+                try await Task.sleep(for: .milliseconds(100))
+                try await h.settle()
+            }
+            try await delete("First.")
+            try #require(Self.files(h) == [name])
+            try await removeElsewhere()
+            try await ConvTest.waitUntil(timeout: .seconds(10)) { Self.files(h) == [name] }
+            #expect(FileManager.default.contents(atPath: file.path) == Data("same".utf8))
+
+            try await delete("Second.")
+            try await removeElsewhere()
+            #expect(Self.files(h).isEmpty, "nothing has it any more")
         }
     }
 

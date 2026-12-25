@@ -260,7 +260,7 @@ public enum DataAreaFiles {
 
     /// Runs `body` with the item's URL inside a coordinated read, off the main thread.
     public static func reading<T>(_ url: URL, options: NSFileCoordinator.ReadingOptions = [], filePresenter: (any NSFilePresenter)? = nil, _ body: (URL) throws -> T) throws -> T {
-        try DataAreaQueue.offMain("a coordinated read of \(url.lastPathComponent)") {
+        try DataAreaQueue.offMain("a coordinated read of \(SyncLog.file(url.lastPathComponent))") {
             try coordinate(.read(url, options), filePresenter: filePresenter) { actual, _, _ in try body(actual) }
         }
     }
@@ -268,7 +268,7 @@ public enum DataAreaFiles {
     /// Runs `body` with the item's URL inside a coordinated write, off the main thread. Throws `DataAreaError.readOnly`
     /// for an item of a read-only data area.
     public static func writing<T>(_ url: URL, options: NSFileCoordinator.WritingOptions = [], filePresenter: (any NSFilePresenter)? = nil, _ body: (URL) throws -> T) throws -> T {
-        try DataAreaQueue.offMain("a coordinated write of \(url.lastPathComponent)") {
+        try DataAreaQueue.offMain("a coordinated write of \(SyncLog.file(url.lastPathComponent))") {
             try DataAreaRegistry.checkWritable(url)
             return try coordinate(.write(url, options), filePresenter: filePresenter) { actual, _, _ in try body(actual) }
         }
@@ -277,7 +277,7 @@ public enum DataAreaFiles {
     /// Runs `body` with both URLs inside one coordinated read of `source` and write of `destination` (a copy into a
     /// data area): one coordination, so the two never nest.
     public static func reading<T>(_ source: URL, writing destination: URL, filePresenter: (any NSFilePresenter)? = nil, _ body: (URL, URL) throws -> T) throws -> T {
-        try DataAreaQueue.offMain("a coordinated copy of \(source.lastPathComponent) to \(destination.lastPathComponent)") {
+        try DataAreaQueue.offMain("a coordinated copy of \(SyncLog.file(source.lastPathComponent)) to \(SyncLog.file(destination.lastPathComponent))") {
             try DataAreaRegistry.checkWritable(destination)
             return try coordinate(.readWrite(source, destination), filePresenter: filePresenter) { read, write, _ in try body(read, write) }
         }

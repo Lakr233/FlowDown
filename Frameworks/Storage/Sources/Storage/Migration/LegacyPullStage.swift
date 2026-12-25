@@ -125,7 +125,7 @@ public final class LegacyPullStage: @unchecked Sendable {
                 try? FileManager.default.removeItem(at: folder.appendingPathComponent(checkpointFileName))
                 try FileManager.default.removeItem(at: folder)
             } catch {
-                Logger.syncEngine.errorFile("[MigrationPull] cannot remove saved batches: \(error)")
+                Logger.syncEngine.errorFile("[MigrationPull] cannot remove saved batches: \(error.logCode)")
             }
         }
     }
@@ -178,7 +178,7 @@ public final class LegacyPullStage: @unchecked Sendable {
             try LocalStateFiles.encoded(ids.sorted()).write(to: folder.appendingPathComponent(writtenFileName, isDirectory: false), options: .atomic)
         } catch {
             // They are written once more, which changes nothing.
-            Logger.syncEngine.errorFile("[MigrationPull] cannot save which conversations were written: \(error)")
+            Logger.syncEngine.errorFile("[MigrationPull] cannot save which conversations were written: \(error.logCode)")
         }
     }
 
@@ -314,7 +314,7 @@ public final class LegacyPullStage: @unchecked Sendable {
                         ))
                     }
                 } catch {
-                    Logger.syncEngine.errorFile("[MigrationPull] saved batch \(number) of \(name) cannot be read, reading the zone again: \(error)")
+                    Logger.syncEngine.errorFile("[MigrationPull] saved batch \(number) of \(name) cannot be read, reading the zone again: \(error.logCode)")
                     try restart(zone: name)
                     throw StageError.unreadableBatch(zone: name)
                 }
@@ -340,7 +340,7 @@ public final class LegacyPullStage: @unchecked Sendable {
             if saved.version == LegacyPullCheckpoint.currentVersion { return saved }
             Logger.syncEngine.errorFile("[MigrationPull] checkpoint version \(saved.version) is unknown, starting over")
         } catch {
-            Logger.syncEngine.errorFile("[MigrationPull] checkpoint cannot be read, starting over: \(error)")
+            Logger.syncEngine.errorFile("[MigrationPull] checkpoint cannot be read, starting over: \(error.logCode)")
         }
         return .init()
     }

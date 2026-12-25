@@ -29,7 +29,7 @@ public struct PendingConversationEdit: Codable, Equatable, Sendable {
     public var earlierMs: [String: Int64]?
 
     /// What an edit can change, as `earlierMs` names it.
-    enum Field: String, CaseIterable { case title, icon, isFavorite, autoRename }
+    enum Field: String, CaseIterable { case title, icon, isFavorite, autoRename, modelId }
 
     public init(
         conversationId: String?,
@@ -85,17 +85,28 @@ public struct PendingConversationEdit: Codable, Equatable, Sendable {
     /// Whether this edit changes `field`.
     private func changes(_ field: Field) -> Bool { info.has(field) }
 
+    /// When `field` was changed.
+    private func time(of field: Field) -> Int64 { earlierMs?[field.rawValue] ?? updatedAtMs }
+
+    /// What this edit changes with the time it was changed, the earliest first.
+    var timedChanges: [(info: ConversationInfo, milliseconds: Int64)] {
+        var changes: [Int64: ConversationInfo] = [:]
+        for field in Field.allCases where self.changes(field) { changes[time(of: field), default: ConversationInfo()].take(field, from: info) }
+        return changes.sorted { $0.key < $1.key }.map { ($0.value, $0.key) }
+    }
+
     /// This edit without what `lines` changed later: the last change wins, whichever device wrote it.
     func withoutFields(changedLaterIn lines: [ConversationLine]) -> PendingConversationEdit {
         var kept = self
         for field in Field.allCases where changes(field) {
-            let time = earlierMs?[field.rawValue] ?? updatedAtMs
+            let time = time(of: field)
             guard ConversationInfo(lines: lines.filter { ($0.timestampMilliseconds ?? .min) > time }).has(field) else { continue }
             switch field {
             case .title: kept.title = nil
             case .icon: (kept.iconKind, kept.iconValue, kept.iconPicture) = (nil, nil, nil)
             case .isFavorite: kept.isFavorite = nil
             case .autoRename: kept.autoRename = nil
+            case .modelId: kept.modelId = nil
             }
         }
         return kept
@@ -143,13 +154,24 @@ public struct PendingConversationEdit: Codable, Equatable, Sendable {
     }
 }
 
-private extension ConversationInfo {
+extension ConversationInfo {
     func has(_ field: PendingConversationEdit.Field) -> Bool {
         switch field {
         case .title: title != nil
         case .icon: icon != nil
         case .isFavorite: isFavorite != nil
         case .autoRename: autoRename != nil
+        case .modelId: modelId != nil
+        }
+    }
+
+    mutating func take(_ field: PendingConversationEdit.Field, from other: ConversationInfo) {
+        switch field {
+        case .title: title = other.title
+        case .icon: icon = other.icon
+        case .isFavorite: isFavorite = other.isFavorite
+        case .autoRename: autoRename = other.autoRename
+        case .modelId: modelId = other.modelId
         }
     }
 }
@@ -174,7 +196,7 @@ public enum PendingConversationEdits {
         lock.withLock {
             let list: [PendingConversationEdit]
             do { list = try read(file) } catch {
-                Logger.database.errorFile("[KWWK] cannot read pending conversation edits: \(error)")
+                Logger.database.errorFile("[KWWK] cannot read pending conversation edits: \(error.logCode)")
                 return unstored[file.path] ?? []
             }
             if unstored[file.path] != nil, (try? write(list, to: file)) != nil {
@@ -216,6 +238,23 @@ public enum PendingConversationEdits {
         return list
     }
 
+    /// Gives what was changed at `old`, without an id, to the package at `path`, as one with what waits for that already: a
+    /// later change is added to the first it finds.
+    static func move(from old: String, to path: String, in file: URL) throws {
+        try lock.withLock {
+            let list = try read(file)
+            var moved = list.filter { $0.conversationId == nil && ($0.packagePath == old || $0.packagePath == path) }
+            guard moved.contains(where: { $0.packagePath == old }) else { return }
+            let kept = list.filter { !moved.contains($0) }
+            for index in moved.indices { moved[index].packagePath = path }
+            guard let edit = matching(conversationId: nil, packagePath: path, among: moved) else { return }
+            do { try write(kept + [edit], to: file) } catch {
+                unstored[file.path] = adding(edit, to: unstored[file.path] ?? [])
+                throw error
+            }
+        }
+    }
+
     /// Everything is erased: what `file` could not take must not be written to it afterwards.
     public static func forgetUnstored(in file: URL) {
         lock.withLock { unstored[file.path] = nil }
@@ -252,7 +291,7 @@ public enum PendingConversationEdits {
               case .deletedAt = ConversationDeletion.readMarker(at: ConversationDeletion.markerURL(root: root, conversationId: id))
         else { return false }
         do { try remove(conversationId: id, packagePath: packagePath, in: fileURL(root: root)) } catch {
-            Logger.database.errorFile("[KWWK] cannot discard the pending edit of deleted conversation \(id): \(error)")
+            Logger.database.errorFile("[KWWK] cannot discard the pending edit of deleted conversation \(id): \(error.logCode)")
         }
         return true
     }
@@ -371,7 +410,7 @@ public enum PendingConversationEdits {
             return
         }
         let edit = pending.withoutFields(changedLaterIn: store.contents.lines)
-        if !edit.isEmpty { try store.describe(edit.info, iconPicture: edit.iconPicture) }
+        if !edit.isEmpty { try store.describe(edit.timedChanges, iconPicture: edit.iconPicture) }
         try store.synchronize()
         try removeWritten(pending, conversationId: store.conversationId, in: file)
         Logger.database.infoFile("[KWWK] flushed pending local edits into downloaded conversation \(store.conversationId)")
@@ -389,7 +428,7 @@ public enum PendingConversationEdits {
         do { return try JSONDecoder().decode([PendingConversationEdit].self, from: data) } catch {
             let aside = LocalStateFiles.asideURL(for: file)
             try manager.moveItem(at: file, to: aside)
-            Logger.database.errorFile("[KWWK] pending conversation edits cannot be decoded (\(error)), moved aside as \(aside.lastPathComponent)")
+            Logger.database.errorFile("[KWWK] pending conversation edits cannot be decoded (\(error.logCode)), moved aside as \(aside.lastPathComponent)")
             return []
         }
     }

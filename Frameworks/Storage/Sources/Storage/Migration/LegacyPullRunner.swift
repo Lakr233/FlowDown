@@ -39,6 +39,8 @@ struct LegacyPullRunner {
     var force = false
     /// CloudKit users whose history was merged before.
     var completedAccounts: Set<String> = []
+    /// CloudKit users whose history was erased.
+    var erasedAccounts: Set<String> = []
     var onFetching: @Sendable (Bool) -> Void = { _ in }
     /// False when the app goes on by itself: coming back to it a few times would use up every attempt.
     var countsIncompleteAttempt = true
@@ -53,8 +55,14 @@ struct LegacyPullRunner {
         do {
             account = try await fetcher.prepare(timeout: policy.inactivityTimeout)
         } catch {
-            Logger.syncEngine.infoFile("[MigrationPull] the iCloud account cannot be verified, nothing read or merged: \(error.localizedDescription)")
+            Logger.syncEngine.infoFile("[MigrationPull] the iCloud account cannot be verified, nothing read or merged: \(error.logCode)")
             return .deferred(error.localizedDescription)
+        }
+        if erasedAccounts.contains(account) {
+            Logger.syncEngine.infoFile("[MigrationPull] the history of this account was erased, it is not read")
+            var nothing = LegacyPullDelta()
+            nothing.account = account
+            return .completed(nothing)
         }
         if !force, completedAccounts.contains(account) { return .alreadyCompleted(account: account) }
         do {
@@ -74,7 +82,7 @@ struct LegacyPullRunner {
             }
             return try .completed(stage.loadDelta(zoneNames: zoneNames))
         } catch {
-            Logger.syncEngine.errorFile("[MigrationPull] cannot save progress: \(error)")
+            Logger.syncEngine.errorFile("[MigrationPull] cannot save progress: \(error.logCode)")
             return .deferred(error.localizedDescription)
         }
     }

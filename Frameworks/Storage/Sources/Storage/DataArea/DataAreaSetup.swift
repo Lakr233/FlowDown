@@ -139,7 +139,7 @@ public struct DataAreaState: Codable, Equatable, Sendable {
             try manager.moveItem(at: url, to: aside)
             Logger.database.errorFile("[DataArea] \(url.lastPathComponent) cannot be decoded, moved aside as \(aside.lastPathComponent)")
         } catch {
-            Logger.database.errorFile("[DataArea] \(url.lastPathComponent) cannot be decoded nor moved aside: \(error)")
+            Logger.database.errorFile("[DataArea] \(url.lastPathComponent) cannot be decoded nor moved aside: \(error.logCode)")
         }
         return nil
     }
@@ -254,7 +254,7 @@ public enum DataAreaFormat {
                 try DataAreaFiles.writeSmallFile(LocalStateFiles.encoded(File(version: currentVersion)), to: url)
                 Logger.database.infoFile("[DataArea] wrote \(fileName) (version \(currentVersion)) in the \(area.kind.rawValue) data area")
             } catch {
-                Logger.database.errorFile("[DataArea] cannot write \(fileName): \(error)")
+                Logger.database.errorFile("[DataArea] cannot write \(fileName): \(error.logCode)")
             }
             access = .readWrite
         case .notDownloaded:
@@ -267,7 +267,7 @@ public enum DataAreaFormat {
                 version = found
                 access = found > currentVersion ? .readOnly(formatVersion: found) : .readWrite
             } catch {
-                Logger.database.errorFile("[DataArea] \(fileName) cannot be read, the data area is read only: \(error)")
+                Logger.database.errorFile("[DataArea] \(fileName) cannot be read, the data area is read only: \(error.logCode)")
                 access = .readOnly(formatVersion: nil)
             }
         }
@@ -371,7 +371,7 @@ public enum DataAreaSetup {
                 do {
                     recordBefore = try ICloudMoveStore.localIsInUse(after: left, at: ICloudMoveStore.fileURL(in: directories.local))
                 } catch {
-                    Logger.database.errorFile("[DataArea] cannot remove what had to be moved into iCloud: \(error)")
+                    Logger.database.errorFile("[DataArea] cannot remove what had to be moved into iCloud: \(error.logCode)")
                 }
             }
             if recordsMove, previous?.kind == .local, area.kind == .iCloud {
@@ -383,7 +383,7 @@ public enum DataAreaSetup {
                 } catch {
                     // `state.json` goes on naming the data area on this device, so that the next launch tries again.
                     isMoveRecorded = false
-                    Logger.database.errorFile("[DataArea] cannot record what has to be moved into iCloud: \(error)")
+                    Logger.database.errorFile("[DataArea] cannot record what has to be moved into iCloud: \(error.logCode)")
                 }
             }
             if previous != state, isMoveRecorded {
@@ -395,7 +395,7 @@ public enum DataAreaSetup {
                         do {
                             try ICloudMoveStore.restore(recordBefore, at: ICloudMoveStore.fileURL(in: directories.local))
                         } catch {
-                            Logger.database.errorFile("[DataArea] cannot restore what has to be moved into iCloud: \(error)")
+                            Logger.database.errorFile("[DataArea] cannot restore what has to be moved into iCloud: \(error.logCode)")
                         }
                     }
                     throw error
@@ -492,7 +492,7 @@ public enum SharedLocalStorageMigrator {
         do {
             try fileManager.createDirectory(at: sharedRoot, withIntermediateDirectories: true)
         } catch {
-            Logger.database.errorFile("[Migration] cannot create shared LocalData directory at \(sharedRoot.path): \(error)")
+            Logger.database.errorFile("[Migration] cannot create shared LocalData directory at \(sharedRoot.path): \(error.logCode)")
             report.errors += 1
             return report
         }
@@ -542,7 +542,7 @@ public enum SharedLocalStorageMigrator {
         do {
             try fileManager.createDirectory(at: sharedDir, withIntermediateDirectories: true)
         } catch {
-            Logger.database.errorFile("[Migration] cannot create shared Models.Local directory at \(sharedDir.path): \(error)")
+            Logger.database.errorFile("[Migration] cannot create shared Models.Local directory at \(sharedDir.path): \(error.logCode)")
             report.errors += 1
             return report
         }
@@ -568,7 +568,7 @@ public enum SharedLocalStorageMigrator {
                 report.foldersMoved += 1
                 if collided { report.foldersRenamedOnCollision += 1 }
             } catch {
-                Logger.database.errorFile("[Migration] cannot move local model \(name) to \(targetDest.path): \(error)")
+                Logger.database.errorFile("[Migration] cannot move local model \(SyncLog.file(name)) to \(SyncLog.file(targetDest.lastPathComponent)): \(error.logCode)")
                 report.errors += 1
             }
         }
@@ -643,7 +643,7 @@ public enum SharedLocalStorageMigrator {
                 do {
                     try fileManager.createDirectory(at: dest, withIntermediateDirectories: true)
                 } catch {
-                    Logger.database.errorFile("[Migration] cannot create directory \(dest.path): \(error)")
+                    Logger.database.errorFile("[Migration] cannot create directory \(SyncLog.file(relPath)): \(error.logCode)")
                     report.errors += 1
                     continue
                 }
@@ -672,7 +672,7 @@ public enum SharedLocalStorageMigrator {
                 try atomicMove(from: source, to: dest, fileManager: fileManager)
                 report.itemsMoved += 1
             } catch {
-                Logger.database.errorFile("[Migration] cannot move package \(source.lastPathComponent): \(error)")
+                Logger.database.errorFile("[Migration] cannot move package \(SyncLog.package(source)): \(error.logCode)")
                 report.errors += 1
             }
             return
@@ -701,7 +701,7 @@ public enum SharedLocalStorageMigrator {
             } catch ConversationPackage.WriteError.sessionMismatch {
                 // Distinct conversation IDs collided on path: preserve both losslessly as siblings below.
             } catch {
-                Logger.database.errorFile("[Migration] cannot merge package \(source.lastPathComponent), preserving sibling: \(error)")
+                Logger.database.errorFile("[Migration] cannot merge package \(SyncLog.package(source)), preserving sibling: \(error.logCode)")
             }
         }
 
@@ -711,7 +711,7 @@ public enum SharedLocalStorageMigrator {
             try atomicMove(from: source, to: sibling, fileManager: fileManager)
             report.itemsMoved += 1
         } catch {
-            Logger.database.errorFile("[Migration] cannot preserve colliding package \(source.lastPathComponent): \(error)")
+            Logger.database.errorFile("[Migration] cannot preserve colliding package \(SyncLog.package(source)): \(error.logCode)")
             report.errors += 1
         }
     }
@@ -728,7 +728,7 @@ public enum SharedLocalStorageMigrator {
                 try atomicMove(from: source, to: dest, fileManager: fileManager)
                 report.itemsMoved += 1
             } catch {
-                Logger.database.errorFile("[Migration] cannot move file \(relativePath): \(error)")
+                Logger.database.errorFile("[Migration] cannot move file \(SyncLog.file(relativePath)): \(error.logCode)")
                 report.errors += 1
             }
             return
@@ -805,8 +805,8 @@ public enum SharedLocalStorageMigrator {
         }
 
         // 3. Small files (`Models/*.fdmodel`, `MCP/*.fdmcp`, `Templates/*.fdtemplate`): keep newer `effectiveModifiedMs`.
-        if let sourceMs = smallFileModifiedMs(data: sourceData, fileExtension: source.pathExtension.lowercased()),
-           let destMs = smallFileModifiedMs(data: destData, fileExtension: dest.pathExtension.lowercased())
+        if let sourceMs = SmallFileKind(fileExtension: source.pathExtension)?.modifiedMs(of: sourceData),
+           let destMs = SmallFileKind(fileExtension: dest.pathExtension)?.modifiedMs(of: destData)
         {
             do {
                 if sourceMs > destMs {
@@ -828,21 +828,8 @@ public enum SharedLocalStorageMigrator {
             try atomicMove(from: source, to: sibling, fileManager: fileManager)
             report.itemsMoved += 1
         } catch {
-            Logger.database.errorFile("[Migration] cannot preserve colliding file \(relativePath): \(error)")
+            Logger.database.errorFile("[Migration] cannot preserve colliding file \(SyncLog.file(relativePath)): \(error.logCode)")
             report.errors += 1
-        }
-    }
-
-    private static func smallFileModifiedMs(data: Data, fileExtension ext: String) -> Int64? {
-        switch ext {
-        case SmallFileKind.model.fileExtension:
-            (try? CloudModelFile.decode(from: data))?.effectiveModifiedMs
-        case SmallFileKind.mcp.fileExtension:
-            (try? MCPServerFile.decode(from: data))?.effectiveModifiedMs
-        case SmallFileKind.template.fileExtension:
-            (try? ChatTemplateFile.decode(from: data))?.effectiveModifiedMs
-        default:
-            nil
         }
     }
 

@@ -62,7 +62,7 @@ class HubModelDownloadController: UIViewController {
     }
 
     static func detail(for model: HubModelSummary) -> String {
-        [model.author, model.task.replacingOccurrences(of: "-", with: " ").capitalized].filter { !$0.isEmpty }.joined(separator: ", ")
+        [model.author, model.task.replacingOccurrences(of: "-", with: " ").capitalized].filter { !$0.isEmpty }.joinedWithLocalizedComma()
     }
 
     var searchQuery: HubSearchQuery {
@@ -199,4 +199,7 @@ extension HubModelDownloadController: UITableViewDelegate, UISearchBarDelegate, 
     }
 
     @objc func commitSearch() { updateDataSource() }
+
+    /// Cancelling empties the field without `textDidChange`.
+    func didDismissSearchController(_: UISearchController) { updateDataSource() }
 }

@@ -302,7 +302,401 @@ struct DeletionPageTests {
         await deletion?.value
     }
 
+    @Test
+    func `the row opens the page that says why the last one failed, not the question whether to delete`() async throws {
+        let run = OldDataDeletionRun.shared
+        defer { run.forgetResult() }
+        let maintenance = SettingController.SettingContent.MaintenanceController()
+        try await withAsyncWindow(size: CGSize(width: 390, height: 844), root: maintenance) { _, _ in
+            let row = try #require(maintenance.deleteLegacyDataRow)
+            // Also one of a migration page that was closed.
+            for hasOwnPage in [true, false] {
+                await run.start(onOwnPage: hasOwnPage) { throw LegacyDataCleanupError.oldICloudNotRead }?.value
+                try #require(run.hasFailed)
+                await row.actionBlock(maintenance)
+                let page = try #require((maintenance.presentedViewController as? UINavigationController)?.viewControllers.first as? DeletionPage)
+                try await ConvTest.waitUntil(timeout: .seconds(5)) { page.viewIfLoaded?.window != nil }
+                #expect(page.subtitleLabel.text == LegacyDataCleanupError.oldICloudNotRead.errorDescription)
+                #expect(page.viewState?.actionBar == .deletionFailed)
+                // "Try Again" goes on there.
+                page.actionBar.primaryButton.sendActions(for: .touchUpInside)
+                #expect(run.isRunning && run.hasOwnPage)
+                try await ConvTest.waitUntil(timeout: .seconds(5)) { !run.isRunning }
+                await withCheckedContinuation { continuation in page.dismiss(animated: false) { continuation.resume() } }
+                run.forgetResult()
+            }
+        }
+    }
+
+    @Test
+    func `a deletion that iCloud never answers ends in time`() async throws {
+        let start = ContinuousClock.now, isOver = DataAreaNotes<Bool>()
+        await #expect(throws: LegacyDataCleanupError.cloudDeleteFailed) {
+            try await LegacyCloudKitZoneDeleter.answer(within: 0.2) {
+                // Does not care about being cancelled.
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 3) {
+                        isOver.add(true)
+                        continuation.resume()
+                    }
+                }
+            }
+        }
+        #expect(isOver.all.isEmpty && ContinuousClock.now - start < .seconds(2))
+        #expect(try await LegacyCloudKitZoneDeleter.answer(within: 60) { 7 } == 7)
+        await #expect(throws: LegacyDataCleanupError.iCloudUnavailable) {
+            try await LegacyCloudKitZoneDeleter.answer(within: 60) { throw LegacyDataCleanupError.iCloudUnavailable }
+        }
+    }
+
     // MARK: Reset and Delete iCloud Data
+
+    @Test(arguments: [false, true])
+    func `a reset that was closed says what is left at the next launch, once, and goes on when the person wants it`(isICloudDeleted: Bool) async throws {
+        try await Self.withClosedReset("page", isICloudDeleted: isICloudDeleted) { device, area, isEnded in
+            let run = ICloudResetRun.shared
+            // Another device goes on meanwhile.
+            let new = DataAreaFixtures.newId(), newKey = ModelSecret(token: "new-key")
+            try DataAreaFixtures.package(id: new, entries: ["Made since"], root: area.conversationsURL)
+            try device.secretStore.writeModelSecret(newKey, for: "new-model")
+
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+            @MainActor func launch() async throws -> (controller: MainController, shown: [MigrationFlow.Entry]) {
+                run.findClosed()
+                let controller = MainController()
+                (controller.hasScheduledLaunchExperience, controller.launchMigrationPresentationDelay) = (true, 0.02)
+                var shown: [MigrationFlow.Entry] = []
+                controller.launchMigrationPresenter = { presenter, entry in
+                    shown.append(entry)
+                    return MigrationFlow.present(from: presenter, entry: entry) != nil
+                }
+                window.rootViewController = controller
+                window.makeKeyAndVisible()
+                controller.view.layoutIfNeeded()
+                controller.hasScheduledWelcome = !run.wasClosed
+                controller.handleLaunchMigrationDecision(.notNeeded)
+                try await Task.sleep(for: .milliseconds(400))
+                return (controller, shown)
+            }
+            let (controller, shown) = try await launch()
+            defer {
+                controller.chatView.cancellables.removeAll()
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+            #expect(shown == [.deletion(.reset)])
+            let page = try #require((controller.presentedViewController as? UINavigationController)?.viewControllers.first as? DeletionPage)
+            #expect(page.viewState?.title == String(localized: "Reset Not Finished"))
+            #expect(page.viewState?.rows.map(\.status) == (isICloudDeleted ? [.completed, .warning(count: 0)] : [.warning(count: 0), .pending]))
+            #expect(page.viewState?.actionBar == .deletionFailed)
+            #expect(isEnded.all.isEmpty, "nothing is deleted by itself")
+
+            // "Later": it is not said again. Its file is put back for "Try Again".
+            let file = DataMaintenance.unfinishedResetURL, note = try Data(contentsOf: file)
+            page.handleAction(.dismissLater)
+            #expect(!DataAreaFixtures.exists(file) && !run.wasClosed)
+            try await ConvTest.waitUntil(timeout: .seconds(5)) { controller.presentedViewController == nil }
+            controller.chatView.cancellables.removeAll()
+            let (next, shownNext) = try await launch()
+            #expect(shownNext.isEmpty)
+            next.chatView.cancellables.removeAll()
+
+            try note.write(to: file)
+            let (last, _) = try await launch()
+            defer { last.chatView.cancellables.removeAll() }
+            let lastPage = try #require((last.presentedViewController as? UINavigationController)?.viewControllers.first as? DeletionPage)
+            lastPage.handleAction(.tryAgain)
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { !isEnded.all.isEmpty }
+            #expect(!DataAreaFixtures.exists(device.sandbox.directories.localData))
+            #expect(!DataAreaFixtures.exists(file), "gone last")
+            #expect(DataAreaFixtures.exists(area.rootURL) == isICloudDeleted, "not a second time")
+            #expect((FDConvStore.existingPackage(conversationId: new, root: area.conversationsURL) != nil) == isICloudDeleted)
+            #expect((device.secretStore.readModelSecret(for: "new-model") == newKey) == isICloudDeleted)
+            // Nor does the old iCloud history bring back what was deleted.
+            let oldData = try OldDatabaseRecordStore.read(from: device.sandbox.directories.local.appendingPathComponent(OldDatabaseRecordStore.fileName))
+            #expect(oldData?.pulledHistories?.keys.contains("area:\(area.identity)") == true)
+            await withCheckedContinuation { continuation in lastPage.dismiss(animated: false) { continuation.resume() } }
+        }
+    }
+
+    enum SignedIn: CaseIterable, Sendable { case other, nobody }
+
+    @Test(arguments: [false, true], SignedIn.allCases)
+    func `with another account or none, a reset that was closed deletes no iCloud`(isICloudDeleted: Bool, _ signedIn: SignedIn) async throws {
+        try await Self.withClosedReset("account-\(signedIn)", isICloudDeleted: isICloudDeleted) { device, area, isEnded in
+            let run = ICloudResetRun.shared
+            let owner = device.account.withLock { $0 }
+            // Somebody else's, and what the owner made since.
+            let theirs = device.containerB.appendingPathComponent("FlowDown/Conversations", isDirectory: true)
+            let ids = [DataAreaFixtures.newId(), DataAreaFixtures.newId()]
+            try DataAreaFixtures.package(id: ids[0], entries: ["Theirs"], root: theirs)
+            try DataAreaFixtures.package(id: ids[1], entries: ["Made since"], root: area.conversationsURL)
+            func isThere() -> [Bool] { zip(ids, [theirs, area.conversationsURL]).map { FDConvStore.existingPackage(conversationId: $0, root: $1) != nil } }
+            await device.startAgain {
+                device.account.withLock { $0 = signedIn == .other ? .init(container: device.containerB, token: DataAreaSandbox.tokenB) : .init(container: nil, token: nil) }
+            }
+            run.findClosed()
+            try #require(run.wasClosed)
+
+            await run.tryAgain()?.value
+            #expect(isThere() == [true, true])
+            guard !isICloudDeleted else {
+                // Only this device is left, whoever is signed in.
+                #expect(!isEnded.all.isEmpty && !DataAreaFixtures.exists(device.sandbox.directories.localData))
+                return
+            }
+            #expect(isEnded.all.isEmpty)
+            let page = DeletionViewState.makeReset(run.phase.value)
+            #expect(page?.subtitle == DataMaintenanceError.iCloudUnavailable.errorDescription && page?.actionBar == .deletionFailed)
+
+            _ = try await device.changeAccount(container: owner.container, token: owner.token)
+            await run.tryAgain()?.value
+            #expect(!isEnded.all.isEmpty && isThere() == [true, false])
+        }
+    }
+
+    @Test
+    func `once iCloud is deleted the background task reads no old iCloud history into it, until the person decides`() async throws {
+        let history = EraseInterruptedTests.LateHistory(), id = EraseInterruptedTests.LateHistory.id
+        try await Self.withClosedReset("background", isICloudDeleted: true, puller: history, oldDatabase: OldAppData.seed) { device, _, _ in
+            let run = ICloudResetRun.shared
+            await device.startAgain(waitsForContinue: true)
+            let iCloud = try #require(FDConvDataArea.activeArea)
+            try #require(iCloud.kind == .iCloud && history.isAskedFor)
+            history.comeOnline()
+            #expect(await DataAreaMigrationCoordinator.shared.advanceLegacyHistoryPullInBackground(for: iCloud, timeout: 20) == .skippedBusy)
+            await device.settle()
+            #expect(!device.conversationIds(in: iCloud).contains(id))
+
+            run.findClosed()
+            run.forgetClosed()
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { device.conversationIds(in: iCloud).contains(id) }
+        }
+    }
+
+    @Test
+    func `what is written in another window while a closed reset waits for its answer is not lost`() async throws {
+        try await Self.withClosedReset("window", isICloudDeleted: true, oldDatabase: OldAppData.seed, before: { _, area in
+            try MigrationStateStore.update(at: MigrationStateStore.fileURL(for: area)) { state in
+                state.conversationsCompleted = false
+                state.completedConversations[OldAppData.chatIds[0]] = nil
+            }
+        }) { device, _, _ in
+            let manager = ConversationManager.shared
+            await device.startAgain(waitsForContinue: true)
+            let iCloud = try #require(FDConvDataArea.activeArea)
+
+            // A new conversation goes into its file.
+            let made = manager.createNewConversation().id, session = ConversationSessionManager.shared.session(for: made)
+            session.appendNewMessage(role: .user) { $0.update(\.document, to: "Hello") }
+            session.save()
+            try await ConvTest.waitUntil(timeout: .seconds(10)) { session.engine?.isOpening == false }
+            await DataAreaQueue.drainAllQueues()
+            #expect(device.conversationIds(in: iCloud) == [made])
+
+            // One that may be old waits, and what is sent there is in its composer when the app is closed.
+            let old = OldAppData.chatIds[0], waiting = ConversationSessionManager.shared.session(for: old)
+            defer { manager.clearRichEditorObject() }
+            waiting.doInfere(modelID: "none", inputObject: .init(text: "Written")) {}
+            #expect(waiting.engine?.isOpening == true)
+            #expect(await SwitchedWhileInUseTests.stored(old) == ["Written"])
+            waiting.currentTask?.cancel()
+
+            #expect(throws: ShortcutError.self) { try ShortcutEnvironmentGuard.ensureBootstrapped() }
+            ICloudResetRun.shared.findClosed()
+            ICloudResetRun.shared.forgetClosed()
+            #expect(throws: Never.self) { try ShortcutEnvironmentGuard.ensureBootstrapped() }
+            await device.settle()
+        }
+    }
+
+    @Test
+    func `when the account changes before its turn comes, a reset deletes no iCloud`() async throws {
+        try await Self.withClosedReset("turn", isICloudDeleted: false) { device, area, isEnded in
+            let run = ICloudResetRun.shared, owner = device.account.withLock { $0 }
+            let theirs = device.containerB.appendingPathComponent("FlowDown/Conversations", isDirectory: true)
+            try DataAreaFixtures.package(id: DataAreaFixtures.newId(), entries: ["Theirs"], root: theirs)
+            let hasBegun = DataAreaNotes<Bool>(), (goesOn, end) = AsyncStream.makeStream(of: Void.self)
+            let other = Task {
+                await DataAreaSwitchCoordinator.shared.runSerializedOperation(keepsArea: true) {
+                    hasBegun.add(true)
+                    for await _ in goesOn {}
+                }
+            }
+            try await ConvTest.waitUntil(timeout: .seconds(10)) { !hasBegun.all.isEmpty }
+            let reset = run.start()
+            device.account.withLock { $0 = .init(container: device.containerB, token: DataAreaSandbox.tokenB) }
+            end.finish()
+            await other.value
+            await reset?.value
+            guard case let .failed(error) = run.phase.value else {
+                Issue.record("\(run.phase.value)")
+                return
+            }
+            #expect(error.localizedDescription == DataMaintenanceError.iCloudUnavailable.errorDescription)
+            #expect(isEnded.all.isEmpty && !DataAreaFixtures.exists(DataMaintenance.unfinishedResetURL))
+            #expect(FDConvStore.packages(root: theirs).count == 1 && FDConvStore.packages(root: area.conversationsURL).count == 1)
+            _ = try await device.changeAccount(container: owner.container, token: owner.token)
+        }
+    }
+
+    @Test
+    func `once iCloud is deleted nothing old goes there from this device, until the person decides to finish the reset later`() async throws {
+        let waited = DataAreaFixtures.newId()
+        try await Self.withClosedReset("held", isICloudDeleted: true, oldDatabase: OldAppData.seed, before: { device, area in
+            // One waits to go into iCloud, and one of the old data is not moved yet.
+            let local = LocalDataArea(rootURL: device.sandbox.directories.localData, versions: FakeVersionProvider())
+            try DataAreaFixtures.package(id: waited, entries: ["Waited"], root: local.conversationsURL)
+            try ICloudMoveStore.begin(
+                from: local, to: area.identity, token: DataAreaSandbox.tokenA, at: ICloudMoveStore.fileURL(in: device.sandbox.directories.local),
+            )
+            let state = MigrationStateStore.fileURL(for: area)
+            try MigrationStateStore.update(at: state) { state in
+                state.conversationsCompleted = false
+                state.completedConversations[OldAppData.chatIds[0]] = nil
+            }
+        }) { device, _, isEnded in
+            let run = ICloudResetRun.shared, old = Set(OldAppData.chatIds + [waited])
+            // The one the first screen opens behind the page. Opening an old one moves it.
+            let opened = try #require(await device.startAgain(waitsForContinue: true))
+            #expect(old.contains(opened) && ConversationSessionManager.shared.session(for: opened).engine?.isOpening == true)
+            let iCloud = try #require(FDConvDataArea.activeArea)
+            try #require(iCloud.kind == .iCloud)
+            #expect(old.isDisjoint(with: device.conversationIds(in: iCloud)))
+
+            run.findClosed()
+            try #require(run.wasClosed)
+            run.forgetClosed()
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { old.subtracting(device.conversationIds(in: iCloud)) == [OldAppData.chatIds[1]] }
+            await device.settle()
+            #expect(isEnded.all.isEmpty && ConversationSessionManager.shared.session(for: opened).engine?.isOpening == false)
+        }
+    }
+
+    @Test
+    func `signed in behind the page, nothing old goes into the emptied iCloud until the person decides to finish the reset later`() async throws {
+        let onDevice = DataAreaFixtures.newId(), inOldData = OldAppData.chatIds[0]
+        try await Self.withClosedReset("signed-in", isICloudDeleted: true, oldDatabase: OldAppData.seed, before: { device, area in
+            let local = LocalDataArea(rootURL: device.sandbox.directories.localData, versions: FakeVersionProvider())
+            try DataAreaFixtures.package(id: onDevice, entries: ["Never in iCloud"], root: local.conversationsURL)
+            try MigrationStateStore.update(at: MigrationStateStore.fileURL(for: area)) { state in
+                state.conversationsCompleted = false
+                state.completedConversations[inOldData] = nil
+            }
+        }) { device, _, isEnded in
+            let run = ICloudResetRun.shared, old: Set = [onDevice, inOldData]
+            let owner = device.account.withLock { now in
+                defer { now = .init(container: nil, token: nil) }
+                return now
+            }
+            await device.startAgain(waitsForContinue: true)
+            run.findClosed()
+            try #require(run.wasClosed && FDConvDataArea.activeArea?.kind == .local)
+
+            let iCloud = try await device.changeAccount(container: owner.container, token: owner.token)
+            try #require(iCloud.kind == .iCloud)
+            // As the first screen does behind the page. Opening an old one moves it.
+            _ = ConversationSessionManager.shared.session(for: inOldData)
+            await device.settle()
+            #expect(old.isDisjoint(with: device.conversationIds(in: iCloud)))
+
+            run.forgetClosed()
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { old.isSubset(of: device.conversationIds(in: iCloud)) }
+            await device.settle()
+            #expect(isEnded.all.isEmpty)
+        }
+    }
+
+    @Test
+    func `a conversation file shared before the reset waits until the person decides to finish it later`() async throws {
+        let saved = ConversationManager.inboxURL
+        defer { ConversationManager.inboxURL = saved }
+        try await Self.withClosedReset("shared", isICloudDeleted: true) { device, _, _ in
+            let run = ICloudResetRun.shared, id = DataAreaFixtures.newId()
+            let inbox = device.sandbox.folder.appendingPathComponent("Inbox", isDirectory: true)
+            ConversationManager.inboxURL = inbox
+            let package = try DataAreaFixtures.package(id: id, entries: ["Shared"], root: device.sandbox.folder.appendingPathComponent("sent", isDirectory: true))
+            let file = inbox.appendingPathComponent("Shared.fdconv", isDirectory: true)
+            try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: package, to: file)
+            await device.startAgain()
+            run.findClosed()
+            let iCloud = try #require(FDConvDataArea.activeArea)
+            try #require(run.wasClosed && iCloud.kind == .iCloud)
+
+            await ConversationManager.shared.importConversationFilesLeftInInbox()
+            #expect(!device.conversationIds(in: iCloud).contains(id) && DataAreaFixtures.exists(file))
+            run.forgetClosed()
+            // As the next launch does.
+            await ConversationManager.shared.importConversationFilesLeftInInbox()
+            #expect(device.conversationIds(in: iCloud).contains(id) && !DataAreaFixtures.exists(file))
+        }
+    }
+
+    /// "Reset and Delete iCloud Data" of a device that uses iCloud, closed in the first or in the second part. `before` is what is
+    /// there then. What is deleted from then on is deleted for real.
+    private static func withClosedReset(
+        _ label: String, isICloudDeleted: Bool, puller: (any LegacyCloudKitPulling)? = nil, oldDatabase: ((SQLiteTestSeeder) throws -> Void)? = nil,
+        before: (SyncedDevice, any DataArea) throws -> Void = { _, _ in },
+        _ body: (SyncedDevice, any DataArea, DataAreaNotes<Bool>) async throws -> Void,
+    ) async throws {
+        try await SyncedDevice.with("reset-closed-\(label)-\(isICloudDeleted)", puller: puller, oldDatabase: oldDatabase) { device in
+            let area = try await device.launch()
+            try #require(area.kind == .iCloud)
+            try DataAreaFixtures.package(id: DataAreaFixtures.newId(), entries: ["Old"], root: area.conversationsURL)
+            try before(device, area)
+            let run = ICloudResetRun.shared
+            let (deleteICloudData, reset) = (run.deleteICloudData, run.reset)
+            let (made, suite) = try StorageUnitTestSupport.makeDefaults("ResetClosed")
+            nonisolated(unsafe) let defaults = made
+            defer {
+                (run.deleteICloudData, run.reset) = (deleteICloudData, reset)
+                DataMaintenance.forgetUnfinishedReset()
+                run.phase.send(.none)
+                defaults.removePersistentDomain(forName: suite)
+            }
+            let library = device.sandbox.directories.applicationSupport, database = device.sandbox.folder.appendingPathComponent("NoObjects.db", isDirectory: true)
+            let temporary = device.sandbox.folder.appendingPathComponent("tmp", isDirectory: true)
+            DataMaintenance.resetTargetsProvider = {
+                .init(
+                    documents: [], library: [library], temporary: temporary, databaseDir: database,
+                    defaults: defaults, domain: suite, cleanCaches: {}, legacyDatabaseReset: {},
+                )
+            }
+            let isEnded = DataAreaNotes<Bool>()
+            DataMaintenance.terminationHandler = { isEnded.add(true) }
+
+            // The app is closed in one of the two parts: nothing comes after it.
+            let (isClosed, end) = AsyncStream.makeStream(of: Void.self)
+            defer { end.finish() }
+            if isICloudDeleted {
+                run.reset = {}
+                run.deleteICloudData = { account in
+                    try await deleteICloudData(account)
+                    #expect(ICloudResetRun.holdsWhatIsHere, "noted as part of it")
+                }
+            } else {
+                run.deleteICloudData = { _ in
+                    for await _ in isClosed {}
+                    throw CancellationError()
+                }
+            }
+            let first = run.start()
+            if isICloudDeleted {
+                await first?.value
+                #expect(!DataAreaFixtures.exists(area.rootURL))
+            } else {
+                await Task.yield()
+            }
+            (run.deleteICloudData, run.reset) = (deleteICloudData, reset)
+            run.phase.send(.none)
+            DataMaintenance.deletedICloudArea = nil
+
+            try await body(device, area, isEnded)
+            end.finish()
+            await first?.value
+        }
+    }
 
     @Test
     func `a reset cannot be left, and nothing on this device goes when iCloud fails`() async throws {
@@ -311,9 +705,10 @@ struct DeletionPageTests {
         defer {
             (run.deleteICloudData, run.reset) = (deleteICloudData, reset)
             run.phase.send(.none)
+            DataMaintenance.forgetUnfinishedReset()
         }
         var done: [String] = []
-        run.deleteICloudData = {
+        run.deleteICloudData = { _ in
             done.append("iCloud")
             if done.count == 1 { throw DataMaintenanceError.iCloudUnavailable }
         }

@@ -9,6 +9,8 @@ extension MessageListView {
         case toolAttachments(Message.ID, Attachments)
         case aiContent(Message.ID, MessageRepresentation, Attachments)
         case error(Message.ID, MessageRepresentation, String)
+        /// The button of a turn that shows no reply to put it below.
+        case previousVersions(Message.ID, count: Int)
         case hint(String, String)
         case activityReporting(String)
 
@@ -19,6 +21,7 @@ extension MessageListView {
             case let .toolAttachments(id, _): "ToolAttachments.\(id)"
             case let .aiContent(_, message, _): "AiContent.\(message.id)"
             case let .error(_, message, _): "Error.\(message.id)"
+            case let .previousVersions(id, _): "PreviousVersions.\(id)"
             case let .hint(id, _): "Hint.\(id)"
             case .activityReporting: "ActivityReporting"
             }
@@ -121,11 +124,27 @@ extension MessageListView {
             entries.insert(contentsOf: writtenFiles.map { .toolAttachments($0, .init(items: $1)) }, at: end)
             writtenFiles.removeAll()
         }
+        // Where the turn ends, as below a reply.
+        var turnVersions: (Message.ID, count: Int)?
+        var hasUserMessage = false
+        func noteVersions(of message: Message) {
+            let count = session.versionsHoldingMessages(of: message).count
+            if count > 0 { turnVersions = (message.objectId, count) }
+        }
+        func endTurnVersions() {
+            if let (id, count) = turnVersions { entries.append(.previousVersions(id, count: count)) }
+            turnVersions = nil
+        }
 
         for message in messages {
             switch message.role {
             case .user:
                 endTurn()
+                if !session.isAttachmentHolder(message) {
+                    endTurnVersions()
+                    noteVersions(of: message)
+                    hasUserMessage = true
+                }
                 let items = attachmentItems(for: message.objectId)
                 if !items.isEmpty || !message.document.isEmpty {
                     checkAddDateHint(message.creation)
@@ -147,9 +166,12 @@ extension MessageListView {
                     rep.previousVersionCount = session.previousVersions(of: message).count
                     if !content.isEmpty, items.isEmpty, let description = ReplyErrorDocument.description(in: content, isStreaming: rep.isStreaming) {
                         entries.append(.error(message.objectId, rep, description))
+                        noteVersions(of: message)
                     } else {
                         entries.append(.aiContent(message.objectId, rep, .init(items: items)))
                     }
+                } else {
+                    noteVersions(of: message)
                 }
             case .webSearch:
                 fold(.webSearch(message.objectId, status: message.webSearchStatus, isInterrupted: false), of: message)
@@ -172,12 +194,15 @@ extension MessageListView {
                 }
             default: break
             }
+            // Only a turn whose message was deleted has them on such a row.
+            if !hasUserMessage, message.role != .assistant { noteVersions(of: message) }
         }
         if isExecuting, !showsSteps, let call = newestCall, summary?.reasons[call.objectId] == nil, let reason = decodeReason(for: call) {
             summary?.reasons[call.objectId] = reason
         }
         summary?.isRunning = isExecuting
         endTurn()
+        if !isExecuting { endTurnVersions() }
         return entries
     }
 

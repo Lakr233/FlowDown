@@ -11,6 +11,7 @@ struct MessageAttachmentMenuContext {
     var messageID: Message.ID
     var conversationID: Conversation.ID
     var isFailedMigrationReadOnly: Bool
+    /// Without it the menu does not offer it.
     var onAddToInput: (@MainActor (AttachmentsBar.Item) -> Void)?
     var findFile: (@MainActor (AttachmentsBar.Item) async -> FDConvSession.LateAttachment)?
     var viewControllerProvider: @MainActor () -> UIViewController?
@@ -222,7 +223,7 @@ enum MessageMenuExecutor {
                 MenuPlace(screen: .toolAttachmentsRow),
             )
 
-        case .hint, .activity, .activityReporting:
+        case .hint, .previousVersions, .activity, .activityReporting:
             return nil
         }
     }
@@ -600,7 +601,7 @@ final class MessageAttachmentTileInteraction: NSObject, UIContextMenuInteraction
     }
 
     var attachmentRef: MenuAttachmentRef {
-        MenuAttachmentRef(
+        var ref = MenuAttachmentRef(
             id: item.id.uuidString,
             messageID: context.messageID,
             conversationID: context.conversationID,
@@ -608,6 +609,8 @@ final class MessageAttachmentTileInteraction: NSObject, UIContextMenuInteraction
             fileName: item.name,
             isFailedMigrationReadOnly: context.isFailedMigrationReadOnly,
         )
+        ref.canAddToInput = context.onAddToInput != nil
+        return ref
     }
 
     func attach(to tile: UIButton) {
@@ -714,6 +717,7 @@ final class MessageAttachmentsFileBarMenuCoordinator {
             fileName: item.name,
             isFailedMigrationReadOnly: context.isFailedMigrationReadOnly,
         )
+        ref.canAddToInput = context.onAddToInput != nil
         #if targetEnvironment(macCatalyst)
             // The share sheet of an iPhone or iPad saves a file elsewhere (Save to Files); a Mac's does not.
             ref.canExport = item.type == .text

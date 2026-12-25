@@ -747,7 +747,7 @@ final class BackgroundSyncCoordinator: @unchecked Sendable {
             return true
         } catch {
             Logger.app.infoFile(
-                "[BackgroundSync] failed to schedule \(request.kind.rawValue) task (\(request.identifier)): \(error.localizedDescription)",
+                "[BackgroundSync] failed to schedule \(request.kind.rawValue) task (\(request.identifier)): \(error.logCode)",
             )
             return false
         }

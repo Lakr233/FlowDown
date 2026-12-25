@@ -9,6 +9,7 @@ extension SettingController.SettingContent {
     class ModelController: UIViewController {
         private static let modelDropTypeIdentifiers: [String] = [
             UTType(filenameExtension: "fdmodel")?.identifier ?? "wiki.qaq.fdmodel",
+            LocalModel.packageTypeIdentifier,
             UTType.zip.identifier,
             UTType.propertyList.identifier,
             UTType.fileURL.identifier,
@@ -24,15 +25,22 @@ extension SettingController.SettingContent {
         typealias Snapshot = NSDiffableDataSourceSnapshot<ModelType, ModelViewModel>
 
         let tableView = UITableView(frame: .zero, style: .plain)
+        let noMatchLabel = UILabel().with {
+            $0.text = String(localized: "No Matching Models")
+            $0.font = .systemFont(ofSize: 14, weight: .medium)
+            $0.textColor = .secondaryLabel
+            $0.textAlignment = .center
+            $0.isHidden = true
+        }
         lazy var dataSource: DataSource = DataSource(tableView: tableView) { [weak self] tableView, indexPath, item in
             let cell = tableView.dequeueReusableCell(withIdentifier: "ModelCell", for: indexPath) as! ConfigurablePageCell
             if item.type == .local, let model = ModelManager.shared.localModel(identifier: item.identifier) {
-                cell.configure(icon: .modelLocal, title: model.modelDisplayName, description: model.tags.joined(separator: ", "))
+                cell.configure(icon: .modelLocal, title: model.modelDisplayName, description: model.tags.joinedWithLocalizedComma())
             } else if item.type == .cloud, let model = ModelManager.shared.cloudModel(identifier: item.identifier) {
                 let description: String = if let missing = ModelManager.shared.missingSecretMessage(forCloudModel: model.id) {
-                    ([missing] + model.tags).joined(separator: ", ")
+                    ([missing] + model.tags).joinedWithLocalizedComma()
                 } else {
-                    model.tags.joined(separator: ", ")
+                    model.tags.joinedWithLocalizedComma()
                 }
                 cell.configure(icon: .modelCloud, title: model.modelDisplayName, description: description)
             }
@@ -104,6 +112,12 @@ extension SettingController.SettingContent {
             menuHost.rowTable = tableView
             view.addSubview(tableView)
             tableView.snp.makeConstraints { $0.edges.equalToSuperview() }
+            view.addSubview(noMatchLabel)
+            noMatchLabel.snp.makeConstraints { make in
+                make.top.equalTo(view.safeAreaLayoutGuide)
+                make.bottom.equalTo(view.keyboardLayoutGuide.snp.top)
+                make.horizontalEdges.equalTo(view.safeAreaLayoutGuide).inset(16)
+            }
             navigationItem.rightBarButtonItems = [addItem, filterBarItem]
             attachSearchController(placeholder: "Search Model", delegate: self)
         }
@@ -153,9 +167,10 @@ extension SettingController.SettingContent {
                 snapshot.appendSections([type])
                 snapshot.appendItems(ids.map { ModelViewModel(type: type, identifier: $0) }, toSection: type)
             }
-            appendSection(.local, ModelManager.shared.localModels.value.filter { matches($0.model_identifier) }.map(\.id), showLocalModels)
-            appendSection(.cloud, ModelManager.shared.cloudModels.value.filter { matches($0.model_identifier) }.map(\.id), showCloudModels)
+            appendSection(.local, ModelManager.shared.localModels.value.filter { matches($0.model_identifier) || matches($0.modelDisplayName) }.map(\.id), showLocalModels)
+            appendSection(.cloud, ModelManager.shared.cloudModels.value.filter { matches($0.model_identifier) || matches($0.modelDisplayName) }.map(\.id), showCloudModels)
             dataSource.apply(snapshot, animatingDifferences: true)
+            noMatchLabel.isHidden = searchKey.isEmpty || snapshot.numberOfItems > 0
             updateVisibleItems()
             updateFilterIcon()
         }
@@ -211,7 +226,7 @@ extension SettingController.SettingContent {
                     },
                 ]),
                 inlineMenu("Import Model", [menuAction("Import from File", icon: "arrow.down.doc") { [weak self] in
-                    if let self { presentFilePicker(types: [.zip, .propertyList, UTType(filenameExtension: "fdmodel") ?? .data], delegate: self, asCopy: true, title: "Import Model") }
+                    if let self { presentFilePicker(types: [.zip, UTType(LocalModel.packageTypeIdentifier) ?? .package, .propertyList, UTType(filenameExtension: "fdmodel") ?? .data], delegate: self, asCopy: true, title: "Import Model") }
                 }]),
             ]
         }
@@ -301,6 +316,9 @@ extension SettingController.SettingContent.ModelController: UITableViewDelegate,
     }
 
     @objc func commitSearch() { showOtherModels() }
+
+    /// Cancelling empties the field without `textDidChange`.
+    func didDismissSearchController(_: UISearchController) { updateDataSource() }
 
     func documentPicker(_: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
         urls.forEach { _ = $0.startAccessingSecurityScopedResource() }

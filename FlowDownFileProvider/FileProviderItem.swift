@@ -57,6 +57,9 @@
             if mappedEntry.typeIdentifier == MappedFileProviderContract.cloudModelUTTypeIdentifier {
                 return UTType(MappedFileProviderContract.cloudModelUTTypeIdentifier) ?? .data
             }
+            if mappedEntry.typeIdentifier == MappedFileProviderContract.localModelUTTypeIdentifier {
+                return UTType(MappedFileProviderContract.localModelUTTypeIdentifier) ?? .package
+            }
             return UTType(mappedEntry.typeIdentifier) ?? (mappedEntry.isDirectory ? .folder : .data)
         }
 

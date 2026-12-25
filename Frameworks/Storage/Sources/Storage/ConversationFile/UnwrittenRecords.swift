@@ -104,16 +104,13 @@ final class UnwrittenRecords: @unchecked Sendable {
         try? removeDraft()
     }
 
-    /// Erases records that are nowhere but here. They stay, empty, as an erased record does in the file: others may hang
-    /// under them. False, changing nothing, when one of `ids` is not here. With `keepingDraft`, what replaces them is
-    /// written next, and the draft stays until it is.
-    func erase(_ ids: Set<String>, rev: Int64, dropToolCalls: Set<String>, keepingDraft: Bool) -> Bool {
+    /// Erases records that are nowhere but here, and takes `calls` out of the replies that stay. They stay, empty, as an
+    /// erased record does in the file: others may hang under them. False, changing nothing, when one of them is not here.
+    /// With `keepingDraft`, what replaces them is written next, and the draft stays until it is.
+    func erase(_ ids: Set<String>, rev: Int64, dropToolCalls: Set<String>, calls: [String: Set<String>] = [:], keepingDraft: Bool) -> Bool {
         let erased: Bool = lock.withLock {
-            guard ids.isSubset(of: pending.compactMap(\.id)) else { return false }
-            pending = pending.map { line in
-                guard let id = line.id, ids.contains(id) else { return line }
-                return ConversationErasure.erasedLine(line, rev: rev, keepToolCalls: !dropToolCalls.contains(id))
-            }
+            guard ids.union(calls.keys).isSubset(of: pending.compactMap(\.id)) else { return false }
+            pending = pending.map { ConversationErasure.erased($0, ids: ids, rev: rev, dropToolCalls: dropToolCalls, calls: calls) }
             return true
         }
         if erased, !keepingDraft { removeEarlierDrafts(of: ids) }
@@ -164,7 +161,7 @@ final class UnwrittenRecords: @unchecked Sendable {
             lock.withLock { keptReply = entry.id }
             Logger.database.infoFile("[KWWK] kept reply \(entry.id) of conversation \(conversationId) on this device, it is not in its file")
         } catch {
-            Logger.database.errorFile("[KWWK] cannot keep reply \(entry.id) of conversation \(conversationId), which is not in its file: \(error)")
+            Logger.database.errorFile("[KWWK] cannot keep reply \(entry.id) of conversation \(conversationId), which is not in its file: \(error.logCode)")
         }
     }
 

@@ -15,6 +15,8 @@ public struct DataAreaMergeReport: Equatable, Sendable {
     public var smallFilesSkippedDeleted = 0
     public var waitingForDownload: [String] = []
     public var failedItems: [String] = []
+    /// Left on this device because they wait for another iCloud account.
+    public var waitingForOtherAccount: [String] = []
 
     public init() {}
 }
@@ -71,9 +73,11 @@ public enum DataAreaMerger {
             let localMarkers = ConversationDeletion.markers(in: local.deletedURL)
 
             for item in FDConvStore.packageItems(root: local.conversationsURL) {
-                guard let relPath = FDConvStore.relativePath(ofPackage: item.url, root: local.conversationsURL),
-                      !excluded.contains(relPath)
-                else {
+                guard let relPath = FDConvStore.relativePath(ofPackage: item.url, root: local.conversationsURL) else {
+                    continue
+                }
+                guard !excluded.contains(relPath) else {
+                    report.waitingForOtherAccount.append(relPath)
                     continue
                 }
                 guard isStillCurrent() else {
@@ -100,7 +104,7 @@ public enum DataAreaMerger {
                         try? DataAreaFiles.remove(item.url)
                         continue
                     }
-                    Logger.database.errorFile("[DataAreaSwitch] cannot read local conversation \(relPath): \(error)")
+                    Logger.database.errorFile("[DataAreaSwitch] cannot read local conversation \(SyncLog.package(relPath)): \(error.logCode)")
                     report.failedItems.append(relPath)
                     continue
                 }
@@ -168,7 +172,7 @@ public enum DataAreaMerger {
                         try? DataAreaFiles.remove(item.url)
                         continue
                     }
-                    Logger.database.errorFile("[DataAreaSwitch] cannot merge conversation \(relPath) into iCloud: \(error)")
+                    Logger.database.errorFile("[DataAreaSwitch] cannot merge conversation \(SyncLog.package(relPath)) into iCloud: \(error.logCode)")
                     report.failedItems.append(relPath)
                 }
             }
@@ -284,7 +288,7 @@ public enum DataAreaMerger {
                 do {
                     loaded = try readPackageReadOnly(at: item.url, in: icloud, includeConflicts: true)
                 } catch {
-                    Logger.database.errorFile("[DataAreaSwitch] cannot read iCloud conversation \(relPath): \(error)")
+                    Logger.database.errorFile("[DataAreaSwitch] cannot read iCloud conversation \(SyncLog.package(relPath)): \(error.logCode)")
                     report.failedItems.append(relPath)
                     continue
                 }
@@ -331,7 +335,7 @@ public enum DataAreaMerger {
                         report.conversationsMerged += 1
                     }
                 } catch {
-                    Logger.database.errorFile("[DataAreaSwitch] cannot copy conversation \(relPath) to local: \(error)")
+                    Logger.database.errorFile("[DataAreaSwitch] cannot copy conversation \(SyncLog.package(relPath)) to local: \(error.logCode)")
                     report.failedItems.append(relPath)
                 }
             }
@@ -507,13 +511,13 @@ public enum DataAreaMerger {
         guard T.kind == .model else { return rawData }
         guard CloudModelSecretSanitizer.hasPlaintextSecrets(in: rawData) else { return rawData }
         guard let modelFile = (decodedPayload as? CloudModelFile) ?? (try? CloudModelFile.decode(from: rawData)) else {
-            Logger.database.errorFile("[DataAreaSwitch] refusing to copy unreadable .fdmodel \(label) that failed secret inspection")
+            Logger.database.errorFile("[DataAreaSwitch] refusing to copy unreadable .fdmodel \(SyncLog.file(label)) that failed secret inspection")
             return nil
         }
         let existingSecret = secretStore?.readModelSecret(for: modelFile.objectId)
         let sanitized = CloudModelSecretSanitizer.sanitize(modelFile, existingSecret: existingSecret, isInAppEdit: false)
         guard !sanitized.hasUnsanitizableContent else {
-            Logger.database.errorFile("[DataAreaSwitch] refusing to copy .fdmodel \(label) with unsanitizable credentials")
+            Logger.database.errorFile("[DataAreaSwitch] refusing to copy .fdmodel \(SyncLog.file(label)) with unsanitizable credentials")
             return nil
         }
         if let secretStore, sanitized.didExtractSecrets || sanitized.secretChanged {
@@ -523,14 +527,14 @@ public enum DataAreaMerger {
                 try? LocalSecretFailures.clearFailure(kind: .model, id: modelFile.objectId, in: failureFile)
             } catch {
                 try? LocalSecretFailures.recordFailure(kind: .model, id: modelFile.objectId, in: failureFile)
-                Logger.database.errorFile("[DataAreaSwitch] Keychain write failed for \(label); refusing to copy plaintext: \(error)")
+                Logger.database.errorFile("[DataAreaSwitch] Keychain write failed for \(SyncLog.file(label)); refusing to copy plaintext: \(error.logCode)")
                 return nil
             }
         }
         guard let cleanData = try? sanitized.file.encode(),
               !CloudModelSecretSanitizer.hasPlaintextSecrets(in: cleanData)
         else {
-            Logger.database.errorFile("[DataAreaSwitch] sanitized .fdmodel \(label) still failed secret check; refusing to copy")
+            Logger.database.errorFile("[DataAreaSwitch] sanitized .fdmodel \(SyncLog.file(label)) still failed secret check; refusing to copy")
             return nil
         }
         return cleanData
@@ -552,7 +556,10 @@ public enum DataAreaMerger {
         for item in DataAreaItems.list(in: kind.folderURL(in: local)) where !item.isDirectory {
             guard let id = kind.parseFileName(item.name) else { continue }
             let label = "\(kind.folderName)/\(item.name)"
-            guard !excluded.contains(label) else { continue }
+            guard !excluded.contains(label) else {
+                report.waitingForOtherAccount.append(label)
+                continue
+            }
             guard isStillCurrent() else {
                 report.failedItems.append(label)
                 continue
@@ -575,7 +582,7 @@ public enum DataAreaMerger {
             do {
                 localData = try DataAreaFiles.read(item.url)
             } catch {
-                Logger.database.errorFile("[DataAreaSwitch] cannot read local \(label): \(error)")
+                Logger.database.errorFile("[DataAreaSwitch] cannot read local \(SyncLog.file(label)): \(error.logCode)")
                 report.failedItems.append(label)
                 continue
             }
@@ -648,7 +655,7 @@ public enum DataAreaMerger {
                     }
                 }
             } catch {
-                Logger.database.errorFile("[DataAreaSwitch] cannot merge \(label) into iCloud: \(error)")
+                Logger.database.errorFile("[DataAreaSwitch] cannot merge \(SyncLog.file(label)) into iCloud: \(error.logCode)")
                 report.failedItems.append(label)
             }
         }
@@ -700,7 +707,7 @@ public enum DataAreaMerger {
                     sourcePayload = nil
                 }
             } catch {
-                Logger.database.errorFile("[DataAreaSwitch] cannot read iCloud \(label): \(error)")
+                Logger.database.errorFile("[DataAreaSwitch] cannot read iCloud \(SyncLog.file(label)): \(error.logCode)")
                 report.failedItems.append(label)
                 continue
             }
@@ -749,7 +756,7 @@ public enum DataAreaMerger {
                     report.smallFilesMerged += 1
                 }
             } catch {
-                Logger.database.errorFile("[DataAreaSwitch] cannot copy \(label) to local: \(error)")
+                Logger.database.errorFile("[DataAreaSwitch] cannot copy \(SyncLog.file(label)) to local: \(error.logCode)")
                 report.failedItems.append(label)
             }
         }

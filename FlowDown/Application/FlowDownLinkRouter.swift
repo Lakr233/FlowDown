@@ -96,7 +96,7 @@ enum FlowDownLinkRouter {
                         referencingView: referencingView,
                     )
                 } else {
-                    Logger.ui.infoFile("message link target cannot be opened: \(messageID) in \(conversationID): \(openError)")
+                    Logger.ui.infoFile("message link target cannot be opened: \(messageID) in \(conversationID): \(openError.logCode)")
                     Indicator.present(
                         title: "Unable to Open Conversation",
                         message: "This conversation's file cannot be opened: \(String(describing: openError))",

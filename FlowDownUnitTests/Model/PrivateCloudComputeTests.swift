@@ -101,7 +101,7 @@ struct PrivateCloudComputeTests {
         ] {
             #expect(!text.isEmpty && !text.contains("·") && !text.contains("•") && !text.contains("・"))
         }
-        #expect(AppleIntelligenceModelNames.localModel == "Apple Intelligence Local" && AppleIntelligenceModelNames.privateCloudComputeModel == "Apple Intelligence PCC")
+        #expect(AppleIntelligenceModelNames.localModel == "Apple Intelligence Local" && AppleIntelligenceModelNames.privateCloudComputeModel == "Private Cloud Compute")
         #expect(AppleIntelligenceModelNames.privateCloudCompute == "Private Cloud Compute" && AppleIntelligenceModelNames.local != "Local (Apple Intelligence Model)")
         #expect(ModelManager.shared.modelName(identifier: PrivateCloudComputeCenter.modelIdentifier) == AppleIntelligenceModelNames.privateCloudComputeModel)
 
@@ -173,7 +173,7 @@ struct PrivateCloudComputeTests {
         }
         await #expect(throws: SampleError.self) { _ = try await collect(streamErrService) }
         #expect(streamErrLines.value.contains { $0.0 == .error && $0.1.contains("request failed after") && $0.1.contains("SampleError") })
-        #expect(streamErrLines.value.contains { $0.0 == .error && $0.1.contains("sample failure") })
+        #expect(!streamErrLines.value.contains { $0.1.contains("sample failure") }, "what an error says of itself is not in the log")
 
         let (preErrService, preErrLines) = makeLoggedService { _ in throw SampleError() }
         await #expect(throws: SampleError.self) { _ = try await collect(preErrService) }
@@ -194,6 +194,6 @@ struct PrivateCloudComputeTests {
             #expect(eventLines.value.contains { $0.1.contains(needle) })
         }
         #expect(!eventLines.value.contains { $0.1.contains("snapshot #2") })
-        #expect(eventLines.value.contains { $0.0 == .error && $0.1.contains("framework stream threw after 0 snapshots") && $0.1.contains("sample failure") })
+        #expect(eventLines.value.contains { $0.0 == .error && $0.1.contains("framework stream threw after 0 snapshots: SampleError") })
     }
 }

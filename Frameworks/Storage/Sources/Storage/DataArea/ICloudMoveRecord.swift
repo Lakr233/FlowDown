@@ -92,17 +92,17 @@ public enum ICloudMoveStore {
         }
     }
 
-    /// Takes what is moved out of the record after a merge, and the account once nothing is left. `staying`: what goes nowhere,
-    /// because it is to be erased. Returns its entry.
+    /// Takes what is moved out of the record after a merge, and the account once nothing is left. What could not be erased stays
+    /// in it: it is tried again before the next move, and goes on when it was written since. Returns its entry.
     @discardableResult
     public static func finish(
-        _ report: DataAreaMergeReport, from local: any DataArea, staying: Set<String> = [], to identity: String, token: Data?, at url: URL,
+        _ report: DataAreaMergeReport, from local: any DataArea, to identity: String, token: Data?, at url: URL,
     ) throws -> ICloudMoveRecord.Account? {
         try lock.withLock {
             guard var record = try readLocked(from: url), let key = record.key(of: identity, token: token),
                   var account = record.accounts[key]
             else { return nil }
-            account.items = itemPaths(in: local).subtracting(record.itemsOfOthers(than: identity, token: token)).subtracting(staying)
+            account.items = itemPaths(in: local).subtracting(record.itemsOfOthers(than: identity, token: token))
             if !report.destinationReadOnly, !report.waitingForDownload.contains(where: { $0.hasPrefix("Deleted/") }) {
                 account.hasMergedMarkers = true
             }
@@ -118,6 +118,21 @@ public enum ICloudMoveStore {
         try lock.withLock {
             guard var record = try readLocked(from: url), let key = record.key(of: identity, token: token) else { return }
             record.accounts[key] = nil
+            try writeLocked(record, to: url)
+        }
+    }
+
+    /// The data on this device was erased. What came there since goes on waiting for its account, and goes into no other iCloud.
+    public static func forgetErased(in local: any DataArea, at url: URL) throws {
+        try lock.withLock {
+            guard var record = try readLocked(from: url) else { return }
+            let paths = itemPaths(in: local)
+            for (key, account) in record.accounts {
+                let items = account.items.intersection(paths)
+                record.accounts[key] = items.isEmpty ? nil : .init(
+                    token: account.token, items: items, hasMergedMarkers: account.hasMergedMarkers, copied: account.copied?.intersection(paths),
+                )
+            }
             try writeLocked(record, to: url)
         }
     }
@@ -186,7 +201,7 @@ public enum ICloudMoveStore {
         for name in waiting.smallFiles where names.contains(name.lowercased()) {
             guard let file = SmallFileKind.parseMarkerName(name) else { continue }
             let item = file.kind.folderURL(in: local).appendingPathComponent(name, isDirectory: false)
-            guard !EraseRecord.isNewer(item, than: record.erasedAt) else {
+            guard !EraseRecord.wasChanged(file.kind, at: item, after: record.erasedAt) else {
                 newer.insert(name.lowercased())
                 continue
             }

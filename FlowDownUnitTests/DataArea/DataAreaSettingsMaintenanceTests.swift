@@ -529,7 +529,7 @@ struct DataAreaSettingsMaintenanceTests {
     // MARK: 4. DataMaintenance.eraseAllData() (6.0)
 
     @Test @MainActor
-    func `eraseAllData in 6.0 writes markers including DB overlay, wipes FlowDown Keychain keeping OAuth, cleans local state, leaves Objects.db untouched`() async throws {
+    func `eraseAllData in 6.0 writes markers including DB overlay, wipes FlowDown Keychain keeping OAuth, cleans local state, deletes Objects.db`() async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
         try await Sandbox.withAsync("maintenance-erase-all") { sandbox in
             let harness = AppTestHarness(sandbox: sandbox)
@@ -574,9 +574,7 @@ struct DataAreaSettingsMaintenanceTests {
                 try seeder.insert(dbTemplateRecord)
                 try seeder.checkpointAndClose()
             }
-            let legacySnapshotBefore = Sandbox.snapshot(of: legacyDir)
-            let legacyReader = LegacySQLiteReader(databaseDir: legacyDir)
-            harness.installLegacyReader(legacyReader)
+            harness.installLegacyReader(LegacySQLiteReader(databaseDir: legacyDir))
 
             FDConvDataArea.resetForTesting()
             FDConvDataArea.directoriesProvider = { sandbox.directories }
@@ -656,12 +654,8 @@ struct DataAreaSettingsMaintenanceTests {
                 #expect((try? FileManager.default.contentsOfDirectory(atPath: fakeLocalModelDir.path))?.isEmpty == true)
                 #expect(evalDeleted.withLock { $0 } == true)
 
-                // `Objects.db` was NEVER modified or erased!
-                #expect(Sandbox.snapshot(of: legacyDir) == legacySnapshotBefore)
-                #expect(legacyReader.conversationWith(identifier: dbConvId) != nil)
-                #expect(legacyReader.cloudModel(with: dbModel.id) != nil)
-                #expect(legacyReader.modelContextServerWith(dbMCPId) != nil)
-                #expect(legacyReader.templateList().contains { $0.objectId == dbTemplateId.uuidString })
+                // `Objects.db` goes, too.
+                #expect(!F.exists(legacyDir))
 
                 // Reloaded UI lists are empty!
                 #expect(ConversationManager.shared.conversations.value.isEmpty)

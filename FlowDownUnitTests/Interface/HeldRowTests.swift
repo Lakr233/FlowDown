@@ -190,6 +190,26 @@ struct HeldRowTests {
         }
     }
 
+    @Test(arguments: Hold.allCases)
+    func `the open conversation is the selected one again when another row is let go`(hold: Hold) async throws {
+        try await SidebarBench.withList { view, ids in
+            @MainActor func selected() -> [Conversation.ID] {
+                (view.tableView.indexPathsForSelectedRows ?? []).compactMap { view.dataSource.itemIdentifier(for: $0) }
+            }
+            ChatSelection.shared.select(ids[1])
+            try await SidebarBench.settle()
+            let applied = view.fullRebuildCount
+            for id in [ids[2], ids[4]] {
+                try take(id, by: hold, in: view)
+                #expect(selected() == (hold == .swipe ? [] : [ids[1]]), "control: UIKit clears it for the buttons")
+                letGo(by: hold, in: view)
+                await AppDataArea.mainTurns()
+                #expect(selected() == [ids[1]])
+            }
+            #expect(view.fullRebuildCount == applied, "nothing in the list has changed")
+        }
+    }
+
     @Test
     func `opening the next row closes the first one, and the list goes on keeping still`() async throws {
         try await SidebarBench.withList { view, ids in
@@ -491,6 +511,8 @@ struct HeldRowTests {
     func `servers that change right after the row is let go are not replaced by the ones that waited`() async throws {
         try await withPage(of: .servers) { page, table, _ in
             let list = try #require(page as? SettingController.SettingContent.ToolsController)
+            // The page gets its lists from `give` only: a server that cannot be reached makes the app send its own at any moment.
+            list.mcpCancellables.removeAll()
             await expectNewest(kept: "kept", newest: "newest", on: page, table) {
                 list.mcpDataSource.snapshot().itemIdentifiers.compactMap { if case let .server(id) = $0 { id } else { nil } }
             } give: {
@@ -500,6 +522,21 @@ struct HeldRowTests {
     }
 
     // MARK: The Sidebar
+
+    /// UIKit keeps a row it was not told to let go of, and opens it with the next tap on any row.
+    @Test
+    func `swiping a row takes the touch away from it, scrolling the list does not`() async throws {
+        try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
+        try await withAsyncWindow { window, _ in
+            let main = MainController()
+            window.rootViewController = main
+            window.layoutIfNeeded()
+            let table = main.sidebar.conversationSelectionView.tableView
+            let swipes = (table.gestureRecognizers ?? []).filter { $0 is UIPanGestureRecognizer && $0 !== table.panGestureRecognizer }
+            #expect(swipes.map(\.cancelsTouchesInView) == [true])
+            #expect(!table.panGestureRecognizer.cancelsTouchesInView)
+        }
+    }
 
     @Test
     func `hiding the sidebar closes the open row`() async throws {

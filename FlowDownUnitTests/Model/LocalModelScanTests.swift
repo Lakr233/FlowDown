@@ -100,10 +100,12 @@ struct LocalModelScanTests {
             let broken = manager.localModelDir.appendingPathComponent("broken")
             try fm.createDirectory(at: broken, withIntermediateDirectories: true)
             for _ in 0 ..< 3 { folders.refresh() }
-            #expect(logged.value == ["ERROR local model folder not usable, kept on disk: broken: missing manifest"])
+            // A person may have named the folder.
+            let name = SyncLog.file("broken")
+            #expect(name != "broken" && logged.value == ["ERROR local model folder not usable, kept on disk: \(name): missing manifest"])
             try fm.removeItem(at: broken)
             for _ in 0 ..< 3 { folders.refresh() }
-            #expect(Array(logged.value.dropFirst()) == ["INFO local model folder issue cleared: broken: missing manifest"])
+            #expect(Array(logged.value.dropFirst()) == ["INFO local model folder issue cleared: \(name): missing manifest"])
         }
     }
 
@@ -180,15 +182,21 @@ struct LocalModelScanTests {
             defer { archive.cleanUp() }
 
             try await withManager { manager in
-                // Another model sits in the folder named after the imported id.
+                // Another model sits in the folder named after the imported id. 5.x deletes a folder with any other name.
                 let foreign = try ModelTest.writeLocalModel(ModelTest.localModel("foreign", "mlx-community/foreign"), into: manager.localModelDir, dirName: model.id)
+                await #expect(throws: (any Error).self) { try await ModelTest.unpackAndImport(url: archive.url, with: manager).get() }
+                #expect(LocalModelFolders.readModel(in: foreign)?.id == "foreign")
+                #expect(try fm.contentsOfDirectory(atPath: manager.localModelDir.path) == [model.id])
+
+                let aside = manager.localModelDownloadTempDir.appendingPathComponent("foreign")
+                try fm.moveItem(at: foreign, to: aside)
                 _ = try await ModelTest.unpackAndImport(url: archive.url, with: manager).get()
-                #expect(LocalModelFolders.readModel(in: foreign)?.id == "foreign" && manager.localModels.value.map(\.id) == ["foreign", "imported"])
                 let installed = try #require(manager.dirForLocalModel(identifier: model.id))
                 #expect(try Set(fm.contentsOfDirectory(atPath: installed.path)) == ["manifest", "content"])
 
                 let renamed = manager.localModelDir.appendingPathComponent("renamed")
                 try fm.moveItem(at: installed, to: renamed)
+                try fm.moveItem(at: aside, to: foreign)
                 try Data("old".utf8).write(to: renamed.appendingPathComponent("content/weights.bin"))
                 _ = try await ModelTest.unpackAndImport(url: archive.url, with: manager).get()
                 #expect(try Data(contentsOf: renamed.appendingPathComponent("content/weights.bin")) == Data(repeating: 9, count: 3))

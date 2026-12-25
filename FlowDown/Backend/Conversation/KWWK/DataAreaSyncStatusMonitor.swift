@@ -440,6 +440,7 @@ final class DataAreaSyncStatusMonitor {
             return
         }
         lastForegroundRefreshAt = Date()
+        DataAreaSwitchCoordinator.shared.continueFailedMove()
         refresh()
     }
 
@@ -458,7 +459,6 @@ final class DataAreaSyncStatusMonitor {
         let tracker = quotaTracker
         let downloadingCount = currentDownloadingCount()
         let envProvider = environmentProvider
-        let customAccountProbe = accountStatusProbe
 
         if let activeArea, case let .readOnly(version) = activeArea.access {
             return .readOnlyNewerFormat(version: version)
@@ -498,15 +498,13 @@ final class DataAreaSyncStatusMonitor {
 
         // Token is nil (which can happen either when signed out OR when iCloud Drive is turned off in System Settings):
         // probe `CKContainer.accountStatus()` off-main with a 2-second timeout to distinguish the two!
-        let accountStatus: CKAccountStatus? = if let customAccountProbe {
-            await customAccountProbe()
-        } else {
-            await Self.defaultAccountStatusProbe(timeout: .seconds(2))
-        }
-        if accountStatus == .available {
-            return .iCloudDriveDisabled
-        }
-        return .notSignedIn
+        return await accountStatus() == .available ? .iCloudDriveDisabled : .notSignedIn
+    }
+
+    /// Nil when it cannot be told now.
+    func accountStatus() async -> CKAccountStatus? {
+        if let accountStatusProbe { return await accountStatusProbe() }
+        return await Self.defaultAccountStatusProbe(timeout: .seconds(2))
     }
 
     /// Probes `CKContainer.accountStatus()` off-main with a hard timeout; returns `nil` under unit-test hosts unless

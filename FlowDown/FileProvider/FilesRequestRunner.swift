@@ -43,6 +43,8 @@ final class FilesRequestRunner: @unchecked Sendable {
         /// Since when a delete of one file of several waits for a download or fails.
         var waitingSince: [String: Date] = [:]
         var logged: Set<String> = []
+        /// Where the conversations are that were taken in under another path than Files has.
+        var importedPaths: [String: String] = [:]
         /// Of the run that is under way.
         var permit: Permit?
         var stepHook: (@Sendable (Step, FilesRequest) throws -> Void)?
@@ -52,6 +54,8 @@ final class FilesRequestRunner: @unchecked Sendable {
     /// What a carried out request needs once the archive has it.
     private enum Result {
         case done(path: String?, conversationId: String?)
+        /// An import is at this path, and what Files shows at the request's path is another conversation.
+        case madeAnother(path: String, conversationId: String)
         /// One of several files with the conversation is gone, and what it had is in the one at this path.
         case merged(into: String, conversationId: String)
         case superseded(String)
@@ -130,6 +134,16 @@ final class FilesRequestRunner: @unchecked Sendable {
             }
             defer { state.withLockUnchecked { $0.permit = nil } }
             guard let target = FilesCopyKeeper.shared.target else { return }
+            await onQueue {
+                for path in FilesCopy.takeWanted(root: target.root) {
+                    try? DataAreaPackageDownloads(area: target.area).startDownloading(target.area.conversationsURL.appendingPathComponent(path, isDirectory: true))
+                }
+            }
+            guard !target.requests.names().isEmpty else { return }
+            do { try DataEraser.eraseIncomingOfClosedErase() } catch {
+                Logger.app.errorFile("[FilesRequests] cannot tell what was erased: \(error.logCode)")
+                return wake(after: 60)
+            }
             // Read before the look at the switch: a switch closes the target, and a request says whose it is.
             let requests = target.requests.all().filter { $0.areaId == target.areaId }
             guard !requests.isEmpty else { return }
@@ -171,11 +185,11 @@ final class FilesRequestRunner: @unchecked Sendable {
                     var result: Result
                     do { result = try await carryOut(request, in: target, permit) } catch where !(error is CancellationError) && !permit.isTakenBack && hasWaitedTooLong(request) {
                         // As when it waits for a download: Files shows the file again, and later changes go on.
-                        result = .superseded("it failed for too long: \(error)")
+                        result = .superseded("it failed for too long: \(error.logCode)")
                     }
                     // One that is in the archive is finished also then: a switch copies the archive after the last write.
                     switch result {
-                    case .done, .merged: break
+                    case .done, .madeAnother, .merged: break
                     default: if permit.isTakenBack { throw CancellationError() }
                     }
                     if case let .waiting(url) = result {
@@ -225,7 +239,7 @@ final class FilesRequestRunner: @unchecked Sendable {
                             nextLook = min(nextLook ?? date, date)
                             continue
                         }
-                        Logger.app.errorFile("[FilesRequests] \(request.action.rawValue) dropped: \(error)")
+                        Logger.app.errorFile("[FilesRequests] \(request.action.rawValue) dropped: \(error.logCode)")
                         await onQueue { FilesCopyKeeper.shared.refresh(request.path, isModel: request.action.isModel, done: request.id) }
                         try? target.requests.remove(request)
                         changed = true
@@ -233,7 +247,7 @@ final class FilesRequestRunner: @unchecked Sendable {
                     }
                     let date = putOff(request, after: retry)
                     nextLook = min(nextLook ?? date, date)
-                    note("failed, tried again later: \(error)", request)
+                    note("failed, tried again later: \(error.logCode)", request)
                     hold(request)
                 }
             }
@@ -300,15 +314,16 @@ final class FilesRequestRunner: @unchecked Sendable {
 
     /// The person wipes the data: every change waiting goes too, and the copy. The one being carried out writes nothing any
     /// more; iCloud can hold it up for long, so after `limit` the wipe goes on. The copy is not made again before
-    /// `FilesCopyKeeper.resume()`, or before a data area is opened.
-    func wipe(waitingAtMost limit: TimeInterval = 10) async {
+    /// `FilesCopyKeeper.resume()`, or before a data area is opened. `names`: only these changes go (`FilesRequestStore.names`).
+    func wipe(only names: [String]? = nil, waitingAtMost limit: TimeInterval = 10) async {
         guard let containerURL = FDConvDataArea.fileProviderContainerURLProvider() else { return }
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async { [self] in
                 // First: no run starts after this.
                 FilesCopyKeeper.shared.empty(containerURL: containerURL)
                 state.withLockUnchecked { $0.permit }?.takeBack()
-                let count = FilesRequestStore(containerURL: containerURL).removeAll()
+                let store = FilesRequestStore(containerURL: containerURL)
+                let count = names.map { $0.count { (try? store.remove(named: $0)) != nil } } ?? store.removeAll()
                 if count > 0 { Logger.app.infoFile("[FilesRequests] data wiped: \(count) changes from Files dropped") }
                 continuation.resume()
             }
@@ -319,8 +334,12 @@ final class FilesRequestRunner: @unchecked Sendable {
         state.withLockUnchecked { s in
             s.retries = [:]
             s.waitingSince = [:]
+            s.importedPaths = [:]
         }
     }
+
+    /// Where a conversation is that Files put at `path`, when that is somewhere else.
+    func importedPath(of path: String) -> String? { state.withLockUnchecked { $0.importedPaths[path] } }
 
     // MARK: One Request
 
@@ -347,14 +366,21 @@ final class FilesRequestRunner: @unchecked Sendable {
             if request.action.isModel {
                 await SmallFilesCoordinator.shared.reloadNow(kinds: [.model])
             } else if let conversationId {
-                let package = target.area.conversationsURL.appendingPathComponent(path ?? request.path, isDirectory: true)
-                await MainActor.run {
-                    ConversationManager.shared.conversationFileWritten(conversationId, packageURL: package)
-                    // An open conversation shows it at once.
-                    ConversationSessionManager.shared.cachedSession(for: conversationId)?.engine?.watcher?.check()
-                }
+                await show(conversationId, at: path ?? request.path, in: target)
             }
             return .done(path: path, conversationId: conversationId)
+        case let .madeAnother(path, conversationId):
+            await show(conversationId, at: path, in: target)
+            return .madeAnother(path: path, conversationId: conversationId)
+        }
+    }
+
+    private func show(_ conversationId: String, at path: String, in target: FilesCopyKeeper.Target) async {
+        let package = target.area.conversationsURL.appendingPathComponent(path, isDirectory: true)
+        await MainActor.run {
+            ConversationManager.shared.conversationFileWritten(conversationId, packageURL: package)
+            // An open conversation shows it at once.
+            ConversationSessionManager.shared.cachedSession(for: conversationId)?.engine?.watcher?.check()
         }
     }
 
@@ -446,7 +472,7 @@ final class FilesRequestRunner: @unchecked Sendable {
             }
         } catch let error where error is FilesChangeError || error is ConversationMerge.MergeError {
             // It would fail each time. Both stay, and Files shows the file again.
-            return .superseded("it cannot be merged into the other file of its conversation: \(error)")
+            return .superseded("it cannot be merged into the other file of its conversation: \(error.logCode)")
         }
     }
 
@@ -456,7 +482,7 @@ final class FilesRequestRunner: @unchecked Sendable {
     @discardableResult
     private static func passOnName(of request: FilesRequest, _ id: String, root: URL) throws -> Bool {
         do { return try PendingConversationEdits.flushIfDownloaded(conversationId: id, packagePath: request.path, root: root) } catch where !(error is CancellationError) {
-            Logger.app.errorFile("[FilesRequests] a name given to a deleted file cannot be passed on: \(error)")
+            Logger.app.errorFile("[FilesRequests] a name given to a deleted file cannot be passed on: \(error.logCode)")
             return false
         }
     }
@@ -470,19 +496,23 @@ final class FilesRequestRunner: @unchecked Sendable {
         case let .done(path, _):
             Logger.app.infoFile("[FilesRequests] \(request.action.rawValue) carried out")
             newPath = path
+            if let path, request.action == .importConversation { state.withLockUnchecked { $0.importedPaths[request.path] = path } }
             if request.action.isDelete, !request.isForOneFile { dropRenames(of: request, in: target) }
+        case let .madeAnother(path, _):
+            Logger.app.infoFile("[FilesRequests] \(request.action.rawValue) carried out: as a conversation of its own")
+            newPath = path
         case let .merged(path, _):
             Logger.app.infoFile("[FilesRequests] \(request.action.rawValue) carried out: another file has the conversation")
             newPath = path
         case .waiting, .missing: return
         }
         /// The item came back under another name. What the person did to it afterwards is meant for that one, also what they
-        /// did while this was carried out.
+        /// did while this was carried out. Not what they did to a conversation of its own that was made in the copy only.
         func passOn() throws {
             guard case let .done(path?, conversationId) = result else { return }
             for var next in target.requests.all()
                 where next.areaId == request.areaId && next.id != request.id && next.order > request.order
-                && next.action.isModel == request.action.isModel && next.path == request.path
+                && next.action.isModel == request.action.isModel && next.path == request.path && next.conversationId == request.conversationId
             {
                 next.path = path
                 next.conversationId = conversationId

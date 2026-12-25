@@ -149,13 +149,13 @@ final class FDConvSession: @unchecked Sendable {
     /// Work queued while the package opens off the main thread (`afterOpening`).
     private enum OpeningWork {
         case writeRow(Row, [RichEditorView.Object.Attachment])
-        case describe(ConversationInfo, Data?, Int?)
+        case describe(ConversationInfo, Data?, Int?, changedAt: Int64, replacedTitle: String?)
     }
 
     private static func maxQueuedDescribeGeneration(in work: [OpeningWork]) -> Int? {
         var maxGen: Int?
         for item in work {
-            if case let .describe(_, _, gen?) = item {
+            if case let .describe(_, _, gen?, _, _) = item {
                 maxGen = max(maxGen ?? gen, gen)
             }
         }
@@ -486,8 +486,14 @@ final class FDConvSession: @unchecked Sendable {
         if session.loadState.value != state { session.loadState.send(state) }
     }
 
+    /// Behind the page of a reset that was closed, only one that may be old waits. A new one has no file before it is opened.
+    private var waitsForPerson: Bool {
+        DataAreaMigrationCoordinator.shared.holdsOldData
+            && !(ICloudResetRun.holdsWhatIsHere && ConversationManager.shared.files.known(conversationId) == .described)
+    }
+
     private func startOpening(creation: Date, packageRelativePath: String?) {
-        guard !DataAreaMigrationCoordinator.shared.holdsOldData else {
+        guard !waitsForPerson else {
             // Opening would move it out of the old data.
             isOpening = true
             return DataAreaMigrationCoordinator.shared.whenOldDataMayMove { [weak self] in
@@ -505,7 +511,7 @@ final class FDConvSession: @unchecked Sendable {
         isOpening = true
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.slowOpeningInterval) { [weak self] in
             guard let self, isOpening, !isDeleted else { return }
-            Logger.app.infoFile("[KWWK] conversation \(id) is still opening after \(Int(Self.slowOpeningInterval)) s")
+            Logger.app.infoFile("[KWWK] conversation \(SyncLog.id(id)) is still opening after \(Int(Self.slowOpeningInterval)) s")
             isOpeningSlowly = true
             rebuild()
         }
@@ -517,7 +523,7 @@ final class FDConvSession: @unchecked Sendable {
             }
             // On-device diagnosis: this line without a later "opened" / "not downloaded" line means the open is stuck
             // inside `openOnQueue`; no line at all means the conversation's queue never got to it.
-            Logger.app.infoFile("[KWWK] opening conversation \(id) on its queue after \(Int(Date().timeIntervalSince(started) * 1000)) ms")
+            Logger.app.infoFile("[KWWK] opening conversation \(SyncLog.id(id)) on its queue after \(Int(Date().timeIntervalSince(started) * 1000)) ms")
             let box = OpeningBox(Self.openOnQueue(
                 conversationId: id, creation: creation, packageRelativePath: packageRelativePath,
                 storage: reader.reader, localModels: models, allowsCreatingPackage: allowsCreatingPackage,
@@ -525,7 +531,7 @@ final class FDConvSession: @unchecked Sendable {
             guard !isClosed.withLock({ $0 }) else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self, !isClosed.withLock({ $0 }) else { return }
-                Logger.app.infoFile("[KWWK] conversation \(id) opened off the main thread in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
+                Logger.app.infoFile("[KWWK] conversation \(SyncLog.id(id)) opened off the main thread in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
                 finishOpening(box.opening, creation: creation, packageRelativePath: packageRelativePath)
             }
         }
@@ -541,7 +547,7 @@ final class FDConvSession: @unchecked Sendable {
         let root: URL
         do { root = try packageRoot() } catch {
             if (try? storage.legacyConversationSnapshot(identifier: id)) != nil {
-                Logger.app.errorFile("[KWWK] no folder for conversation files; opening legacy \(id) read-only: \(error)")
+                Logger.app.errorFile("[KWWK] no folder for conversation files; opening legacy \(SyncLog.id(id)) read-only: \(error.logCode)")
                 return .readOnlyMigrationFallback
             }
             let fallbackRoot = FileManager.default.temporaryDirectory
@@ -549,7 +555,7 @@ final class FDConvSession: @unchecked Sendable {
             let fallbackPackage = packageRelativePath.map { fallbackRoot.appendingPathComponent($0, isDirectory: true) }
                 ?? FDConvStore.packageURL(conversationId: id, creation: creation, root: fallbackRoot)
             let unavailable = FDConvStore.unavailable(conversationId: id, packageURL: fallbackPackage, root: fallbackRoot)
-            Logger.app.errorFile("[KWWK] no folder for conversation files; marking \(id) unavailable: \(error)")
+            Logger.app.errorFile("[KWWK] no folder for conversation files; marking \(SyncLog.id(id)) unavailable: \(error.logCode)")
             return .unavailable(unavailable, error)
         }
         let storage = legacyReader(storage, root: root)
@@ -571,13 +577,13 @@ final class FDConvSession: @unchecked Sendable {
             switch FDConvStore.packageStatus(of: package) {
             case .notDownloaded:
                 ConversationDownloadRequester.forPackage(package)?.requestOpened(package, conversationId: id)
-                Logger.app.infoFile("[KWWK] placeholder conversation \(id) is not downloaded yet, waiting for it")
+                Logger.app.infoFile("[KWWK] placeholder conversation \(SyncLog.id(id)) is not downloaded yet, waiting for it")
                 return .notDownloaded(unavailable, error, root: root)
             case .downloaded:
-                Logger.app.infoFile("[KWWK] placeholder conversation \(id) is downloaded, handing off to index reconciler")
+                Logger.app.infoFile("[KWWK] placeholder conversation \(SyncLog.id(id)) is downloaded, handing off to index reconciler")
                 return .placeholderDownloaded(unavailable, error, package: package, root: root)
             case .missing:
-                Logger.app.errorFile("[KWWK] placeholder conversation \(id) has no package on disk")
+                Logger.app.errorFile("[KWWK] placeholder conversation \(SyncLog.id(id)) has no package on disk")
                 return .unavailable(unavailable, FDConvStore.StoreError.missingPackage(id))
             }
         }
@@ -589,7 +595,7 @@ final class FDConvSession: @unchecked Sendable {
             conversationId: id, creation: creation, indexedPath: FDConvStore.relativePath(ofPackage: package, root: root), root: root,
         )
         if existing.standardizedFileURL != package.standardizedFileURL, FDConvStore.packageStatus(of: existing) != .missing {
-            Logger.app.infoFile("[KWWK] conversation \(id) has no package at \(package.lastPathComponent); opening its package \(existing.lastPathComponent)")
+            Logger.app.infoFile("[KWWK] conversation \(id) has no package at \(SyncLog.package(package)); opening its package \(SyncLog.package(existing))")
             package = existing
         }
         let hadPackage = FDConvStore.packageStatus(of: package) != .missing
@@ -637,22 +643,22 @@ final class FDConvSession: @unchecked Sendable {
                 Logger.app.infoFile("[Migration] conversation \(id) was converted before and its file is gone; marking unavailable")
                 return .unavailable(unavailable, error)
             } catch {
-                Logger.app.errorFile("[Migration] on-demand migration failed for \(id); falling back to read-only viewer: \(error)")
+                Logger.app.errorFile("[Migration] on-demand migration failed for \(id); falling back to read-only viewer: \(error.logCode)")
                 return .readOnlyMigrationFallback
             }
         }
         do {
             let store = try FDConvStore.open(
                 conversationId: id, creation: creation, root: root, packageOverride: effectivePackage,
-                storage: storage, localModels: localModels, createIfMissing: allowsCreatingPackage,
+                storage: ConversationManager.shared.files.isMadeHere(id) ? nil : storage, localModels: localModels, createIfMissing: allowsCreatingPackage,
             )
-            Logger.app.infoFile("[KWWK] conversation \(id) opened from \(store.packageURL.lastPathComponent)")
+            Logger.app.infoFile("[KWWK] conversation \(id) opened from \(SyncLog.package(store.packageURL))")
             recoverReplyDraft(in: store)
             return .opened(store, attachments: shownAttachments(of: store.tree, conversationId: id, read: store.attachmentData))
         } catch {
             if let areaError = error as? DataAreaError, case .readOnly = areaError {
                 let unavailable = FDConvStore.unavailable(conversationId: id, packageURL: package, root: root)
-                Logger.app.errorFile("[KWWK] data area is read-only; refusing fallback to writable database for \(id): \(areaError)")
+                Logger.app.errorFile("[KWWK] data area is read-only; refusing fallback to writable database for \(id): \(areaError.logCode)")
                 return .unavailable(unavailable, areaError)
             }
             if hadPackage || !allowsCreatingPackage {
@@ -663,15 +669,15 @@ final class FDConvSession: @unchecked Sendable {
                     Logger.app.infoFile("[KWWK] the conversation file of \(id) is not downloaded yet, waiting for it")
                     return .notDownloaded(unavailable, error, root: root)
                 }
-                Logger.app.errorFile("[KWWK] the conversation file of \(id) cannot be opened; it is not read from the database: \(error)")
+                Logger.app.errorFile("[KWWK] the conversation file of \(id) cannot be opened; it is not read from the database: \(error.logCode)")
                 return .unavailable(unavailable, error)
             }
             if (try? storage.legacyConversationSnapshot(identifier: id)) != nil {
-                Logger.app.errorFile("[KWWK] cannot make conversation file for legacy \(id); opening read-only fallback: \(error)")
+                Logger.app.errorFile("[KWWK] cannot make conversation file for legacy \(id); opening read-only fallback: \(error.logCode)")
                 return .readOnlyMigrationFallback
             }
             let unavailable = FDConvStore.unavailable(conversationId: id, packageURL: package, root: root)
-            Logger.app.errorFile("[KWWK] cannot make conversation file for \(id); marking unavailable: \(error)")
+            Logger.app.errorFile("[KWWK] cannot make conversation file for \(id); marking unavailable: \(error.logCode)")
             return .unavailable(unavailable, error)
         }
     }
@@ -689,7 +695,7 @@ final class FDConvSession: @unchecked Sendable {
                 Logger.app.infoFile("[KWWK] kept the reply that was streaming when the app stopped, as interrupted reply \(kept.id)")
             }
         } catch {
-            Logger.app.errorFile("[KWWK] cannot keep the reply that was streaming when the app stopped: \(error)")
+            Logger.app.errorFile("[KWWK] cannot keep the reply that was streaming when the app stopped: \(error.logCode)")
         }
     }
 
@@ -767,15 +773,15 @@ final class FDConvSession: @unchecked Sendable {
             case let .writeRow(row, files):
                 guard openError == nil, !store.isClosed, tail.contains(where: { $0 === row }) else { continue }
                 write(row, files: files)
-            case let .describe(change, iconPicture, writeGen):
+            case let .describe(change, iconPicture, writeGen, changedAt, replacedTitle):
                 if openError == nil, !store.isClosed {
-                    if !describe(change, iconPicture: iconPicture, writeGeneration: writeGen), let writeGen {
+                    if !describe(change, iconPicture: iconPicture, writeGeneration: writeGen, replacedTitle: replacedTitle, waitingSince: changedAt), let writeGen {
                         ConversationManager.shared.files.clearLocalInfoPending(conversationId, ifAtMost: writeGen)
                     }
                 } else if !skipDescribeHandoff {
                     Self.describeOnQueue(
                         change, iconPicture: iconPicture, conversationId: conversationId, creation: creation,
-                        packagePath: packageRelativePath, writeGeneration: writeGen,
+                        packagePath: packageRelativePath, writeGeneration: writeGen, changedAt: changedAt, replacedTitle: replacedTitle,
                     )
                 }
             }
@@ -827,20 +833,33 @@ final class FDConvSession: @unchecked Sendable {
     /// What changed about the conversation (the list's rename, favourite, icon, auto-rename) written to its file through
     /// the open store, without waiting (`FDConvStore.describe`); while the package is being opened, once it is (step 3,
     /// commit 3.5), and on the conversation's queue when it then could not be opened, as for a conversation with no
-    /// session. False when the store could not take it (logged).
+    /// session. False when it is not written. `replacedTitle`: set when the app makes the change up itself, the title in the list
+    /// (`FDConvStore.describe(automatic:)`). `waitingSince`: when it was changed, if it had to wait.
     @discardableResult
-    func describe(_ change: ConversationInfo, iconPicture: Data?, writeGeneration: Int? = nil) -> Bool {
+    func describe(
+        _ change: ConversationInfo, iconPicture: Data?, writeGeneration: Int? = nil, replacedTitle: String? = nil, waitingSince changedAt: Int64? = nil,
+    ) -> Bool {
         guard !isOpening else {
-            afterOpening.append(.describe(change, iconPicture, writeGeneration))
+            let now = ConversationTimestamp.milliseconds(of: Date())
+            afterOpening.append(.describe(change, iconPicture, writeGeneration, changedAt: now, replacedTitle: replacedTitle))
             return true
         }
         do {
-            let written = try store.describe(change, iconPicture: iconPicture)
-            if written.isEmpty, let writeGeneration {
-                ConversationManager.shared.files.clearLocalInfoPending(conversationId, ifAtMost: writeGeneration)
+            let written = if let replacedTitle {
+                try store.describe(automatic: change, replacing: replacedTitle, iconPicture: iconPicture)
+            } else if let changedAt {
+                try store.describe(change, changedAt: changedAt, iconPicture: iconPicture)
+            } else {
+                try store.describe(change, iconPicture: iconPicture)
+            }
+            if written.isEmpty {
+                if let writeGeneration { ConversationManager.shared.files.clearLocalInfoPending(conversationId, ifAtMost: writeGeneration) }
+                // The list shows what the file says.
+                ConversationManager.shared.files.activeReconciler?.reconcilePackage(at: store.packageURL)
+                return false
             }
         } catch {
-            Logger.app.errorFile("[KWWK] cannot write the info of conversation \(conversationId): \(error)")
+            Logger.app.errorFile("[KWWK] cannot write the info of conversation \(conversationId): \(error.logCode)")
             if let writeGeneration {
                 ConversationManager.shared.files.clearLocalInfoPending(conversationId, ifAtMost: writeGeneration)
             }
@@ -856,13 +875,16 @@ final class FDConvSession: @unchecked Sendable {
         creation: Date,
         packagePath: String?,
         writeGeneration: Int?,
+        changedAt: Int64,
+        replacedTitle: String?,
     ) {
         let reconciler = ConversationManager.shared.files.activeReconciler
         let fileList = ConversationManager.shared.files
         FDConvStore.describe(
             change, iconPicture: iconPicture, conversationId: conversationId, creation: creation, packagePath: packagePath,
             root: try FDConvSession.packageRoot(), storage: legacyDB, localModels: FDConvSession.localModelNames(),
-            createIfMissing: mayCreatePackage(conversationId),
+            createIfMissing: mayCreatePackage(conversationId), changedAt: changedAt, isAutomatic: replacedTitle != nil,
+            replacedTitle: replacedTitle,
         ) { error in
             let clearPending = {
                 if let writeGeneration {
@@ -880,6 +902,8 @@ final class FDConvSession: @unchecked Sendable {
                 )
             let package = FDConvStore.locatePackage(conversationId: conversationId, creation: creation, indexedPath: relPath, root: resolvedRoot)
             if FDConvStore.packageStatus(of: package) == .downloaded {
+                // It may not be written: the list takes what the file says.
+                if replacedTitle != nil { clearPending() }
                 reconciler.reconcilePackage(at: package) {
                     clearPending()
                 }
@@ -1257,7 +1281,7 @@ final class FDConvSession: @unchecked Sendable {
                             look = .notReadable(areaError)
                         }
                     } catch {
-                        Logger.app.errorFile("[KWWK] the downloaded conversation file of \(id) cannot be opened yet: \(error)")
+                        Logger.app.errorFile("[KWWK] the downloaded conversation file of \(SyncLog.id(id)) cannot be opened yet: \(error.logCode)")
                         look = .notReadable(error)
                     }
                 case .missing:
@@ -1271,7 +1295,7 @@ final class FDConvSession: @unchecked Sendable {
                         )))
                     } else {
                         if !wasMissing {
-                            Logger.app.errorFile("[KWWK] the conversation file of \(id) is not at \(package.lastPathComponent) any more")
+                            Logger.app.errorFile("[KWWK] the conversation file of \(SyncLog.id(id)) is not at \(SyncLog.package(package)) any more")
                         }
                         look = .notReadable(FDConvStore.StoreError.missingPackage(id.lowercased()))
                     }
@@ -1325,7 +1349,7 @@ final class FDConvSession: @unchecked Sendable {
         case let .downloadFailed(reason):
             let changed = !isWaitingForDownload || downloadFailure != reason
             if downloadFailure != reason {
-                Logger.app.errorFile("[KWWK] iCloud cannot download the conversation file of \(conversationId): \(reason); backing off")
+                Logger.app.errorFile("[KWWK] iCloud cannot download the conversation file of \(SyncLog.id(conversationId)); backing off")
             }
             downloadFailure = reason
             if changed {
@@ -1335,7 +1359,7 @@ final class FDConvSession: @unchecked Sendable {
         case let .opened(opened):
             stopWaitingForDownload()
             ConversationDownloadRequester.forPackage(opened.store.packageURL)?.openedDidFinish(opened.store.packageURL)
-            Logger.app.infoFile("[KWWK] conversation \(conversationId) downloaded, opened from \(opened.store.packageURL.lastPathComponent)")
+            Logger.app.infoFile("[KWWK] conversation \(conversationId) downloaded, opened from \(SyncLog.package(opened.store.packageURL))")
             ConversationManager.shared.conversationFileWritten(opened.store.conversationId, packageURL: opened.store.packageURL)
             session.replaceEngine(FDConvSession(session: session, store: opened.store, openError: nil, attachments: opened.attachments))
         case let .deleted(error):
@@ -1353,7 +1377,7 @@ final class FDConvSession: @unchecked Sendable {
             switch box.opening {
             case let .opened(opened, attachments):
                 stopWaitingForDownload()
-                Logger.app.infoFile("[KWWK] conversation \(conversationId) opened after waiting, from \(opened.packageURL.lastPathComponent)")
+                Logger.app.infoFile("[KWWK] conversation \(conversationId) opened after waiting, from \(SyncLog.package(opened.packageURL))")
                 ConversationManager.shared.conversationFileWritten(opened.conversationId, packageURL: opened.packageURL)
                 session.replaceEngine(FDConvSession(session: session, store: opened, openError: nil, attachments: attachments))
             case let .notDownloaded(_, error, _), let .placeholderDownloaded(_, error, _, _):
@@ -1397,7 +1421,9 @@ final class FDConvSession: @unchecked Sendable {
     /// path (`ConversationSessionManager.refreshFromFile`): at once, or once the send in progress ends
     /// (`resolvePendingRefresh`), so a send's rows are never dropped mid-send.
     private func packageDidChange(_ contents: ConversationFileContents) {
-        guard !isDeleted, !isOpening, openError == nil, !store.isClosed, store.isChanged(by: contents), let session else { return }
+        guard !isDeleted, !isOpening, openError == nil, !store.isClosed else { return }
+        if !attachmentCache.isEmpty { store.restoreAttachments(attachmentCache) }
+        guard store.isChanged(by: contents), let session else { return }
         incoming = contents
         ConversationSessionManager.shared.refreshFromFile(session)
     }
@@ -1479,10 +1505,10 @@ final class FDConvSession: @unchecked Sendable {
         // where the conversation forks above it (`branchVersions`), never the converted `fd.versionOf` siblings on their
         // own (they are branches too).
         let switches = FDConvDisplayRows.branchVersions(of: tree, emptyMessage: String(localized: "Empty message."))
-        for row in built.messages where row.role == .assistant {
+        for row in built.messages {
             if let versions = switches[row.objectId] {
                 session?.encodeAdditionalInfoAndAttachToMessage(row, dic: [FDConvDisplayRows.Key.previousVersions: versions])
-            } else if !tree.versions(of: row.objectId).isEmpty {
+            } else if row.role == .assistant, !tree.versions(of: row.objectId).isEmpty {
                 // Only a reply with converted versions has the key (`FDConvDisplayRows.assistantRow`).
                 session?.removeAdditionalInfoKeys([FDConvDisplayRows.Key.previousVersions], from: row)
             }
@@ -1604,6 +1630,15 @@ final class FDConvSession: @unchecked Sendable {
         missingAttachments.remove(name)
         rebuild()
         return .here(session?.attachments(for: messageID).lazy.compactMap(\.editorAttachment).first { $0.id == item.id })
+    }
+
+    /// The same for a file of a previous version of `messageID` (`versionAttachments`), whose records have no rows.
+    @MainActor
+    func lookAgain(for item: AttachmentsBar.Item, inVersionsOf messageID: Row.ID) async -> LateAttachment {
+        let files = FDConvDisplayRows.versionAttachments(of: store.tree, forMessage: messageID, attachmentData: { _ in nil }).values.joined()
+        guard let file = files.first(where: { UUID(uuidString: $0.id) == item.id }) else { return .here(nil) }
+        if case .inICloud = await lookAgain(for: item, of: file.messageId) { return .inICloud }
+        return .here(versionAttachments(for: messageID).values.joined().first { $0.id == item.id })
     }
 
     private func noteMissingAttachments(_ names: Set<String>, asked: Int) {
@@ -1803,7 +1838,7 @@ final class FDConvSession: @unchecked Sendable {
             let left = try store.erase(deleting: ids, fileSteps: fileSteps(deletedWith: [messageIdentifier]))
             ids.formUnion(left)
         } catch {
-            Logger.app.errorFile("[KWWK] cannot erase \(messageIdentifier): \(error)")
+            Logger.app.errorFile("[KWWK] cannot erase \(messageIdentifier): \(error.logCode)")
         }
         Logger.app.infoFile("[KWWK] erased \(ids.count) records in \(conversationId)")
         rebuild()
@@ -1850,7 +1885,7 @@ final class FDConvSession: @unchecked Sendable {
             let after = allRows.drop { $0.objectId != messageIdentifier }.map(\.objectId)
             try store.eraseSubtree(from: messageIdentifier, with: before, fileSteps: fileSteps(deletedWith: Set(after)))
         } catch {
-            Logger.app.errorFile("[KWWK] cannot erase from \(messageIdentifier): \(error)")
+            Logger.app.errorFile("[KWWK] cannot erase from \(messageIdentifier): \(error.logCode)")
         }
         // Rows not written yet that followed it go with it.
         for row in tail where pending[row.objectId] != nil { pending[row.objectId] = nil }
@@ -1858,13 +1893,13 @@ final class FDConvSession: @unchecked Sendable {
         rebuild()
     }
 
-    /// What goes with the messages in `deleted` besides them: the files the model wrote for the user in their turn, with their
-    /// steps, when the turn's last answer is among them, since their cards show below that one. In a turn stopped or failed
-    /// before any answer the user's message takes them: a card has no Delete of its own. An error row takes none: it can be
-    /// left below another turn, whose files are not its own.
-    private func fileSteps(deletedWith deleted: Set<Row.ID>) -> Set<String> {
+    /// What goes with the messages in `deleted` besides them: the files the model wrote for the user in their turn, with the
+    /// calls that made them, when the turn's last answer is among them, since their cards show below that one. In a turn
+    /// stopped or failed before any answer the user's message takes them: a card has no Delete of its own. An error row
+    /// takes none: it can be left below another turn, whose files are not its own.
+    private func fileSteps(deletedWith deleted: Set<Row.ID>) -> FDConvStore.FileSteps {
         let rows = baseRows + tail
-        guard let first = rows.firstIndex(where: { deleted.contains($0.objectId) }) else { return [] }
+        guard let first = rows.firstIndex(where: { deleted.contains($0.objectId) }) else { return .init() }
         let start = rows[...first].lastIndex { $0.role == .user } ?? rows.startIndex
         let turn = rows[start...].prefix { $0 === rows[start] || $0.role != .user }
         let owner: Row? = if let answer = turn.last(where: { isAnswer($0) }) {
@@ -1875,7 +1910,7 @@ final class FDConvSession: @unchecked Sendable {
         } else {
             nil
         }
-        guard let owner, store.tree.entry(id: owner.objectId) != nil else { return [] }
+        guard let owner, store.tree.entry(id: owner.objectId) != nil else { return .init() }
         return store.fileSteps(inTurnOf: owner.objectId)
     }
 
@@ -1893,7 +1928,7 @@ final class FDConvSession: @unchecked Sendable {
         if dropUnwritten(messageIdentifier) { return show() }
         guard store.tree.entry(id: messageIdentifier) != nil else { return }
         do { try store.erase([messageIdentifier]) } catch {
-            Logger.app.errorFile("[KWWK] cannot erase \(messageIdentifier): \(error)")
+            Logger.app.errorFile("[KWWK] cannot erase \(messageIdentifier): \(error.logCode)")
         }
         rebuild()
     }
@@ -1912,7 +1947,7 @@ final class FDConvSession: @unchecked Sendable {
         }
         clearRedo()
         do { try store.editMessage(messageIdentifier, text: text, thinking: thinking) } catch {
-            Logger.app.errorFile("[KWWK] cannot edit \(messageIdentifier): \(error)")
+            Logger.app.errorFile("[KWWK] cannot edit \(messageIdentifier): \(error.logCode)")
         }
         rebuild()
     }
@@ -1923,7 +1958,7 @@ final class FDConvSession: @unchecked Sendable {
         clearRedo()
         guard store.tree.entry(id: leafId) != nil else { return Logger.app.errorFile("[KWWK] no branch ends at \(leafId)") }
         do { try store.select(leaf: leafId) } catch {
-            Logger.app.errorFile("[KWWK] cannot open the branch at \(leafId): \(error)")
+            Logger.app.errorFile("[KWWK] cannot open the branch at \(leafId): \(error.logCode)")
         }
         rebuild()
     }
@@ -2003,7 +2038,7 @@ final class FDConvSession: @unchecked Sendable {
         stopWatching()
         store.close()
         ConversationManager.shared.files.clearLocalInfoPending(conversationId)
-        Logger.app.infoFile("[KWWK] closed the file of conversation \(conversationId)")
+        Logger.app.infoFile("[KWWK] closed the file of conversation \(SyncLog.id(conversationId))")
     }
 
     /// Removes a conversation's package (deleting the conversation), coordinated and off the main thread
@@ -2042,7 +2077,7 @@ final class FDConvSession: @unchecked Sendable {
         let manager = FileManager.default
         let root: URL
         do { root = try packageRoot() } catch {
-            Logger.app.errorFile("[KWWK] no clean-up of conversation files: \(error)")
+            Logger.app.errorFile("[KWWK] no clean-up of conversation files: \(error.logCode)")
             return []
         }
         if DataAreaRegistry.area(containing: root) != nil {
@@ -2058,7 +2093,7 @@ final class FDConvSession: @unchecked Sendable {
             active = Set(rows.active.map { $0.lowercased() })
             markedRemoved = Set(rows.removed.map { $0.lowercased() })
         } catch {
-            Logger.app.errorFile("[KWWK] no clean-up of conversation files: \(error)")
+            Logger.app.errorFile("[KWWK] no clean-up of conversation files: \(error.logCode)")
             return []
         }
         var removed: [URL] = []
@@ -2070,7 +2105,7 @@ final class FDConvSession: @unchecked Sendable {
                 removed.append(package)
                 return true
             } catch {
-                Logger.app.errorFile("[KWWK] cannot remove the file of deleted conversation \(id): \(error)")
+                Logger.app.errorFile("[KWWK] cannot remove the file of deleted conversation \(SyncLog.id(id)): \(error.logCode)")
                 return false
             }
         }
@@ -2079,29 +2114,29 @@ final class FDConvSession: @unchecked Sendable {
             let package = root.appendingPathComponent(entry.package, isDirectory: true).standardizedFileURL
             let done: Bool
             if package.pathExtension != ConversationFileFormat.packageExtension || FDConvStore.relativePath(ofPackage: package, root: root) != entry.package {
-                Logger.app.errorFile("[KWWK] the file listed for deleted conversation \(id) is not a conversation file, it stays")
+                Logger.app.errorFile("[KWWK] the file listed for deleted conversation \(SyncLog.id(id)) is not a conversation file, it stays")
                 done = true
             } else if !manager.fileExists(atPath: package.path) {
                 done = true
             } else if FDConvStore.conversationId(ofPackage: package).map({ $0 != id }) == true {
-                Logger.app.errorFile("[KWWK] the file listed for deleted conversation \(id) is not its, it stays")
+                Logger.app.errorFile("[KWWK] the file listed for deleted conversation \(SyncLog.id(id)) is not its, it stays")
                 done = true
             } else if active.contains(id) {
                 if entry.marked {
-                    Logger.app.infoFile("[KWWK] conversation \(id) is back since its delete, its file stays")
+                    Logger.app.infoFile("[KWWK] conversation \(SyncLog.id(id)) is back since its delete, its file stays")
                 } else {
-                    Logger.app.infoFile("[KWWK] conversation \(id) is not marked deleted (yet), its file stays listed")
+                    Logger.app.infoFile("[KWWK] conversation \(SyncLog.id(id)) is not marked deleted (yet), its file stays listed")
                 }
                 done = entry.marked
             } else if markedRemoved.contains(id) || entry.marked {
                 done = remove(package, of: id)
             } else {
-                Logger.app.infoFile("[KWWK] conversation \(id) has no row and was not marked deleted, its file stays listed")
+                Logger.app.infoFile("[KWWK] conversation \(SyncLog.id(id)) has no row and was not marked deleted, its file stays listed")
                 done = false
             }
             guard done else { continue }
             do { try FDConvStore.removePendingDeletion(entry, in: list) } catch {
-                Logger.app.errorFile("[KWWK] cannot take conversation \(id) off the list of deletions: \(error)")
+                Logger.app.errorFile("[KWWK] cannot take conversation \(SyncLog.id(id)) off the list of deletions: \(error.logCode)")
             }
         }
         for package in packages where manager.fileExists(atPath: package.path) {
@@ -2187,7 +2222,7 @@ final class FDConvSession: @unchecked Sendable {
             try appendOrThrow(record, in: turn)
             return true
         } catch {
-            Logger.app.errorFile("[KWWK] cannot write record \(record.id) of conversation \(conversationId): \(error)")
+            Logger.app.errorFile("[KWWK] cannot write record \(record.id) of conversation \(conversationId): \(error.logCode)")
             return false
         }
     }
@@ -2340,12 +2375,12 @@ final class FDConvSession: @unchecked Sendable {
                 ConversationManager.shared.forgetUnwrittenMessage(message)
             }
             if let previous {
-                Logger.app.infoFile("[KWWK] a send in \(String(describing: session?.id)) waits for the one before it to stop")
+                Logger.app.infoFile("[KWWK] a send in \(SyncLog.id(session?.id ?? "-")) waits for the one before it to stop")
                 await previous.value
             }
             guard let self, let session else { return }
             if isOpening {
-                Logger.app.infoFile("[KWWK] a send in \(conversationId) waits for its file to open")
+                Logger.app.infoFile("[KWWK] a send in \(SyncLog.id(conversationId)) waits for its file to open")
                 await waitUntilOpen()
             }
             waitingMessages.removeAll { $0 == message }
@@ -2353,7 +2388,7 @@ final class FDConvSession: @unchecked Sendable {
             if Task.isCancelled || isDeleted {
                 // Stopped (or followed by another send, or conversation deleted) before it started: nothing was written
                 // or sent; the message goes back to the composer, as one that could not be written does.
-                Logger.app.infoFile("[KWWK] a send in \(conversationId) was stopped before it started; nothing was written")
+                Logger.app.infoFile("[KWWK] a send in \(SyncLog.id(conversationId)) was stopped before it started; nothing was written")
                 if retrying == nil, !isDeleted { restoreComposer(with: object, message: message) }
             } else if session.engine !== self {
                 // No file could be made: the session went on today's path, and so does the send.
@@ -2366,7 +2401,7 @@ final class FDConvSession: @unchecked Sendable {
                 if latestSendId == sendId { endQueue(session) }
                 return refuseSend(openError, object: object, message: message, retrying: retrying, completion: completion)
             } else {
-                Logger.app.infoFile("[KWWK] send in \(conversationId) to \(ModelManager.shared.modelName(identifier: modelID))")
+                Logger.app.infoFile("[KWWK] send in \(conversationId) to \(modelID)")
                 backgroundTask = UIApplication.shared.beginBackgroundTask { [weak session] in
                     Logger.app.errorFile("background task expired for conversation: \(session?.id.description ?? "unknown")")
                     session?.currentTask?.cancel()
@@ -2411,7 +2446,7 @@ final class FDConvSession: @unchecked Sendable {
     /// A send the conversation's file cannot take (it cannot be opened, or is not downloaded yet): refused, the message
     /// back in the composer.
     private func refuseSend(_ openError: Error, object: RichEditorView.Object, message: UUID?, retrying: String?, completion: @escaping () -> Void) {
-        Logger.app.errorFile("[KWWK] refused a send in \(conversationId), its file cannot be opened")
+        Logger.app.errorFile("[KWWK] refused a send in \(SyncLog.id(conversationId)), its file cannot be opened")
         Indicator.present(title: "Unable to Send", message: "This conversation's file cannot be opened: \(String(describing: openError))", preset: .error)
         if retrying == nil { restoreComposer(with: object, message: message) }
         completion()
@@ -2427,7 +2462,7 @@ final class FDConvSession: @unchecked Sendable {
         previous.cancel()
         let id = UUID()
         latestSendId = id
-        Logger.app.infoFile("[KWWK] an action in \(conversationId) waits for the send before it to stop")
+        Logger.app.infoFile("[KWWK] an action in \(SyncLog.id(conversationId)) waits for the send before it to stop")
         session.currentTask = Task { @MainActor [weak self, weak session] in
             await previous.value
             action()
@@ -2509,7 +2544,7 @@ final class FDConvSession: @unchecked Sendable {
             // stays shown, as nothing replaced it.
             if !turn.written.isEmpty, !store.isClosed {
                 do { try store.erase(Set(turn.written)) } catch {
-                    Logger.app.errorFile("[KWWK] cannot undo the stopped retry: \(error)")
+                    Logger.app.errorFile("[KWWK] cannot undo the stopped retry: \(error.logCode)")
                 }
             }
         } else if turn.cancelled {
@@ -2517,7 +2552,7 @@ final class FDConvSession: @unchecked Sendable {
         }
         if !store.isClosed {
             do { try store.keepLastLineOnActiveBranch() } catch {
-                Logger.app.errorFile("[KWWK] cannot keep the last line on the active branch: \(error)")
+                Logger.app.errorFile("[KWWK] cannot keep the last line on the active branch: \(error.logCode)")
             }
         }
         turn.ended = true
@@ -2576,7 +2611,7 @@ final class FDConvSession: @unchecked Sendable {
             }
             return parent
         } catch {
-            Logger.app.errorFile("[KWWK] cannot carry the edits to the new branch: \(error)")
+            Logger.app.errorFile("[KWWK] cannot carry the edits to the new branch: \(error.logCode)")
             return parentId
         }
     }
@@ -3136,7 +3171,7 @@ final class FDConvSession: @unchecked Sendable {
                 turn.written.append(row.objectId)
                 wrote = true
             } catch {
-                Logger.app.errorFile("[KWWK] cannot replace the interrupted reply \(interruptedId): \(error)")
+                Logger.app.errorFile("[KWWK] cannot replace the interrupted reply \(interruptedId): \(error.logCode)")
                 wrote = append(FDConvStore.Record(id: row.objectId, parentId: turn.parentId, body: .message(.assistant(message))), in: turn)
             }
         } else {
@@ -3186,7 +3221,7 @@ final class FDConvSession: @unchecked Sendable {
                 // What was written as the app went to the background was dropped when kwwk asked again (`streamRewind`),
                 // and nothing came after: that half is not kept either. The send goes on below the turn's last record.
                 do { try store.erase([stale]) } catch {
-                    Logger.app.errorFile("[KWWK] cannot erase the reply written before kwwk asked again: \(error)")
+                    Logger.app.errorFile("[KWWK] cannot erase the reply written before kwwk asked again: \(error.logCode)")
                 }
                 live.interruptedId = nil
             }
@@ -3206,7 +3241,7 @@ final class FDConvSession: @unchecked Sendable {
             if !imageBlocks.isEmpty { turn.wroteImages = true }
             publishGeneratedImages(live)
         } catch {
-            Logger.app.errorFile("[KWWK] cannot write the interrupted reply: \(error)")
+            Logger.app.errorFile("[KWWK] cannot write the interrupted reply: \(error.logCode)")
         }
     }
 
@@ -3258,7 +3293,7 @@ final class FDConvSession: @unchecked Sendable {
             publishGeneratedImages(live)
             Logger.app.infoFile("[KWWK] wrote the reply received so far as the app went to the background")
         } catch {
-            Logger.app.errorFile("[KWWK] cannot write the reply received so far: \(error)")
+            Logger.app.errorFile("[KWWK] cannot write the reply received so far: \(error.logCode)")
             // The draft goes back to what is in the file.
             writeDraft(live, turn: turn, now: true)
         }
@@ -3308,7 +3343,7 @@ final class FDConvSession: @unchecked Sendable {
                 holders: nil, launchId: launchId,
             ))
         } catch {
-            Logger.app.errorFile("[KWWK] cannot keep the reply received so far beside the file: \(error)")
+            Logger.app.errorFile("[KWWK] cannot keep the reply received so far beside the file: \(error.logCode)")
         }
     }
 

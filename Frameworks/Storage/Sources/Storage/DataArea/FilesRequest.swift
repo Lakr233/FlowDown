@@ -138,9 +138,12 @@ public struct FilesRequestStore: Sendable {
     }
 
     /// Hidden first, so a removal that stops half-way never leaves half a request.
-    public func remove(_ request: FilesRequest) throws {
-        let gone = folderURL.appendingPathComponent(Self.temporaryPrefix + "done-" + request.id, isDirectory: true)
-        try FileManager.default.moveItem(at: url(of: request), to: gone)
+    public func remove(_ request: FilesRequest) throws { try remove(named: Self.folderName(of: request)) }
+
+    /// By the name of its folder (`names()`).
+    public func remove(named name: String) throws {
+        let gone = folderURL.appendingPathComponent(Self.temporaryPrefix + "done-" + name, isDirectory: true)
+        try FileManager.default.moveItem(at: folderURL.appendingPathComponent(name, isDirectory: true), to: gone)
         try? FileManager.default.removeItem(at: gone)
     }
 
@@ -167,7 +170,8 @@ public struct FilesRequestStore: Sendable {
         }
     }
 
-    private func names() -> [String] {
+    /// The folders of the requests, also of those this version does not know.
+    public func names() -> [String] {
         ((try? FileManager.default.contentsOfDirectory(atPath: folderURL.path)) ?? []).filter { !$0.hasPrefix(".") }
     }
 

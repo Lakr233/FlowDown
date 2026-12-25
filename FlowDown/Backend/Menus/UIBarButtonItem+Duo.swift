@@ -93,4 +93,15 @@ extension UIBarButtonItem {
         item.accessibilityLabel = effectiveA11y
         return item.applyDuoPriority(priority)
     }
+
+    /// The check mark that finishes an editor or a sheet.
+    @MainActor
+    static func duoDoneItem(target: AnyObject? = nil, action: Selector? = nil, primaryAction: UIAction? = nil) -> UIBarButtonItem {
+        let item = duoItem(title: String(localized: "Done"), symbol: "checkmark", priority: .high, primaryAction: primaryAction)
+        item.style = .done
+        if action != nil { (item.target, item.action) = (target, action) }
+        // System glass fills this item with the accent color and draws the mark in a dark shade of it. Other bars have no fill.
+        if FloatingChrome.usesSystemGlass { item.image = item.image?.withTintColor(.white, renderingMode: .alwaysOriginal) }
+        return item
+    }
 }

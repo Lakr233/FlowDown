@@ -84,7 +84,7 @@ import Foundation
                     currentActivity = try activityControllerFactory(FlowDownWidgetsAttributes(), state)
                     sent = (state, ProcessInfo.processInfo.systemUptime)
                 } catch {
-                    logger.error("unable to start live activity \(error.localizedDescription)")
+                    logger.error("unable to start live activity \(error.logCode)")
                 }
             }
         }

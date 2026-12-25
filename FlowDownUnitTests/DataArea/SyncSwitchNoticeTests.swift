@@ -17,6 +17,10 @@ struct SyncSwitchNoticeTests {
         "Some Items Could Not Be Copied",
         "Some items in iCloud have not finished downloading and were not copied to this device. Turn iCloud Sync back on while online to access them.",
     ]
+    private static let ofAnotherAccount = [
+        "Some Items Belong to Another Apple Account",
+        "They are from the Apple Account you used before and were not moved to iCloud for the current account. They are still on this device. To see them again, sign in to that account or turn off iCloud Sync.",
+    ]
     private static let notCopied = ["Some Items Could Not Be Copied", "They are still in iCloud. Turn iCloud Sync back on to see them."]
 
     enum Problem: String, CaseIterable, Sendable {
@@ -58,6 +62,31 @@ struct SyncSwitchNoticeTests {
                 #expect(said == (problem.hasUnreadable ? Self.notCopied : problem.hasNotDownloaded ? Self.notDownloaded : nil))
                 #expect(FileManager.default.fileExists(atPath: ConversationPackage.jsonlURL(package: package).path))
             }
+        }
+    }
+
+    @Test(arguments: [Problem.none, .unreadable]) @MainActor
+    func `with sync turned on it is said that a conversation belongs to another account, after what could not be moved`(_ problem: Problem) async throws {
+        try await Self.withTwoChats(syncOn: false) { device, local, bread, milk in
+            let package = try #require(FDConvStore.existingPackage(conversationId: bread, root: local.conversationsURL))
+            let other = try #require(FDConvStore.existingPackage(conversationId: milk, root: local.conversationsURL))
+            let path = try #require(FDConvStore.relativePath(ofPackage: other, root: local.conversationsURL))
+            var record = ICloudMoveRecord()
+            record.accounts["other"] = .init(token: DataAreaSandbox.tokenB, items: [path])
+            try JSONEncoder().encode(record).write(to: ICloudMoveStore.fileURL(in: device.sandbox.directories.local))
+            try await Self.whileUnreadable(problem.hasUnreadable ? package : nil) {
+                let said = try await Self.setSync(true, on: device)
+                #expect(said == (problem.hasUnreadable ? Self.notMoved : Self.ofAnotherAccount))
+                #expect(FileManager.default.fileExists(atPath: other.path))
+            }
+            guard !problem.hasUnreadable else { return }
+
+            // Once it is deleted, nothing is left to be named.
+            _ = try await Self.setSync(false, on: device)
+            ConversationManager.shared.deleteConversation(identifier: milk)
+            await device.settle()
+            #expect(!FileManager.default.fileExists(atPath: other.path))
+            #expect(try await Self.setSync(true, on: device) == nil)
         }
     }
 

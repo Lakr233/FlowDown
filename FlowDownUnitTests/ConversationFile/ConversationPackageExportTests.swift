@@ -69,6 +69,27 @@ struct ConversationPackageExportTests {
         }
     }
 
+    @Test
+    func `the picture of a line that cannot be read is in the exported file and in a duplicate`() throws {
+        try Self.withPlace("export-unreadable") { sandbox, place in
+            try place.erase(["a"], at: C.now())
+            let jsonl = try String(decoding: Data(contentsOf: place.jsonl), as: UTF8.self)
+            let lines = jsonl.split(separator: "\n").map { $0.contains(#""id":"b""#) ? String($0.dropLast()) : String($0) }
+            try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: place.jsonl)
+            try #require(place.contents().skippedLineNumbers.count == 1)
+
+            let expected = Set([C.two, C.three].map(C.name)), root = place.area.conversationsURL, now = ConvArea.creation(F.creationMs + 5000)
+            #expect(try Set(ConversationConflictTests.attachments(Self.export(place, to: sandbox))) == expected)
+            let made = DataAreaNotes<URL?>(), id = F.newId()
+            FDConvStore.duplicate(conversationId: place.id, creation: ConvArea.creation(), root: root, as: id, copyCreation: now) { made.add(try? $0.get()) }
+            try ConvArea.drain(id)
+            #expect(try Set(ConversationConflictTests.attachments(#require(made.all.first ?? nil))) == expected)
+            let store = try FDConvStore.open(conversationId: place.id, creation: ConvArea.creation(), root: root)
+            defer { store.close() }
+            #expect(try Set(ConversationConflictTests.attachments(store.duplicate(as: F.newId(), creation: now, root: root))) == expected)
+        }
+    }
+
     /// What another device wrote at the same time, and a title that waits for the file.
     private static func addPending(to place: C.Place, _ sandbox: Sandbox) throws {
         let theirs = try ConversationFileWriter.appending(ConvArea.user("theirs", parent: "b", ms: F.creationMs + 9, text: "there"), to: Data(contentsOf: place.jsonl))
@@ -185,7 +206,7 @@ struct ConversationPackageExportTests {
             func shown(_ package: URL) throws -> [String] { try ConvArea.contents(package).lines.filter { !$0.isErased }.compactMap(\.id).sorted() }
             try place.write([
                 C.message("a", [C.block(pictures[0])]), C.message("b", parent: "a", ms: 2, [C.block(pictures[1])]),
-                C.message("b before", parent: "a", ms: 2, [C.block(pictures[2])], versionOf: "b"), C.message("c", parent: "b", ms: 3, [C.block(pictures[3])]),
+                C.message("b before", parent: "a", ms: 1, [C.block(pictures[2])], versionOf: "b"), C.message("c", parent: "b", ms: 3, [C.block(pictures[3])]),
             ], pictures.dropLast())
 
             // The friend deletes two, one of them with its earlier version, and writes one below them.
@@ -202,7 +223,8 @@ struct ConversationPackageExportTests {
                 #expect(try shown(place.package) == ["a", "b", "b before", "d"], "\(time)")
                 try place.index()
                 // In iCloud a file goes days later, at the second look.
-                for ms in [0, C.hour] { try place.look(at: C.now() + 8 * C.day + ms) }
+                let due = C.now() + 8 * C.day
+                for ms in [0, C.hour] { try place.look(at: due + ms) }
                 #expect(place.files == Set([0, 1, 2, 4].map { C.name(pictures[$0]) }), "\(time)")
             }
 
@@ -218,6 +240,87 @@ struct ConversationPackageExportTests {
         switch kind {
         case .iCloud: try C.withICloud("import-friend") { _, place in try check(place) }
         default: try C.withLocal("import-friend", check)
+        }
+    }
+
+    /// Everything the friend writes has a newer `fd.rev`: between two devices it would win.
+    @Test
+    func `a file from someone else takes no file and no word from a message that is still here, and completes a stopped reply`() throws {
+        let page = Data("<title>Fireworks</title>".utf8), name = ConversationAttachmentFile.fileName(for: page, type: ConversationAttachmentFile.text)
+        typealias Edited = ConversationContextReplacement
+        func entry(_ id: String, _ parent: String?, _ ms: Int64, _ body: ConversationEntryBody, rev: Int64? = nil) -> ConversationEntry {
+            ConversationEntry(
+                id: id, parentId: parent, timestamp: ConversationTimestamp.string(milliseconds: F.creationMs + ms), fd: rev.map { EntryFD(rev: $0) }, body: body,
+            )
+        }
+        let shownFile = BlockFD(kind: "document", file: name, name: "fireworks.html", id: UUID().uuidString)
+        func words(_ text: String) -> PIContentBlock { .text(PITextContent(text: text)) }
+        func call(_ id: String) -> PIContentBlock { .toolCall(PIToolCallContent(id: id, name: "flowdown_script", arguments: .object(["script": .string(id)]))) }
+        func user(_ text: String) -> ConversationEntryBody { .message(.user(PIUserMessage(content: .blocks([words(text)]), timestamp: F.creationMs))) }
+        func reply(_ blocks: [PIContentBlock], _ stopReason: String) -> ConversationEntryBody {
+            .message(.assistant(PIAssistantMessage(content: blocks, api: "openai-completions", provider: "host", model: "m", stopReason: stopReason, timestamp: F.creationMs)))
+        }
+        func result(_ call: String, _ blocks: [PIContentBlock]) -> ConversationEntryBody {
+            .message(.toolResult(PIToolResultMessage(toolCallId: call, toolName: "Advanced Features", content: blocks, isError: false, timestamp: F.creationMs)))
+        }
+        try C.withLocal("import-friend-calls") { place in
+            try place.write([
+                entry("question", nil, 1, user("Fireworks.")),
+                entry("reply", "question", 2, reply([words("Here it is."), call("call_1"), call("call_2")], "toolUse")),
+                entry("file", "reply", 3, result("call_1", [words("Result: 1"), .text(PITextContent(text: "", fd: shownFile))])),
+                entry("other", "file", 4, result("call_2", [words("Result: 2")])),
+                entry("answer", "other", 5, reply([words("Tap it.")], "stop")),
+                entry("next", "answer", 6, user("More.")),
+                entry("stopped", "next", 7, reply([words("Half")], FDConvStore.interruptedStopReason)),
+            ])
+            try ConversationPackage.write(jsonl: Data(contentsOf: place.jsonl), attachments: [name: page], to: place.package)
+
+            let friend = place.area.rootURL.appendingPathComponent("friend.fdconv", isDirectory: true), jsonl = ConversationPackage.jsonlURL(package: friend)
+            try FileManager.default.copyItem(at: place.package, to: friend)
+            let rev = C.now()
+            var file = ConversationErasure.erase(ids: ["file", "answer"], rev: rev, in: try Data(contentsOf: jsonl), calls: ["reply": ["call_1"]])
+            for entry in [
+                entry("next", "answer", 6, user("Less."), rev: rev), entry("stopped", "next", 7, reply([words("Half and the rest.")], "stop"), rev: rev),
+                entry("without call", "stopped", 8, .contextEdit(targetId: "reply", replacement: Edited(content: .blocks([words("Here it is."), call("call_2")])))),
+                entry("hidden", "without call", 9, .contextEdit(targetId: "answer", replacement: nil)),
+                entry("last", "hidden", 10, user("Thanks.")),
+            ] {
+                file = try ConversationMerge.merge([file, ConversationFileWriter.appending(entry, to: F.jsonl(id: place.id, entries: []))]).data
+            }
+            try file.write(to: jsonl)
+
+            var whole: Data?
+            for time in ["once", "again"] {
+                _ = try Self.open(friend, in: place.area)
+                let rows = try FDConvDisplayRows.rows(
+                    of: ConversationTree(data: Data(contentsOf: place.jsonl)), conversationId: place.id, leafId: "last",
+                    attachmentData: { try? Data(contentsOf: place.attachment($0)) },
+                )
+                let shown = rows.messages.filter { $0.role != .toolHint }.map(\.document)
+                #expect(shown == ["Fireworks.", "Here it is.", "Tap it.", "More.", "Half and the rest.", "Thanks."], "\(time)")
+                let files = rows.attachments["file"]?.map { Data($0.representedDocument.utf8) }, steps = rows.messages.filter { $0.role == .toolHint }.map(\.objectId)
+                #expect(files == [page] && steps == ["file", "other"], "\(time)")
+                let written = try Data(contentsOf: place.jsonl)
+                #expect(written == whole ?? written, "\(time)")
+                whole = written
+            }
+        }
+    }
+
+    @Test
+    func `a message whose place only the other device knew gets it from the file`() throws {
+        try C.withLocal("import-place") { place in
+            func file(_ parent: String?, pts: Int64) throws -> Data {
+                var second = ConvArea.user("second", parent: parent, ms: F.creationMs + 2, text: "second")
+                second.fd = EntryFD(pts: pts)
+                return try ConversationFileWriter.appending(second, to: F.jsonl(id: place.id, entries: ["first"]))
+            }
+            try ConversationPackage.write(jsonl: file(nil, pts: 0), attachments: [:], to: place.package)
+            let other = place.area.rootURL.appendingPathComponent("other.fdconv", isDirectory: true)
+            try ConversationPackage.write(jsonl: file("first", pts: F.creationMs + 1), attachments: [:], to: other)
+            _ = try Self.open(other, in: place.area)
+            let parents = try place.contents().lines.map(\.parentId)
+            #expect(parents == [nil, "first"])
         }
     }
 
@@ -298,6 +401,31 @@ struct ConversationPackageExportTests {
             // The old database is taken in the same way.
             try ConversationPackage.write(jsonl: Data(contentsOf: place.jsonl), attachments: [C.name(C.two): C.two], to: place.package)
             #expect(!F.exists(place.attachment(C.name(C.two))))
+        }
+    }
+
+    @Test
+    func `one that cannot be taken in whole leaves nothing here, and takes nothing from the one that is here`() throws {
+        try Self.withPlace("import-halfway") { sandbox, place in
+            let manager = FileManager.default, root = place.area.conversationsURL
+            let copy = try Self.export(place, to: sandbox)
+            // It fails after some of it is written, as when the disk is full.
+            let last = ConversationPackage.attachmentURL(package: copy, fileName: C.name(C.two))
+            try manager.setAttributes([.posixPermissions: 0], ofItemAtPath: last.path)
+            defer { try? manager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: last.path) }
+
+            try manager.removeItem(at: place.attachment(C.name(C.two)))
+            let before = Sandbox.snapshot(of: place.area.rootURL)
+            #expect(throws: CocoaError.self) { try Self.open(copy, in: place.area) }
+            #expect(Sandbox.snapshot(of: place.area.rootURL) == before)
+
+            let month = place.package.deletingLastPathComponent().deletingLastPathComponent()
+            try manager.removeItem(at: month)
+            #expect(throws: CocoaError.self) { try Self.open(copy, in: place.area) }
+            #expect(!F.exists(month))
+
+            try manager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: last.path)
+            #expect(try ConversationConflictTests.attachments(Self.open(copy, in: place.area).package).count == 3)
         }
     }
 

@@ -97,6 +97,19 @@ struct FDConvGeneratedImageTests {
 
     // MARK: With Text
 
+    /// Some servers send the image without `;base64` in its URL, or its base64 alone (yellowplushq/kwwk#399).
+    @Test(arguments: ["data:image/png,", ""]) @MainActor
+    func `an image sent without its base64 mark is kept`(prefix: String) async throws {
+        let image: [String: Any] = ["type": "image_url", "image_url": ["url": prefix + Self.png(3).base64EncodedString()]]
+        let chunks = [Script.chunk(["role": "assistant", "content": "Here is a cat."]), Script.chunk(["images": [image]]), Script.chunk([:], finish: "stop"), Script.done]
+        try await S.run(script: Script([.stream(chunks)])) { h in
+            let finished = h.send("Draw a cat.")
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
+            #expect(h.records == ["user Draw a cat.", "assistant stop Here is a cat. +1 image"], "\(h.records)")
+            #expect(Self.shownAssistantImages(h).map(\.bytes) == [Self.stored(3)])
+        }
+    }
+
     /// OpenRouter's `delta.images` with text (and an invalid payload, skipped): the image attaches live onto the
     /// assistant row itself (zero user holder row, zero `"Received an image"` text), the draft stores the image block
     /// inside `draft.reply.content` (`holders == nil`), the written `PIAssistantMessage` contains the text + image

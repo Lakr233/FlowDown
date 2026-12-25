@@ -18,7 +18,14 @@ final class FileProviderExtension: NSFileProviderExtension {
         _ = try? SharedFiles.prepareFolder(at: root)
         store = MappedFileProviderStore(config: .live(sharedFolderURL: root))
         super.init()
+        _ = Self.removesInterruptedImports
     }
+
+    /// Once per process: another instance may be importing already.
+    private static let removesInterruptedImports: Void = {
+        let left = MappedFileProviderStore.interruptedImports()
+        if !left.isEmpty { DispatchQueue.global(qos: .utility).async { left.forEach { try? FileManager.default.removeItem(at: $0) } } }
+    }()
 
     private var manager: NSFileProviderManager {
         domain.flatMap { NSFileProviderManager(for: $0) } ?? .default

@@ -29,6 +29,7 @@
 
         static let conversationUTTypeIdentifier = "wiki.qaq.fdconv"
         static let cloudModelUTTypeIdentifier = "wiki.qaq.fdmodel"
+        static let localModelUTTypeIdentifier = LocalModel.packageTypeIdentifier
     }
 
     struct ActiveAreaBridgeRecord: Codable, Equatable, Sendable {
@@ -208,9 +209,14 @@
             }
             if raw.hasPrefix(localModelPrefix) {
                 let rel = String(raw.dropFirst(localModelPrefix.count))
-                return isValidRelativePath(rel) ? .localModel(rel) : nil
+                return isValidRelativePath(rel) && !isInsideLocalModelPackage(rel) ? .localModel(rel) : nil
             }
             return nil
+        }
+
+        /// Files shows a `.fdlm` package as one item: nothing inside it is an item of its own.
+        private static func isInsideLocalModelPackage(_ rel: String) -> Bool {
+            rel.split(separator: "/").dropLast().contains { LocalModel.isPackageName(String($0)) }
         }
 
         private static func isPackagePath(_ rel: String) -> Bool {
@@ -1169,7 +1175,7 @@
                 guard FileManager.default.fileExists(atPath: dirURL.path, isDirectory: &isDir) else {
                     throw SharedFilesError.noSuchItem(id.rawIdentifier)
                 }
-                guard isDir.boolValue else {
+                guard isDir.boolValue, !LocalModel.isPackageName(rel) else {
                     throw SharedFilesError.notADirectory(id.rawIdentifier)
                 }
                 return try listLocalModelChildren(relativePath: rel)
@@ -1396,7 +1402,7 @@
                 let sidecarURL = slotDirectory.appendingPathComponent(SharedFiles.mirrorIdentifierFileName, isDirectory: false)
                 try Data(identifier.utf8).write(to: sidecarURL, options: .atomic)
             } catch {
-                Self.logger.error("[FPMap] failed to write mirror id sidecar: \(error.localizedDescription, privacy: .public)")
+                Self.logger.error("[FPMap] failed to write mirror id sidecar: \(FilesErrorCause(error).text, privacy: .public)")
             }
         }
 
@@ -1467,6 +1473,7 @@
                         if Self.sha256Hex(childRel) == hash {
                             return .localModel(childRel)
                         }
+                        if LocalModel.isPackageName(name) { continue }
                         var isDir: ObjCBool = false
                         if FileManager.default.fileExists(atPath: dirURL.appendingPathComponent(name).path, isDirectory: &isDir), isDir.boolValue {
                             queue.append(childRel)
@@ -1680,6 +1687,10 @@
                 try writeBackCloudModelChange(fileName: fileName, mirrorURL: url)
                 postDarwinDidChangeNotification()
                 return [MappedRootKind.cloudModels.itemIdentifier, id.itemIdentifier]
+            case let .localModel(rel) where LocalModel.isPackageName(rel):
+                // The settings in it may be newer than the copy that was handed out. Opened again, it is the real one.
+                Self.logger.error("[FPMap] a change to a local model package was not saved: it can only be read")
+                return [id.itemIdentifier]
             case let .localModel(rel):
                 try writeBackLocalModelChange(relativePath: rel, mirrorURL: url)
                 postDarwinDidChangeNotification()
@@ -1943,7 +1954,7 @@
                     try DataAreaFiles.replaceItem(at: actual, with: encoded)
                 }
             } catch {
-                Self.logger.error("[FPMap] failed updating titles.json cache: \(error.localizedDescription, privacy: .public)")
+                Self.logger.error("[FPMap] failed updating titles.json cache: \(FilesErrorCause(error).text, privacy: .public)")
             }
         }
 
@@ -2178,7 +2189,7 @@
         private func conversationFolderEntries(_ rel: String, area: ResolvedDataArea, only name: String? = nil) throws -> [MappedFileProviderEntry] {
             let packageURL = try requireConversation(rel, in: area)
             let entries = try DataAreaItems.withoutMaterializing {
-                try conversationFiles(of: packageURL).filter { name == nil || $0.name == name }.compactMap { file -> MappedFileProviderEntry? in
+                try conversationFiles(rel, of: packageURL).filter { name == nil || $0.name == name }.compactMap { file -> MappedFileProviderEntry? in
                     let status = DataAreaItems.status(of: file.url)
                     // One of iCloud's is still to come. One of this device's own that is not there never will.
                     if status == .missing, !area.isUbiquitous { return nil }
@@ -2212,7 +2223,7 @@
             let reference: ConversationAttachmentReference?
         }
 
-        private func conversationFiles(of package: URL) throws -> [ConversationFolderFile] {
+        private func conversationFiles(_ rel: String, of package: URL) throws -> [ConversationFolderFile] {
             let jsonlURL = ConversationPackage.jsonlURL(package: package)
             let stamp = Self.stamp(jsonlURL)
             var files = cache.withLock { state in state.contents[jsonlURL.path].flatMap { $0.stamp == stamp ? $0.files : nil } }
@@ -2221,7 +2232,7 @@
                 do { data = try Data(contentsOf: jsonlURL, options: .mappedIfSafe) } catch {
                     switch DataAreaItems.status(of: jsonlURL) {
                     case .missing: throw SharedFilesError.noSuchItem(package.lastPathComponent)
-                    case .notDownloaded: throw notDownloaded(package)
+                    case .notDownloaded: throw notDownloaded(package, conversation: rel)
                     case .downloaded: throw MappedFileProviderError.unavailable(.dataUnreadable(FilesErrorCause(error)))
                     }
                 }
@@ -2240,7 +2251,7 @@
         }
 
         private func conversationFile(_ rel: String, name: String, area: ResolvedDataArea) throws -> ConversationFolderFile {
-            guard let file = try conversationFiles(of: requireConversation(rel, in: area)).first(where: { $0.name == name }) else {
+            guard let file = try conversationFiles(rel, of: requireConversation(rel, in: area)).first(where: { $0.name == name }) else {
                 throw SharedFilesError.noSuchItem(MappedItemID.conversationFile(rel, name: name).rawIdentifier)
             }
             return file
@@ -2249,7 +2260,7 @@
         private func materializeConversationFile(_ rel: String, name: String, to mirrorURL: URL) throws {
             let area = resolveActiveArea()
             let file = try conversationFile(rel, name: name, area: area)
-            try requireDownloaded(file, in: area)
+            try requireDownloaded(file, of: rel, in: area)
             // A copy has the time of what it was made from.
             if let known = Self.sizeAndTime(mirrorURL), known == Self.sizeAndTime(file.url) { return }
             try copyIntoMirror(mirrorURL) { staging in
@@ -2261,8 +2272,8 @@
         private func materializeConversationFolder(_ rel: String, to mirrorURL: URL) throws {
             let area = resolveActiveArea()
             let package = try requireConversation(rel, in: area)
-            let files = try conversationFiles(of: package).filter { area.isUbiquitous || DataAreaItems.status(of: $0.url) != .missing }
-            for file in files { try requireDownloaded(file, in: area) }
+            let files = try conversationFiles(rel, of: package).filter { area.isUbiquitous || DataAreaItems.status(of: $0.url) != .missing }
+            for file in files { try requireDownloaded(file, of: rel, in: area) }
             let stamp = Self.sha256Hex(files.map { "\($0.name)|\(Self.sizeAndTime($0.url) ?? "")" }.joined(separator: "\n"))
             let stampURL = mirrorURL.deletingLastPathComponent().appendingPathComponent(Self.mirrorStampSidecarName, isDirectory: false)
             if FileManager.default.fileExists(atPath: mirrorURL.path), (try? String(contentsOf: stampURL, encoding: .utf8)) == stamp { return }
@@ -2278,11 +2289,11 @@
             try? Data(stamp.utf8).write(to: stampURL, options: .atomic)
         }
 
-        private func requireDownloaded(_ file: ConversationFolderFile, in area: ResolvedDataArea) throws {
+        private func requireDownloaded(_ file: ConversationFolderFile, of rel: String, in area: ResolvedDataArea) throws {
             switch DataAreaItems.status(of: file.url) {
             case .downloaded: return
             case .missing where !area.isUbiquitous: throw SharedFilesError.noSuchItem(file.name)
-            default: throw notDownloaded(file.url)
+            default: throw notDownloaded(file.url, conversation: rel)
             }
         }
 
@@ -2355,13 +2366,14 @@
             }
             let status = DataAreaItems.status(of: packageURL)
             if status == .missing { throw SharedFilesError.noSuchItem(packageURL.lastPathComponent) }
-            if status == .notDownloaded, area.isUbiquitous, !orNotDownloaded { throw notDownloaded(packageURL) }
+            if status == .notDownloaded, area.isUbiquitous, !orNotDownloaded { throw notDownloaded(packageURL, conversation: rel) }
             return packageURL
         }
 
-        /// FlowDown goes on with what waits for a download when it gets the notification. This extension cannot ask iCloud for
-        /// anything.
-        private func notDownloaded(_ url: URL) -> MappedFileProviderError {
+        /// FlowDown goes on with what waits for a download when it gets the notification, and asks iCloud for `conversation`, by
+        /// path. This extension cannot ask for anything.
+        private func notDownloaded(_ url: URL, conversation: String? = nil) -> MappedFileProviderError {
+            if let conversation { FilesCopy.want(conversation: conversation, root: config.copyURL) }
             postDarwinDidChangeNotification()
             return .serverUnreachable("\(url.lastPathComponent) is not downloaded")
         }
@@ -2386,11 +2398,13 @@
 
         /// Writes a change down for FlowDown, then shows it in the copy. Once it is written down the change is safe, so what
         /// goes wrong in the copy after that is only logged: FlowDown makes the item again.
-        private func change(_ request: FilesRequest, payload: ((URL) throws -> Void)? = nil, inCopy apply: (URL) throws -> Void) throws {
+        @discardableResult
+        private func change(_ request: FilesRequest, payload: ((URL) throws -> Void)? = nil, inCopy apply: (URL) throws -> Void) throws -> FilesRequest {
             let written = try config.requests.add(request, payload: payload)
             do { try apply(config.requests.payloadURL(of: written)) } catch {
                 Self.logger.error("[FPMap] a change is written down but not in the copy: \(FilesErrorCause(error).text, privacy: .public)")
             }
+            return written
         }
 
         /// Runs a change of Storage's, with the errors of this store.
@@ -2408,7 +2422,7 @@
         private func materializeConversation(relativePath rel: String, to mirrorURL: URL) throws {
             let area = resolveActiveArea()
             let realPackageURL = try requireConversation(rel, in: area)
-            if area.isUbiquitous, !packageDiskSizeWithoutMaterializing(packageURL: realPackageURL).isWhole { throw notDownloaded(realPackageURL) }
+            if area.isUbiquitous, !packageDiskSizeWithoutMaterializing(packageURL: realPackageURL).isWhole { throw notDownloaded(realPackageURL, conversation: rel) }
 
             let currentStamp = packageStamp(for: realPackageURL)
             let stampURL = mirrorURL.deletingLastPathComponent().appendingPathComponent(Self.mirrorStampSidecarName, isDirectory: false)
@@ -2637,11 +2651,16 @@
                 guard let path = FDConvStore.relativePath(ofPackage: target, root: convRoot) else {
                     throw MappedFileProviderError.invalidDocument("Failed to compute relative path for imported conversation")
                 }
-                try change(
+                var request = try change(
                     FilesRequest(areaId: areaId, createdMs: nowMs, action: .importConversation, path: path, conversationId: id),
                     payload: { try FileManager.default.copyItem(at: staged, to: $0) },
                     inCopy: importPackage,
                 )
+                if let shown = FDConvStore.relativePath(ofPackage: target, root: convRoot), shown != path {
+                    // It is another one in the copy, and only a request for that path keeps it there. Fails when FlowDown was faster.
+                    request.path = shown
+                    try? config.requests.update(request)
+                }
             } else {
                 registerLocalStateIfNeeded(forConversationsRoot: convRoot)
                 try Self.checked { try importPackage(staged) }
@@ -3022,33 +3041,44 @@
 
         private func makeLocalModelEntry(at url: URL, relativePath rel: String) -> MappedFileProviderEntry {
             let values = try? url.resourceValues(forKeys: SharedFilesFolder.resourceKeys)
-            let isPackage = values?.isPackage ?? false
+            // By its name: a system that does not know the type yet would take it for a folder.
+            let isModelPackage = (values?.isDirectory ?? false) && LocalModel.isPackageName(url.lastPathComponent)
+            let isPackage = isModelPackage || (values?.isPackage ?? false)
             let isDirectory = (values?.isDirectory ?? false) && !isPackage
             let type: UTType = isDirectory ? .folder : (values?.contentType ?? UTType(filenameExtension: url.pathExtension) ?? .data)
+            let manifest = isModelPackage ? Self.localModelManifest(in: url) : nil
             let childCount: Int? = if isDirectory {
                 (try? FileManager.default.contentsOfDirectory(atPath: url.path))?.filter { !$0.hasPrefix(".") }.count
             } else {
                 nil
             }
-            let size = Int64(values?.totalFileSize ?? values?.fileSize ?? 0)
+            let size = manifest?.size ?? Int64(values?.totalFileSize ?? values?.fileSize ?? 0)
             let id = MappedItemID.localModel(rel)
-            let capabilities: NSFileProviderItemCapabilities = isDirectory
+            var capabilities: NSFileProviderItemCapabilities = isDirectory
                 ? [.allowsContentEnumerating, .allowsAddingSubItems, .allowsRenaming, .allowsReparenting, .allowsDeleting]
                 : [.allowsReading, .allowsWriting, .allowsRenaming, .allowsReparenting, .allowsDeleting]
+            if LocalModel.isPackageName(rel) { capabilities.remove(.allowsWriting) }
             return withUnsavedReasons([MappedFileProviderEntry(
                 identifier: id.rawIdentifier,
                 parentIdentifier: id.parent.rawIdentifier,
                 name: url.lastPathComponent,
                 isDirectory: isDirectory,
-                typeIdentifier: type.identifier,
+                typeIdentifier: isModelPackage ? MappedFileProviderContract.localModelUTTypeIdentifier : type.identifier,
                 size: isDirectory ? 0 : size,
                 creationDate: values?.creationDate,
-                modificationDate: values?.contentModificationDate,
+                modificationDate: [values?.contentModificationDate, manifest?.modified].compactMap(\.self).max(),
                 childCount: childCount,
                 isDownloaded: nil,
                 isDownloading: nil,
                 capabilities: capabilities,
             )])[0]
+        }
+
+        /// What the manifest of a package says. A folder has no size of its own, and its date does not change with the settings.
+        private static func localModelManifest(in package: URL) -> (size: Int64?, modified: Date?) {
+            let url = package.appendingPathComponent("manifest/info.plist", isDirectory: false)
+            let model = (try? Data(contentsOf: url)).flatMap { try? PropertyListDecoder().decode(LocalModel.self, from: $0) }
+            return (model.map { Int64(clamping: $0.size) }, try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
         }
 
         private func materializeLocalModel(relativePath rel: String, to mirrorURL: URL) throws {
@@ -3069,6 +3099,11 @@
 
         private func writeBackLocalModelChange(relativePath rel: String, mirrorURL: URL) throws {
             let realURL = config.localModelsURL.appendingPathComponent(rel)
+            // FlowDown names the folder of a model after it at launch. A file from before that must not make a new folder with
+            // the old name.
+            guard FileManager.default.fileExists(atPath: realURL.deletingLastPathComponent().path) else {
+                throw SharedFilesError.noSuchItem(MappedItemID.localModel(rel).rawIdentifier)
+            }
             try DataAreaFiles.writing(realURL, options: .forReplacing) { coordinatedTarget in
                 let fm = FileManager.default
                 try fm.createDirectory(at: coordinatedTarget.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -3079,11 +3114,18 @@
             }
         }
 
+        /// The folder something is put into. A package takes nothing.
+        private func localModelFolderURL(_ rel: String?) throws -> URL {
+            guard let rel else { return config.localModelsURL }
+            guard !LocalModel.isPackageName(rel) else { throw SharedFilesError.notADirectory(MappedItemID.localModel(rel).rawIdentifier) }
+            return config.localModelsURL.appendingPathComponent(rel, isDirectory: true)
+        }
+
         private func createLocalModelDirectory(named name: String, in parentRel: String?) throws -> MappedFileProviderEntry {
-            guard SharedFilesFolder.isValidName(name), !name.hasPrefix(".") else {
+            guard SharedFilesFolder.isValidName(name), !name.hasPrefix("."), !LocalModel.isPackageName(name) else {
                 throw SharedFilesError.invalidName(name)
             }
-            let parentURL = parentRel.map { config.localModelsURL.appendingPathComponent($0, isDirectory: true) } ?? config.localModelsURL
+            let parentURL = try localModelFolderURL(parentRel)
             try ensureNoLocalModelCollision(named: name, in: parentURL, parentRel: parentRel, excluding: nil)
             let destURL = parentURL.appendingPathComponent(name, isDirectory: true)
             try DataAreaFiles.writing(destURL) { coordinatedDest in
@@ -3094,17 +3136,33 @@
             return makeLocalModelEntry(at: destURL, relativePath: childRel)
         }
 
+        private static let importPrefix = "model-import-"
+
+        /// Copies an extension that was ended in the middle of an import left behind. Nothing else can delete them.
+        static func interruptedImports(in folder: URL = FileManager.default.temporaryDirectory) -> [URL] {
+            ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [])
+                .filter { $0.hasPrefix(importPrefix) }.map { folder.appendingPathComponent($0) }
+        }
+
         private func importLocalModel(from sourceURL: URL, into parentRel: String?) throws -> MappedFileProviderEntry {
             let name = sourceURL.lastPathComponent
             guard SharedFilesFolder.isValidName(name), !name.hasPrefix(".") else {
                 throw SharedFilesError.invalidName(name)
             }
-            let parentURL = parentRel.map { config.localModelsURL.appendingPathComponent($0, isDirectory: true) } ?? config.localModelsURL
+            let parentURL = try localModelFolderURL(parentRel)
             try ensureNoLocalModelCollision(named: name, in: parentURL, parentRel: parentRel, excluding: nil)
             let destURL = parentURL.appendingPathComponent(name)
             try DataAreaFiles.reading(sourceURL, writing: destURL) { coordinatedSource, coordinatedDest in
-                try FileManager.default.createDirectory(at: coordinatedDest.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try FileManager.default.copyItem(at: coordinatedSource, to: coordinatedDest)
+                let fm = FileManager.default
+                try fm.createDirectory(at: coordinatedDest.deletingLastPathComponent(), withIntermediateDirectories: true)
+                // Gigabytes: a copy that is cut off must not look like a model.
+                let staging = fm.temporaryDirectory.appendingPathComponent(Self.importPrefix + UUID().uuidString)
+                defer { try? fm.removeItem(at: staging) }
+                try fm.copyItem(at: coordinatedSource, to: staging)
+                if LocalModel.isPackageName(name), LocalModel.hasSymbolicLinks(in: staging) {
+                    throw MappedFileProviderError.invalidDocument("a model package with links")
+                }
+                try fm.moveItem(at: staging, to: coordinatedDest)
             }
             let childRel = parentRel.map { "\($0)/\(name)" } ?? name
             return makeLocalModelEntry(at: destURL, relativePath: childRel)
@@ -3118,11 +3176,21 @@
             if let targetParentRel, targetParentRel == rel || targetParentRel.hasPrefix(rel + "/") {
                 throw SharedFilesError.invalidDestination(MappedItemID.localModel(targetParentRel).rawIdentifier)
             }
-            let targetName = newName ?? sourceURL.lastPathComponent
-            guard SharedFilesFolder.isValidName(targetName), !targetName.hasPrefix(".") else {
+            var targetName = newName ?? sourceURL.lastPathComponent
+            let isModel = FileManager.default.fileExists(atPath: sourceURL.appendingPathComponent("manifest/info.plist").path)
+            // Files may hide the extension from the person who renames.
+            if isModel, LocalModel.isPackageName(rel), !LocalModel.isPackageName(targetName) { targetName += ".\(LocalModel.packageExtension)" }
+            guard SharedFilesFolder.isValidName(targetName), !targetName.hasPrefix("."),
+                  // Nobody could look into a plain folder with this ending any more.
+                  isModel || LocalModel.isPackageName(rel) || !LocalModel.isPackageName(targetName)
+            else {
                 throw SharedFilesError.invalidName(targetName)
             }
-            let destParentURL = targetParentRel.map { config.localModelsURL.appendingPathComponent($0, isDirectory: true) } ?? config.localModelsURL
+            // FlowDown looks for models at the top only.
+            if let targetParentRel, LocalModel.isPackageName(targetName), targetParentRel != parentRelativePath(of: rel) {
+                throw MappedFileProviderError.protectedItem(MappedItemID.localModel(rel).rawIdentifier)
+            }
+            let destParentURL = try localModelFolderURL(targetParentRel)
             let destRel = targetParentRel.map { "\($0)/\(targetName)" } ?? targetName
             if destRel == rel {
                 return makeLocalModelEntry(at: sourceURL, relativePath: rel)

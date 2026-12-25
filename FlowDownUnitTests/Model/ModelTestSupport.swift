@@ -54,6 +54,7 @@ enum ModelTest {
         gpu: Bool = false,
         isolatedQueue: Bool = false,
         onDevice: Bool = false,
+        namesPackages: Bool = false,
         _ body: (ModelManager, URL) async throws -> Void
     ) async throws {
         if bootstrap { try await FlowDownTestContext.shared.ensureBootstrappedEnvironment() }
@@ -65,7 +66,7 @@ enum ModelTest {
             try FileManager.default.createDirectory(at: modelDir, withIntermediateDirectories: true)
             try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         }
-        let manager = ModelManager(localModelDir: modelDir, localModelDownloadTempDir: tempDir)
+        let manager = ModelManager(localModelDir: modelDir, localModelDownloadTempDir: tempDir, namesPackages: namesPackages)
         if gpu { manager.gpuSupportProvider = { true } }
         if isolatedQueue { manager.localInferenceQueue = LocalInferenceQueue(offload: {}) }
         if onDevice { manager.onDeviceModelPredicate = { _ in true } }

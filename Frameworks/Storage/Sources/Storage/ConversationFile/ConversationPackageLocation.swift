@@ -74,7 +74,7 @@ public final class ConversationPackageLocation: @unchecked Sendable {
             return state.onChange ?? { _ in }
         }
         if let tell {
-            Logger.database.errorFile("[KWWK] the file of conversation \(conversationId) is gone from \(known.lastPathComponent): nothing is written until it is back")
+            Logger.database.errorFile("[KWWK] the file of conversation \(conversationId) is gone from \(SyncLog.package(known)): nothing is written until it is back")
             tell(.missing)
         }
         throw FDConvStore.StoreError.missingPackage(conversationId)
@@ -116,7 +116,7 @@ public final class ConversationPackageLocation: @unchecked Sendable {
             return (from, state.onChange ?? { _ in })
         }
         guard let tell else { return from }
-        Logger.database.infoFile("[KWWK] the file of conversation \(conversationId) moved from \(from.lastPathComponent) to \(place.lastPathComponent), writing goes on there")
+        Logger.database.infoFile("[KWWK] the file of conversation \(conversationId) moved from \(SyncLog.package(from)) to \(SyncLog.package(place)), writing goes on there")
         tell(.moved(from: from, to: place, byPresenter: byPresenter))
         return place
     }

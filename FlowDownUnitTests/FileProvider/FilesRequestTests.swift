@@ -487,6 +487,44 @@
             }
         }
 
+        @Test @MainActor
+        func `opening the folder of a conversation still in iCloud asks iCloud for it, once`() async throws {
+            try await with("files-folder-away") { d in
+                try await d.launch()
+                let away = try d.add(["a"]), whole = d.sandbox.folder.appendingPathComponent("whole.fdconv", isDirectory: true)
+                await d.quit()
+                try FileManager.default.moveItem(at: away.url, to: whole)
+                let placeholder = try DataAreaFixtures.placeholder(for: away.url)
+                try await d.launch()
+
+                // What is asked for from here on.
+                let asked = DataAreaNotes<String>(), areaId = try #require(FilesCopyKeeper.shared.target?.areaId)
+                let area = ICloudDataArea(rootURL: d.area.rootURL, identity: d.area.identity, versions: FakeVersionProvider(), download: { asked.add($0.lastPathComponent) })
+                FilesCopyKeeper.shared.open(area: area, areaId: areaId, containerURL: d.group)
+                func looks() async throws {
+                    await FilesRequestRunner.shared.run()
+                    try await Task.sleep(for: .milliseconds(200))
+                }
+                let files = d.files(), folder = NSFileProviderItemIdentifier("convfold:\(away.path)")
+                _ = try files.children(of: NSFileProviderItemIdentifier("convdir:\((away.path as NSString).deletingLastPathComponent)"))
+                try await looks()
+                #expect(asked.all.isEmpty, "seen in a list, not opened")
+
+                #expect(throws: MappedFileProviderError.self) { try files.children(of: folder) }
+                try await looks()
+                #expect(asked.all == [away.url.lastPathComponent])
+                try await looks()
+                #expect(asked.all.count == 1)
+
+                try FileManager.default.removeItem(at: placeholder)
+                try FileManager.default.moveItem(at: whole, to: away.url)
+                FilesCopyKeeper.shared.open(area: d.area, areaId: areaId, containerURL: d.group)
+                FilesCopyKeeper.shared.changed(everything: true)
+                await FilesCopyKeeper.shared.drainForTesting()
+                #expect(try files.children(of: folder).map(\.name) == [ConversationFileFormat.jsonlFileName])
+            }
+        }
+
         // MARK: Keys
 
         @Test @MainActor
@@ -668,6 +706,133 @@
                 #expect(texts.count == 2)
                 #expect(try String(decoding: Data(contentsOf: ConversationPackage.jsonlURL(package: back)), as: UTF8.self).contains("in-files"))
                 #expect(d.package(ofId: item.id) == nil)
+            }
+        }
+
+        /// A conversation with `mine` written on here, and a friend's copy with `theirs` instead.
+        @MainActor
+        private func differing(_ d: Device) throws -> (here: Item, friend: URL) {
+            let item = try d.add([]), friend = d.sandbox.folder.appendingPathComponent("friend.fdconv")
+            try Self.append(Self.message("both", after: nil, ms: Self.base + 1), to: item)
+            try FileManager.default.copyItem(at: item.url, to: friend)
+            try Self.append(Self.message("mine", after: "both", ms: Self.base + 2), to: item)
+            try Self.append(Self.message("theirs", after: "both", ms: Self.base + 3), to: Item(id: item.id, path: item.path, url: friend))
+            return (item, friend)
+        }
+
+        @Test @MainActor
+        func `a friend's copy that went on differently is a conversation of its own in Files at once, and in FlowDown the same one`() async throws {
+            try await with("files-friend") { d in
+                try await d.launch()
+                let (item, friend) = try differing(d)
+                await d.quit()
+                try await d.launch()
+                await d.quit()
+                let before = try Data(contentsOf: ConversationPackage.jsonlURL(package: item.url))
+
+                let files = d.files()
+                let copied = FilesCopy.conversationsURL(root: d.copy).appendingPathComponent(item.path)
+                let entry = try files.importDocument(at: friend, toParentItemIdentifier: MappedRootKind.conversations.itemIdentifier).entry
+                let path = try #require(d.requests.all().first?.path)
+                #expect(path != item.path && entry.identifier == "convpkg:\(path)")
+                #expect(try Data(contentsOf: ConversationPackage.jsonlURL(package: copied)) == before)
+                let new = Item(id: "", path: path, url: d.area.conversationsURL.appendingPathComponent(path))
+                try write("in-files", after: nil, to: new, in: files)
+                _ = try files.renameItem(withIdentifier: item.fileId, toName: "Mine.fdconv")
+                #expect(d.requests.all().count == 3)
+
+                // It waits for iCloud while FlowDown looks at everything.
+                let aside = d.sandbox.folder.appendingPathComponent("aside.fdconv")
+                try FileManager.default.moveItem(at: item.url, to: aside)
+                let placeholder = try DataAreaFixtures.placeholder(for: item.url)
+                try await d.launch()
+                #expect(d.requests.all().contains { $0.action == .importConversation })
+                #expect(DataAreaFixtures.exists(FilesCopy.conversationsURL(root: d.copy).appendingPathComponent(path)))
+                try FileManager.default.removeItem(at: placeholder)
+                try FileManager.default.moveItem(at: aside, to: item.url)
+                await d.settle()
+
+                #expect(d.requests.all().isEmpty)
+                #expect(FDConvStore.packages(root: d.area.conversationsURL).count == 2)
+                let (here, there) = try (d.contents(item), d.contents(new))
+                #expect(Self.title(here) == "Mine" && Self.title(there) == nil)
+                #expect(here.lines.compactMap(\.id).prefix(2) == ["both", "mine"] && !here.lines.contains { $0.id == "theirs" })
+                let texts = try String(decoding: Data(contentsOf: ConversationPackage.jsonlURL(package: new.url)), as: UTF8.self)
+                #expect(there.lines.count == 3 && texts.contains("theirs") && !texts.contains("mine"))
+                let id = try #require(there.header?.id)
+                #expect(ConversationManager.shared.conversationExists(id))
+            }
+        }
+
+        @Test @MainActor
+        func `an import into Files is written down before it is worked out where it goes`() async throws {
+            try await with("files-friend-first") { d in
+                try await d.launch()
+                let (item, friend) = try differing(d)
+                await d.quit()
+                try await d.launch()
+                await d.quit()
+
+                // The look for a deletion marker does not end until something is written into this one.
+                let marker = ConversationDeletion.markerURL(root: FilesCopy.conversationsURL(root: d.copy), conversationId: item.id)
+                try FileManager.default.createDirectory(at: marker.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try #require(mkfifo(marker.path, 0o600) == 0)
+                let files = d.files()
+                let importing = Task.detached { try files.importDocument(at: friend, toParentItemIdentifier: MappedRootKind.conversations.itemIdentifier).entry.identifier }
+                for _ in 0 ..< 50 where d.requests.all().isEmpty { try await Task.sleep(for: .milliseconds(100)) }
+                #expect(d.requests.all().map(\.path) == [item.path])
+
+                let end = try await Task.detached { try FileHandle(forWritingTo: marker) }.value
+                try FileManager.default.removeItem(at: marker)
+                try end.close()
+                let identifier = try await importing.value
+                #expect(d.requests.all().map { "convpkg:\($0.path)" } == [identifier])
+            }
+        }
+
+        /// The copy Files shows is older than the archive: another device wrote on, or deleted.
+        @Test(arguments: [true, false]) @MainActor
+        func `where a friend's copy goes is told when it is carried out, and what was done in Files meanwhile stays with its conversation`(differsInArchive: Bool) async throws {
+            try await with("files-friend-later") { d in
+                try await d.launch()
+                let (item, friend) = try differing(d)
+                let jsonl = ConversationPackage.jsonlURL(package: item.url), whole = try Data(contentsOf: jsonl)
+                let short = ConversationErasure.erase(ids: ["mine"], rev: Self.nowMs, in: whole)
+                try (differsInArchive ? short : whole).write(to: jsonl)
+                await d.quit()
+                try await d.launch()
+                await d.quit()
+
+                let files = d.files()
+                _ = try files.importDocument(at: friend, toParentItemIdentifier: MappedRootKind.conversations.itemIdentifier)
+                let path = try #require(d.requests.all().first?.path)
+                #expect((path == item.path) == differsInArchive)
+                let inFiles = Item(id: "", path: path, url: d.area.conversationsURL.appendingPathComponent(path))
+                if differsInArchive {
+                    _ = try files.renameItem(withIdentifier: inFiles.fileId, toName: "Mine.fdconv")
+                    var other = ConversationFileContents.parse(whole)
+                    other.lines[1] = try ConversationLine(encoding: Self.message("written elsewhere", after: "both", ms: Self.base + 2))
+                    try other.serialized().write(to: jsonl)
+                } else {
+                    _ = try files.deleteItem(withIdentifier: inFiles.fileId)
+                    try short.write(to: jsonl)
+                }
+                try await d.launch()
+
+                let packages = FDConvStore.packages(root: d.area.conversationsURL)
+                let here = try d.contents(item)
+                #expect(DataAreaFixtures.exists(item.url) && d.deletedAt(item) == nil)
+                #expect(!d.requests.all().contains { $0.action == .importConversation })
+                if differsInArchive {
+                    #expect(packages.count == 2 && Self.title(here) == "Mine")
+                    #expect(!here.lines.contains { $0.id == "theirs" })
+                    let new = try #require(packages.first { $0.lastPathComponent != item.url.lastPathComponent })
+                    #expect(try Self.title(ConversationFileContents.parse(Data(contentsOf: ConversationPackage.jsonlURL(package: new)))) == nil)
+                    let copied = FilesCopy.conversationsURL(root: d.copy).appendingPathComponent(item.path)
+                    #expect(try !String(decoding: Data(contentsOf: ConversationPackage.jsonlURL(package: copied)), as: UTF8.self).contains("theirs"))
+                } else {
+                    #expect(packages.count == 1 && here.lines.contains { $0.id == "theirs" })
+                }
             }
         }
 

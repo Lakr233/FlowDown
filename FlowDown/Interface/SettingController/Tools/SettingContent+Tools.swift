@@ -252,7 +252,7 @@ extension SettingController.SettingContent {
             }
 
             static func formattedDescription(_ parts: [String]) -> String {
-                parts.joined(separator: ", ")
+                parts.joinedWithLocalizedComma()
             }
         }
 

@@ -145,7 +145,7 @@ class BlockButton: UIButton {
 
     @objc private func onTapped() {
         guard !showsMenuAsPrimaryAction else { return }
-        logger.infoFile("BlockButton tapped: \(textLabel.text ?? "")")
+        logger.infoFile("BlockButton tapped")
         puddingAnimate()
         if isToggle { isOn.toggle() }
         actionBlock()

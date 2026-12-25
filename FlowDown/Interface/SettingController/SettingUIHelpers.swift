@@ -201,10 +201,12 @@ extension UIViewController {
         }, animated: true)
     }
 
-    func presentJsonMapEditor(title: String.LocalizationValue, text: String, onSave: @escaping @MainActor ([String: String]) -> Void) {
+    func presentJsonMapEditor(title: String.LocalizationValue, text: String, onSave: @escaping @MainActor ([String: String], _ wasEdited: Bool) -> Void) {
         let editor = JsonStringMapEditorController(text: text.isEmpty ? "{}" : text)
         editor.title = String(localized: title)
-        editor.collectEditedContent { if let object = try? JSONDecoder().decode([String: String].self, from: Data($0.utf8)) { onSave(object) } }
+        editor.collectEditedContent { [weak editor] in
+            if let object = try? JSONDecoder().decode([String: String].self, from: Data($0.utf8)) { onSave(object, editor?.wasEdited == true) }
+        }
         navigationController?.pushViewController(editor, animated: true)
     }
 
@@ -262,14 +264,7 @@ extension UIViewController {
     }
 
     func makeEditorNavBarItems(doneSelector: Selector, actionsItem: UIBarButtonItem, menu: UIMenu) -> [UIBarButtonItem] {
-        let doneItem = UIBarButtonItem.duoItem(
-            title: String(localized: "Done"),
-            symbol: "checkmark",
-            priority: .high,
-        )
-        doneItem.style = .done
-        doneItem.target = self
-        doneItem.action = doneSelector
+        let doneItem = UIBarButtonItem.duoDoneItem(target: self, action: doneSelector)
         actionsItem.title = String(localized: "More Actions")
         actionsItem.accessibilityLabel = String(localized: "More Actions")
         actionsItem.applyDuoPriority(.low)

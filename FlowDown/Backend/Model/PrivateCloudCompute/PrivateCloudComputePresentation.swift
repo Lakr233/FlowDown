@@ -21,7 +21,7 @@ enum PrivateCloudComputePresentation {
         case .deviceNotEligible:
             String(localized: "Not available on this device.")
         case .systemNotReady:
-            appleIntelligenceDisabled ? String(localized: "Apple Intelligence is not enabled. Check your device settings.") : notAvailableRightNow(String(localized: "Model Not Ready"))
+            appleIntelligenceDisabled ? String(localized: "Apple Intelligence is not enabled. Check your device settings.") : String(localized: "Apple Intelligence model is not ready. Try again later.")
         case let .other(description):
             notAvailableRightNow(description)
         }

@@ -485,7 +485,7 @@ extension MCPService {
                 try store.writeMCPHeader(headerToStore, for: server.objectId)
             } catch {
                 keychainWriteFailed = expectsSecret
-                Logger.network.errorFile("[SmallFiles] failed to write Keychain header for MCP server \(server.objectId): \(error)")
+                Logger.network.errorFile("[SmallFiles] failed to write Keychain header for MCP server \(server.objectId): \(error.logCode)")
             }
 
             let failureFile = LocalSecretFailures.fileURL(for: area)
@@ -538,7 +538,7 @@ extension MCPService {
                     try store.writeMCPHeader(headerToStore, for: serverId)
                 } catch {
                     keychainWriteFailed = expectsSecret
-                    Logger.network.errorFile("[SmallFiles] failed to write Keychain header for MCP server \(serverId): \(error)")
+                    Logger.network.errorFile("[SmallFiles] failed to write Keychain header for MCP server \(serverId): \(error.logCode)")
                 }
                 let failureFile = LocalSecretFailures.fileURL(for: targetArea)
                 if keychainWriteFailed {
@@ -557,7 +557,7 @@ extension MCPService {
                     }
                 }
             } catch {
-                Logger.network.errorFile("[SmallFiles] cannot save \(serverId).fdmcp: \(error)")
+                Logger.network.errorFile("[SmallFiles] cannot save \(serverId).fdmcp: \(error.logCode)")
                 box.clearPendingWrite(id: serverId, generation: writeGen)
                 let refreshed = SmallFileStore.loadAll(MCPServerFile.self, in: targetArea)
                 DispatchQueue.main.async {
@@ -716,7 +716,7 @@ extension MCPService {
                     weakService.value?.syncEnabledStateFromStore()
                 }
             } catch {
-                Logger.network.errorFile("[SmallFiles] cannot delete \(identifier).fdmcp: \(error)")
+                Logger.network.errorFile("[SmallFiles] cannot delete \(identifier).fdmcp: \(error.logCode)")
                 box.clearOptimisticDelete(id: identifier)
                 let refreshed = SmallFileStore.loadAll(MCPServerFile.self, in: targetArea)
                 DispatchQueue.main.async {

@@ -110,7 +110,7 @@
                     Logger.app.errorFile("[Index] DEBUG: unknown package op \(op)")
                 }
             } catch {
-                Logger.app.errorFile("[Index] DEBUG: package op \(op) failed: \(error)")
+                Logger.app.errorFile("[Index] DEBUG: package op \(op) failed: \(error.logCode)")
             }
         }
 

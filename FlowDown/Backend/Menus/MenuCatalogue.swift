@@ -229,8 +229,8 @@ enum MenuCatalogue {
         case .favoriteConversation:
             MenuActionDefinition(
                 id: .favoriteConversation,
-                title: String(localized: "Favorite"),
-                shortTitle: String(localized: "Favorite"),
+                title: String(localized: "Favorite (Menu Action)", defaultValue: "Favorite"),
+                shortTitle: String(localized: "Favorite (Menu Action)", defaultValue: "Favorite"),
                 symbol: "star",
                 shortcut: MenuShortcut(input: "s", modifiers: [.command, .shift]),
             )

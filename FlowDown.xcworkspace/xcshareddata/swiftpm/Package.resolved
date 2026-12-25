@@ -113,7 +113,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/yellowplushq/kwwk.git",
       "state" : {
-        "revision" : "0781f7f48c0071105b7221d9d8830a13f3005b01"
+        "revision" : "7711a099f18f250668fdb561c07f9236a0d1af24"
       }
     },
     {
@@ -139,8 +139,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Lakr233/ListViewKit",
       "state" : {
-        "revision" : "0389ff9fedf2aad31ce2ea5291d2100b20332252",
-        "version" : "4.12.2"
+        "revision" : "0cfefb2003927babfb86c1b4764c11aa659d35e1",
+        "version" : "4.12.3"
       }
     },
     {

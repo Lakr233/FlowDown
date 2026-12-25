@@ -38,9 +38,12 @@ public enum SyncLog {
 
     /// The first 8 characters of an id. A row without a conversation's id (`fdconv-pending:<path>` and the like) is its package.
     public static func name(_ id: String) -> String {
-        guard let colon = id.firstIndex(of: ":"), id.hasPrefix("fdconv-") else { return String(id.prefix(8)) }
-        return package(String(id[id.index(after: colon)...]))
+        guard id.contains(":"), id.hasPrefix("fdconv-") else { return String(id.prefix(8)) }
+        return package(ConversationIndex.packagePath(ofRowId: id))
     }
+
+    /// A whole id, as the lines without `[Sync]` say it. A row without one is its package, as in `name`.
+    public static func id(_ id: String) -> String { id.hasPrefix("fdconv-") ? name(id) : id }
 
     /// The path of a package below `Conversations/`. A folder or package a person named is a short hash of its name, the same
     /// on every device.
@@ -61,8 +64,26 @@ public enum SyncLog {
     /// The name of an attachment's file, made from its content (`ConversationAttachmentFile`); any other is not told.
     public static func attachment(_ name: String) -> String {
         let stem = name.prefix { $0 != "." }
-        return stem.count == 64 && stem.allSatisfy(\.isHexDigit) ? String(name.prefix(8)) : "named-" + hash(name)
+        return isContentHash(stem) ? String(name.prefix(8)) : "named-" + hash(name)
     }
+
+    /// The path of any file or folder. What the app named, a folder of its own or a file called by an id or the hash of its
+    /// content, is told; any other name is a short hash as in `package`.
+    public static func file(_ path: String) -> String {
+        path.split(separator: "/").map { part in
+            let part = String(part), stem = (part as NSString).deletingPathExtension, suffix = (part as NSString).pathExtension
+            if ownNames.contains(part) || UUID(uuidString: stem) != nil || isContentHash(stem) { return part }
+            return ownSuffixes.contains(suffix) ? "named-" + hash(stem) + "." + suffix : package(part)
+        }.joined(separator: "/")
+    }
+
+    private static let ownNames: Set<String> = [
+        DataAreaLayout.conversations, DataAreaLayout.deleted, DataAreaLayout.models, DataAreaLayout.mcp, DataAreaLayout.templates,
+        ConversationFileFormat.jsonlFileName,
+    ]
+    private static let ownSuffixes: Set<String> = Set(SmallFileKind.allCases.map(\.fileExtension) + [LocalModel.packageExtension, "json"])
+
+    private static func isContentHash(_ stem: some StringProtocol) -> Bool { stem.count == 64 && stem.allSatisfy(\.isHexDigit) }
 
     private static func hash(_ name: some StringProtocol) -> String {
         String(ConversationAttachmentFile.sha256Hex(Data(name.precomposedStringWithCanonicalMapping.utf8)).prefix(8))

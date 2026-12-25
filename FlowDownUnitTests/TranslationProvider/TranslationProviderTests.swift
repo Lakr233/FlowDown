@@ -124,7 +124,7 @@ struct TranslationProviderTests {
     @Test
     func `scanTranslationModels PCC error mapping and FoundationModels schema behave as expected`() throws {
         let pccOnly = scanTranslationModels(cloudModels: [], privateCloudComputeEnabled: true, privateCloudComputeAvailable: true)
-        #expect(pccOnly == [.privateCloudCompute] && pccOnly.first?.displayName == "Apple Intelligence PCC" && pccOnly.first?.supportsTools == true)
+        #expect(pccOnly == [.privateCloudCompute] && pccOnly.first?.displayName == "Private Cloud Compute" && pccOnly.first?.supportsTools == true)
         #expect(scanTranslationModels(cloudModels: [], privateCloudComputeEnabled: false, privateCloudComputeAvailable: true).isEmpty)
         #expect(scanTranslationModels(cloudModels: [], privateCloudComputeEnabled: true, privateCloudComputeAvailable: false).isEmpty)
         for (reason, disabled) in [(PrivateCloudComputeUnavailableReason.systemNotReady, true), (.deviceNotEligible, false)] {
@@ -469,7 +469,7 @@ struct TranslationProviderTests {
 
         let noModelVC = TranslationProviderViewController(inputText: "Hello", availableModels: [], defaults: defaults)
         noModelVC.loadViewIfNeeded()
-        #expect(noModelVC.resultListView.isHidden && noModelVC.emptyStateLabel.text == String(localized: "No models available for translation. Add a cloud model or enable Apple Intelligence PCC in FlowDown."))
+        #expect(noModelVC.resultListView.isHidden && noModelVC.emptyStateLabel.text == String(localized: "No models available for translation. Add a cloud model or enable Private Cloud Compute in FlowDown."))
     }
 
     @Test(arguments: [UIUserInterfaceStyle.light, .dark])

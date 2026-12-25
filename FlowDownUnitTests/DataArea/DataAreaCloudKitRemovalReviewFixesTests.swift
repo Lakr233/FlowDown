@@ -17,7 +17,7 @@ import UIKit
 ///    - `ConversationManager.createNewConversation` returns a non-persisted placeholder without hitting `preconditionFailure`
 ///      and writes zero SQL to `sdb`; `editConversation`, `duplicateConversation`, `deleteConversation`, and all 3 small-file
 ///      managers (`ModelManager`, `MCPService`, `ChatTemplateManager`) write zero SQL to `sdb` under `.unavailable`.
-/// 2. M1: 6.0 hides "Try Recovering Database" in `DataControlController`, `DataMaintenance.recoverDatabase` neither
+/// 2. M1: 6.0 shows "Try Recovering Database" only in Maintenance, `DataMaintenance.recoverDatabase` neither
 ///    writes the scheduled recovery key nor terminates on 6.0 / read-only `Storage`, and 5.x switch-off preserves
 ///    recovery and legacy CloudKit zone deletion (while 6.0 `deleteICloudData` performs zero CloudKit deletions).
 /// 3. M2: Older 5.x (V4, missing `ChatTemplateRecord` and `ConversationSummary` tables) migrates cleanly under read-only

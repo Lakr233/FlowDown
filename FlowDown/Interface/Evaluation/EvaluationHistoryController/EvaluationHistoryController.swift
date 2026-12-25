@@ -92,7 +92,7 @@ class EvaluationHistoryController: UIViewController, UITableViewDelegate, UIDocu
                 applySnapshot(animated: true)
                 Indicator.present(title: "Deleted", referencingView: view)
             } catch {
-                Logger.app.errorFile("failed to delete all evaluation sessions: \(error)")
+                Logger.app.errorFile("failed to delete all evaluation sessions: \(error.logCode)")
                 EvaluationUI.presentOKAlert(title: "Error", message: .init(error.localizedDescription), from: self)
             }
         }
@@ -114,7 +114,7 @@ class EvaluationHistoryController: UIViewController, UITableViewDelegate, UIDocu
         do {
             sessions = try EvaluationSessionManager.shared.listSessions()
             applySnapshot(animated: animated, reloadItems: true)
-        } catch { Logger.app.errorFile("failed to load sessions: \(error)") }
+        } catch { Logger.app.errorFile("failed to load sessions: \(error.logCode)") }
     }
 
     func applySnapshot(animated: Bool, reloadItems: Bool = false) {

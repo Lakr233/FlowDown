@@ -129,16 +129,16 @@ public struct DataAreaPackageDownloads: UbiquitousDownloading {
                     asked.append(file.lastPathComponent)
                 } catch {
                     if file.lastPathComponent == jsonl.lastPathComponent { jsonlError = error }
-                    Logger.database.errorFile("[Downloads] cannot request \(file.lastPathComponent) in \(ConversationDownloadRequester.name(package)): \(ConversationDownloadRequester.describeForLog(error))")
+                    Logger.database.errorFile("[Downloads] cannot request \(SyncLog.file(file.lastPathComponent)) in \(ConversationDownloadRequester.name(package)): \(error.logCode)")
                 }
             }
         }
         if !asked.isEmpty {
-            Logger.database.infoFile("[Downloads] also requested \(asked.count) file(s) in \(ConversationDownloadRequester.name(package)): \(asked.prefix(5).joined(separator: ", "))")
+            Logger.database.infoFile("[Downloads] also requested \(asked.count) file(s) in \(ConversationDownloadRequester.name(package)): \(asked.prefix(5).map(SyncLog.file).joined(separator: ", "))")
         }
         if let packageError {
             guard !asked.isEmpty else { throw packageError }
-            Logger.database.errorFile("[Downloads] cannot request the folder \(ConversationDownloadRequester.name(package)), only files in it: \(ConversationDownloadRequester.describeForLog(packageError))")
+            Logger.database.errorFile("[Downloads] cannot request the folder \(ConversationDownloadRequester.name(package)), only files in it: \(packageError.logCode)")
         }
         if let jsonlError, DataAreaItems.status(of: package) == .downloaded { throw jsonlError }
     }
@@ -187,10 +187,10 @@ public struct DataAreaPackageDownloads: UbiquitousDownloading {
             guard values.isUbiquitousItem == true else { return "[not in iCloud]" }
             let status = values.ubiquitousItemDownloadingStatus?.rawValue.replacingOccurrences(of: "NSURLUbiquitousItemDownloadingStatus", with: "") ?? "unknown"
             let isDownloading = values.ubiquitousItemIsDownloading.map { $0 ? "yes" : "no" } ?? "unknown"
-            let errorText = values.ubiquitousItemDownloadingError.map(ConversationDownloadRequester.describeForLog) ?? "none"
+            let errorText = values.ubiquitousItemDownloadingError.map(\.logCode) ?? "none"
             return "[status \(status), downloading \(isDownloading), error \(errorText)]"
         } catch {
-            return "[cannot read: \(ConversationDownloadRequester.describeForLog(error))]"
+            return "[cannot read: \(error.logCode)]"
         }
     }
 
@@ -221,6 +221,7 @@ final class DownloadNetworkMonitor: @unchecked Sendable {
         var started = false
         var monitor: NWPathMonitor?
         var previous: PathSnapshot?
+        var connection = UUID()
         var waiting: [Waiting] = []
     }
 
@@ -235,6 +236,11 @@ final class DownloadNetworkMonitor: @unchecked Sendable {
 
     /// False until the system has said so.
     var isOnline: Bool { lock.withLock { $0.previous?.isSatisfied ?? false } }
+
+    /// Another one each time the network was gone, or may have been, and each time the app starts.
+    var connection: UUID { lock.withLock { $0.connection } }
+
+    func startNewConnection() { lock.withLock { $0.connection = UUID() } }
 
     /// Runs `online` once, as soon as there is a network, and `offline` before that if the system says that there is none.
     func whenOnline(_ online: @escaping @Sendable () -> Void, offline: @escaping @Sendable () -> Void) {
@@ -273,6 +279,7 @@ final class DownloadNetworkMonitor: @unchecked Sendable {
     func take(_ current: PathSnapshot) {
         let recovered = lock.withLock { s -> Bool in
             defer { s.previous = current }
+            if !current.isSatisfied { s.connection = UUID() }
             guard let previous = s.previous, current.isSatisfied else { return false }
             if !previous.isSatisfied { return true }
             if previous.isExpensiveOrConstrained, !current.isExpensiveOrConstrained { return true }
@@ -606,7 +613,7 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
                 return s.opened.removeValue(forKey: key)
             }
             if was != nil, status.item == .downloaded {
-                Logger.database.infoFile("[Downloads] opened conversation \(conversationId ?? "-") arrived: \(Self.name(package))")
+                Logger.database.infoFile("[Downloads] opened conversation \(conversationId.map(SyncLog.id) ?? "-") arrived: \(Self.name(package))")
             }
             scheduleTickIfNeeded(at: at)
             return status
@@ -648,7 +655,7 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
         }
 
         if let failure = status.failure, noteFailure(failure, for: key) {
-            Logger.database.errorFile("[Downloads] iCloud could not download opened conversation \(conversationId ?? "-") (\(Self.name(package))): \(failure); backing off")
+            Logger.database.errorFile("[Downloads] iCloud could not download opened conversation \(conversationId.map(SyncLog.id) ?? "-") (\(Self.name(package))): \(downloads.downloadDetails(of: package)); backing off")
         }
 
         // If a brand-new failure appeared on a previously healthy opened request, pull nextRetryAt in to the initial
@@ -674,7 +681,7 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
         var failure = status.failure
         if due {
             let attempt = (previous?.attempts ?? 0) + 1
-            Logger.database.infoFile("[Downloads] requesting opened conversation \(conversationId ?? "-") (\(Self.name(package))) from iCloud, attempt \(attempt)")
+            Logger.database.infoFile("[Downloads] requesting opened conversation \(conversationId.map(SyncLog.id) ?? "-") (\(Self.name(package))) from iCloud, attempt \(attempt)")
             var threwError = false
             do {
                 try downloads.startDownloading(package)
@@ -683,7 +690,7 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
                 threwError = true
                 let reason = Self.describe(error)
                 logRequested(package, attempt: attempt, accepted: false)
-                Logger.database.errorFile("[Downloads] cannot request opened conversation \(conversationId ?? "-") (\(Self.name(package))): \(Self.describeForLog(error))")
+                Logger.database.errorFile("[Downloads] cannot request opened conversation \(conversationId.map(SyncLog.id) ?? "-") (\(Self.name(package))): \(error.logCode)")
                 failure = failure ?? reason
             }
 
@@ -706,7 +713,7 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
                     return (d, tripped)
                 }
                 if let trippedGlobal {
-                    Logger.database.errorFile("[Downloads] pausing background downloads for \(Int(trippedGlobal)) s after repeated identical error: \(activeFailure)")
+                    Logger.database.errorFile("[Downloads] pausing background downloads for \(Int(trippedGlobal)) s after repeated identical error")
                 }
                 nextRetry = at.addingTimeInterval(delay)
             } else {
@@ -886,15 +893,15 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
 
         if !changed.isEmpty {
             let sorted = changed.sorted { $0.key < $1.key }
-            for (key, failure) in sorted.prefix(3) {
-                Logger.database.errorFile("[Downloads] iCloud listing reports a download error for \(Self.name(URL(fileURLWithPath: key))): \(failure)")
+            for (key, _) in sorted.prefix(3) {
+                Logger.database.errorFile("[Downloads] iCloud listing reports a download error for \(Self.name(URL(fileURLWithPath: key))): \(downloads.downloadDetails(of: URL(fileURLWithPath: key)))")
             }
             if sorted.count > 3 {
                 Logger.database.errorFile("[Downloads] iCloud listing reports download errors for \(sorted.count - 3) additional package(s)")
             }
         }
-        if let (delay, sample) = trippedGlobal {
-            Logger.database.errorFile("[Downloads] pausing background downloads for \(Int(delay)) s after listing reported repeated error: \(sample)")
+        if let (delay, _) = trippedGlobal {
+            Logger.database.errorFile("[Downloads] pausing background downloads for \(Int(delay)) s after listing reported repeated error")
         }
         if !batchUpdates.isEmpty {
             notifyFailuresBatch(batchUpdates)
@@ -942,7 +949,7 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
         }
         if let readError = status.readError {
             if readFailures == 1 || readFailures == configuration.readFailuresBeforeReport {
-                Logger.database.errorFile("[Downloads] cannot read the download state of \(Self.name(package)), \(readFailures) time(s) in a row: \(readError)")
+                Logger.database.errorFile("[Downloads] cannot read the download state of \(Self.name(package)), \(readFailures) time(s) in a row: \(downloads.downloadDetails(of: package))")
             }
             if readFailures >= configuration.readFailuresBeforeReport { status.failure = status.failure ?? readError }
         }
@@ -1025,7 +1032,7 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
 
             if let failure = status.failure {
                 if noteFailure(failure, for: key) {
-                    Logger.database.errorFile("[Downloads] iCloud could not download \(Self.name(request.url)): \(failure); backing off")
+                    Logger.database.errorFile("[Downloads] iCloud could not download \(Self.name(request.url)): \(downloads.downloadDetails(of: request.url)); backing off")
                 }
                 let trippedGlobal = state.withLock { s -> TimeInterval? in
                     var bo = s.itemBackoff[key] ?? ItemBackoff()
@@ -1047,7 +1054,7 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
                     return tripped
                 }
                 if let trippedGlobal {
-                    Logger.database.errorFile("[Downloads] pausing background downloads for \(Int(trippedGlobal)) s after repeated identical error: \(failure)")
+                    Logger.database.errorFile("[Downloads] pausing background downloads for \(Int(trippedGlobal)) s after repeated identical error")
                 }
                 return
             }
@@ -1187,7 +1194,7 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
         } catch {
             let reason = Self.describe(error)
             logRequested(url, attempt: attempt, accepted: false)
-            Logger.database.errorFile("[Downloads] cannot request \(Self.name(url)): \(Self.describeForLog(error))")
+            Logger.database.errorFile("[Downloads] cannot request \(Self.name(url)): \(error.logCode)")
             failure = failure ?? reason
         }
 
@@ -1212,7 +1219,7 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
                 return tripped
             }
             if let trippedGlobal {
-                Logger.database.errorFile("[Downloads] pausing background downloads for \(Int(trippedGlobal)) s after repeated identical error: \(failure)")
+                Logger.database.errorFile("[Downloads] pausing background downloads for \(Int(trippedGlobal)) s after repeated identical error")
             }
             return true
         } else {
@@ -1436,21 +1443,11 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
 
     /// `yyyy-MM/yyyy-MM-dd/<name>.fdconv`, for the log.
     static func name(_ url: URL) -> String {
-        url.pathComponents.suffix(3).joined(separator: "/")
+        SyncLog.file(url.pathComponents.suffix(3).joined(separator: "/"))
     }
 
     static func describe(_ error: Error) -> String {
         (error as NSError).localizedDescription
-    }
-
-    /// Detailed error formatting for file logs (includes NSError domain/code and underlying error domain/code).
-    static func describeForLog(_ error: Error) -> String {
-        let ns = error as NSError
-        var text = "\(ns.localizedDescription) [\(ns.domain)/\(ns.code)]"
-        if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError {
-            text += " (underlying \(underlying.domain)/\(underlying.code))"
-        }
-        return text
     }
 
     static func normalizeErrorKey(_ reason: String) -> String {

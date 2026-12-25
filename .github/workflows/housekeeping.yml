@@ -2,21 +2,47 @@ name: Housekeeping
 
 on:
   schedule:
-    - cron: "0 8 * * *" # daily at 8:00 UTC
+    # Once a day, with two more slots for the days GitHub has no macOS runner for hours or main moves during the
+    # run: the "Check Slot" job stops a slot when the day's run is done and no pull request waits.
+    - cron: "17 2,10,18 * * *"
   workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 jobs:
+  slot:
+    name: Check Slot
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      due: ${{ steps.slot.outputs.due }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Check Slot
+        id: slot
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 Resources/DevKit/scripts/housekeeping_status.py due >> "$GITHUB_OUTPUT" || echo "due=true" >> "$GITHUB_OUTPUT"
+
   housekeeping:
     name: Housekeeping
+    needs: slot
+    if: needs.slot.outputs.due == 'true'
     runs-on: macos-26
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      held_back: ${{ steps.build.outputs.held_back }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -24,6 +50,8 @@ jobs:
           submodules: recursive
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
+          # This job builds and runs the newest code of others; the token can write to main.
+          persist-credentials: false
 
       - name: Select Newest Xcode
         run: |
@@ -46,7 +74,6 @@ jobs:
           echo "[+] checking submodule updates..."
 
           has_updates=false
-          update_summary=""
 
           git submodule foreach --quiet '
             name=$(basename "$sm_path")
@@ -69,15 +96,10 @@ jobs:
 
           if [ -s /tmp/submodule_updates.txt ]; then
             has_updates=true
-            while IFS=: read -r prefix name current latest; do
-              update_summary="${update_summary}- **${name}**: \`${current}\` → \`${latest}\`\n"
-            done < /tmp/submodule_updates.txt
+            cat /tmp/submodule_updates.txt
           fi
 
           echo "has_updates=$has_updates" >> "$GITHUB_OUTPUT"
-          echo "update_summary<<EOF" >> "$GITHUB_OUTPUT"
-          echo -e "$update_summary" >> "$GITHUB_OUTPUT"
-          echo "EOF" >> "$GITHUB_OUTPUT"
 
           if [ "$has_updates" = "true" ]; then
             echo "[+] updates found"
@@ -140,11 +162,18 @@ jobs:
           echo '' >> FlowDown/Configuration/DevelopmentDeveloper.xcconfig
           echo 'SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) TEST_SIMULATOR_DISABLE_CLOUD_KIT' >> FlowDown/Configuration/DevelopmentDeveloper.xcconfig
 
-      - name: Build (iOS)
+      - name: Build (iOS and Mac)
+        id: build
         if: steps.check.outputs.has_updates == 'true' || steps.licenses.outputs.has_license_updates == 'true'
         run: |
-          DESTINATION=$(bash Resources/DevKit/scripts/get_first_ios_simulator.sh)
-          make build-ios IOS_DESTINATION="$DESTINATION"
+          # Installs the iOS platform. The build is for a device; the unit tests build for the simulator.
+          bash Resources/DevKit/scripts/get_first_ios_simulator.sh
+          python3 Resources/DevKit/scripts/build_submodule_updates.py make build
+
+      # The scan above read the newest commit of every submodule, also of those the build put back.
+      - name: Scan Licenses Without Held Back Submodules
+        if: steps.build.outputs.held_back != ''
+        run: ALLOW_DIRTY=1 Resources/DevKit/scripts/scan.license.sh
 
       - name: Run Unit Tests
         if: steps.check.outputs.has_updates == 'true' || steps.licenses.outputs.has_license_updates == 'true'
@@ -155,8 +184,9 @@ jobs:
         run: rm -f FlowDown/Configuration/DevelopmentDeveloper.xcconfig
 
       - name: Create Pull Request
-        if: steps.check.outputs.has_updates == 'true' || steps.licenses.outputs.has_license_updates == 'true'
-        uses: peter-evans/create-pull-request@v7
+        id: pull-request
+        if: github.ref == 'refs/heads/main' && (steps.check.outputs.has_updates == 'true' || steps.licenses.outputs.has_license_updates == 'true')
+        uses: peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676 # v7.0.11
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           commit-message: "Housekeeping Updates"
@@ -166,11 +196,16 @@ jobs:
 
             ### Submodule Updates
 
-            ${{ steps.check.outputs.update_summary }}
+            ${{ steps.build.outputs.updated }}
+            ${{ steps.build.outputs.held_back }}
 
             ### License Updates
 
             License file regenerated: `${{ steps.licenses.outputs.has_license_updates }}`
+
+            ### Checks
+
+            Built for iOS devices and the Mac, and unit-tested on a simulator, in [this run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}). GitHub starts no checks on a pull request a workflow opens, so none are listed below. The workflow merges it unless main moved since the run started.
 
             ---
             *This PR was automatically created by the housekeeping workflow.*
@@ -179,3 +214,42 @@ jobs:
           labels: |
             housekeeping
             dependencies
+
+      - name: Merge Pull Request
+        if: steps.pull-request.outputs.pull-request-number != '' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ steps.pull-request.outputs.pull-request-number }}
+          HEAD: ${{ steps.pull-request.outputs.pull-request-head-sha }}
+        run: |
+          # GitHub needs a moment after the pull request opens to see that it can be merged.
+          for _ in 1 2 3; do
+            # This run built and tested the updates on top of $GITHUB_SHA. On any other main they are untested.
+            main=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+            if [ "$main" != "$GITHUB_SHA" ]; then
+              echo "::warning::main moved during the run. The day's next slot tests and merges the updates."
+              exit 0
+            fi
+            gh pr merge "$NUMBER" --squash --match-head-commit "$HEAD" && exit 0
+            sleep 20
+          done
+          exit 1
+
+  report:
+    name: Report
+    needs: [slot, housekeeping]
+    if: always() && needs.slot.outputs.due == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Update Issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HELD_BACK: ${{ needs.housekeeping.outputs.held_back }}
+        run: python3 Resources/DevKit/scripts/housekeeping_status.py report

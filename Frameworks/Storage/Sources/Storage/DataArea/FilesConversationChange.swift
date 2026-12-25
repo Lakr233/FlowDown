@@ -157,6 +157,8 @@ public enum FilesConversationChange {
         public var creationMs: Int64
         public var title: String?
         public var package: URL
+        /// It is another conversation than the one with the id in the file, which was not deleted and stays as it is.
+        public var leavesOwn: Bool
     }
 
     public enum ImportStep: Sendable {
@@ -176,60 +178,106 @@ public enum FilesConversationChange {
 
     /// `importPackage` into a data area, behind everything the app writes to the conversation. `mayWrite` is asked before.
     public static func importPackage(_ source: URL, into area: any DataArea, mayWrite: () throws -> Void = {}) throws -> ImportStep {
-        let id = try contents(ofConversationFromOutside: source).id
-        return try DataAreaQueue.conversation(id).run("import a conversation") {
-            try importPackage(source, root: area.conversationsURL) { target, write in
-                try DataAreaFiles.writing(target, options: .forMerging) {
-                    try mayWrite()
-                    try write($0)
-                }
+        try importPackage(source, root: area.conversationsURL, isQueued: true) { target, write in
+            try DataAreaFiles.writing(target, options: .forMerging) {
+                try mayWrite()
+                try write($0)
             }
         }
     }
 
     /// Imports a package into the conversations under `root`. A conversation deleted there comes back under a new id made
     /// from the old one and the time of its delete, the same on every device, also while "Erase All Data" is still to remove
-    /// it. One that is there loses nothing, and takes what is new and the files its messages still name. A file whose content is
-    /// not what its name says is left out: it would take the place of the right one. `coordinate` runs the writing with the
-    /// target package.
+    /// it. One that is there loses nothing, and takes what is new and the files its messages still name, unless the file went on
+    /// differently: then that is a conversation of its own (`ConversationFromOutside`). A file whose content is not what its name says
+    /// is left out: it would take the place of the right one. `coordinate` runs the writing with the target package. `isQueued`:
+    /// on the queues of the conversations.
     public static func importPackage(
-        _ source: URL, root: URL, coordinate: (URL, (URL) throws -> Void) throws -> Void,
+        _ source: URL, root: URL, isQueued: Bool = false, coordinate: (URL, (URL) throws -> Void) throws -> Void,
     ) throws -> ImportStep {
         let (data, contents, ownId) = try contents(ofConversationFromOutside: source)
         let creationMs = try creationMs(ofConversationFromOutside: contents)
-        var id = ownId
-        let beingErased = ConversationsBeingErased.deletionTimes(root: root)
-        // The one that came back may have been deleted too.
-        while true {
-            let markerURL = ConversationDeletion.markerURL(root: root, conversationId: id)
-            if let marker = ConversationDeletion.marker(at: markerURL) {
-                guard case let .deletedAt(deletedAtMs) = marker else { return .notDownloaded(markerURL) }
-                id = restoredConversationId(oldId: id, deletedAtMs: deletedAtMs)
-            } else if let erasedAt = beingErased[id] {
-                // It goes any moment, with what would be merged into it.
-                id = restoredConversationId(oldId: id, deletedAtMs: erasedAt)
-            } else {
-                break
-            }
+        var copy = ConversationFromOutside(contents: contents, id: ownId)
+        let packages = FDConvStore.PackageListing(root: root)
+        func next() throws -> ImportStep? {
+            try importStep(&copy, data: data, creationMs: creationMs, of: source, root: root, packages, coordinate)
         }
-        let imported = id == ownId ? contents : rewriteConversationContents(contents, newConversationId: id)
+        while true {
+            // The queue of the conversation it is to go into now.
+            let queue = DataAreaQueue.conversation(copy.id)
+            if let step = try isQueued ? queue.run("import a conversation", next) : next() { return step }
+        }
+    }
+
+    /// Nil when it goes on in another conversation, which `copy` then names.
+    private static func importStep(
+        _ copy: inout ConversationFromOutside, data: Data, creationMs: Int64, of source: URL, root: URL, _ packages: FDConvStore.PackageListing,
+        _ coordinate: (URL, (URL) throws -> Void) throws -> Void,
+    ) throws -> ImportStep? {
+        let id = copy.id
+        let beingErased = ConversationsBeingErased.deletionTimes(root: root)
+        let markers = Set(DataAreaItems.list(in: ConversationDeletion.markersFolder(root: root)).map { $0.name.lowercased() })
+        // Before the coordinated write: it looks into other packages.
+        let known = DataAreaItems.withoutMaterializing {
+            copy.knownOther(isThere: { packages.package(of: $0) != nil }, isDeleted: { markers.contains($0) || beingErased[$0] != nil })
+        }
+
+        let markerURL = ConversationDeletion.markerURL(root: root, conversationId: id)
+        let marker = ConversationDeletion.marker(at: markerURL)
+        // One being erased goes any moment, with what would be merged into it.
+        if marker != nil || beingErased[id] != nil {
+            if let known {
+                copy.goOn(in: known, isDeleted: true)
+            } else if case .notDownloaded = marker {
+                return .notDownloaded(markerURL)
+            } else if case let .deletedAt(deletedAtMs) = marker {
+                copy.comeBack(deletedAtMs: deletedAtMs)
+            } else if let erasedAt = beingErased[id] {
+                copy.comeBack(deletedAtMs: erasedAt)
+            }
+            return nil
+        }
+
         let target: URL
-        if let existing = DataAreaItems.withoutMaterializing({ FDConvStore.existingPackage(conversationId: id, root: root) }) {
+        if let existing = DataAreaItems.withoutMaterializing({ packages.package(of: id) }) {
             guard FDConvStore.packageStatus(of: existing) != .notDownloaded else { return .notDownloaded(existing) }
             target = existing
+        } else if let known {
+            // It may only not have come from iCloud yet, and written under its id the copy would hide what it shows.
+            copy.goOn(in: known)
+            return nil
         } else {
             target = ConversationPackage.packageURL(root: root, conversationId: id, creationMilliseconds: creationMs)
         }
+        var made = FDConvStore.MadeFolders(root: root), isWritten = false, goesOn = false, title: String?
+        defer { if !isWritten { made.removeParents() } }
         try coordinate(target) { package in
             let there = try? Data(contentsOf: ConversationPackage.jsonlURL(package: package))
             let here = there.map(ConversationFileContents.parse)
-            // A merge compares the ids as they are written.
             let hereId = here?.header?.id
-            let writtenId = hereId?.lowercased() == id ? hereId ?? id : id
-            let new = here.map { withoutDeletions(imported, ofWhatIsIn: $0) } ?? imported
-            let jsonl = here == nil && contents.header?.id == writtenId ? data : withId(writtenId, new).serialized()
+            let jsonl: Data
+            if let here, hereId == nil || hereId?.lowercased() == id {
+                switch try copy.step(into: here, known: known) {
+                case .goOn:
+                    goesOn = true
+                    return
+                case .nothingNew:
+                    title = ConversationInfo(contents: here).title
+                    return
+                case let .merge(new):
+                    title = ConversationInfo(contents: new).title
+                    jsonl = new.serialized()
+                }
+            } else {
+                let new = try copy.contents(besides: nil)
+                title = ConversationInfo(contents: new).title
+                jsonl = copy.contents.header?.id == id ? data : withId(id, new).serialized()
+            }
             let names = attachmentNames(in: source)
             let unused = AttachmentCleanup.unused(names, merging: [there, jsonl].compactMap(\.self))
+            made.making(package)
+            // Half of a new one would show as an empty conversation.
+            defer { if !isWritten { made.packages.forEach { try? FileManager.default.removeItem(at: $0) } } }
             try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
             try addAttachments(names.filter { !unused.contains($0) }, of: source, to: package) { file in
                 let name = file.lastPathComponent
@@ -239,20 +287,9 @@ public enum FilesConversationChange {
                 return isGood
             }
             try ConversationPackage.write(jsonl: jsonl, attachments: [:], to: package)
+            isWritten = true
         }
-        return .imported(Import(
-            conversationId: id, creationMs: creationMs,
-            title: ConversationInfo(contents: imported).title, package: target,
-        ))
-    }
-
-    /// `contents` without the deletions of messages that are still in `here`. Between two devices a delete always wins, but a file
-    /// from outside may be someone else's.
-    private static func withoutDeletions(_ contents: ConversationFileContents, ofWhatIsIn here: ConversationFileContents) -> ConversationFileContents {
-        let kept = Set(here.lines.filter { !$0.isErased }.compactMap(\.id))
-        var contents = contents
-        contents.lines.removeAll { $0.isErased && $0.id.map(kept.contains) == true }
-        return contents
+        return goesOn ? nil : .imported(Import(conversationId: id, creationMs: creationMs, title: title, package: target, leavesOwn: copy.leavesOwn))
     }
 
     /// `SHA256("restore:" + old id + ":" + deletion time)` as a UUID (Ato 6238).
@@ -273,6 +310,11 @@ public enum FilesConversationChange {
         return uuid.uuidString.lowercased()
     }
 
+    /// The id an entry has in a conversation that got a new id.
+    static func entryId(_ oldId: String, in conversationId: String) -> String {
+        deterministicUUID(seed: "restore-entry:\(conversationId):\(oldId.lowercased())")
+    }
+
     static func rewriteConversationContents(
         _ contents: ConversationFileContents,
         newConversationId: String,
@@ -280,7 +322,7 @@ public enum FilesConversationChange {
         var idMap: [String: String] = [:]
         for line in contents.lines {
             guard let oldId = line.id else { continue }
-            idMap[oldId] = deterministicUUID(seed: "restore-entry:\(newConversationId):\(oldId.lowercased())")
+            idMap[oldId] = entryId(oldId, in: newConversationId)
         }
 
         let rewrittenLines: [ConversationLine] = contents.lines.map { line in
@@ -322,7 +364,7 @@ public enum FilesConversationChange {
         return withId(newConversationId, ConversationFileContents(header: contents.header, lines: rewrittenLines))
     }
 
-    private static func withId(_ id: String, _ contents: ConversationFileContents) -> ConversationFileContents {
+    static func withId(_ id: String, _ contents: ConversationFileContents) -> ConversationFileContents {
         var contents = contents
         if var fields = contents.header?.json.objectValue, contents.header?.id != id {
             fields["id"] = .string(id)

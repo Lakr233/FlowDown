@@ -146,12 +146,11 @@ struct OldDataAtLaunchTests {
     }
 
     @Test @MainActor
-    func `a new chat after Erase All Data does not open the old database`() async throws {
+    func `a new chat after Erase All Data of an earlier version does not open the old database`() async throws {
         try await SyncedDevice.with("launch-new-chat", oldDatabase: OldAppData.seed) { device in
             SyncSettings.setSyncEnabled(false)
             _ = try await device.launch()
-            try await DataMaintenance.eraseAllData()
-            await device.settle()
+            try await device.eraseKeepingOldDatabase()
 
             await device.startAgain()
             let chat = ConversationManager.shared.createNewConversation()

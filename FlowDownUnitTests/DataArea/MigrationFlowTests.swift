@@ -451,7 +451,7 @@ struct MigrationFlowTests {
         #expect(partial.actionBar.secondaryTitle == String(localized: "Get Started"))
         #expect(partial.actionBar.secondaryAction == .getStarted)
 
-        // Stopped BEFORE Phase 1 complete -> Try Again only (no Later dismiss!)
+        // Stopped before Phase 1 was complete -> Try Again + Later, too: nobody is kept out of the app.
         let stoppedEarly = MigrationProgressViewState.make(from: MigrationFlowSnapshot(
             progress: MigrationProgress(phase: .stopped, completed: 0, total: 0, failedCount: 0),
             smallFilesCompleted: false,
@@ -460,7 +460,7 @@ struct MigrationFlowTests {
         #expect(stoppedEarly.subtitle == String(localized: "The update paused before finishing. You can try again now."))
         #expect(stoppedEarly.actionBar.primaryTitle == String(localized: "Try Again"))
         #expect(stoppedEarly.actionBar.isPrimaryEnabled)
-        #expect(stoppedEarly.actionBar.secondaryTitle == nil)
+        #expect(stoppedEarly.actionBar.secondaryAction == .dismissLater)
 
         // Stopped AFTER Phase 1 complete -> Try Again + Later
         let stoppedPhase2 = MigrationProgressViewState.make(from: MigrationFlowSnapshot(

@@ -17,6 +17,8 @@ struct DeleteOldDataConfirmationTests {
 
     private static let chats = OldAppData.chatIds
     private static let usual = "This deletes the data an earlier version of FlowDown kept on this device and in iCloud. It can't be undone. Devices still using an earlier version of FlowDown will no longer see this data. Your data in this version is not affected."
+    private static let onlyDevice = "This deletes the data an earlier version of FlowDown kept on this device. It can't be undone. Your data in this version is not affected."
+    private static let unreadable = "The old data can't be read. Conversations in it may not be in this version, and they can't be recovered after this."
     private static let one = "The old data still has 1 conversation that is not in this version. It can't be recovered after this."
     private static let many = "The old data still has %lld conversations that are not in this version. They can't be recovered after this."
 
@@ -29,7 +31,7 @@ struct DeleteOldDataConfirmationTests {
     func `with every old conversation in this version the text is as before`() async throws {
         try await Self.withDevice("ask-nothing") { _, _ in
             #expect(await LegacyDataCleanup.conversationsNotInThisVersion() == 0)
-            #expect(await LegacyDataCleanup.confirmationMessage() == Self.usualText)
+            #expect(await LegacyDataCleanup.confirmation().message == Self.usualText)
         }
     }
 
@@ -38,12 +40,33 @@ struct DeleteOldDataConfirmationTests {
         try await Self.withDevice("ask-missing") { _, area in
             try FileManager.default.removeItem(at: Self.package(Self.chats[0], in: area))
             #expect(await LegacyDataCleanup.conversationsNotInThisVersion() == 1)
-            #expect(await LegacyDataCleanup.confirmationMessage() == Self.oneMissingText)
+            #expect(await LegacyDataCleanup.confirmation().message == Self.oneMissingText)
 
             try FileManager.default.removeItem(at: Self.package(Self.chats[1], in: area))
             #expect(await LegacyDataCleanup.conversationsNotInThisVersion() == 2)
             let sentence = String(format: String(localized: String.LocalizationValue(Self.many)), 2)
-            #expect(await LegacyDataCleanup.confirmationMessage() == sentence + "\n\n" + Self.usualText)
+            #expect(await LegacyDataCleanup.confirmation().message == sentence + "\n\n" + Self.usualText)
+        }
+    }
+
+    @Test(arguments: [true, false]) @MainActor
+    func `signed out, the question says nothing of iCloud`(isSignedOut: Bool) async throws {
+        try await Self.withDevice("ask-signed-out") { device, area in
+            if isSignedOut { device.account.withLock { $0 = .init(container: nil, token: nil) } }
+            try FileManager.default.removeItem(at: Self.package(Self.chats[0], in: area))
+            let text = isSignedOut
+                ? String(localized: String.LocalizationValue(Self.one)) + "\n\n" + String(localized: String.LocalizationValue(Self.onlyDevice))
+                : Self.oneMissingText
+            try await withAsyncWindow { _, controller in
+                for _ in 1 ... 2 {
+                    SettingController.SettingContent.MaintenanceController.presentDeleteLegacyDataConfirmation(from: controller) { _ in }
+                }
+                try await ConvTest.waitUntil(timeout: .seconds(10)) { controller.presentedViewController is UIAlertController }
+                #expect((controller.presentedViewController as? UIAlertController)?.message == text)
+                await device.settle()
+                #expect(controller.presentedViewController?.presentedViewController == nil, "tapped twice, it is asked once")
+                controller.dismiss(animated: false)
+            }
         }
     }
 
@@ -56,24 +79,23 @@ struct DeleteOldDataConfirmationTests {
             await device.settle()
             try #require(area.deletionMarkers().count == 1)
             #expect(await LegacyDataCleanup.conversationsNotInThisVersion() == 0)
-            #expect(await LegacyDataCleanup.confirmationMessage() == Self.usualText)
+            #expect(await LegacyDataCleanup.confirmation().message == Self.usualText)
 
             // One deleted in Files beside it is.
             try FileManager.default.removeItem(at: Self.package(Self.chats[1], in: area))
             await device.startAgain()
             #expect(await LegacyDataCleanup.conversationsNotInThisVersion() == 1)
-            #expect(await LegacyDataCleanup.confirmationMessage() == Self.oneMissingText)
+            #expect(await LegacyDataCleanup.confirmation().message == Self.oneMissingText)
         }
     }
 
     @Test @MainActor
-    func `after Erase All Data none is counted`() async throws {
+    func `after Erase All Data of an earlier version none is counted`() async throws {
         try await Self.withDevice("ask-erased") { device, area in
-            try await DataMaintenance.eraseAllData()
-            await device.settle()
+            try await device.eraseKeepingOldDatabase()
             try #require(device.conversationIds(in: area).isEmpty && AppEnvironment.current.legacyDatabase.hasLegacyDatabase)
             #expect(await LegacyDataCleanup.conversationsNotInThisVersion() == 0)
-            #expect(await LegacyDataCleanup.confirmationMessage() == Self.usualText)
+            #expect(await LegacyDataCleanup.confirmation().message == Self.usualText)
         }
     }
 
@@ -83,7 +105,7 @@ struct DeleteOldDataConfirmationTests {
             let other = try await device.changeAccount(container: device.containerB, token: DataAreaSandbox.tokenB)
             try #require(other.kind == .iCloud && device.conversationIds(in: other).isEmpty)
             #expect(await LegacyDataCleanup.conversationsNotInThisVersion() == 0)
-            #expect(await LegacyDataCleanup.confirmationMessage() == Self.usualText)
+            #expect(await LegacyDataCleanup.confirmation().message == Self.usualText)
         }
     }
 
@@ -112,7 +134,7 @@ struct DeleteOldDataConfirmationTests {
         try await Self.withDevice("ask-no-database") { device, area in
             try FileManager.default.removeItem(at: Self.package(Self.chats[1], in: area))
             device.removeOldDatabase()
-            #expect(await LegacyDataCleanup.confirmationMessage() == Self.usualText)
+            #expect(await LegacyDataCleanup.confirmation().message == Self.usualText)
         }
     }
 
@@ -156,15 +178,19 @@ struct DeleteOldDataConfirmationTests {
         for language in ["en", "zh-Hans", "zh-Hant", "ja", "ko", "de", "es", "fr"] {
             let path = try #require(bundle.path(forResource: language, ofType: "lproj"))
             let strings = try #require(Bundle(path: path))
-            for key in [Self.one, Self.many] {
+            let onlyDevice = strings.localizedString(forKey: Self.onlyDevice, value: "", table: nil)
+            #expect(language == "en" ? onlyDevice == Self.onlyDevice : !onlyDevice.isEmpty && onlyDevice != Self.onlyDevice, "\(language)")
+            #expect(!onlyDevice.contains("iCloud") && !onlyDevice.contains("\u{2014}"), "\(language): \(onlyDevice)")
+            for key in [Self.one, Self.many, Self.unreadable] {
                 let text = strings.localizedString(forKey: key, value: "", table: nil)
                 #expect(language == "en" ? text == key : !text.isEmpty && text != key, "\(language): \(text)")
                 #expect(text.contains("%lld") == (key == Self.many), "\(language): \(text)")
                 #expect(!text.contains("·") && !text.contains("\u{2014}"), "\(language): \(text)")
             }
             if language == "zh-Hans" {
-                #expect(strings.localizedString(forKey: Self.many, value: "", table: nil) == "旧数据里还有 %lld 个对话是当前版本里没有的，删除后无法找回。")
-                #expect(strings.localizedString(forKey: Self.one, value: "", table: nil) == "旧数据里还有 1 个对话是当前版本里没有的，删除后无法找回。")
+                #expect(strings.localizedString(forKey: Self.many, value: "", table: nil) == "旧版数据中仍有 %lld 个对话不在当前版本中，删除后将无法恢复。")
+                #expect(strings.localizedString(forKey: Self.one, value: "", table: nil) == "旧版数据中仍有 1 个对话不在当前版本中，删除后将无法恢复。")
+                #expect(strings.localizedString(forKey: Self.unreadable, value: "", table: nil) == "旧版数据无法读取，其中的对话可能尚未迁移到当前版本，删除后将无法恢复。")
             }
         }
     }

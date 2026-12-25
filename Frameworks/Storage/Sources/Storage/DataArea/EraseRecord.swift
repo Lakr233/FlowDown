@@ -36,6 +36,20 @@ public struct EraseRecord: Codable, Equatable, Sendable {
         }
     }
 
+    /// What waits outside of the data area for the app to take it in, which it does by itself at a launch.
+    public struct Incoming: Codable, Equatable, Sendable {
+        /// Files in the inbox, by name, with the number the disk has for each: another one can come with the same name, and with
+        /// any date.
+        public var files: [String: UInt64]
+        /// Changes made in Files, by the names of their folders.
+        public var changes: [String]
+
+        public init(files: [String: UInt64], changes: [String]) {
+            self.files = files
+            self.changes = changes
+        }
+    }
+
     public var areaIdentity: String
     /// The account's archived identity token: the identity is a hash of it, and its bytes can change with the system.
     public var accountToken: Data?
@@ -43,6 +57,22 @@ public struct EraseRecord: Codable, Equatable, Sendable {
     public var conversations: [Conversation]
     /// Nil once it is erased.
     public var rest: Rest?
+    /// The folders of the databases 5.x set aside, by name. They go last: while anything else is left, they are all still there.
+    public var setAsideDatabases: [String]?
+    /// The 5.x database as it was at the tap, when it counts as erased, too. It goes after everything else, and stays when 5.x
+    /// wrote to it since. Nil when it is another account's, and from versions that left it there.
+    public var oldDatabase: OldDatabaseFingerprint?
+    /// Kept from the tap on: nothing is erased yet, and nothing says so of the old data.
+    public var isOnlyAskedFor: Bool?
+    /// The files of `rest` once they are erased, while this device may still know which servers were on, their sign-ins and the
+    /// default model.
+    public var toForget: [String]?
+    /// Who was signed in to iCloud then, also with sync off: the old iCloud history of that account counts as erased.
+    /// Its archived identity token, or its CloudKit user without one.
+    public var historyToken: Data?
+    public var historyUser: String?
+    /// It goes with the first part. Nothing is taken in before (`DataEraser.eraseIncomingOfClosedErase`).
+    public var incoming: Incoming?
 
     public init(areaIdentity: String, accountToken: Data?, erasedAt: Int64, conversations: [Conversation], rest: Rest?) {
         self.areaIdentity = areaIdentity
@@ -58,6 +88,24 @@ public struct EraseRecord: Codable, Equatable, Sendable {
         conversations += more.filter { $0.id.map { !known.contains($0) } ?? true }
         let knownFiles = Set((rest?.smallFiles ?? []).map { $0.lowercased() })
         rest?.smallFiles += smallFiles.filter { !knownFiles.contains($0.lowercased()) }
+    }
+
+    /// Looks for the packages of those that had none, or have it elsewhere now: a migration that went on since may have written
+    /// what was only in the old data.
+    public mutating func findPackages(root: URL) {
+        let missing = conversations.indices.filter { index in
+            guard conversations[index].id != nil else { return false }
+            return conversations[index].package.map { FDConvStore.packageStatus(of: root.appendingPathComponent($0, isDirectory: true)) == .missing } ?? true
+        }
+        guard !missing.isEmpty else { return }
+        var paths: [String: String] = [:]
+        for item in FDConvStore.packageItems(root: root) where item.status == .downloaded {
+            guard let id = FDConvStore.conversationId(ofPackage: item.url) else { continue }
+            paths[id] = FDConvStore.relativePath(ofPackage: item.url, root: root)
+        }
+        for index in missing {
+            if let id = conversations[index].id, let path = paths[id] { conversations[index].package = path }
+        }
     }
 
     /// By the ids for the app.
@@ -77,6 +125,14 @@ public struct EraseRecord: Codable, Equatable, Sendable {
         return [values?.creationDate, values?.contentModificationDate].contains { date in
             date.map { ConversationTimestamp.milliseconds(of: $0) > time } ?? false
         }
+    }
+
+    /// Whether a model, server or template says of itself that it was changed after `time`. A migration or a move into iCloud that
+    /// went on since gives an old one a new file. True when it cannot be read.
+    public static func wasChanged(_ kind: SmallFileKind, at url: URL, after time: Int64) -> Bool {
+        guard isNewer(url, than: time) else { return false }
+        guard let modified = (try? DataAreaFiles.read(url)).flatMap(kind.modifiedMs(of:)) else { return true }
+        return modified > time
     }
 
     public func isOf(_ identity: String, token: Data?) -> Bool {
@@ -142,6 +198,11 @@ public enum EraseRecordStore {
     /// have been asked for. Throws when it is there and cannot be read now.
     public static func record(for area: any DataArea, token: Data?) throws -> EraseRecord? {
         try lock.withLock { try readLocked(from: fileURL(for: area)).first { $0.isOf(area.identity, token: token) } }
+    }
+
+    /// Of every data area.
+    public static func all(in folder: URL) throws -> [EraseRecord] {
+        try lock.withLock { try readLocked(from: folder.appendingPathComponent(fileName, isDirectory: false)) }
     }
 
     public static func save(_ record: EraseRecord, for area: any DataArea) throws {

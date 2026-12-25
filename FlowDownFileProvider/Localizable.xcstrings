@@ -212,7 +212,7 @@
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "本地模型"
+            "value" : "本機模型"
           }
         }
       }

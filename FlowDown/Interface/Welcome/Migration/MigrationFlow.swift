@@ -47,6 +47,8 @@ final class MigrationFlow {
         guard presenter.viewIfLoaded?.window != nil, presenter.presentedViewController == nil else { return nil }
         // The old data is being deleted, or gone: the page only shows that.
         if entry == .reimport, !OldDataDeletionRun.shared.isOnPage {
+            // That something was not moved yet is out of date afterward.
+            if OldDataDeletionRun.shared.hasOwnPage { OldDataDeletionRun.shared.forgetResult() }
             DataAreaMigrationCoordinator.shared.openSession()
         }
         let flow = MigrationFlow(entry: entry)
@@ -174,6 +176,16 @@ final class MigrationFlow {
         dismiss()
     }
 
+    /// "Later": into the app. The migration goes on by itself, and neither its page nor the one for new users comes up again.
+    func putOff() {
+        #if DEBUG
+            if previewSnapshot != nil { return dismiss() }
+        #endif
+        DataAreaMigrationCoordinator.shared.putOff()
+        WelcomeExperience.markPresented()
+        dismiss()
+    }
+
     func performRetryFailedItems() {
         #if DEBUG
             if previewSnapshot != nil { return }
@@ -183,7 +195,7 @@ final class MigrationFlow {
             do {
                 _ = try await DataAreaMigrationCoordinator.shared.retryFailedItems()
             } catch {
-                Logger.app.errorFile("[MigrationFlow] manual retry failed: \(error)")
+                Logger.app.errorFile("[MigrationFlow] manual retry failed: \(error.logCode)")
             }
         }
     }

@@ -7,6 +7,16 @@ extension String {
         components(separatedBy: CharacterSet(charactersIn: #"/\:?%*|"<>"#)).joined(separator: "_")
     }
 
+    /// The name of a file people see: no path separators, no leading dot, which would hide it, and short enough for a
+    /// suffix and an extension behind it.
+    func fileNameStem(maxUTF8Bytes: Int = 200) -> String {
+        let scalars = sanitizedFileName.unicodeScalars.map { scalar -> Unicode.Scalar in scalar.properties.generalCategory == .control ? "_" : scalar }
+        let edges = CharacterSet(charactersIn: ".").union(.whitespacesAndNewlines)
+        var stem = String(String.UnicodeScalarView(scalars)).trimmingCharacters(in: edges)
+        while stem.utf8.count > maxUTF8Bytes { stem.removeLast() }
+        return stem.trimmingCharacters(in: edges)
+    }
+
     var nilIfEmpty: String? {
         let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed

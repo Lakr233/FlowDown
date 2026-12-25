@@ -353,7 +353,7 @@ extension ModelManager {
                     rewriteFiles.append(sanitized.file)
                 } catch {
                     try? LocalSecretFailures.recordFailure(kind: .model, id: item.objectId, in: failureFile, now: now)
-                    Logger.model.errorFile("[SmallFiles] Keychain write failed while sanitizing loaded model \(item.objectId); keeping file intact: \(error)")
+                    Logger.model.errorFile("[SmallFiles] Keychain write failed while sanitizing loaded model \(item.objectId); keeping file intact: \(error.logCode)")
                     if sanitized.endpointOriginChanged { mismatchIds.insert(key) }
                     adoptedItems.append(item)
                 }
@@ -399,7 +399,7 @@ extension ModelManager {
                     do {
                         try SmallFileStore.save(cleanFile, in: area)
                     } catch {
-                        Logger.model.errorFile("[SmallFiles] cannot rewrite sanitized \(modelId).fdmodel: \(error)")
+                        Logger.model.errorFile("[SmallFiles] cannot rewrite sanitized \(modelId).fdmodel: \(error.logCode)")
                     }
                 }
             }
@@ -719,7 +719,7 @@ extension ModelManager {
                 try store.writeModelSecret(secretPayload, for: model.objectId)
             } catch {
                 keychainWriteFailed = expectsSecret || (secretPayload != nil)
-                Logger.model.errorFile("[SmallFiles] failed to write Keychain secret for model \(model.objectId): \(error)")
+                Logger.model.errorFile("[SmallFiles] failed to write Keychain secret for model \(model.objectId): \(error.logCode)")
             }
 
             let failureFile = LocalSecretFailures.fileURL(for: area)
@@ -777,7 +777,7 @@ extension ModelManager {
                     try store.writeModelSecret(secretPayload, for: modelId)
                 } catch {
                     keychainWriteFailed = expectsSecret || (secretPayload != nil)
-                    Logger.model.errorFile("[SmallFiles] failed to write Keychain secret for model \(modelId): \(error)")
+                    Logger.model.errorFile("[SmallFiles] failed to write Keychain secret for model \(modelId): \(error.logCode)")
                 }
                 let failureFile = LocalSecretFailures.fileURL(for: targetArea)
                 if keychainWriteFailed {
@@ -805,7 +805,7 @@ extension ModelManager {
                     }
                 }
             } catch {
-                Logger.model.errorFile("[SmallFiles] cannot save \(modelId).fdmodel: \(error)")
+                Logger.model.errorFile("[SmallFiles] cannot save \(modelId).fdmodel: \(error.logCode)")
                 box.clearPendingWrite(id: modelId, generation: writeGen)
                 let refreshed = SmallFileStore.loadAll(CloudModelFile.self, in: targetArea)
                 DispatchQueue.main.async {
@@ -952,7 +952,7 @@ extension ModelManager {
                     weakManager.value?.clearDefaultModel(ifDeleted: identifier)
                 }
             } catch {
-                Logger.model.errorFile("[SmallFiles] cannot delete \(identifier).fdmodel: \(error)")
+                Logger.model.errorFile("[SmallFiles] cannot delete \(identifier).fdmodel: \(error.logCode)")
                 box.clearOptimisticDelete(id: identifier)
                 let refreshed = SmallFileStore.loadAll(CloudModelFile.self, in: targetArea)
                 DispatchQueue.main.async {

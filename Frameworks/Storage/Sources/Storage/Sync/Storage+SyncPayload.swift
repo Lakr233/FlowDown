@@ -1,7 +1,7 @@
 import Foundation
 
 package extension Date {
-    var millisecondsSince1970: Int64 { Int64((timeIntervalSince1970 * 1000.0).rounded()) }
+    var millisecondsSince1970: Int64 { ConversationTimestamp.milliseconds(of: self) }
 
     init(millisecondsSince1970: Int64) {
         self = Date(timeIntervalSince1970: TimeInterval(millisecondsSince1970) / 1000.0)

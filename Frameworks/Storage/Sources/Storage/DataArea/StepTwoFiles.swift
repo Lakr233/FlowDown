@@ -61,7 +61,7 @@ public enum StepTwoFiles {
                     report.drafts += 1
                 }
             } catch {
-                Logger.database.errorFile("[DataArea] cannot move the reply draft of \(id) out of its package: \(error)")
+                Logger.database.errorFile("[DataArea] cannot move the reply draft of \(id) out of its package: \(error.logCode)")
             }
         }
         let list = legacyRoot.appendingPathComponent(legacyPendingDeletionsFileName, isDirectory: false)
@@ -78,7 +78,7 @@ public enum StepTwoFiles {
                 }
                 report.lists += 1
             } catch {
-                Logger.database.errorFile("[DataArea] cannot move step 2's list of deletions: \(error)")
+                Logger.database.errorFile("[DataArea] cannot move step 2's list of deletions: \(error.logCode)")
             }
         }
         let asidePrefix = legacyPendingDeletionsFileName + ".corrupt-"
@@ -95,7 +95,7 @@ public enum StepTwoFiles {
                 try manager.moveItem(at: source, to: target)
                 report.lists += 1
             } catch {
-                Logger.database.errorFile("[DataArea] cannot move \(name): \(error)")
+                Logger.database.errorFile("[DataArea] cannot move \(name): \(error.logCode)")
             }
         }
         if report != Report() {
@@ -119,7 +119,7 @@ public enum StepTwoFiles {
             guard let path = FDConvStore.relativePath(ofPackage: package, root: legacyRoot) else { continue }
             let target = area.conversationsURL.appendingPathComponent(path, isDirectory: true)
             if manager.fileExists(atPath: package.appendingPathComponent(legacyReplyDraftFileName).path) {
-                Logger.database.errorFile("[DataArea] \(path) still holds a reply draft, it stays where it is")
+                Logger.database.errorFile("[DataArea] \(SyncLog.package(path)) still holds a reply draft, it stays where it is")
                 report.packagesLeft.append(path)
                 continue
             }
@@ -130,7 +130,7 @@ public enum StepTwoFiles {
                     report.packagesMoved += 1
                 case .notDownloaded:
                     try? area.startDownloading(target)
-                    Logger.database.infoFile("[DataArea] \(path) is in iCloud, not downloaded yet: step 2's copy stays for the next launch")
+                    Logger.database.infoFile("[DataArea] \(SyncLog.package(path)) is in iCloud, not downloaded yet: step 2's copy stays for the next launch")
                     report.packagesLeft.append(path)
                 case .downloaded:
                     let old = try ConversationPackage.read(package: package)
@@ -139,7 +139,7 @@ public enum StepTwoFiles {
                     report.packagesMerged += 1
                 }
             } catch {
-                Logger.database.errorFile("[DataArea] cannot move \(path) into the data area, it stays where it is: \(error)")
+                Logger.database.errorFile("[DataArea] cannot move \(SyncLog.package(path)) into the data area, it stays where it is: \(error.logCode)")
                 report.packagesLeft.append(path)
             }
         }

@@ -10,13 +10,16 @@ import Storage
 /// 1. The 5.x local database folders `Documents/Objects.db/` and `Documents/Objects+Debug.db/` (SQLite file plus
 ///    its `-wal` / `-shm` sidecars).
 /// 2. The 5.x CloudKit sync zone `FlowDownSync` (record type `SyncObject`) in the private database of the app's
-///    CloudKit container; deleting the zone deletes every record 5.x synced.
+///    CloudKit container; deleting the zone deletes every record 5.x synced. Not while nobody is signed in to iCloud.
 ///
 /// The 6.0 data area (iCloud Drive or local), `migration.json`, Keychain, settings, and every other file stay
 /// untouched. Each step treats "already gone" as success, so a partial failure can simply be retried.
 enum LegacyDataCleanup {
     /// Set once both steps succeed so "Migrate Data" and "Delete Old Data" stay hidden on this device.
     static let deletedDefaultsKey = "wiki.qaq.flowdown.legacy-data.deleted"
+
+    /// Whether nobody was signed in to iCloud when that was looked at last: what 5.x kept there cannot be deleted then.
+    static let signedOutDefaultsKey = "wiki.qaq.flowdown.legacy-data.signed-out"
 
     /// 5.x database folder names in `Documents/` (release and Debug builds).
     static let legacyDatabaseFolderNames = ["Objects.db", "Objects+Debug.db"]
@@ -29,6 +32,7 @@ enum LegacyDataCleanup {
         /// Deletes the legacy CloudKit zone; must treat an already deleted zone as success.
         var deleteCloudZone: () async throws -> Void
         var defaults: UserDefaults
+        var didDeleteDatabase: () -> Void = {}
 
         static var live: Dependencies {
             Dependencies(
@@ -39,6 +43,7 @@ enum LegacyDataCleanup {
                     try await LegacyCloudKitZoneDeleter.deleteZone(containerIdentifier: CloudKitConfig.containerIdentifier)
                 },
                 defaults: .standard,
+                didDeleteDatabase: { AppEnvironment.lookAgainForLegacyDatabase() },
             )
         }
     }
@@ -51,13 +56,24 @@ enum LegacyDataCleanup {
         var state: MigrationState?
         var areaIdentity: String?
         var syncEnabled: Bool
+        /// The database may be gone since: what 5.x kept in iCloud is still there.
+        var wasDatabaseErased = false
+        /// Nobody is signed in to iCloud. Someone who is gives a token, or else is found by `lookWhetherSignedOut`.
+        var isSignedOut = false
+        /// The database is that of an account, which nobody is signed in to (`isOldDatabaseOfAccount`).
+        var isDatabaseKept = false
 
         static var live: PersistedMigration {
-            let current = DataAreaMigrationCoordinator.shared.currentStateAndAreaIdentity
+            let coordinator = DataAreaMigrationCoordinator.shared
+            let current = coordinator.currentStateAndAreaIdentity
+            let isSignedOut = UserDefaults.standard.bool(forKey: signedOutDefaultsKey) && FDConvDataArea.accountToken == nil
             return PersistedMigration(
                 state: current.state,
                 areaIdentity: current.areaIdentity,
                 syncEnabled: SyncSettings.isSyncEnabled,
+                wasDatabaseErased: coordinator.wasOldDatabaseErased,
+                isSignedOut: isSignedOut,
+                isDatabaseKept: isSignedOut && coordinator.isOldDatabaseOfAccount,
             )
         }
     }
@@ -70,31 +86,36 @@ enum LegacyDataCleanup {
     ///   same run), it is not pending, and launch would not run the previous-iCloud-history catch-up;
     /// - no failed items, and nothing that waits for a file to be downloaded from iCloud.
     ///
+    /// With nobody signed in, everything on this device is enough: the previous iCloud history cannot be read then, and is not
+    /// deleted either. Once somebody is signed in, it counts again.
+    ///
     /// The snapshot alone is not enough: during a run it reports the pull as completed as soon as the pull ends,
     /// before the conversations it brought are migrated, and a run that stops there leaves the catch-up pending.
     /// Keep this the single place that decides "fully migrated".
     static func isMigrationFullyCompleted(_ snapshot: MigrationFlowSnapshot, persisted: PersistedMigration) -> Bool {
         guard !snapshot.progress.isMigrating,
               snapshot.progress.phase != .stopped,
-              !snapshot.isUnfinished,
               snapshot.smallFilesCompleted,
               snapshot.conversationsCompleted,
-              snapshot.legacyCloudPullCompleted,
-              !snapshot.legacyCloudPullDeferred,
               snapshot.totalFailedCount == 0
         else { return false }
         guard let state = persisted.state,
               let areaIdentity = persisted.areaIdentity,
-              state.matchesAreaIdentity(areaIdentity)
+              state.matchesAreaIdentity(areaIdentity),
+              state.smallFilesCompleted,
+              state.conversationsCompleted,
+              state.failedItems.isEmpty,
+              state.itemsNotDownloaded?.isEmpty != false
         else { return false }
-        return state.smallFilesCompleted
-            && state.conversationsCompleted
+        // Only the history that could not be read keeps a migration open then.
+        if persisted.isSignedOut { return !snapshot.isUnfinished || snapshot.legacyCloudPullDeferred }
+        return !snapshot.isUnfinished
+            && snapshot.legacyCloudPullCompleted
+            && !snapshot.legacyCloudPullDeferred
             && state.legacyPullCompletedOnce
             && !state.pendingLegacyCloudPull
             && state.legacyPullBlockedItems?.isEmpty != false
             && (state.legacyPullSkippedRecords ?? 0) == 0
-            && state.failedItems.isEmpty
-            && state.itemsNotDownloaded?.isEmpty != false
             && !DataAreaMigrationCoordinator.needsLegacyHistoryCatchUp(
                 state: state,
                 areaIdentity: areaIdentity,
@@ -115,47 +136,103 @@ enum LegacyDataCleanup {
         _ snapshot: MigrationFlowSnapshot, persisted: PersistedMigration,
         hasLegacyDatabase: @autoclosure () -> Bool, defaults: UserDefaults = .standard,
     ) -> Bool {
-        !isDeleted(defaults: defaults)
-            && isMigrationFullyCompleted(snapshot, persisted: persisted)
-            && hasLegacyData(hasLegacyDatabase: hasLegacyDatabase(), state: persisted.state)
+        guard !isDeleted(defaults: defaults), isMigrationFullyCompleted(snapshot, persisted: persisted) else { return false }
+        if hasLegacyDatabase() { return !persisted.isDatabaseKept }
+        // Only what 5.x kept in iCloud can be left.
+        return !persisted.isSignedOut && hasLegacyData(hasLegacyDatabase: persisted.wasDatabaseErased, state: persisted.state)
     }
 
     static func isDeleted(defaults: UserDefaults = .standard) -> Bool {
         defaults.bool(forKey: deletedDefaultsKey)
     }
 
+    /// Whether nobody is signed in to iCloud, also without iCloud Drive. False when it cannot be told now. The rows cannot wait
+    /// for the answer, and go by the last one.
+    @discardableResult
+    static func lookWhetherSignedOut() async -> Bool {
+        let coordinator = DataAreaMigrationCoordinator.shared
+        var isSignedOut = false
+        if FDConvDataArea.accountToken == nil {
+            guard coordinator.isCloudSyncSupported(), let status = await DataAreaSyncStatusMonitor.shared.accountStatus() else { return false }
+            if status == .noAccount { isSignedOut = await coordinator.oldICloudUser() == nil }
+        }
+        UserDefaults.standard.set(isSignedOut, forKey: signedOutDefaultsKey)
+        return isSignedOut
+    }
+
     // MARK: Confirmation
 
-    /// What the person is asked before the deletion.
-    static func confirmationMessage() async -> String {
-        let message = String(localized: "This deletes the data an earlier version of FlowDown kept on this device and in iCloud. It can't be undone. Devices still using an earlier version of FlowDown will no longer see this data. Your data in this version is not affected.")
-        let count = await conversationsNotInThisVersion()
-        guard count > 0 else { return message }
-        let missing = count == 1
-            ? String(localized: "The old data still has 1 conversation that is not in this version. It can't be recovered after this.")
-            : String(localized: "The old data still has \(count) conversations that are not in this version. They can't be recovered after this.")
+    /// What the person is asked before the deletion, and what that said. Signed out, nothing in iCloud is deleted.
+    static func confirmation() async -> (message: String, asked: OldDataDeletionRun.Asked) {
+        let isSignedOut = await lookWhetherSignedOut()
+        // First: what is written after that is not counted.
+        let written = await Task.detached(priority: .userInitiated) {
+            FDConvDataArea.activeArea.flatMap { DataAreaMigrationCoordinator.shared.oldDatabaseWrittenSinceErase(for: $0)?.now }
+        }.value
+        let missing = await conversationsNotInThisVersion()
+        let message = isSignedOut
+            ? String(localized: "This deletes the data an earlier version of FlowDown kept on this device. It can't be undone. Your data in this version is not affected.")
+            : String(localized: "This deletes the data an earlier version of FlowDown kept on this device and in iCloud. It can't be undone. Devices still using an earlier version of FlowDown will no longer see this data. Your data in this version is not affected.")
+        return (with(missing, message), .init(isOnlyForDevice: isSignedOut, isDatabaseUnreadable: missing == nil, writtenSinceErase: written))
+    }
+
+    /// The same for "Erase All Data", which deletes the old database, too.
+    static func eraseMessage(hasSetAsideDatabases: Bool) async -> String {
+        let isDatabaseErased = await Task.detached(priority: .userInitiated) {
+            DataAreaMigrationCoordinator.shared.isOldDatabaseErasedToo(for: FDConvDataArea.activeArea)
+        }.value
+        guard isDatabaseErased else {
+            return hasSetAsideDatabases
+                ? String(localized: "This can't be undone. If iCloud Sync is on, the data is also deleted on your other devices. Databases that FlowDown set aside earlier are deleted too.")
+                : String(localized: "This can't be undone. If iCloud Sync is on, the data is also deleted on your other devices.")
+        }
+        return await with(
+            conversationsNotInThisVersion(),
+            hasSetAsideDatabases
+                ? String(localized: "This can't be undone. If iCloud Sync is on, the data is also deleted on your other devices. The data an earlier version of FlowDown kept on this device and the databases FlowDown set aside are deleted too.")
+                : String(localized: "This can't be undone. If iCloud Sync is on, the data is also deleted on your other devices. The data an earlier version of FlowDown kept on this device is deleted too."),
+        )
+    }
+
+    /// First how many conversations are lost with the old database, or that nobody knows.
+    private static func with(_ count: Int?, _ message: String) -> String {
+        let missing: String
+        switch count {
+        case 0: return message
+        case 1: missing = String(localized: "The old data still has 1 conversation that is not in this version. It can't be recovered after this.")
+        case let count?: missing = String(localized: "The old data still has \(count) conversations that are not in this version. They can't be recovered after this.")
+        case nil: missing = String(localized: "The old data can't be read. Conversations in it may not be in this version, and they can't be recovered after this.")
+        }
         return missing + "\n\n" + message
     }
 
-    /// How many conversations the old database on this device has that the data area does not, and that "Migrate Data" could
-    /// still bring back: not those deleted in the app, nor any of a database that was erased or is another account's. One that
-    /// is not downloaded is there.
-    static func conversationsNotInThisVersion() async -> Int {
+    /// How many conversations the old database on this device has that the data area does not, and that would be lost with it: not
+    /// those deleted in the app, nor any of a database that is another account's. Of one that was erased only what 5.x made or
+    /// changed since. One that is not downloaded is there. Nil when the database cannot be read, or not all of it, and while no data
+    /// area is open to compare it with.
+    static func conversationsNotInThisVersion() async -> Int? {
         await Task.detached(priority: .userInitiated) {
-            let database = AppEnvironment.current.legacyDatabase
-            guard database.hasLegacyDatabase, let area = FDConvDataArea.activeArea,
-                  !DataAreaMigrationCoordinator.shared.isOldDatabaseFinished(for: area)
-            else { return 0 }
+            let database = AppEnvironment.current.legacyDatabase, coordinator = DataAreaMigrationCoordinator.shared
+            guard database.hasLegacyDatabase else { return 0 }
+            guard let area = FDConvDataArea.activeArea else { return nil }
+            let written = coordinator.oldDatabaseWrittenSinceErase(for: area)
+            guard written != nil || !coordinator.isOldDatabaseFinished(for: area) else { return 0 }
+            // What it could not do before, without free space for example, it may do now.
+            database.close()
             defer { database.close() }
             do {
-                let ids = try Set(database.conversationActiveIdentifiers().map { $0.lowercased() })
-                let files = ConversationManager.shared.files
+                guard try database.legacyDamage() == nil else { return nil }
+                let old = try written.map { written in
+                    try database.legacyConversationChangeDates().filter { ConversationTimestamp.milliseconds(of: $0.value) > written.erasedMs }.map(\.key)
+                } ?? Array(database.conversationActiveIdentifiers())
+                let ids = Set(old.map { $0.lowercased() }), files = ConversationManager.shared.files
                 let missing = FDConvStore.idsWithoutPackage(ids, root: area.conversationsURL) ?? ids.filter { files.known($0) != .described }
                 let notDownloaded = files.shortIdsNotDownloaded
-                return missing.count { files.known($0) != .deleted && !notDownloaded.contains(ConversationPackage.shortId($0)) }
+                // One that was erased has a deletion marker, but not for what was changed in it since.
+                return missing.count { (written != nil || files.known($0) != .deleted) && !notDownloaded.contains(ConversationPackage.shortId($0)) }
             } catch {
-                Logger.app.errorFile("[LegacyDataCleanup] cannot count the old conversations: \(error)")
-                return 0
+                Logger.app.errorFile("[LegacyDataCleanup] cannot count the old conversations: \(error.logCode)")
+                return nil
             }
         }.value
     }
@@ -163,14 +240,15 @@ enum LegacyDataCleanup {
     // MARK: Deletion
 
     /// Deletes the local 5.x database folders, then the 5.x CloudKit zone, and records success.
-    /// Throws without setting the flag when either step fails; calling it again retries both steps.
+    /// Throws without setting the flag when either step fails; calling it again retries both steps. `isSignedOut`: only what is on
+    /// this device goes, and once someone is signed in the rest can still be deleted.
     /// `willDelete` ends before the first thing of a step is deleted. `isSameAccount`: whether the iCloud account is still the one
     /// whose old data was checked. Nothing of another one is deleted.
     static func deleteLegacyData(
-        using dependencies: Dependencies = .live, isSameAccount: () -> Bool = { true },
+        using dependencies: Dependencies = .live, isSignedOut: Bool = false, isSameAccount: () async -> Bool = { true },
         willDelete: (OldDataDeletionRun.Progress.Step) async -> Void = { _ in },
     ) async throws {
-        guard isSameAccount() else {
+        guard await isSameAccount() else {
             Logger.app.errorFile("[LegacyDataCleanup] the iCloud account changed since the old data was checked, nothing is deleted")
             throw LegacyDataCleanupError.notChecked
         }
@@ -178,13 +256,14 @@ enum LegacyDataCleanup {
         do {
             try deleteLocalDatabase(using: dependencies)
         } catch {
-            Logger.app.errorFile("[LegacyDataCleanup] cannot delete legacy database: \(error)")
+            Logger.app.errorFile("[LegacyDataCleanup] cannot delete legacy database: \(error.logCode)")
             throw LegacyDataCleanupError.localDeleteFailed
         }
         Logger.app.infoFile("[LegacyDataCleanup] legacy database folders removed")
+        guard !isSignedOut else { return }
 
         await willDelete(.cloud)
-        guard isSameAccount() else {
+        guard await isSameAccount() else {
             // What was on this device is gone, so it is not `notChecked`.
             Logger.app.errorFile("[LegacyDataCleanup] the iCloud account changed since the old data was checked, its old iCloud data stays")
             throw LegacyDataCleanupError.cloudDeleteFailed
@@ -192,7 +271,7 @@ enum LegacyDataCleanup {
         do {
             try await dependencies.deleteCloudZone()
         } catch {
-            Logger.app.errorFile("[LegacyDataCleanup] cannot delete legacy CloudKit zone: \(error)")
+            Logger.app.errorFile("[LegacyDataCleanup] cannot delete legacy CloudKit zone: \(error.logCode)")
             throw (error as? LegacyDataCleanupError) ?? .cloudDeleteFailed
         }
         Logger.app.infoFile("[LegacyDataCleanup] legacy CloudKit zone removed")
@@ -209,6 +288,7 @@ enum LegacyDataCleanup {
             guard fm.fileExists(atPath: folder.path) else { continue }
             try fm.removeItem(at: folder)
         }
+        dependencies.didDeleteDatabase()
     }
 }
 
@@ -253,11 +333,11 @@ enum LegacyDataCleanupError: LocalizedError, Equatable {
 /// Deletes the FlowDown 5.x CloudKit sync zone (`FlowDownSync`) from the private database. The 6.0 data area lives
 /// in iCloud Drive documents, not in CloudKit record zones, so it is never affected.
 enum LegacyCloudKitZoneDeleter {
-    static func deleteZone(containerIdentifier: String, timeout: Duration = .seconds(60)) async throws {
+    static func deleteZone(containerIdentifier: String, timeout: TimeInterval = 60) async throws {
         guard SyncSettings.isCloudSyncSupported else { throw LegacyDataCleanupError.iCloudUnavailable }
         let account = FDConvDataArea.accountToken
         let container = CKContainer(identifier: containerIdentifier)
-        let status = try await withTimeout(timeout) { try await container.accountStatus() }
+        let status = try await answer(within: timeout) { try await container.accountStatus() }
         guard status == .available else { throw LegacyDataCleanupError.iCloudUnavailable }
         // The answer may have taken a while.
         guard DataAreaAccountIdentity.tokensEqual(account, FDConvDataArea.accountToken) else { throw LegacyDataCleanupError.cloudDeleteFailed }
@@ -265,7 +345,7 @@ enum LegacyCloudKitZoneDeleter {
         let zoneID = LegacyCloudKitPuller.zoneID
         let database = container.privateCloudDatabase
         do {
-            try await withTimeout(timeout) {
+            try await answer(within: timeout) {
                 let (_, deleteResults) = try await database.modifyRecordZones(saving: [], deleting: [zoneID])
                 if case let .failure(error) = deleteResults[zoneID] {
                     throw error
@@ -290,19 +370,8 @@ enum LegacyCloudKitZoneDeleter {
         }
     }
 
-    private static func withTimeout<T: Sendable>(
-        _ timeout: Duration,
-        _ operation: @escaping @Sendable () async throws -> T,
-    ) async throws -> T {
-        try await withThrowingTaskGroup(of: T.self) { group in
-            group.addTask { try await operation() }
-            group.addTask {
-                try await Task.sleep(for: timeout)
-                throw LegacyDataCleanupError.cloudDeleteFailed
-            }
-            defer { group.cancelAll() }
-            guard let first = try await group.next() else { throw CancellationError() }
-            return first
-        }
+    /// Whatever CloudKit does: the data area is not free for anything else before this returns.
+    static func answer<T: Sendable>(within timeout: TimeInterval, _ operation: @escaping @Sendable () async throws -> T) async throws -> T {
+        try await CloudKitTimeLimit.run(timeout, timedOut: LegacyDataCleanupError.cloudDeleteFailed, operation)
     }
 }

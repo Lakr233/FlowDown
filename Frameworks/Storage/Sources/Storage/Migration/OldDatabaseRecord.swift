@@ -18,8 +18,13 @@ public struct OldDatabaseRecord: Codable, Equatable, Sendable {
     /// The data area in use then.
     public var erasedArea: String?
     /// The archived identity tokens of the accounts signed in whenever everything was erased, also on a device without a
-    /// database; an empty one for nobody. Their old iCloud history was erased with it, and is not read again to be on the safe side.
+    /// database. Their old iCloud history was erased with it, and is not read again to be on the safe side. Versions 709 and 710
+    /// kept an empty one when there was no token, which says nothing about whose history it was.
     public var erasedHistories: [Data]?
+    /// The CloudKit users of those accounts that gave no token: iCloud Drive is off.
+    public var erasedHistoryUsers: Set<String>?
+    /// The iCloud data area that was erased by a version before 709, which kept `erasedArea` only.
+    public var erasedHistoryArea: String?
     /// Left by a reset that deleted the iCloud data, too: the `MigrationState.legacyPullCompletions` the new `migration.json`
     /// starts with, so that the old iCloud history is not read into the emptied iCloud again. Nil once it is there.
     public var pulledHistories: [String: Int64]?
@@ -27,7 +32,8 @@ public struct OldDatabaseRecord: Codable, Equatable, Sendable {
     /// the end. Nil or another one than now: something may have been written in 5.x since, and they are gone through again.
     public var readSmallFiles: OldDatabaseFingerprint?
     public var readConversations: OldDatabaseFingerprint?
-    /// The database as it was when everything in it was moved, or erased, with nothing left over: only that one may be deleted.
+    /// The database as it was when everything in it was moved, or erased, with nothing left over: only that one may be deleted
+    /// without the person being told what is lost with it.
     public var moved: OldDatabaseFingerprint?
 
     public init(
@@ -51,18 +57,48 @@ public struct OldDatabaseRecord: Codable, Equatable, Sendable {
         self.init(ownerIdentity: owner)
     }
 
-    public mutating func noteErasedHistory(token: Data?) {
-        let token = token ?? Data()
-        guard erasedHistories?.contains(where: { DataAreaAccountIdentity.tokensEqual($0, token) }) != true else { return }
-        erasedHistories = (erasedHistories ?? []) + [token]
+    /// `user` is the CloudKit user, for an account without a token. Nobody's history was erased when neither is known.
+    public mutating func noteErasedHistory(token: Data?, user: String? = nil) {
+        keepErasedHistoryOfEarlierVersion()
+        if let token {
+            guard erasedHistories?.contains(where: { DataAreaAccountIdentity.tokensEqual($0, token) }) != true else { return }
+            erasedHistories?.append(token)
+        } else if let user {
+            erasedHistoryUsers = (erasedHistoryUsers ?? []).union([user])
+        }
     }
 
-    /// Whether the old iCloud history of the account signed in now was erased. `area` is the data area in use.
+    /// The person had the old iCloud history read again: what is in it counts, and so does what 5.x adds to it from then on.
+    /// Which CloudKit user is signed in is not known yet, so none of them counts as erased any more.
+    public mutating func forgetErasedHistory(area: String, token: Data?) {
+        keepErasedHistoryOfEarlierVersion()
+        erasedHistoryUsers = nil
+        erasedHistories?.removeAll { $0.isEmpty }
+        if let token { erasedHistories?.removeAll { DataAreaAccountIdentity.tokensEqual($0, token) } }
+        if erasedHistoryArea == area || erasedHistoryArea == token.map(DataAreaChooser.identity(token:)) { erasedHistoryArea = nil }
+    }
+
+    /// The CloudKit users whose old iCloud history counts as erased. `known` are those whose history this device has read. After
+    /// an erase of 709 or 710 without a token it may be any of these, and nobody else's: theirs is still read.
+    public func erasedUsers(token: Data?, known: Set<String>) -> Set<String> {
+        let users = erasedHistoryUsers ?? []
+        return token == nil && erasedHistories?.contains(Data()) == true ? users.union(known) : users
+    }
+
+    /// Whether the old iCloud history of the account signed in now was erased. `area` is the data area in use. Without a token
+    /// nobody knows whose history it is before it is read (`erasedUsers`).
     public func isHistoryErased(area: String, token: Data?) -> Bool {
-        if let erasedHistories { return erasedHistories.contains { DataAreaAccountIdentity.tokensEqual($0, token ?? Data()) } }
-        // Versions before 709 kept the data area only.
-        guard isErased == true, let erasedArea else { return false }
-        return erasedArea == area || erasedArea == token.map(DataAreaChooser.identity(token:))
+        let erased = erasedHistories == nil ? isErased == true ? erasedArea : nil : erasedHistoryArea
+        if let erased, erased == area || erased == token.map(DataAreaChooser.identity(token:)) { return true }
+        guard let token else { return false }
+        return erasedHistories?.contains { DataAreaAccountIdentity.tokensEqual($0, token) } == true
+    }
+
+    /// Once `erasedHistories` is there, `erasedArea` says nothing about a history. The data on this device is no account's.
+    private mutating func keepErasedHistoryOfEarlierVersion() {
+        guard erasedHistories == nil else { return }
+        erasedHistories = []
+        if isErased == true, erasedArea != LocalDataArea.identity { erasedHistoryArea = erasedArea }
     }
 
     /// Whether the database is this iCloud account's. The identity is a hash of the token, whose bytes can change with the
@@ -91,6 +127,9 @@ public struct OldDatabaseFingerprint: Codable, Equatable, Sendable {
         // An empty one says nothing, and is made by opening the database.
         (walSize, walModifiedMs) = wal.size > 0 ? wal : (0, 0)
     }
+
+    /// When it was last written to.
+    public var writtenMs: Int64 { max(modifiedMs, walModifiedMs) }
 
     /// Zero for a file that is not there.
     private static func sizeAndDate(of url: URL) throws -> (size: Int64, modifiedMs: Int64) {

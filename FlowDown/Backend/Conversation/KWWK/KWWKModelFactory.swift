@@ -87,7 +87,8 @@ enum KWWKModelFactory {
         compat.sendsPromptCacheKey = false
         compat.sendSessionAffinityHeaders = false
         compat.supportsLongCacheRetention = false
-        compat.cacheControlFormat = nil
+        // Unset, kwwk adds `cache_control` for Claude and Gemini on OpenRouter; it knows no format but "anthropic".
+        compat.cacheControlFormat = "none"
         // Every image is sent today; kwwk keeps 5 for a provider it does not know.
         compat.maxImagesPerRequest = Int.max
         compat.maxToolCallIdLength = 64

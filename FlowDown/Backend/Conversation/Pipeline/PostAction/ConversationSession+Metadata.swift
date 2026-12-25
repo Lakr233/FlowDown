@@ -107,7 +107,7 @@ extension ConversationManager {
 
     func applyFallbackTitle(_ title: String, to identifier: Conversation.ID) {
         guard let conversation = conversation(identifier: identifier), conversation.title != title, hasPlaceholderTitle(conversation) else { return }
-        editConversation(identifier: identifier) { [self] in
+        editConversation(identifier: identifier, isAutomatic: true) { [self] in
             // Asked again: this may have waited for a switch of data areas, behind the title the person gave. Of a
             // conversation that is not in the list now, that title is not known.
             if hasPlaceholderTitle($0), self.conversation(identifier: identifier) != nil { $0.update(\.title, to: title) }
@@ -116,7 +116,7 @@ extension ConversationManager {
 
     func applyMetadata(_ metadata: ConversationMetadata, to identifier: Conversation.ID, isAutomatic: Bool) {
         if isAutomatic, conversation(identifier: identifier)?.shouldAutoRename == false { return }
-        editConversation(identifier: identifier) { [self] in
+        editConversation(identifier: identifier, isAutomatic: isAutomatic) { [self] in
             // As in `applyFallbackTitle`.
             if isAutomatic, !$0.shouldAutoRename || conversation(identifier: identifier) == nil { return }
             if let title = metadata.title { $0.update(\.title, to: title) }

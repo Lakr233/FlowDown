@@ -121,14 +121,45 @@ public enum ConversationErasure {
 
     /// Rewrites a file with the given entries erased (deletion is rare, so the whole file is rewritten). Other lines
     /// keep their bytes. An assistant that called tools keeps its toolCall blocks unless `dropToolCalls` holds its id.
+    /// `calls`: per assistant, the calls it loses while the rest of it stays (`line(_:without:rev:)`).
     /// Compaction ids are ignored (a compaction cannot be erased).
-    public static func erase(ids: Set<String>, rev: Int64, in file: Data, dropToolCalls: Set<String> = []) -> Data {
+    public static func erase(ids: Set<String>, rev: Int64, in file: Data, dropToolCalls: Set<String> = [], calls: [String: Set<String>] = [:]) -> Data {
         var contents = ConversationFileContents.parse(file)
-        contents.lines = contents.lines.map { line in
-            guard let id = line.id, ids.contains(id) else { return line }
-            return erasedLine(line, rev: rev, keepToolCalls: !dropToolCalls.contains(id))
-        }
+        contents.lines = contents.lines.map { erased($0, ids: ids, rev: rev, dropToolCalls: dropToolCalls, calls: calls) }
         return contents.serialized()
+    }
+
+    /// What `erase(ids:rev:in:dropToolCalls:calls:)` makes of one line.
+    static func erased(_ line: ConversationLine, ids: Set<String>, rev: Int64, dropToolCalls: Set<String>, calls: [String: Set<String>]) -> ConversationLine {
+        guard let id = line.id else { return line }
+        // An edit of a reply holds the reply's calls again.
+        let reply = line.type == ConversationFileFormat.EntryType.contextEdit ? line.json["targetId"]?.stringValue : id
+        let kept = reply.flatMap { calls[$0] }.map { Self.line(line, without: $0, rev: rev) } ?? line
+        return ids.contains(id) ? erasedLine(kept, rev: rev, keepToolCalls: !dropToolCalls.contains(id)) : kept
+    }
+
+    /// An assistant's line, or an edit's, without the given calls, whose results are erased: everything else it says and
+    /// calls stays. Its `fd.rev` is newer than it was, so it wins over the whole line another device still has. A line with
+    /// none of them comes back unchanged, bytes included.
+    static func line(_ line: ConversationLine, without calls: Set<String>, rev: Int64) -> ConversationLine {
+        let holder = line.type == ConversationFileFormat.EntryType.contextEdit ? "replacement" : "message"
+        guard case var .object(fields) = line.json, case var .object(message)? = fields[holder], let content = message["content"]?.arrayValue else { return line }
+        func isCall(_ block: ConversationJSON) -> Bool { block["type"]?.stringValue == "toolCall" }
+        let kept = content.filter { !isCall($0) || !calls.contains($0["id"]?.stringValue ?? "") }
+        guard kept.count < content.count else { return line }
+        message["content"] = .array(kept)
+        if !kept.contains(where: isCall) {
+            if message["stopReason"]?.stringValue == "toolUse" { message["stopReason"] = .string("stop") }
+            if var fd = message["fd"]?.objectValue {
+                fd["toolCallGroup"] = nil
+                message["fd"] = fd.isEmpty ? nil : .object(fd)
+            }
+        }
+        fields[holder] = .object(message)
+        var fd = line.entryFD
+        fd["rev"] = .int(max(rev, line.rev.map { $0 + 1 } ?? .min))
+        fields["fd"] = .object(fd)
+        return ConversationLine(json: .object(fields))
     }
 }
 

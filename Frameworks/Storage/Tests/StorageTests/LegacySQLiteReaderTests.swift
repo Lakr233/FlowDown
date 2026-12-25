@@ -8,6 +8,45 @@ import Testing
 struct LegacySQLiteReaderTests {
     private static let baseDate = Date(timeIntervalSince1970: 1_765_000_000.25)
 
+    /// A damaged database can have any number where a date or a duration was. `Int64` traps on their milliseconds.
+    @Test
+    func `numbers that no date has are not read as one`() throws {
+        var handle: OpaquePointer?
+        defer { sqlite3_close_v2(handle) }
+        try #require(sqlite3_open_v2(":memory:", &handle, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+        var prepared: OpaquePointer?
+        defer { sqlite3_finalize(prepared) }
+        let impossible = ["1e300", "-1e300", "9e999", "1e16", "9223372036854775807", "-9223372036854775808"]
+        let possible = ["0", "-62135769600.0", "64092211200", "1765000000.25"]
+        try #require(sqlite3_prepare_v2(handle, "SELECT " + (impossible + possible).joined(separator: ", "), -1, &prepared, nil) == SQLITE_OK)
+        let statement = try #require(prepared)
+        try #require(sqlite3_step(statement) == SQLITE_ROW)
+        for index in impossible.indices {
+            #expect(LegacySQLiteReader.optionalDate(statement, Int32(index)) == nil)
+            #expect(LegacySQLiteReader.columnDouble(statement, Int32(index), default: 7) == 7)
+        }
+        for (index, text) in possible.enumerated() {
+            let column = Int32(impossible.count + index)
+            #expect(LegacySQLiteReader.optionalDate(statement, column)?.timeIntervalSince1970 == Double(text))
+            #expect(LegacySQLiteReader.columnDouble(statement, column, default: 7) == Double(text))
+        }
+
+        #expect(LegacyConversationConverter.thinkingMilliseconds(1e300) == nil && LegacyConversationConverter.thinkingMilliseconds(1.5) == 1500)
+        for seconds in [1e300, -1e300, .infinity, -.infinity, .nan] {
+            let ms = ConversationTimestamp.milliseconds(of: Date(timeIntervalSince1970: seconds))
+            #expect(abs(ms) == 1_000_000_000_000_000_000)
+            var status = Message.WebSearchStatus()
+            status.currentQueryBeginDate = Date(timeIntervalSince1970: seconds)
+            status.proccessProgress = seconds
+            guard case let .object(fields) = LegacyConversationConverter.Builder.webSearchJSON(status) else {
+                Issue.record("not an object")
+                continue
+            }
+            #expect(fields["proccessProgressPermille"] == .int(0) && fields["currentQueryBeginDate"] == .int(ms))
+        }
+        #expect(ConversationTimestamp.milliseconds(of: Self.baseDate) == 1_765_000_000_250)
+    }
+
     // MARK: Helpers
 
     private static func sha256(of url: URL) throws -> String {

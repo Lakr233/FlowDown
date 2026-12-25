@@ -42,21 +42,30 @@ public extension LegacySQLiteReader {
                 let rc = sqlite3_step(stmt)
                 if rc == SQLITE_DONE { break }
                 guard rc == SQLITE_ROW else { throw Self.queryError(db, code: rc) }
-                let objectId = Self.columnString(stmt, 0)
-                let title = Self.columnString(stmt, 1)
-                let creation = Self.optionalDate(stmt, 2) ?? Date(timeIntervalSince1970: 0)
-                let modified = Self.optionalDate(stmt, 3) ?? creation
-                let removed = Self.columnBool(stmt, 4, default: false)
-                rows.append(LegacyConversationSummary(
-                    objectId: objectId,
-                    title: title,
-                    creation: creation,
-                    modified: modified,
-                    removed: removed,
-                ))
+                rows.append(Self.decodeConversationSummary(stmt))
             }
             return rows
         } ?? []
+    }
+
+    /// When 5.x last changed each conversation that is not removed, or a message in it: a message leaves the date of its
+    /// conversation as it is.
+    func legacyConversationChangeDates() throws -> [Conversation.ID: Date] {
+        let conversations = try legacyAllConversationSummaries().filter { !$0.removed }
+        let messages = try withConnection { db, schema, _ -> [Conversation.ID: Date] in
+            try Self.requireColumns(["conversationId", "modified"], in: Message.tableName, schema: schema)
+            let stmt = try Self.prepare(db, "SELECT \"conversationId\", MAX(\"modified\") FROM \"Message\" GROUP BY \"conversationId\"")
+            defer { sqlite3_finalize(stmt) }
+            var dates: [Conversation.ID: Date] = [:]
+            while true {
+                let rc = sqlite3_step(stmt)
+                if rc == SQLITE_DONE { break }
+                guard rc == SQLITE_ROW else { throw Self.queryError(db, code: rc) }
+                dates[Self.columnString(stmt, 0)] = Self.optionalDate(stmt, 1)
+            }
+            return dates
+        } ?? [:]
+        return Dictionary(conversations.map { ($0.objectId, max($0.modified, messages[$0.objectId] ?? $0.modified)) }) { max($0, $1) }
     }
 
     /// Every conversation id in the database, removed conversations included. Throws when `Conversation` cannot be read.
@@ -305,7 +314,7 @@ public extension LegacySQLiteReader {
                 guard let rowId = try Self.resolveV1ConversationRowId(identifier: conv, db: db, state: &state) else { return [] }
                 return try Self.readV1ActiveMessages(conversationRowId: rowId, conversationObjectId: Self.v1ConversationObjectId(rowId), db: db, schema: schema)
             }
-            return try Self.readV2ActiveMessages(conversationId: conv, db: db, schema: schema)
+            return try Self.readV2ActiveMessages(conversationId: conv, db: db, schema: schema, state: state)
         }) ?? []
     }
 
@@ -355,12 +364,12 @@ public extension LegacySQLiteReader {
     }
 
     func attachment(for messageID: String) -> [Attachment] {
-        (try? withConnection { db, schema, _ in
+        (try? withConnection { db, schema, state in
             guard schema.hasTable(Attachment.tableName) else { return [Attachment]() }
             if schema.isV1Table(Attachment.tableName) {
                 return try Self.readV1ActiveAttachments(forMessageObjectId: messageID, db: db, schema: schema)
             }
-            return try Self.readV2ActiveAttachments(forMessageId: messageID, db: db, schema: schema)
+            return try Self.readV2ActiveAttachments(forMessageId: messageID, db: db, schema: schema, state: state)
         }) ?? []
     }
 
@@ -425,13 +434,13 @@ public extension LegacySQLiteReader {
 // MARK: - Internal Query Implementations
 
 extension LegacySQLiteReader {
-    private static func requireTable(_ table: String, in schema: SchemaInfo) throws {
+    static func requireTable(_ table: String, in schema: SchemaInfo) throws {
         guard schema.hasTable(table) else {
             throw LegacySQLiteError.missingTable(table)
         }
     }
 
-    private static func requireColumns(_ required: [String], in table: String, schema: SchemaInfo) throws {
+    static func requireColumns(_ required: [String], in table: String, schema: SchemaInfo) throws {
         let cols = schema.columns(for: table)
         for col in required where !cols.contains(col) {
             throw LegacySQLiteError.missingColumn(table: table, column: col)
@@ -823,9 +832,21 @@ extension LegacySQLiteReader {
         let messageIds = messages.map(\.objectId)
         for start in stride(from: 0, to: messageIds.count, by: 500) {
             let chunk = Array(messageIds[start ..< min(start + 500, messageIds.count)])
-            attachments.append(contentsOf: try readV2AttachmentRows(messageIds: chunk, db: db))
+            attachments.append(contentsOf: try readV2AttachmentRows(messageIds: chunk, db: db, state: state))
         }
         return LegacyConversationSnapshot(conversation: conversation, messages: messages, attachments: attachments)
+    }
+
+    /// From `objectId`, `title`, `creation`, `modified` and `removed`.
+    static func decodeConversationSummary(_ stmt: OpaquePointer) -> LegacyConversationSummary {
+        let creation = optionalDate(stmt, 2) ?? Date(timeIntervalSince1970: 0)
+        return LegacyConversationSummary(
+            objectId: columnString(stmt, 0),
+            title: columnString(stmt, 1),
+            creation: creation,
+            modified: optionalDate(stmt, 3) ?? creation,
+            removed: columnBool(stmt, 4, default: false),
+        )
     }
 
     private static func readV2ConversationRowExact(
@@ -937,7 +958,7 @@ extension LegacySQLiteReader {
             SELECT "objectId", "creation", "modified", "role", "thinkingDuration", "reasoningContent",
                    "isThinkingFold", "document", "webSearchStatus", "toolStatus", "removed", \(metadataExpr)
             FROM "Message"
-            WHERE "conversationId" = ?
+            WHERE \(state.damage == nil ? "\"conversationId\"" : "rowid") = ?
             """
             stmt = try prepare(db, sql)
             state.cachedMessagesByConversationStmt = stmt
@@ -946,48 +967,61 @@ extension LegacySQLiteReader {
             sqlite3_reset(stmt)
             sqlite3_clear_bindings(stmt)
         }
-        try bindText(stmt, index: 1, value: conversationId)
-
         var rows: [LegacyMessageRow] = []
+        if state.damage != nil {
+            for rowId in try rowIds(in: Message.tableName, of: conversationId, db: db) {
+                guard try isReadable(stmt, at: rowId, db: db), sqlite3_data_count(stmt) > 0,
+                      var row = try? decodeMessageRow(stmt, isDamaged: true)
+                else { continue }
+                row.modified -= damagedAge
+                rows.append(row)
+            }
+            return rows
+        }
+        try bindText(stmt, index: 1, value: conversationId)
         while true {
             let rc = sqlite3_step(stmt)
             if rc == SQLITE_DONE { break }
             guard rc == SQLITE_ROW else { throw queryError(db, code: rc) }
-            let objectId = columnString(stmt, 0)
-            let metadata = columnData(stmt, 11)
-            try rows.append(LegacyMessageRow(
-                objectId: objectId,
-                creation: requiredDate(stmt, 1, table: Message.tableName, objectId: objectId, column: "creation"),
-                modified: requiredDate(stmt, 2, table: Message.tableName, objectId: objectId, column: "modified"),
-                role: columnString(stmt, 3),
-                thinkingDuration: columnDouble(stmt, 4, default: 0),
-                reasoningContent: columnString(stmt, 5),
-                isThinkingFold: columnBool(stmt, 6, default: false),
-                document: columnString(stmt, 7),
-                webSearchStatus: requiredJSONBlob(
-                    stmt,
-                    8,
-                    empty: emptyWebSearchStatus,
-                    table: Message.tableName,
-                    objectId: objectId,
-                    column: "webSearchStatus",
-                ),
-                toolStatus: requiredJSONBlob(
-                    stmt,
-                    9,
-                    empty: emptyToolStatus,
-                    table: Message.tableName,
-                    objectId: objectId,
-                    column: "toolStatus",
-                ),
-                removed: columnBool(stmt, 10, default: false),
-                metadata: metadata.isEmpty ? nil : metadata,
-            ))
+            try rows.append(decodeMessageRow(stmt, isDamaged: false))
         }
         return rows
     }
 
-    private static func readV2AttachmentRows(messageIds: [String], db: OpaquePointer) throws -> [LegacyAttachmentRow] {
+    /// Of a damaged database also a message whose search or tools cannot be read: the text is what counts.
+    private static func decodeMessageRow(_ stmt: OpaquePointer, isDamaged: Bool) throws -> LegacyMessageRow {
+        let objectId = columnString(stmt, 0)
+        let metadata = columnData(stmt, 11)
+        func status<T: Decodable>(_ index: Int32, empty: T, column: String) throws -> T {
+            do {
+                return try requiredJSONBlob(stmt, index, empty: empty, table: Message.tableName, objectId: objectId, column: column)
+            } catch where isDamaged {
+                return empty
+            }
+        }
+        return try LegacyMessageRow(
+            objectId: objectId,
+            creation: requiredDate(stmt, 1, table: Message.tableName, objectId: objectId, column: "creation"),
+            modified: requiredDate(stmt, 2, table: Message.tableName, objectId: objectId, column: "modified"),
+            role: columnString(stmt, 3),
+            thinkingDuration: columnDouble(stmt, 4, default: 0),
+            reasoningContent: columnString(stmt, 5),
+            isThinkingFold: columnBool(stmt, 6, default: false),
+            document: columnString(stmt, 7),
+            webSearchStatus: status(8, empty: emptyWebSearchStatus, column: "webSearchStatus"),
+            toolStatus: status(9, empty: emptyToolStatus, column: "toolStatus"),
+            removed: columnBool(stmt, 10, default: false),
+            metadata: metadata.isEmpty ? nil : metadata,
+        )
+    }
+
+    /// The rows whose `column` is `condition`; of a damaged database found without the index of the column (`rowIds`).
+    private static func rowsCondition(in table: String, where column: String, _ condition: String = "= ?", state: ConnectionState) -> String {
+        guard state.damage != nil else { return "\"\(column)\" \(condition)" }
+        return "\"\(table)\".rowid IN (SELECT id FROM temp.\"rows\(table)\" WHERE owner \(condition))"
+    }
+
+    private static func readV2AttachmentRows(messageIds: [String], db: OpaquePointer, state: ConnectionState) throws -> [LegacyAttachmentRow] {
         guard !messageIds.isEmpty else { return [] }
         let placeholders = Array(repeating: "?", count: messageIds.count).joined(separator: ", ")
         // Explicitly omits `data`; selects SQLite `rowid` to preserve same-timestamp attachment ordering.
@@ -995,10 +1029,19 @@ extension LegacySQLiteReader {
         SELECT "objectId", "messageId", "type", "name", "storageSuffix", "previewImageData",
                "imageRepresentation", "representedDocument", "removed", "creation", "modified", rowid
         FROM "Attachment"
-        WHERE "messageId" IN (\(placeholders))
+        WHERE \(state.damage == nil ? "\"messageId\" IN (\(placeholders))" : "rowid = ?")
         """
         let stmt = try prepare(db, sql)
         defer { sqlite3_finalize(stmt) }
+        if state.damage != nil {
+            var rows: [LegacyAttachmentRow] = []
+            for rowId in try messageIds.flatMap({ try rowIds(in: Attachment.tableName, of: $0, db: db) }) {
+                guard try isReadable(stmt, at: rowId, db: db), sqlite3_data_count(stmt) > 0, var row = try? decodeAttachmentRow(stmt) else { continue }
+                row.modified -= damagedAge
+                rows.append(row)
+            }
+            return rows
+        }
         for (idx, messageId) in messageIds.enumerated() {
             try bindText(stmt, index: Int32(idx + 1), value: messageId)
         }
@@ -1008,23 +1051,27 @@ extension LegacySQLiteReader {
             let rc = sqlite3_step(stmt)
             if rc == SQLITE_DONE { break }
             guard rc == SQLITE_ROW else { throw queryError(db, code: rc) }
-            let objectId = columnString(stmt, 0)
-            try rows.append(LegacyAttachmentRow(
-                objectId: objectId,
-                messageId: columnString(stmt, 1),
-                type: columnString(stmt, 2),
-                name: columnString(stmt, 3),
-                storageSuffix: columnString(stmt, 4),
-                previewImageData: columnData(stmt, 5),
-                imageRepresentation: columnData(stmt, 6),
-                representedDocument: columnString(stmt, 7),
-                removed: columnBool(stmt, 8, default: false),
-                creation: requiredDate(stmt, 9, table: Attachment.tableName, objectId: objectId, column: "creation"),
-                modified: requiredDate(stmt, 10, table: Attachment.tableName, objectId: objectId, column: "modified"),
-                rowId: columnInt64(stmt, 11),
-            ))
+            try rows.append(decodeAttachmentRow(stmt))
         }
         return rows
+    }
+
+    private static func decodeAttachmentRow(_ stmt: OpaquePointer) throws -> LegacyAttachmentRow {
+        let objectId = columnString(stmt, 0)
+        return try LegacyAttachmentRow(
+            objectId: objectId,
+            messageId: columnString(stmt, 1),
+            type: columnString(stmt, 2),
+            name: columnString(stmt, 3),
+            storageSuffix: columnString(stmt, 4),
+            previewImageData: columnData(stmt, 5),
+            imageRepresentation: columnData(stmt, 6),
+            representedDocument: columnString(stmt, 7),
+            removed: columnBool(stmt, 8, default: false),
+            creation: requiredDate(stmt, 9, table: Attachment.tableName, objectId: objectId, column: "creation"),
+            modified: requiredDate(stmt, 10, table: Attachment.tableName, objectId: objectId, column: "modified"),
+            rowId: columnInt64(stmt, 11),
+        )
     }
 
     private static func readV2ActiveConversations(
@@ -1081,6 +1128,7 @@ extension LegacySQLiteReader {
         conversationId: String,
         db: OpaquePointer,
         schema: SchemaInfo,
+        state: ConnectionState,
     ) throws -> [Message] {
         try requireColumns(["objectId", "conversationId", "creation", "role"], in: Message.tableName, schema: schema)
         let deviceIdExpr = optionalColumnExpr("deviceId", in: Message.tableName, schema: schema, fallbackSQL: "''")
@@ -1097,7 +1145,7 @@ extension LegacySQLiteReader {
         SELECT "objectId", \(deviceIdExpr), "conversationId", "creation", \(modifiedExpr), "role",
                \(thinkingExpr), \(reasoningExpr), \(foldExpr), \(docExpr), \(webExpr), \(toolExpr), \(metadataExpr)
         FROM "Message"
-        WHERE "conversationId" = ? AND ("removed" = 0 OR "removed" IS NULL)
+        WHERE \(rowsCondition(in: Message.tableName, where: "conversationId", state: state)) AND ("removed" = 0 OR "removed" IS NULL)
         ORDER BY "creation" ASC
         """
         let stmt = try prepare(db, sql)
@@ -1135,6 +1183,7 @@ extension LegacySQLiteReader {
         forMessageId messageId: String,
         db: OpaquePointer,
         schema: SchemaInfo,
+        state: ConnectionState,
     ) throws -> [Attachment] {
         try requireColumns(["objectId", "messageId", "type"], in: Attachment.tableName, schema: schema)
         let deviceIdExpr = optionalColumnExpr("deviceId", in: Attachment.tableName, schema: schema, fallbackSQL: "''")
@@ -1150,7 +1199,7 @@ extension LegacySQLiteReader {
         SELECT "objectId", \(deviceIdExpr), "messageId", \(previewExpr), \(imageExpr), \(docExpr),
                "type", \(nameExpr), \(suffixExpr), \(creationExpr), \(modifiedExpr)
         FROM "Attachment"
-        WHERE "messageId" = ? AND ("removed" = 0 OR "removed" IS NULL)
+        WHERE \(rowsCondition(in: Attachment.tableName, where: "messageId", state: state)) AND ("removed" = 0 OR "removed" IS NULL)
         ORDER BY \(creationExpr) ASC, rowid ASC
         """
         let stmt = try prepare(db, sql)
@@ -1195,18 +1244,21 @@ extension LegacySQLiteReader {
             let rc = sqlite3_step(stmt)
             if rc == SQLITE_DONE { break }
             guard rc == SQLITE_ROW else { throw queryError(db, code: rc) }
-            let rowId = columnInt64(stmt, 0)
-            let title = columnString(stmt, 1)
-            let creation = optionalDate(stmt, 2) ?? Date(timeIntervalSince1970: 0)
-            rows.append(LegacyConversationSummary(
-                objectId: v1ConversationObjectId(rowId),
-                title: title,
-                creation: creation,
-                modified: creation,
-                removed: false,
-            ))
+            rows.append(decodeV1ConversationSummary(stmt))
         }
         return rows
+    }
+
+    /// From `id`, `title` and `creation`.
+    static func decodeV1ConversationSummary(_ stmt: OpaquePointer) -> LegacyConversationSummary {
+        let creation = optionalDate(stmt, 2) ?? Date(timeIntervalSince1970: 0)
+        return LegacyConversationSummary(
+            objectId: v1ConversationObjectId(columnInt64(stmt, 0)),
+            title: columnString(stmt, 1),
+            creation: creation,
+            modified: creation,
+            removed: false,
+        )
     }
 
     private static func resolveV1ConversationRowId(
@@ -1283,7 +1335,7 @@ extension LegacySQLiteReader {
             """
             SELECT "id", "creation", "role", \(thinkingExpr), \(reasoningExpr), \(foldExpr), \(docExpr), \(webExpr), \(toolExpr)
             FROM "Message"
-            WHERE "conversationId" = ?
+            WHERE \(rowsCondition(in: Message.tableName, where: "conversationId", state: state))
             """,
         )
         defer { sqlite3_finalize(msgStmt) }
@@ -1349,7 +1401,7 @@ extension LegacySQLiteReader {
                 """
                 SELECT "id", "messageId", "type", \(nameExpr), \(suffixExpr), \(previewExpr), \(imageExpr), \(repDocExpr)
                 FROM "Attachment"
-                WHERE "messageId" IN (\(placeholders))
+                WHERE \(rowsCondition(in: Attachment.tableName, where: "messageId", "IN (\(placeholders))", state: state))
                 ORDER BY "messageId" ASC, "id" ASC
                 """,
             )

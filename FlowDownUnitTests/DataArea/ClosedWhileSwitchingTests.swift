@@ -254,6 +254,62 @@ struct ClosedWhileSwitchingTests {
         }
     }
 
+    /// Signed out, the halfway copies are the data in use. Once sync is turned off, they belong to this device.
+    @Test @MainActor
+    func `what is on this device when sync is turned off goes into the next iCloud, whoever's it is`() async throws {
+        try await Self.onDevice("closed-off-signed-out") { device in
+            let (_, moments) = try await Self.turnOff(device)
+            try await Self.start(device, from: Self.halfway(moments)) { device.account.withLock { $0 = .init(container: nil, token: nil) } }
+            try #require(FDConvDataArea.activeArea?.kind == .local)
+            let copied = Self.shown
+            try #require(!copied.isEmpty)
+
+            // While the record cannot be removed, sync stays on.
+            let record = Self.record(of: device).path
+            defer { try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: record) }
+            try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: record)
+            await #expect(throws: (any Error).self) { _ = try await device.setSync(false) }
+            #expect(SyncSettings.isSyncEnabled && Self.shown == copied)
+            try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: record)
+
+            _ = try await device.setSync(false)
+            #expect(!Self.hasRecord(device))
+            #expect(Self.shown == copied)
+            let signedIn = try await device.changeAccount(container: device.containerB, token: DataAreaSandbox.tokenB)
+            try #require(signedIn.kind == .local)
+            let other = try await device.setSync(true)
+            try #require(other.kind == .iCloud)
+            #expect(device.conversationIds(in: other) == copied)
+            #expect(Self.shown == copied)
+            #expect(Self.ids(in: .local, of: device) == [])
+        }
+    }
+
+    /// Without the record a halfway copy is taken for data of this device: what is deleted in iCloud later would come back.
+    @Test @MainActor
+    func `sync stays on when what is about to be copied cannot be recorded`() async throws {
+        try await Self.onDevice("off-no-record") { device in
+            let chats = try Self.makeChats(3, in: .iCloud, of: device)
+            await device.startAgain()
+            // As with a full disk, it can be read and not written.
+            let record = Self.record(of: device)
+            defer { try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: record.path) }
+            try JSONEncoder().encode(ICloudMoveRecord()).write(to: record)
+            try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: record.path)
+            await #expect(throws: (any Error).self) { _ = try await device.setSync(false) }
+
+            #expect(SyncSettings.isSyncEnabled && FDConvDataArea.activeArea?.kind == .iCloud)
+            #expect(Self.shown == chats)
+            #expect(Self.ids(in: .local, of: device) == [])
+            #expect(await DataAreaSyncStatusMonitor.shared.refreshNow() == .synced)
+
+            try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: record.path)
+            let local = try await device.setSync(false)
+            #expect(local.kind == .local && device.conversationIds(in: local) == chats)
+            #expect(!Self.hasRecord(device))
+        }
+    }
+
     @Test @MainActor
     func `a conversation of which only the folder was made keeps nothing waiting`() async throws {
         try await Self.onDevice("closed-off-folder-only") { device in
@@ -338,6 +394,91 @@ struct ClosedWhileSwitchingTests {
                 #expect(device.conversationIds(in: area) == chats, "\(moment)")
                 #expect(Self.ids(in: .local, of: device) == [], "\(moment)")
             }
+        }
+    }
+
+    // MARK: Another Account
+
+    /// A switch in A's iCloud ended halfway, and B is signed in at the next start: the two ways to what is left that the notice names.
+    @Test(arguments: [DataAreaKind.local, .iCloud]) @MainActor
+    func `what belongs to another account is named when sync is turned on, and is there again without sync or in that account`(
+        _ target: DataAreaKind,
+    ) async throws {
+        try await Self.onDevice("closed-then-other-account") { device in
+            SyncSettings.setSyncEnabled(target == .local)
+            let chats = try Self.makeChats(4, in: target == .local ? .iCloud : .local, of: device)
+            await device.startAgain()
+            // Chats are moved before models are.
+            let model = target == .local ? nil : ModelManager.shared.newCloudModel(profile: CloudModel(deviceId: Storage.deviceId)).id
+            let moment = try #require(try await Self.moments(of: device, turning: target).first {
+                $0.isSyncOn && $0.opened != target && $0.copied == 2
+            })
+            let own = F.newId()
+            try F.package(id: own, entries: ["Of B"], root: device.containerB.appendingPathComponent("FlowDown/Conversations", isDirectory: true))
+            try await Self.start(device, from: moment) {
+                device.account.withLock { $0 = .init(container: device.containerB, token: DataAreaSandbox.tokenB) }
+            }
+            try #require(FDConvDataArea.activeArea?.kind == .iCloud && Self.shown == [own])
+            let left = Self.ids(in: .local, of: device)
+            try #require(left.count == 2)
+
+            let title = "Changed without sync"
+            let ofA = chats + ["Chat ", "attached to ", title] + [model].compactMap(\.self)
+            Self.expectNothing(of: ofA, in: device.containerB)
+            for _ in 0 ..< 2 {
+                #expect(try await Self.notice(turningSync: false, on: device) == nil)
+                #expect(Self.shown == (left + [own]).sorted())
+                #expect(model == nil || ModelManager.shared.cloudModel(identifier: model) != nil)
+                ConversationManager.shared.editConversation(identifier: left[0]) { $0.update(\.title, to: title) }
+                await device.settle()
+
+                #expect(try await Self.notice(turningSync: true, on: device) == [
+                    "Some Items Belong to Another Apple Account",
+                    "They are from the Apple Account you used before and were not moved to iCloud for the current account. They are still on this device. To see them again, sign in to that account or turn off iCloud Sync.",
+                ])
+                #expect(Self.shown == [own])
+                #expect(Self.ids(in: .local, of: device) == left)
+                Self.expectNothing(of: ofA, in: device.containerB)
+            }
+
+            // While the app is open, and while it is closed.
+            if target == .local {
+                _ = try await device.changeAccount(container: device.sandbox.container, token: DataAreaSandbox.tokenA)
+            } else {
+                await device.startAgain { device.account.withLock { $0 = .init(container: device.sandbox.container, token: DataAreaSandbox.tokenA) } }
+            }
+            try await Self.expectNothingLeft(device)
+            #expect(Self.shown == chats)
+            #expect(Self.ids(in: .iCloud, of: device) == chats)
+            #expect(ConversationManager.shared.conversations.value.values.filter { $0.title == title }.map { $0.id.lowercased() } == [left[0]])
+            if let model {
+                let area = try #require(FDConvDataArea.activeArea)
+                #expect(ModelManager.shared.cloudModel(identifier: model) != nil)
+                #expect(device.modelFiles(in: area).count == 1)
+            }
+            Self.expectNothing(of: ofA, in: device.containerB)
+            #expect(FDConvStore.packages(root: device.containerB.appendingPathComponent("FlowDown/Conversations", isDirectory: true)).count == 1)
+        }
+    }
+
+    /// Turns sync on or off and returns what is said after it.
+    @MainActor
+    private static func notice(turningSync enabled: Bool, on device: SyncedDevice) async throws -> [String]? {
+        let outcome = try await DataAreaSwitchCoordinator.shared.setSyncEnabled(enabled)
+        await device.settle()
+        let area = try #require(FDConvDataArea.activeArea)
+        device.sandbox.track(area)
+        try #require(area.kind == (enabled ? .iCloud : .local))
+        return outcome.notice.map { [String(localized: $0.title), String(localized: $0.message)] }
+    }
+
+    /// None of `texts` is in the path or in the contents of a file of `container`.
+    private static func expectNothing(of texts: [String], in container: URL, sourceLocation: SourceLocation = #_sourceLocation) {
+        let files = DataAreaSandbox.snapshot(of: container)
+        #expect(!files.isEmpty, sourceLocation: sourceLocation)
+        for (path, data) in files {
+            let content = "\(path)\n\(String(decoding: data, as: UTF8.self))"
+            #expect(texts.filter { content.localizedCaseInsensitiveContains($0) } == [], "\(path)", sourceLocation: sourceLocation)
         }
     }
 

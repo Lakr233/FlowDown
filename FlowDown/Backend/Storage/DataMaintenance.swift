@@ -45,14 +45,14 @@ enum DataMaintenance {
         var localModelDirProvider: @Sendable () -> URL = { ModelManager.shared.localModelDir }
         var localModelDownloadTempDirProvider: @Sendable () -> URL = { ModelManager.shared.localModelDownloadTempDir }
         var evaluationDeleteHandler: @Sendable (_ notNewerThan: Int64?) throws -> Void = { try EvaluationSessionManager.shared.deleteAll(notNewerThan: $0) }
+        var setAsideDatabasesFolder: @Sendable () -> URL = { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first! }
         var iCloudAreaRootProvider: (@Sendable () -> URL?)?
         var resetTargetsProvider: (@Sendable () -> ResetTargets)?
         var terminationHandler: (@MainActor () -> Void)?
+        var deletedICloudArea: String?
     }
 
     private static let hooks = OSAllocatedUnfairLock(initialState: Hooks())
-    /// The iCloud data area `deleteICloudData(willReset: true)` deleted, for the `reset()` that follows.
-    private static let deletedICloudArea = OSAllocatedUnfairLock<String?>(initialState: nil)
 
     static var secretStore: SecretStore {
         get { hooks.withLock { $0.secretStore } }
@@ -79,6 +79,11 @@ enum DataMaintenance {
         set { hooks.withLock { $0.evaluationDeleteHandler = newValue } }
     }
 
+    static var setAsideDatabasesFolder: @Sendable () -> URL {
+        get { hooks.withLock { $0.setAsideDatabasesFolder } }
+        set { hooks.withLock { $0.setAsideDatabasesFolder = newValue } }
+    }
+
     static var iCloudAreaRootProvider: (@Sendable () -> URL?)? {
         get { hooks.withLock { $0.iCloudAreaRootProvider } }
         set { hooks.withLock { $0.iCloudAreaRootProvider = newValue } }
@@ -92,6 +97,22 @@ enum DataMaintenance {
     static var terminationHandler: (@MainActor () -> Void)? {
         get { hooks.withLock { $0.terminationHandler } }
         set { hooks.withLock { $0.terminationHandler = newValue } }
+    }
+
+    /// The iCloud data area `deleteICloudData(willReset: true)` deleted, for the `reset()` that follows, also in a later launch.
+    static var deletedICloudArea: String? {
+        get { hooks.withLock { $0.deletedICloudArea } }
+        set { hooks.withLock { $0.deletedICloudArea = newValue } }
+    }
+
+    /// Says that "Reset and Delete iCloud Data" is not finished. In `Library/` itself: it goes last (`reset`).
+    static var unfinishedResetURL: URL {
+        let library = resetTargetsProvider?().library ?? FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)
+        return library[0].appendingPathComponent("unfinished-reset", isDirectory: false)
+    }
+
+    static func forgetUnfinishedReset() {
+        try? FileManager.default.removeItem(at: unfinishedResetURL)
     }
 
     static func resetHooksForTesting() {
@@ -150,6 +171,22 @@ enum DataMaintenance {
         try await DataEraser.shared.eraseEverything()
     }
 
+    /// Only for "Erase All Data". Goes on after an error, and returns the first.
+    static func deleteSetAsideDatabases(named names: Set<String>) -> Error? {
+        // The app may have been closed while it read a copy of one.
+        LegacySQLiteReader.removeStaleSnapshots()
+        var failure: Error?
+        for database in SetAsideDatabase.all(in: setAsideDatabasesFolder()) where names.contains(database.directory.lastPathComponent) {
+            do {
+                try FileManager.default.removeItem(at: database.directory)
+            } catch {
+                Logger.app.errorFile("[DataMaintenance] cannot delete \(database.directory.lastPathComponent): \(error.logCode)")
+                failure = failure ?? error
+            }
+        }
+        return failure
+    }
+
     @MainActor
     static func reloadAfterErase(erasedConversations: [Conversation.ID]) {
         ConversationManager.shared.didEraseAllData(erasedConversations: erasedConversations)
@@ -184,7 +221,8 @@ enum DataMaintenance {
         return try Set(DataAreaItems.contents(of: folder).compactMap { kind.parseFileName($0.name)?.lowercased() })
     }
 
-    static func deleteICloudData(willReset: Bool = false) async throws {
+    /// `account`: the one that was signed in when the person asked for it.
+    static func deleteICloudData(willReset: Bool = false, account: Data? = FDConvDataArea.accountToken) async throws {
         try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
             let activeArea = resolveActiveDataArea()
             let wasUsingICloud = activeArea?.kind == .iCloud
@@ -239,6 +277,8 @@ enum DataMaintenance {
 
             do {
                 try await DataAreaQueue.shared.perform {
+                    // It can be another one by now: this waits for its turn, and for replies to stop.
+                    guard DataAreaAccountIdentity.tokensEqual(account, FDConvDataArea.accountToken) else { throw DataMaintenanceError.iCloudUnavailable }
                     guard FileManager.default.fileExists(atPath: iCloudRoot.path) else { return }
                     try DataAreaFiles.writing(iCloudRoot, options: .forDeleting) { actual in
                         guard FileManager.default.fileExists(atPath: actual.path) else { return }
@@ -264,7 +304,8 @@ enum DataMaintenance {
             }
 
             if willReset {
-                deletedICloudArea.withLock { $0 = iCloudIdentity }
+                deletedICloudArea = iCloudIdentity
+                await ICloudResetRun.shared.noteICloudDeleted()
                 // One that goes on before `reset()` would make the deleted folder again.
                 DataAreaMigrationCoordinator.shared.endSession()
             }
@@ -339,7 +380,7 @@ enum DataMaintenance {
                         $0.pulledHistories = pulledHistories
                     }
                 } catch {
-                    Logger.app.errorFile("[DataMaintenance] cannot keep that the old iCloud history was read: \(error)")
+                    Logger.app.errorFile("[DataMaintenance] cannot keep that the old iCloud history was read: \(error.logCode)")
                 }
             }
             let targets = resetTargetsProvider?()
@@ -363,7 +404,7 @@ enum DataMaintenance {
                     documents: targets.documents,
                     library: targets.library,
                     temporary: targets.temporary,
-                    keeping: [targets.databaseDir],
+                    keeping: [targets.databaseDir, unfinishedResetURL],
                 )
                 keepPulledHistories()
             } else {
@@ -371,7 +412,7 @@ enum DataMaintenance {
                 AppEnvironment.current.legacyDatabase.close()
                 try? FileManager.default.removeItem(at: legacyDatabaseDir)
                 resetSettings(defaults: .standard, domain: Bundle.main.bundleIdentifier!)
-                removeAppFiles(keeping: [legacyDatabaseDir])
+                removeAppFiles(keeping: [legacyDatabaseDir, unfinishedResetURL])
                 keepPulledHistories()
                 #if !targetEnvironment(macCatalyst)
                     if let containerURL = FileProviderBridgeContract.appGroupContainerURL() {
@@ -382,6 +423,7 @@ enum DataMaintenance {
                     SharedFilesDomain.signalChanges()
                 #endif
             }
+            forgetUnfinishedReset()
         }
         terminateOrInvokeHook()
     }
@@ -389,13 +431,10 @@ enum DataMaintenance {
     /// After "Reset and Delete iCloud Data", turning sync on must not read the 5.x history, which stays in iCloud for the
     /// devices that still use it, back into what was deleted. Nil for a plain reset, which starts like a new install.
     private static func pulledHistoriesToKeep(local: URL?) -> [String: Int64]? {
-        let deleted = deletedICloudArea.withLock { identity in
-            defer { identity = nil }
-            return identity
-        }
-        guard let deleted, let local else { return nil }
+        defer { deletedICloudArea = nil }
+        guard let deletedICloudArea, let local else { return nil }
         return MigrationStateStore.read(from: local.appendingPathComponent(MigrationStateStore.fileName))
-            .legacyPullCompletions(afterDeleting: deleted, atMs: ConversationTimestamp.milliseconds(of: Date()))
+            .legacyPullCompletions(afterDeleting: deletedICloudArea, atMs: ConversationTimestamp.milliseconds(of: Date()))
     }
 
     static func resetSettings(defaults: UserDefaults, domain: String) {
@@ -441,7 +480,7 @@ enum DataMaintenance {
             }
             await DataAreaSwitchCoordinator.shared.activateArea(recovered.area, preferredSelection: preferredSelection)
         } catch {
-            Logger.app.errorFile("[DataMaintenance] cannot reopen data area after failed iCloud delete: \(error)")
+            Logger.app.errorFile("[DataMaintenance] cannot reopen data area after failed iCloud delete: \(error.logCode)")
             if let fallbackArea {
                 DataAreaRegistry.register(fallbackArea)
                 await DataAreaSwitchCoordinator.shared.activateArea(fallbackArea, preferredSelection: preferredSelection)
@@ -462,11 +501,15 @@ enum DataMaintenance {
 
 enum DataMaintenanceError: LocalizedError {
     case iCloudUnavailable
+    /// Sync stays on: with it off, what is copied from iCloud would be taken for what is still to be erased on this device.
+    case notErasedYet
 
     var errorDescription: String? {
         switch self {
         case .iCloudUnavailable:
             String(localized: "iCloud data cannot be accessed right now. Check your iCloud settings and try again.")
+        case .notErasedYet:
+            String(localized: "Some data on this device could not be erased yet, so iCloud Sync stays on. Try again later.")
         }
     }
 }

@@ -87,7 +87,7 @@ class ChatSelection {
     }
 
     func select(_ selection: Selection) {
-        Logger.ui.debugFile("ChatSelection.select called with: \(selection)")
+        Logger.ui.debugFile("ChatSelection.select called with: \(selection.identifier.map(SyncLog.id) ?? "none")")
         subject.send(selection)
     }
 

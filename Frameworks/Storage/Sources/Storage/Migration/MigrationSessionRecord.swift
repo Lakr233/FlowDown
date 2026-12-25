@@ -18,6 +18,8 @@ public struct MigrationSessionRecord: Codable, Equatable, Sendable {
     /// Every conversation was looked at. What was gone was made again, or counts as not moved until the old iCloud history is
     /// read. What is gone after that was deleted since.
     public var lookedForLostConversations: Bool?
+    /// The person closed its page with "Later": it goes on by itself, and no launch opens the page for it again.
+    public var isPutOff: Bool?
 
     /// How many conversations it updated, for the completed page after the app was closed.
     public var updatedConversations: Int? { updatedIds?.count }

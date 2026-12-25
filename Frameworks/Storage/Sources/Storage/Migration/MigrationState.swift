@@ -119,6 +119,9 @@ public struct MigrationState: Codable, Equatable, Sendable {
     /// all the same, as it was before.
     public var deviceConversationTotal: Int?
     public var addedConversationTotal: Int?
+    /// Set when the old database is damaged and only what can be read of it was moved: what is lost, as far as it did not come
+    /// from elsewhere, like the old iCloud history.
+    public var oldDatabaseDamage: LegacyDatabaseDamage?
 
     public init(
         version: Int = currentVersion,
@@ -342,6 +345,7 @@ public struct MigrationState: Codable, Equatable, Sendable {
         addedConversationCount = nil
         deviceConversationTotal = nil
         addedConversationTotal = nil
+        oldDatabaseDamage = nil
     }
 }
 
@@ -416,6 +420,7 @@ public enum MigrationStateStore {
                 current.addedConversationCount = snapshot.addedConversationCount ?? current.addedConversationCount
                 current.deviceConversationTotal = snapshot.deviceConversationTotal ?? current.deviceConversationTotal
                 current.addedConversationTotal = snapshot.addedConversationTotal ?? current.addedConversationTotal
+                current.oldDatabaseDamage = snapshot.oldDatabaseDamage
                 for (key, ms) in snapshot.completedSmallFiles {
                     current.completedSmallFiles[key] = max(current.completedSmallFiles[key] ?? .min, ms)
                 }
@@ -463,7 +468,7 @@ public enum MigrationStateStore {
         do {
             data = try Data(contentsOf: url)
         } catch {
-            Logger.database.errorFile("[Migration] cannot read \(url.lastPathComponent): \(error)")
+            Logger.database.errorFile("[Migration] cannot read \(url.lastPathComponent): \(error.logCode)")
             return MigrationState()
         }
         do {
@@ -477,7 +482,7 @@ public enum MigrationStateStore {
                 )
             } catch {
                 Logger.database.errorFile(
-                    "[Migration] \(url.lastPathComponent) cannot be decoded nor moved aside: \(error)",
+                    "[Migration] \(url.lastPathComponent) cannot be decoded nor moved aside: \(error.logCode)",
                 )
             }
             return MigrationState()

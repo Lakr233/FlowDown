@@ -154,7 +154,7 @@ public enum ConversationPackage {
             guard ConversationFileContents.parse(Data(data.prefix { $0 != UInt8(ascii: "\n") })).header == nil else { return }
             let aside = LocalStateFiles.asideURL(for: url)
             try manager.copyItem(at: url, to: aside)
-            Logger.database.errorFile("[Migration] \(package.lastPathComponent) cannot be read, its file is kept as \(aside.lastPathComponent)")
+            Logger.database.errorFile("[Migration] \(SyncLog.package(package)) cannot be read, its file is kept as \(aside.lastPathComponent)")
         }
         for (name, data) in attachments {
             let file = attachmentURL(package: package, fileName: name)

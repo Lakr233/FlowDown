@@ -195,15 +195,171 @@ struct OldDataOwnerTests {
         }
     }
 
+    // MARK: Erased History
+
+    @Test @MainActor
+    func `what 5_x writes to an erased history after Migrate Data read it again is moved before it is deleted`() async throws {
+        let history = try OldHistory(chats: 1)
+        try await SyncedDevice.with("erased-read-again", puller: OldHistoryPuller(history: history)) { device in
+            let area = try await device.launch()
+            try #require(device.conversationIds(in: area) == OldHistory.ids(1))
+            try await DataMaintenance.eraseAllData()
+            await device.settle()
+            _ = history.takeRequests()
+
+            DataAreaMigrationCoordinator.shared.openSession()
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { DataAreaMigrationCoordinator.shared.currentSession?.phase == .finished }
+            await device.settle()
+            try #require(!history.takeRequests().isEmpty)
+            DataAreaMigrationCoordinator.shared.endFinishedSession()
+
+            try history.write(chats: 2)
+            try await Self.checkOldData()
+            await device.settle()
+            #expect(!history.takeRequests().isEmpty, "read before it is deleted")
+            #expect(device.conversationIds(in: area).contains(OldHistory.ids(2)[1]), "in the app: \(device.titlesInApp)")
+        }
+    }
+
+    enum AtErase: String, CaseIterable, Sendable { case nobody, another = "user-a", same = "user-b" }
+
+    /// iCloud Drive is off, so nobody gives an identity token, while CloudKit works for who is signed in.
+    @Test(arguments: AtErase.allCases) @MainActor
+    func `without iCloud Drive only the history of the account signed in at the erase counts as erased`(atErase: AtErase) async throws {
+        let history = try OldHistory(chats: 1)
+        try await SyncedDevice.with("erased-no-token-\(atErase)", puller: OldHistoryPuller(history: history)) { device in
+            SyncSettings.setSyncEnabled(false)
+            device.account.withLock { $0 = .init(container: nil, token: nil) }
+            history.signIn(atErase == .nobody ? nil : atErase.rawValue)
+            let area = try await device.launch()
+            try #require(area.kind == .local && history.takeRequests().isEmpty)
+            try await DataMaintenance.eraseAllData()
+            await device.settle()
+
+            history.signIn(AtErase.same.rawValue)
+            try await Self.checkOldData()
+            await device.settle()
+            #expect(history.takeRequests().isEmpty == (atErase == .same))
+            #expect(device.conversationIds(in: area).contains(OldHistory.ids(1)[0]) == (atErase != .same))
+        }
+    }
+
+    /// 709 and 710 kept an empty entry for it, and not whose history it was.
+    @Test(arguments: [true, false]) @MainActor
+    func `after an erase of 709 without iCloud Drive only a history this device has never read is read again`(wasRead: Bool) async throws {
+        let history = try OldHistory(chats: 1, hasModel: true)
+        try await SyncedDevice.with("erased-by-709-\(wasRead)", puller: OldHistoryPuller(history: history)) { device in
+            SyncSettings.setSyncEnabled(false)
+            device.account.withLock { $0 = .init(container: nil, token: nil) }
+            let area = try await device.launch()
+            _ = try await DataAreaMigrationCoordinator.shared.reimportFromPreviousICloud()
+            await device.settle()
+            try #require(device.modelFiles(in: area).count == 1)
+            try await DataMaintenance.eraseAllData()
+            await device.settle()
+            try #require(device.modelFiles(in: area).isEmpty)
+            try OldDatabaseRecordStore.update(at: OldDatabaseRecordStore.fileURL(for: area)) {
+                ($0.erasedHistories, $0.erasedHistoryUsers) = ([Data()], nil)
+            }
+            _ = history.takeRequests()
+
+            if !wasRead { history.signIn("user-b") }
+            try await Self.checkOldData()
+            await device.settle()
+            #expect(history.takeRequests().isEmpty == wasRead)
+            #expect(device.modelFiles(in: area).isEmpty == wasRead)
+        }
+    }
+
+    @Test @MainActor
+    func `when another account signs in while the old data is checked nothing is deleted, also without iCloud Drive`() async throws {
+        let history = try OldHistory(chats: 1)
+        try await SyncedDevice.with("checked-of-another", puller: OldHistoryPuller(history: history), oldDatabase: OldAppData.seed) { device in
+            SyncSettings.setSyncEnabled(false)
+            device.account.withLock { $0 = .init(container: nil, token: nil) }
+            _ = try await device.launch()
+            // With sync off the history is read only when the person wants it, and the row for the deletion is there after that.
+            DataAreaMigrationCoordinator.shared.endFinishedSession()
+            DataAreaMigrationCoordinator.shared.openSession()
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { DataAreaMigrationCoordinator.shared.currentSession?.phase == .finished }
+            DataAreaMigrationCoordinator.shared.endFinishedSession()
+            await device.settle()
+            try #require(!history.takeRequests().isEmpty)
+            history.signIn("user-a", andOnceRead: "user-b")
+            let deleted = OSAllocatedUnfairLock(initialState: 0)
+            let (made, suite) = try StorageUnitTestSupport.makeDefaults("CheckedOfAnother")
+            nonisolated(unsafe) let defaults = made
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let folder = device.sandbox.folder, database = AppEnvironment.current.legacyDatabase.databaseLocation
+            let dependencies = LegacyDataCleanup.Dependencies(
+                documentsDirectory: { folder }, fileManager: .default, closeLegacyReader: { AppEnvironment.current.legacyDatabase.close() },
+                deleteCloudZone: { deleted.withLock { $0 += 1 } }, defaults: defaults,
+            )
+            await #expect(throws: LegacyDataCleanupError.notChecked) {
+                try await SettingController.SettingContent.MaintenanceController.deleteLegacyData(using: dependencies)
+            }
+            #expect(F.exists(database) && deleted.withLock { $0 } == 0)
+            #expect(!history.takeRequests().isEmpty)
+        }
+    }
+
+    @Test
+    func `the mark of an earlier version still counts after the history of another account was erased`() throws {
+        let (a, b) = (DataAreaSandbox.tokenA, DataAreaSandbox.tokenB)
+        let areaOfA = DataAreaChooser.identity(token: a), areaOfB = DataAreaChooser.identity(token: b)
+        var record = OldDatabaseRecord()
+        (record.isErased, record.erasedArea) = (true, areaOfA)
+        #expect(record.isHistoryErased(area: areaOfA, token: a) && !record.isHistoryErased(area: areaOfB, token: b))
+        record.noteErasedHistory(token: b)
+        record = try JSONDecoder().decode(OldDatabaseRecord.self, from: JSONEncoder().encode(record))
+        #expect(record.isHistoryErased(area: areaOfA, token: a) && record.isHistoryErased(area: areaOfB, token: b))
+
+        record.forgetErasedHistory(area: areaOfA, token: a)
+        #expect(!record.isHistoryErased(area: areaOfA, token: a) && record.isHistoryErased(area: areaOfB, token: b))
+
+        // What versions 709 and 710 kept for nobody.
+        var nobody = OldDatabaseRecord()
+        nobody.erasedHistories = [Data()]
+        #expect(!nobody.isHistoryErased(area: LocalDataArea.identity, token: nil) && !nobody.isHistoryErased(area: areaOfA, token: a))
+        #expect(nobody.erasedUsers(token: nil, known: ["user-a"]) == ["user-a"] && nobody.erasedUsers(token: a, known: ["user-a"]).isEmpty)
+        nobody.forgetErasedHistory(area: LocalDataArea.identity, token: nil)
+        #expect(nobody.erasedUsers(token: nil, known: ["user-a"]).isEmpty)
+    }
+
+    private static func checkOldData() async throws {
+        try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
+            try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion()
+        }
+    }
+
     /// The 5.x CloudKit zone of one person, one chat per batch; the token after batch `n` is `"t<n>"`. Never the real CloudKit.
     private final class OldHistory: LegacyZoneFetching, @unchecked Sendable {
-        private let batches: [LegacyFetchedBatch]
+        private struct Contents {
+            var batches: [LegacyFetchedBatch] = []
+            var user: String? = "user-a"
+            var nextUser: String?
+        }
+
+        private let contents = OSAllocatedUnfairLock(uncheckedState: Contents())
         private let requests = OSAllocatedUnfairLock(initialState: [String]())
 
         static func ids(_ count: Int) -> [String] { (1 ... count).map { "d0d0d0d\($0)-0000-4000-8000-000000000000" } }
 
-        init(chats: Int) throws {
-            batches = try Self.ids(chats).enumerated().map { index, id in
+        var user: String? { contents.withLockUnchecked { $0.user } }
+
+        /// Nil: nobody. `next` is signed in from when everything is read.
+        func signIn(_ user: String?, andOnceRead next: String? = nil) {
+            contents.withLockUnchecked { ($0.user, $0.nextUser) = (user, next) }
+        }
+
+        func wasRead() {
+            contents.withLockUnchecked { contents in contents.nextUser.map { contents.user = $0 } }
+        }
+
+        init(chats: Int, hasModel: Bool = false) throws { try write(chats: chats, hasModel: hasModel) }
+
+        func write(chats: Int, hasModel: Bool = false) throws {
+            var batches = try Self.ids(chats).enumerated().map { index, id in
                 let conversation = Conversation(deviceId: "other-device")
                 conversation.update(\.objectId, to: id)
                 conversation.update(\.title, to: "Old history \(index + 1)")
@@ -212,6 +368,11 @@ struct OldDataOwnerTests {
                 let record = try LegacyCloudKitTestRecord.serverRecord(for: conversation, tableName: Conversation.tableName).legacyFetched
                 return LegacyFetchedBatch(records: [record])
             }
+            if hasModel {
+                let model = try LegacyCloudKitTestRecord.serverRecord(for: OldAppData.model(), tableName: CloudModel.tableName).legacyFetched
+                batches.append(LegacyFetchedBatch(records: [model]))
+            }
+            contents.withLockUnchecked { $0.batches = batches }
         }
 
         func takeRequests() -> [String] {
@@ -221,12 +382,16 @@ struct OldDataOwnerTests {
             }
         }
 
-        func prepare(timeout _: TimeInterval) async throws -> String { "user-a" }
+        func prepare(timeout _: TimeInterval) async throws -> String {
+            guard let user else { throw URLError(.userAuthenticationRequired) }
+            return user
+        }
 
         func fetchBatch(zone: String, token: Data?, policy _: LegacyPullTimeoutPolicy, startedAt _: Date) async -> LegacyZoneFetchOutcome {
             let name = token.map { String(decoding: $0, as: UTF8.self) }
             requests.withLock { $0.append("\(zone):\(name ?? "nil")") }
             let done = name.flatMap { Int($0.dropFirst()) } ?? 0
+            let batches = contents.withLockUnchecked { $0.batches }
             guard done < batches.count else {
                 return .batch(LegacyFetchedBatch(), token: token ?? Data("t0".utf8), moreComing: false, undelivered: [])
             }
@@ -237,20 +402,25 @@ struct OldDataOwnerTests {
     private struct OldHistoryPuller: LegacyCloudKitPulling {
         let history: OldHistory
 
+        func account(timeout _: TimeInterval) async -> String? { history.user }
+
         func pull(sinceChangeToken _: Data?, force _: Bool, timeout _: TimeInterval) async -> LegacyCloudKitPullResult {
             .deferred("not used")
         }
 
         func pull(_ request: LegacyPullRequest) async -> LegacyCloudKitPullResult {
-            await LegacyPullRunner(
+            let result = await LegacyPullRunner(
                 zoneNames: ["FlowDownSync"],
                 fetcher: history,
                 policy: LegacyPullTimeoutPolicy(inactivityTimeout: request.timeout),
                 stageFolder: request.stageFolder,
                 force: request.force,
                 completedAccounts: request.completedAccounts,
+                erasedAccounts: request.erasedAccounts,
                 onFetching: request.onFetching,
             ).run()
+            history.wasRead()
+            return result
         }
     }
 }

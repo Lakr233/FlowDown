@@ -12,6 +12,7 @@ final class PreviousVersionsController: UIViewController {
     private let versions: [AssistantReplyVersion]
     private let theme: MarkdownTheme
     private let attachmentsForVersion: ((String) -> [AttachmentsBar.Item])?
+    private let attachmentMenuContext: MessageAttachmentMenuContext?
     private var attachmentsByVersion: [String: [AttachmentsBar.Item]] = [:]
     private let onRestore: (String) -> Void
     private let scrollView = UIScrollView().with { $0.alwaysBounceVertical = true }
@@ -25,11 +26,13 @@ final class PreviousVersionsController: UIViewController {
     init(
         versions: [AssistantReplyVersion], theme: MarkdownTheme,
         attachmentsForVersion: ((String) -> [AttachmentsBar.Item])? = nil,
+        attachmentMenuContext: MessageAttachmentMenuContext? = nil,
         onRestore: @escaping (String) -> Void,
     ) {
         self.versions = versions
         self.theme = theme
         self.attachmentsForVersion = attachmentsForVersion
+        self.attachmentMenuContext = attachmentMenuContext
         self.onRestore = onRestore
         super.init(nibName: nil, bundle: nil)
     }
@@ -69,6 +72,11 @@ final class PreviousVersionsController: UIViewController {
                 },
                 onLayoutInvalidated: { [weak self] in self?.relayoutCards(force: true) },
             )
+            if var context = attachmentMenuContext {
+                context.messageID = version.id
+                context.viewControllerProvider = { [weak self] in self }
+                card.attachmentMenuContext = context
+            }
             scrollView.addSubview(card)
             cards.append(card)
         }
@@ -125,6 +133,10 @@ private final class VersionCardView: UIView {
         $0.isHidden = true
     }
     private var attachments: [AttachmentsBar.Item] = []
+    var attachmentMenuContext: MessageAttachmentMenuContext? {
+        get { attachmentsView.menuContext }
+        set { attachmentsView.menuContext = newValue }
+    }
     private var previewDataSource: Any?
     private let separatorView = UIView().with { $0.backgroundColor = .separator }
     private var copyButton: UIButton!
@@ -169,7 +181,7 @@ private final class VersionCardView: UIView {
             markdownView.isHidden = true
         }
         attachmentsView.onPreview = { [weak self] item in
-            if let self { previewDataSource = AttachmentsBar.presentReadOnlyPreview(for: item, from: self) }
+            if let self { previewDataSource = AttachmentsBar.presentReadOnlyPreview(for: item, from: self, runsPage: true) }
         }
         copyButton = makePlainButton(title: String(localized: "Copy"), textStyle: .subheadline, insets: .init(top: 6, leading: 0, bottom: 6, trailing: 12), color: .secondaryLabel) {
             onCopy(version.document)
