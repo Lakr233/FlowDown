@@ -246,6 +246,8 @@ struct KeptToolServerTests {
                     chatView.frame = controller.view.bounds
                     controller.view.addSubview(chatView)
                     chatView.use(conversation: conversation)
+                    // The view is not freed, and else opens its conversation in the data area of every later test.
+                    defer { chatView.prepareForReuse() }
                     let editor = chatView.editor
                     var menu: [String]?
                     func look() {
