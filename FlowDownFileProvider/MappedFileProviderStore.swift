@@ -2507,6 +2507,9 @@
             }
         }
 
+        /// More of a conversation's file than this is not read at once: iOS ends an extension that uses much memory.
+        private static let largestWholeRead = 4 << 20
+
         private func renameConversation(relativePath rel: String, toName rawName: String) throws -> MappedFileProviderEntry {
             let area = resolveActiveArea()
             let title = Self.stripExtension(rawName, ext: ConversationFileFormat.packageExtension)
@@ -2521,18 +2524,20 @@
             var renamed: FilesConversationChange.Rename?
             func rename(entryId: String) throws {
                 renamed = try DataAreaFiles.writing(jsonlURL) { url in
-                    let atMs = try FilesConversationChange.time(ofChangeTo: .parse(Data(contentsOf: url)), nowMs: nowMs)
+                    let atMs = try FilesConversationChange.time(ofChangeTo: .init(ofFileAt: url), nowMs: nowMs)
                     return try FilesConversationChange.rename(url, to: title, atMs: atMs, entryId: entryId)
                 }
             }
             if let areaId = area.copy?.areaId {
-                let contents = conversationContents(of: realPackageURL)
+                let outline = conversationOutline(of: realPackageURL)
                 let request = FilesRequest(
-                    areaId: areaId, createdMs: contents.map { FilesConversationChange.time(ofChangeTo: $0, nowMs: nowMs) } ?? nowMs,
+                    areaId: areaId, createdMs: time(ofChangeTo: outline, nowMs: nowMs) { $0.areaId == areaId && $0.path == rel },
                     action: .renameConversation, path: rel,
-                    conversationId: knownConversationId(contents, rel), name: title,
+                    conversationId: knownConversationId(outline, rel), name: title,
                 )
-                try change(request, inCopy: { _ in if contents != nil { try rename(entryId: request.entryId) } })
+                // To write it into the file all of that is read. The request alone shows the new name too.
+                let size = (try? jsonlURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+                try change(request, inCopy: { _ in if outline != nil, size <= Self.largestWholeRead { try rename(entryId: request.entryId) } })
             } else {
                 try Self.checked { try rename(entryId: FDConvStore.newId()) }
             }
@@ -2558,15 +2563,22 @@
         }
 
         /// Nil for one FlowDown has not downloaded yet: the id it has in the app until then says nothing in the archive.
-        private func knownConversationId(_ contents: ConversationFileContents?, _ rel: String) -> String? {
-            let id = contents?.header?.id?.lowercased() ?? readTitleBridge()?.entries[rel]?.id.lowercased()
+        private func knownConversationId(_ outline: FilesConversationChange.Outline?, _ rel: String) -> String? {
+            let id = outline?.header?.id?.lowercased() ?? readTitleBridge()?.entries[rel]?.id.lowercased()
             return id.flatMap { ConversationDeletion.isValidMarkerConversationId($0) ? $0 : nil }
         }
 
+        /// The time of a change made now. Later than what the file says, and than the `earlier` ones that wait: the copy does not
+        /// always say those.
+        private func time(ofChangeTo outline: FilesConversationChange.Outline?, nowMs: Int64, after earlier: (FilesRequest) -> Bool) -> Int64 {
+            let atMs = outline.map { FilesConversationChange.time(ofChangeTo: $0, nowMs: nowMs) } ?? nowMs
+            return config.requests.all().filter(earlier).map { ConversationTimestamp.after($0.createdMs) }.reduce(atMs, max)
+        }
+
         /// Nil when the conversation is not here as a whole.
-        private func conversationContents(of packageURL: URL) -> ConversationFileContents? {
+        private func conversationOutline(of packageURL: URL) -> FilesConversationChange.Outline? {
             guard FDConvStore.packageStatus(of: packageURL) == .downloaded else { return nil }
-            return (try? Data(contentsOf: ConversationPackage.jsonlURL(package: packageURL))).map(ConversationFileContents.parse)
+            return try? FilesConversationChange.Outline(ofFileAt: ConversationPackage.jsonlURL(package: packageURL))
         }
 
         private func deleteConversation(relativePath rel: String) throws {
@@ -2577,16 +2589,15 @@
                 throw SharedFilesError.noSuchItem(MappedItemID.conversationPackage(rel).rawIdentifier)
             }
 
-            let contents = conversationContents(of: realPackageURL)
-            let conversationId = knownConversationId(contents, rel)
+            let outline = conversationOutline(of: realPackageURL)
+            let conversationId = knownConversationId(outline, rel)
             let nowMs = ConversationTimestamp.milliseconds(of: config.now())
 
             if let areaId = area.copy?.areaId {
-                // Later than all the person saw: only what came after the delete can keep the conversation.
-                var atMs = contents.map { FilesConversationChange.time(ofChangeTo: $0, nowMs: nowMs) } ?? nowMs
-                // Also what comes into this file from another one of the conversation, deleted before it.
-                for earlier in config.requests.all() where earlier.isForOneFile && earlier.areaId == areaId && earlier.conversationId == conversationId {
-                    atMs = max(atMs, earlier.createdMs + 1)
+                // Later than all the person saw: only what came after the delete can keep the conversation. Also than what comes into
+                // this file from another one of the conversation, deleted before it.
+                let atMs = time(ofChangeTo: outline, nowMs: nowMs) {
+                    $0.areaId == areaId && ($0.path == rel || $0.isForOneFile && $0.conversationId == conversationId)
                 }
                 var request = FilesRequest(areaId: areaId, createdMs: atMs, action: .deleteConversation, path: rel, conversationId: conversationId)
                 // When it cannot be told here, FlowDown looks for others itself.
@@ -2643,9 +2654,16 @@
                 let step = try FilesConversationChange.importPackage(source, root: convRoot) { target, write in
                     try DataAreaFiles.writing(target, options: .forMerging, write)
                 }
-                guard case let .imported(result) = step else { return }
-                imported = result
-                target = result.package
+                switch step {
+                case let .imported(result):
+                    imported = result
+                    target = result.package
+                case let .notDownloaded(url):
+                    // Only written down is it taken in later.
+                    guard area.copy != nil else { throw notDownloaded(url) }
+                    // The conversation it goes into, which iCloud still has.
+                    if url.pathExtension == ConversationFileFormat.packageExtension { target = url }
+                }
             }
             if let areaId = area.copy?.areaId {
                 guard let path = FDConvStore.relativePath(ofPackage: target, root: convRoot) else {
@@ -2742,7 +2760,7 @@
 
         /// The time of a change made now to `model`: later than what it says.
         private func time(ofChangeTo model: FilesModelPayload?) -> Int64 {
-            max(ConversationTimestamp.milliseconds(of: config.now()), (model?.effectiveModifiedMs ?? 0) + 1)
+            max(ConversationTimestamp.milliseconds(of: config.now()), ConversationTimestamp.after(model?.effectiveModifiedMs ?? 0))
         }
 
         /// Every model that is not deleted. One that cannot be handed out is listed too, and opening it tells why.
@@ -2949,7 +2967,7 @@
             }
 
             if let areaId = area.copy?.areaId {
-                let refusedMs = area.copy?.refusedModels[fileName]?.modifiedMs.map { $0 + 1 } ?? 0
+                let refusedMs = area.copy?.refusedModels[fileName]?.modifiedMs.map(ConversationTimestamp.after) ?? 0
                 let atMs = max(time(ofChangeTo: try? changeableCloudModelIfHere(at: realURL)), refusedMs)
                 try change(FilesRequest(areaId: areaId, createdMs: atMs, action: .deleteModel, path: fileName)) { _ in
                     try Self.removeFromCopy(realURL)

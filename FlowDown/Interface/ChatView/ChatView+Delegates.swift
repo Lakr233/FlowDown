@@ -32,9 +32,20 @@ extension ChatView: RichEditorView.Delegate {
         }
         // The models are not there for a moment while the data area is switched. What is sent waits until they are.
         let isSwitching = DataAreaSwitchCoordinator.shared.isHoldingChats
+        let hasNoFileModels = ModelManager.shared.localModels.value.isEmpty && ModelManager.shared.cloudModels.value.isEmpty
+        // What comes with the system may have been switched on, or got ready, after the selection at launch.
+        if !isSwitching, hasNoFileModels { onRichEditorRequestAutomaticModelSelection() }
         guard let modelID = isSwitching ? ModelManager.ModelIdentifier.defaultModelForConversation : modelIdentifier(), !modelID.isEmpty else {
-            let hasNoModels = ModelManager.shared.localModels.value.isEmpty && ModelManager.shared.cloudModels.value.isEmpty
-            if hasNoModels {
+            let cloudCenter = PrivateCloudComputeCenter.shared
+            // Never selected by itself: with it the chat leaves the device. The menu a tap opens asks for it.
+            if hasNoFileModels, cloudCenter.isListedInModelMenu, cloudCenter.isAvailable, #available(iOS 17.4, macCatalyst 17.4, *) {
+                completion(false)
+                let picker = editor.quickSettingBar.modelPicker
+                // After the editor takes touches again.
+                Task { @MainActor in picker.performPrimaryAction() }
+                return
+            }
+            if hasNoFileModels {
                 parentViewController?.presentSimpleAlert(title: "Error", message: "You need to add a model to use.", cancel: "Cancel", confirm: "Add Model") {
                     SettingController.setNextEntryPage(.modelManagement)
                     self.parentViewController?.present(SettingController(), animated: true)

@@ -372,6 +372,7 @@ extension SettingController.SettingContent {
             Task { await loadSetAsideDatabases() }
             Task {
                 await LegacyDataCleanup.lookWhetherSignedOut()
+                await LegacyDataCleanup.lookWhoIsSignedIn(defaults: currentCleanupDependencies.defaults)
                 applyLegacyDataRows(DataAreaMigrationCoordinator.shared.uiSnapshot.value)
             }
         }
@@ -656,12 +657,22 @@ extension SettingController.SettingContent {
                 }
                 // Another one's old data was not checked.
                 let account = await DataAreaMigrationCoordinator.shared.oldICloudAccount()
-                await MainActor.run { OldDataDeletionRun.shared.progress.value.isOnlyOnDevice = isSignedOut }
+                let keepsDatabase = isSignedOut ? false : await Task.detached { DataAreaMigrationCoordinator.shared.isOldDatabaseOfAnotherAccount }.value
+                await MainActor.run {
+                    let progress = OldDataDeletionRun.shared.progress
+                    (progress.value.isOnlyOnDevice, progress.value.isHistoryErased) = (isSignedOut, asked.isHistoryErased)
+                    progress.value.isOnlyInICloud = keepsDatabase
+                }
                 // Deletes the only copy of what 5.x wrote since, unless that is moved first, or was counted in the question.
                 if !skipCheck {
                     do {
+                        // Another account may have signed in since the question, which did not say that anything goes unread.
+                        if !isSignedOut, !asked.isHistoryErased, await DataAreaMigrationCoordinator.shared.isOldHistoryErased() != false {
+                            throw LegacyDataCleanupError.notChecked
+                        }
                         try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion(
-                            isSignedOut: isSignedOut, mayBeUnreadable: asked.isDatabaseUnreadable, writtenSinceErase: asked.writtenSinceErase,
+                            isSignedOut: isSignedOut, keepsDatabase: keepsDatabase, mayBeUnreadable: asked.isDatabaseUnreadable,
+                            writtenSinceErase: asked.writtenSinceErase,
                         ) { count in
                             DispatchQueue.main.async { OldDataDeletionRun.shared.progress.value.itemsRead = count }
                         }
@@ -674,7 +685,7 @@ extension SettingController.SettingContent {
                     }
                 }
                 try await LegacyDataCleanup.deleteLegacyData(
-                    using: dependencies, isSignedOut: isSignedOut,
+                    using: dependencies, isSignedOut: isSignedOut, keepsDatabase: keepsDatabase, account: account,
                     isSameAccount: { await DataAreaAccountIdentity.tokensEqual(account, DataAreaMigrationCoordinator.shared.oldICloudAccount()) },
                 ) { step in
                     await MainActor.run { OldDataDeletionRun.shared.progress.value.step = step }

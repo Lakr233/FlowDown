@@ -97,6 +97,9 @@ public enum ConversationTimestamp {
         return text.count >= width ? text : String(repeating: "0", count: width - text.count) + text
     }
 
+    /// Just after `ms`. A damaged file, or one made to do harm, can say the largest number there is.
+    public static func after(_ ms: Int64) -> Int64 { ms == .max ? .max : ms + 1 }
+
     /// Time for a new entry: never earlier than its parent (`max(now, parent + 1 ms)`).
     public static func nextMilliseconds(now: Date = .now, parentTimestamp: String?) -> Int64 {
         let current = milliseconds(of: now)
@@ -198,6 +201,27 @@ public struct ConversationFileContents: Sendable {
             if start < bytes.count { handle(bytes.count) }
         }
         return ConversationFileContents(header: header, lines: lines, skippedLineNumbers: skipped)
+    }
+
+    /// Reads the file at `url` in parts of whole lines, as `parse` reads it at once, for a process with little memory. Only the first
+    /// line of a file can be its header.
+    public static func readParts(ofFileAt url: URL, size: Int = 1 << 18, _ body: (ConversationFileContents) throws -> Void) throws {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var rest = Data(), isStart = true, isAtEnd = false
+        while !isAtEnd {
+            try autoreleasepool {
+                let read = try handle.read(upToCount: size) ?? Data()
+                isAtEnd = read.isEmpty
+                let end = isAtEnd ? nil : read.lastIndex(of: 0x0A)
+                guard isAtEnd || end != nil else { return rest.append(read) }
+                var part = parse(rest + read[..<(end.map { $0 + 1 } ?? read.endIndex)])
+                rest = end.map { Data(read[($0 + 1)...]) } ?? Data()
+                if !isStart { part.header = nil }
+                if part.header != nil || !part.lines.isEmpty { isStart = false }
+                try body(part)
+            }
+        }
     }
 
     /// The file bytes: header, then every line, each followed by `\n`.

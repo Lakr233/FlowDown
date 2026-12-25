@@ -620,4 +620,40 @@ struct SmallFilesManagersTests {
             #expect(names() == ["Elsewhere", "Elsewhere", "Elsewhere"])
         }
     }
+
+    @Test @MainActor
+    func `files that say the largest numbers there are can still be changed`() async throws {
+        try await SyncedDevice.with("largest-numbers") { device in
+            let area = try await device.open()
+            let first = ChatTemplate(name: "First", avatar: Data(), prompt: "p", inheritApplicationPrompt: true)
+            try await ConvTest.runOffMain {
+                try SmallFileStore.save(ChatTemplateFile(
+                    id: first.id, name: "First", avatar: Data(), prompt: "p", inheritApplicationPrompt: true, sortIndex: .max, creation: .now, modified: .now, modifiedMs: .max,
+                ), in: area)
+                try SmallFileStore.save(CloudModelFile(
+                    objectId: "largest", deviceId: "d", model_identifier: "m", model_list_endpoint: "", creation: .now, modified: .now,
+                    endpoint: "https://largest.example.invalid/v1/chat/completions", name: "First", modifiedMs: .max,
+                ), in: area)
+                try SmallFileStore.save(MCPServerFile(objectId: "largest-mcp", deviceId: "d", name: "First", endpoint: "https://largest.example.invalid/mcp", modifiedMs: .max), in: area)
+            }
+            await SmallFilesCoordinator.shared.reloadNow()
+            var changed = try #require(ChatTemplateManager.shared.template(for: first.id))
+            changed.name = "Changed"
+            ChatTemplateManager.shared.update(changed)
+            let second = ChatTemplate(name: "Second", avatar: Data(), prompt: "p", inheritApplicationPrompt: true)
+            ChatTemplateManager.shared.addTemplate(second)
+            let model = try #require(ModelManager.shared.cloudModels.value.first { $0.objectId == "largest" })
+            ModelManager.shared.editCloudModel(identifier: model.id) { $0.update(\.name, to: "Changed") }
+            let server = try #require(MCPService.shared.servers.value.first { $0.objectId == "largest-mcp" })
+            MCPService.shared.edit(identifier: server.id) { $0.update(\.name, to: "Changed") }
+            await SmallFilesCoordinator.shared.waitForPendingWrites()
+            await device.settle()
+            await SmallFilesCoordinator.shared.reloadNow()
+
+            #expect(ChatTemplateManager.shared.template(for: first.id)?.name == "Changed")
+            #expect(ChatTemplateManager.shared.template(for: second.id) != nil)
+            #expect(ModelManager.shared.cloudModel(identifier: model.id)?.name == "Changed")
+            #expect(MCPService.shared.server(with: server.id)?.name == "Changed")
+        }
+    }
 }

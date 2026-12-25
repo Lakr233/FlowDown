@@ -52,12 +52,18 @@ final class WelcomeFlow {
         presenter.present(container, animated: true)
     }
 
-    func showSync() {
+    /// Tests answer in its place.
+    var isSyncOffered: () async -> Bool = { await WelcomeSyncPage.isOffered() }
+
+    /// `bar`: the one that was tapped. Its button is busy until the next page is there.
+    func showSync(from bar: WelcomeActionBar? = nil) {
         guard !decidingSync else { return }
         decidingSync = true
+        bar?.primaryButton.configuration?.showsActivityIndicator = true
         Task {
-            let offered = await WelcomeSyncPage.isOffered()
+            let offered = await isSyncOffered()
             decidingSync = false
+            bar?.primaryButton.configuration?.showsActivityIndicator = false
             if offered { push(WelcomeSyncPage(flow: self)) } else { showCaution() }
         }
     }
@@ -348,16 +354,30 @@ final class WelcomeSyncPage: UIViewController {
 
     static func offersSync(supported: Bool, enabled: Bool, accountStatus: CKAccountStatus?) -> Bool { supported && !enabled && accountStatus == .available }
 
-    static func isOffered(timeout _: Duration = .seconds(2)) async -> Bool {
+    /// Not offered when iCloud has not answered after `timeout`: the switch is in Settings too.
+    static func isOffered(timeout: Duration = .seconds(2)) async -> Bool {
         let env = ProcessInfo.processInfo.environment
         #if DEBUG
             if let fixture = env[fixtureKey] { return offersSync(supported: true, enabled: SyncSettings.isSyncEnabled, accountStatus: fixture == "available" ? .available : nil) }
         #endif
         guard !SyncSettings.isSyncEnabled, env["XCTestConfigurationFilePath"] == nil else { return false }
-        let areaEnv = await Task.detached(priority: .userInitiated) {
-            FDConvDataArea.currentEnvironment(syncEnabled: true)
-        }.value
-        return areaEnv.ubiquityContainer != nil && areaEnv.ubiquityIdentityToken != nil
+        return await answer(within: timeout) {
+            let areaEnv = FDConvDataArea.currentEnvironment(syncEnabled: true)
+            return areaEnv.ubiquityContainer != nil && areaEnv.ubiquityIdentityToken != nil
+        }
+    }
+
+    /// What `lookup` says, or no when it takes longer than `timeout`. It blocks its thread and cannot be cancelled,
+    /// so it is left behind (a task group would wait for it).
+    static func answer(within timeout: Duration, of lookup: @escaping @Sendable () -> Bool) async -> Bool {
+        let (answers, answer) = AsyncStream.makeStream(of: Bool.self, bufferingPolicy: .bufferingOldest(1))
+        DispatchQueue.global(qos: .userInitiated).async { answer.yield(lookup()) }
+        let timer = Task {
+            try? await Task.sleep(for: timeout)
+            answer.yield(false)
+        }
+        defer { timer.cancel() }
+        return await answers.first { _ in true } ?? false
     }
 
     override func viewDidLoad() {

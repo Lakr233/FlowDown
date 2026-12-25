@@ -408,9 +408,10 @@ struct OldAppUsedAgainTests {
             )
             page.loadViewIfNeeded()
             var result = Deletion(isOffered: page.deleteLegacyDataContainer?.isHidden == false, error: nil, isDatabaseGone: false, zoneDeletions: 0)
-            do { try await page.performLegacyDataDeletion() } catch {
-                result.error = error as? LegacyDataCleanupError ?? .notChecked
-            }
+            let (_, asked) = await LegacyDataCleanup.confirmation(), run = OldDataDeletionRun.shared
+            await run.start(onOwnPage: true, asked: asked) { try await page.performLegacyDataDeletion() }?.value
+            if case let .failed(error) = run.phase.value { result.error = error as? LegacyDataCleanupError ?? .notChecked }
+            run.forgetResult()
             result.isDatabaseGone = !FileManager.default.fileExists(atPath: oldDatabase.path)
             result.zoneDeletions = zoneDeletions.withLock { $0 }
             return result

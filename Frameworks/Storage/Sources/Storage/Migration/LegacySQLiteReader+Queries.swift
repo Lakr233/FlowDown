@@ -112,6 +112,36 @@ public extension LegacySQLiteReader {
         } ?? nil
     }
 
+    func legacyConversationDates(identifier: Conversation.ID) throws -> LegacyConversationSnapshot? {
+        let dates = try withConnection { db, schema, state -> LegacyConversationSnapshot?? in
+            // Both are read their own way.
+            guard state.damage == nil, !schema.isV1Table(Conversation.tableName) else { return nil }
+            try Self.requireColumns(["objectId", "conversationId", "creation", "modified", "removed"], in: Message.tableName, schema: schema)
+            guard let conversation = try Self.readV2ConversationRowExact(identifier: identifier, db: db, state: &state)
+                ?? Self.readV2ConversationRowCaseInsensitive(identifier: identifier, db: db, state: &state)
+            else { return .some(nil) }
+            let sql = "SELECT \"objectId\", \"creation\", \"modified\", \"removed\" FROM \"Message\" WHERE \"conversationId\" = ?"
+            let stmt = try Self.prepare(db, sql)
+            defer { sqlite3_finalize(stmt) }
+            try Self.bindText(stmt, index: 1, value: conversation.objectId)
+            var messages: [LegacyMessageRow] = []
+            while true {
+                let rc = sqlite3_step(stmt)
+                if rc == SQLITE_DONE { break }
+                guard rc == SQLITE_ROW else { throw Self.queryError(db, code: rc) }
+                let id = Self.columnString(stmt, 0)
+                try messages.append(LegacyMessageRow(
+                    objectId: id,
+                    creation: Self.requiredDate(stmt, 1, table: Message.tableName, objectId: id, column: "creation"),
+                    modified: Self.requiredDate(stmt, 2, table: Message.tableName, objectId: id, column: "modified"),
+                    role: "", removed: Self.columnBool(stmt, 3, default: false),
+                ))
+            }
+            return LegacyConversationSnapshot(conversation: conversation, messages: messages, attachments: [])
+        } ?? nil
+        return try dates ?? legacyConversationSnapshot(identifier: identifier)
+    }
+
     /// Resolves `model_id` metadata through `CloudModel` (identifier, endpoint host, API style only; never reads secrets).
     func legacyModelLookup(localModels: [String: String] = [:]) throws -> LegacyConversationConverter.ModelLookup {
         var table: [String: LegacyModelInfo] = [:]
@@ -973,7 +1003,7 @@ extension LegacySQLiteReader {
                 guard try isReadable(stmt, at: rowId, db: db), sqlite3_data_count(stmt) > 0,
                       var row = try? decodeMessageRow(stmt, isDamaged: true)
                 else { continue }
-                row.modified -= damagedAge
+                row.modified -= state.damagedRowAge
                 rows.append(row)
             }
             return rows
@@ -1037,7 +1067,7 @@ extension LegacySQLiteReader {
             var rows: [LegacyAttachmentRow] = []
             for rowId in try messageIds.flatMap({ try rowIds(in: Attachment.tableName, of: $0, db: db) }) {
                 guard try isReadable(stmt, at: rowId, db: db), sqlite3_data_count(stmt) > 0, var row = try? decodeAttachmentRow(stmt) else { continue }
-                row.modified -= damagedAge
+                row.modified -= state.damagedRowAge
                 rows.append(row)
             }
             return rows

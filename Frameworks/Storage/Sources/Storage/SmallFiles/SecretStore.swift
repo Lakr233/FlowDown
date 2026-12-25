@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import os
 import Security
@@ -17,6 +18,17 @@ public struct ModelSecret: Codable, Equatable, Sendable {
     /// The same for `model_list_endpoint`, which gets the same credentials. A version of FlowDown that does not know this
     /// field reads the rest and drops it when it writes; it is then trusted once more.
     public var boundModelListOrigin: String?
+    /// Set for a secret that only this device keeps: when the version of the model it belongs to was saved. Never in iCloud
+    /// Keychain. Other versions of FlowDown do not know it.
+    public var keptForMs: Int64?
+    /// Set beside `keptForMs`: `digest` of the secret for all devices that was there then. Another one there was entered since.
+    public var keptBeside: String?
+    /// Set beside `keptForMs` for what was changed around the key while that was not here: everything else is in the entry for all
+    /// devices, and is taken from there once it is here. A key kept beside it is used until then.
+    public var waitsForKey: Bool?
+    /// Set beside `keptForMs` when the person took away the key that only this device had: it goes on without one, and leaves the one
+    /// for all devices alone, until one is entered here or on another device.
+    public var isKeyLeftBlank: Bool?
 
     public enum CodingKeys: String, CodingKey {
         case token
@@ -28,6 +40,10 @@ public struct ModelSecret: Codable, Equatable, Sendable {
         case bodyFieldSecrets
         case boundEndpointOrigin
         case boundModelListOrigin
+        case keptForMs
+        case keptBeside
+        case waitsForKey
+        case isKeyLeftBlank
     }
 
     public init(
@@ -40,7 +56,15 @@ public struct ModelSecret: Codable, Equatable, Sendable {
         bodyFieldSecrets: [String: String]? = nil,
         boundEndpointOrigin: String? = nil,
         boundModelListOrigin: String? = nil,
+        keptForMs: Int64? = nil,
+        keptBeside: String? = nil,
+        waitsForKey: Bool? = nil,
+        isKeyLeftBlank: Bool? = nil,
     ) {
+        self.keptForMs = keptForMs
+        self.keptBeside = keptBeside
+        self.waitsForKey = waitsForKey
+        self.isKeyLeftBlank = isKeyLeftBlank
         self.token = token
         self.headers = headers
         self.endpointUserinfo = endpointUserinfo?.isEmpty == true ? nil : endpointUserinfo
@@ -72,6 +96,10 @@ public struct ModelSecret: Codable, Equatable, Sendable {
             bodyFieldSecrets: decodedBodyFieldSecrets,
             boundEndpointOrigin: decodedBoundEndpointOrigin,
             boundModelListOrigin: try c.decodeIfPresent(String.self, forKey: .boundModelListOrigin),
+            keptForMs: try c.decodeIfPresent(Int64.self, forKey: .keptForMs),
+            keptBeside: try c.decodeIfPresent(String.self, forKey: .keptBeside),
+            waitsForKey: try c.decodeIfPresent(Bool.self, forKey: .waitsForKey),
+            isKeyLeftBlank: try c.decodeIfPresent(Bool.self, forKey: .isKeyLeftBlank),
         )
     }
 
@@ -100,11 +128,17 @@ public struct ModelSecret: Codable, Equatable, Sendable {
         if let boundModelListOrigin, !boundModelListOrigin.isEmpty {
             try c.encode(boundModelListOrigin, forKey: .boundModelListOrigin)
         }
+        try c.encodeIfPresent(keptForMs, forKey: .keptForMs)
+        try c.encodeIfPresent(keptBeside, forKey: .keptBeside)
+        try c.encodeIfPresent(waitsForKey, forKey: .waitsForKey)
+        try c.encodeIfPresent(isKeyLeftBlank, forKey: .isKeyLeftBlank)
     }
 
-    /// True when no credential data is stored (neither token, headers, URL secrets, nor body-field secrets).
+    /// True when no credential data is stored (neither token, headers, URL secrets, nor body-field secrets), and nothing says
+    /// that there is none on purpose.
     public var isEmpty: Bool {
-        token.isEmpty
+        isKeyLeftBlank != true
+            && token.isEmpty
             && headers.isEmpty
             && (endpointUserinfo?.isEmpty ?? true)
             && (endpointQuerySecrets?.isEmpty ?? true)
@@ -123,6 +157,67 @@ public struct ModelSecret: Codable, Equatable, Sendable {
             || !(modelListEndpointQuerySecrets?.isEmpty ?? true)
             || !(bodyFieldSecrets?.isEmpty ?? true)
     }
+
+    /// The secrets that are not in a field of their own.
+    private var valuesInAddressesAndBody: Set<String> {
+        var values = Set([endpointUserinfo, modelListEndpointUserinfo].compactMap(\.self))
+        for more in [endpointQuerySecrets, modelListEndpointQuerySecrets, bodyFieldSecrets] { values.formUnion((more ?? [:]).values) }
+        return values
+    }
+
+    func hasSameKeys(as other: ModelSecret) -> Bool {
+        token == other.token && headers == other.headers && valuesInAddressesAndBody == other.valuesInAddressesAndBody
+    }
+
+    /// Of the key: the token, or everything where there is none. Only for the Keychain, never for a file or a log.
+    var digest: String {
+        guard token.isEmpty else { return SecretStore.digest(of: [token]) }
+        var secrets = [token]
+        for name in headers.keys.sorted() { secrets += [name, headers[name] ?? ""] }
+        return SecretStore.digest(of: secrets + [""] + valuesInAddressesAndBody.sorted())
+    }
+
+    /// Takes over what `own` has in the addresses and the body.
+    fileprivate mutating func addAddressAndBodySecrets(of own: ModelSecret) {
+        func value(_ mine: String?, _ here: String?) -> String? { mine?.isEmpty == false ? mine : here }
+        func values(_ mine: [String: String]?, _ here: [String: String]?) -> [String: String]? {
+            guard let mine, !mine.isEmpty else { return here }
+            return (here ?? [:]).merging(mine) { $1.isEmpty ? $0 : $1 }
+        }
+        endpointUserinfo = value(own.endpointUserinfo, endpointUserinfo)
+        endpointQuerySecrets = values(own.endpointQuerySecrets, endpointQuerySecrets)
+        modelListEndpointUserinfo = value(own.modelListEndpointUserinfo, modelListEndpointUserinfo)
+        modelListEndpointQuerySecrets = values(own.modelListEndpointQuerySecrets, modelListEndpointQuerySecrets)
+        bodyFieldSecrets = values(own.bodyFieldSecrets, bodyFieldSecrets)
+    }
+
+    /// Nothing in it that `other` does not have.
+    private func isPart(of other: ModelSecret) -> Bool {
+        headers.allSatisfy { other.headers[$0.key] == $0.value } && valuesInAddressesAndBody.isSubset(of: other.valuesInAddressesAndBody)
+    }
+
+    /// This device's own secret once the app saved the model again, with `saved` in it. Nil when the person entered another key: the
+    /// entry for all devices has one that was never seen here, and nothing less may take its place.
+    /// It stays bound to its servers: on another one the person is asked.
+    public func goingOn(with saved: ModelSecret, from oldMs: Int64, to newMs: Int64) -> ModelSecret? {
+        guard let keptForMs else { return nil }
+        let isSame = hasSameKeys(as: saved)
+        // Without a token the key is in a header, an address or the body.
+        let isStillThere = !token.isEmpty || (isKeyLeftBlank != true && expectsSecret && isPart(of: saved))
+        let isSameKey = isSame || (token == saved.token && isStillThere)
+        // The key was taken away here, or was already.
+        let isLeftBlank = saved.token.isEmpty && (isKeyLeftBlank == true || !token.isEmpty || (!isSame && saved.isPart(of: self)))
+        guard isSameKey || isLeftBlank else { return nil }
+        var next = saved
+        if isSameKey { (next.boundEndpointOrigin, next.boundModelListOrigin) = (boundEndpointOrigin, boundModelListOrigin) }
+        // One that only stands in for the key of a newer version goes on doing that.
+        next.keptForMs = oldMs <= keptForMs || !isSame ? newMs : keptForMs
+        next.keptBeside = keptBeside
+        // A key without a token is among what would go on with another one: it must not take the place of that.
+        next.waitsForKey = isSame || (isSameKey && token.isEmpty) ? waitsForKey : isSameKey ? true : nil
+        next.isKeyLeftBlank = isLeftBlank ? true : nil
+        return next
+    }
 }
 
 /// Alias for `ModelSecret` used by Files-exposure sanitization and endpoint-origin binding APIs.
@@ -132,9 +227,17 @@ public typealias CloudModelSecret = ModelSecret
 /// Never logged or written into data-area `.fdmcp` files (mapping section 2.6, 3; Ato question 1).
 public struct MCPSecret: Codable, Equatable, Sendable {
     public var header: String
+    /// The server the header is for, and when the version it belongs to was saved: only for a header that only this device
+    /// keeps, as `ModelSecret.keptForMs` and `keptBeside`.
+    public var boundEndpointOrigin: String?
+    public var keptForMs: Int64?
+    public var keptBeside: String?
 
-    public init(header: String = "") {
+    public init(header: String = "", boundEndpointOrigin: String? = nil, keptForMs: Int64? = nil, keptBeside: String? = nil) {
         self.header = header
+        self.boundEndpointOrigin = boundEndpointOrigin
+        self.keptForMs = keptForMs
+        self.keptBeside = keptBeside
     }
 
     public var isEmpty: Bool { header.isEmpty }
@@ -370,6 +473,10 @@ public final class SecretStore: @unchecked Sendable {
 
     public let backend: any KeychainBackend
     private let didLogSyncFallback = OSAllocatedUnfairLock(initialState: false)
+    /// The items of which this device keeps nothing of its own: only `writeOnThisDevice` changes that, so they are not looked
+    /// for at every read. `ownLock` is held from the read or write until this says the same.
+    private var withoutOwn: Set<String> = []
+    private let ownLock = NSLock()
 
     public init(backend: any KeychainBackend = SystemKeychainBackend()) {
         self.backend = backend
@@ -378,22 +485,101 @@ public final class SecretStore: @unchecked Sendable {
     // MARK: Cloud Models
 
     /// Reads `{token, headers}` for `modelId` live from Keychain (synchronizable first, then local fallback).
-    /// Never caches a nil result.
+    /// Never caches a nil result. Without what only this device keeps: `readModelSecret(for file:)` is what to use.
     public func readModelSecret(for modelId: String) -> ModelSecret? {
         guard !modelId.isEmpty else { return nil }
         guard let data = readRaw(service: Self.modelSecretService, account: modelId) else { return nil }
-        guard let decoded = try? JSONDecoder().decode(ModelSecret.self, from: data), !decoded.isEmpty else {
+        guard let decoded = try? JSONDecoder().decode(ModelSecret.self, from: data), !decoded.isEmpty, decoded.keptForMs == nil else {
             return nil
         }
         return decoded
     }
 
+    /// The secret that goes with `file`: the one only this device keeps, if it is in use, else the one for all devices.
+    /// Either may be for another server (`CloudModelSecretSanitizer.originMismatch`): the person is asked before it is sent.
+    public func readModelSecret(for file: CloudModelFile) -> ModelSecret? {
+        ownModelSecret(inUseFor: file) ?? readModelSecret(for: file.objectId)
+    }
+
+    /// What only this device keeps (`keptForMs`).
+    public func ownModelSecret(for modelId: String) -> ModelSecret? {
+        guard let own: ModelSecret = readOnThisDevice(service: Self.modelSecretService, account: modelId), !own.isEmpty else { return nil }
+        return own
+    }
+
+    /// It is used for the version it belongs to, beside the key that iCloud Keychain had then, unless only that one is for the
+    /// server in `file`; and for a newer version until the key of that is here.
+    public func ownModelSecret(inUseFor file: CloudModelFile) -> ModelSecret? {
+        guard file.hasSecret != false, let own = ownModelSecret(for: file.objectId), let keptForMs = own.keptForMs else { return nil }
+        guard let stored = readModelSecret(for: file.objectId) else { return own }
+        guard own.isKeyLeftBlank == true else { return inUse(own, keptForMs, for: file, beside: stored) }
+        // Until another key is entered elsewhere, none is sent from here.
+        guard own.keptBeside == nil || own.keptBeside == stored.digest else { return nil }
+        var blank = inUse(own, keptForMs, for: file, beside: stored) ?? stored
+        (blank.token, blank.keptForMs, blank.keptBeside, blank.isKeyLeftBlank) = ("", keptForMs, stored.digest, true)
+        return blank
+    }
+
+    private func inUse(_ own: ModelSecret, _ keptForMs: Int64, for file: CloudModelFile, beside stored: ModelSecret) -> ModelSecret? {
+        guard file.effectiveModifiedMs <= keptForMs else { return nil }
+        let isForOtherServer = CloudModelSecretSanitizer.originMismatch(of: file, secret: own) != nil
+        if own.keptBeside == stored.digest {
+            let isStoredForThisServer = stored.boundEndpointOrigin != nil && CloudModelSecretSanitizer.originMismatch(of: file, secret: stored) == nil
+            return isForOtherServer && isStoredForThisServer ? nil : own
+        }
+        guard own.waitsForKey == true, own.token.isEmpty || !isForOtherServer else { return nil }
+        var whole = stored
+        whole.headers.merge(own.headers) { $1 }
+        whole.addAddressAndBodySecrets(of: own)
+        (whole.keptForMs, whole.keptBeside) = (keptForMs, stored.digest)
+        return whole
+    }
+
+    /// Keeps the key in `file`, which still has it (a row of 5.x), for this device when the stored one is another: that is of
+    /// another device, whose file may be newer. True when this device goes on with its own.
+    public func keepModelSecretBesideAnother(of file: CloudModelFile) throws -> Bool {
+        if hasOwn(ownModelSecret(for: file.objectId)?.keptForMs, of: file) { return true }
+        guard let stored = readModelSecret(for: file.objectId), stored.expectsSecret,
+              let secret = CloudModelSecretSanitizer.sanitize(file, isInAppEdit: true).secret,
+              CloudModelSecretSanitizer.originMismatch(of: file, secret: stored) != nil || !stored.hasSameKeys(as: secret)
+        else { return false }
+        return try keepModelSecretOnThisDevice(of: file)
+    }
+
+    /// The same without looking at the stored one. False when there is nothing to keep, or no place for it: without iCloud
+    /// Keychain the entry of this device is the one in use.
+    @discardableResult
+    public func keepModelSecretOnThisDevice(of file: CloudModelFile) throws -> Bool {
+        if hasOwn(ownModelSecret(for: file.objectId)?.keptForMs, of: file) { return true }
+        // Bound to no server, it could go anywhere.
+        guard var secret = CloudModelSecretSanitizer.sanitize(file, isInAppEdit: true).secret, secret.expectsSecret, secret.boundEndpointOrigin != nil
+        else { return false }
+        (secret.keptForMs, secret.keptBeside) = (file.effectiveModifiedMs, readModelSecret(for: file.objectId)?.digest)
+        return try writeOnThisDevice(secret, service: Self.modelSecretService, account: file.objectId)
+    }
+
+    /// The app saved `file` again without its key being touched: what only this device keeps goes on with it.
+    public func goOnWithOwnModelSecret(from file: CloudModelFile, to newMs: Int64) {
+        guard let own = ownModelSecret(inUseFor: file), let next = own.goingOn(with: own, from: file.effectiveModifiedMs, to: newMs), next != own else { return }
+        goOnOnThisDevice(next, service: Self.modelSecretService, account: file.objectId)
+    }
+
+    /// Every key of the model on this device, in use or not.
+    public func allModelSecrets(for modelId: String) -> [ModelSecret] {
+        [ownModelSecret(for: modelId), readModelSecret(for: modelId)].compactMap(\.self)
+    }
+
     /// Writes `{token, headers}` for `modelId` to iCloud Keychain (with local fallback on entitlement error), or
-    /// deletes the item when `secret` is nil or empty.
+    /// deletes the item when `secret` is nil or empty. One that only this device keeps stays here, with its secrets in the
+    /// addresses and the body: beside the key for all devices they could go to the server that one is for.
     public func writeModelSecret(_ secret: ModelSecret?, for modelId: String) throws {
         guard !modelId.isEmpty else { return }
         guard let secret, !secret.isEmpty else {
             try deleteModelSecret(for: modelId)
+            return
+        }
+        guard secret.keptForMs == nil else {
+            _ = try writeOnThisDevice(secret, service: Self.modelSecretService, account: modelId)
             return
         }
         let data = try encodeJSON(secret)
@@ -415,17 +601,61 @@ public final class SecretStore: @unchecked Sendable {
     // MARK: MCP Servers
 
     /// Reads the MCP header string for `serverId` live from Keychain (synchronizable first, then local fallback).
-    /// Never caches a nil result.
+    /// Never caches a nil result. Without what only this device keeps, as for a model.
     public func readMCPHeader(for serverId: String) -> String? {
         guard !serverId.isEmpty else { return nil }
         guard let data = readRaw(service: Self.mcpHeaderService, account: serverId), !data.isEmpty else { return nil }
         if let decoded = try? JSONDecoder().decode(MCPSecret.self, from: data) {
-            return decoded.header.isEmpty ? nil : decoded.header
+            return decoded.header.isEmpty || decoded.keptForMs != nil ? nil : decoded.header
         }
         if let raw = String(data: data, encoding: .utf8), !raw.isEmpty {
             return raw
         }
         return nil
+    }
+
+    /// The header that goes with `file`, as for a model. Nobody is asked about a tool server: what only this device keeps is not
+    /// used for another address.
+    public func readMCPHeader(for file: MCPServerFile) -> String? {
+        ownMCPSecret(inUseFor: file)?.header ?? readMCPHeader(for: file.objectId)
+    }
+
+    public func ownMCPSecret(for serverId: String) -> MCPSecret? {
+        guard let own: MCPSecret = readOnThisDevice(service: Self.mcpHeaderService, account: serverId), !own.isEmpty else { return nil }
+        return own
+    }
+
+    public func ownMCPSecret(inUseFor file: MCPServerFile) -> MCPSecret? {
+        guard file.hasSecret != false, let own = ownMCPSecret(for: file.objectId), let keptForMs = own.keptForMs,
+              own.boundEndpointOrigin == CloudModelSecretSanitizer.normalizedEndpointOrigin(of: file.endpoint)
+        else { return nil }
+        guard let stored = readMCPHeader(for: file.objectId) else { return own }
+        return file.effectiveModifiedMs <= keptForMs && own.keptBeside == Self.digest(of: [stored]) ? own : nil
+    }
+
+    public func keepMCPHeaderBesideAnother(of file: MCPServerFile) throws -> Bool {
+        if hasOwn(ownMCPSecret(for: file.objectId)?.keptForMs, of: file) { return true }
+        guard let stored = readMCPHeader(for: file.objectId), stored != file.header else { return false }
+        return try keepMCPHeaderOnThisDevice(of: file)
+    }
+
+    @discardableResult
+    public func keepMCPHeaderOnThisDevice(of file: MCPServerFile) throws -> Bool {
+        if hasOwn(ownMCPSecret(for: file.objectId)?.keptForMs, of: file) { return true }
+        guard ModelContextServer.expectsSecret(header: file.header), let origin = CloudModelSecretSanitizer.normalizedEndpointOrigin(of: file.endpoint)
+        else { return false }
+        let beside = readMCPHeader(for: file.objectId).map { Self.digest(of: [$0]) }
+        let secret = MCPSecret(header: file.header, boundEndpointOrigin: origin, keptForMs: file.effectiveModifiedMs, keptBeside: beside)
+        return try writeOnThisDevice(secret, service: Self.mcpHeaderService, account: file.objectId)
+    }
+
+    /// As for a model, but a new address is the person's own doing, and they see the header with it.
+    public func goOnWithOwnMCPHeader(from file: MCPServerFile, to newMs: Int64, endpoint: String) {
+        guard let own = ownMCPSecret(inUseFor: file), let keptForMs = own.keptForMs else { return }
+        var next = own
+        next.boundEndpointOrigin = CloudModelSecretSanitizer.normalizedEndpointOrigin(of: endpoint)
+        next.keptForMs = file.effectiveModifiedMs <= keptForMs ? newMs : keptForMs
+        if next != own { goOnOnThisDevice(next, service: Self.mcpHeaderService, account: file.objectId) }
     }
 
     /// Writes the MCP header string for `serverId` to iCloud Keychain (with local fallback on entitlement error), or
@@ -520,6 +750,51 @@ public final class SecretStore: @unchecked Sendable {
             Logger.database.errorFile("[Keychain] local read failed for \(service): \(error.logCode)")
             return nil
         }
+    }
+
+    /// What only this device keeps (`keptForMs`), not an entry it has for want of iCloud Keychain.
+    private func readOnThisDevice<T: Decodable>(service: String, account: String) -> T? {
+        guard !account.isEmpty else { return nil }
+        return ownLock.withLock {
+            guard !withoutOwn.contains(service + account), case let .success(data) = backend.read(service: service, account: account, synchronizable: false)
+            else { return nil }
+            guard let data, (try? JSONDecoder().decode(Kept.self, from: data))?.keptForMs != nil else {
+                withoutOwn.insert(service + account)
+                return nil
+            }
+            return try? JSONDecoder().decode(T.self, from: data)
+        }
+    }
+
+    fileprivate static func digest(of secrets: [String]) -> String {
+        let data = (try? JSONEncoder().encode(secrets)) ?? Data()
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func hasOwn(_ keptForMs: Int64?, of file: some SmallFilePayload) -> Bool {
+        keptForMs.map { $0 >= file.effectiveModifiedMs } ?? false
+    }
+
+    private func goOnOnThisDevice(_ secret: some Encodable, service: String, account: String) {
+        do { _ = try writeOnThisDevice(secret, service: service, account: account) } catch {
+            Logger.database.errorFile("[Keychain] cannot go on with what this device keeps for \(service): \(error.logCode)")
+        }
+    }
+
+    private struct Kept: Decodable { var keptForMs: Int64? }
+
+    /// Writes what only this device keeps. False when the entry of this device is the one for all devices, for want of iCloud
+    /// Keychain: that one stays.
+    private func writeOnThisDevice(_ secret: some Encodable, service: String, account: String) throws -> Bool {
+        let isBeside = if case .success(_?) = backend.read(service: service, account: account, synchronizable: true) { true } else { false }
+        if !isBeside, let there = try backend.read(service: service, account: account, synchronizable: false).get(),
+           (try? JSONDecoder().decode(Kept.self, from: there))?.keptForMs == nil { return false }
+        let data = try encodeJSON(secret)
+        try ownLock.withLock {
+            withoutOwn.remove(service + account)
+            try backend.write(data, service: service, account: account, synchronizable: false, accessible: Self.defaultAccessible).get()
+        }
+        return true
     }
 
     private func writeRaw(_ data: Data, service: String, account: String) throws {

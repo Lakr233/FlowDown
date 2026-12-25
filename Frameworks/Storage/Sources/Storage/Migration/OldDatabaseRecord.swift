@@ -35,6 +35,8 @@ public struct OldDatabaseRecord: Codable, Equatable, Sendable {
     /// The database as it was when everything in it was moved, or erased, with nothing left over: only that one may be deleted
     /// without the person being told what is lost with it.
     public var moved: OldDatabaseFingerprint?
+    /// The database as it was when it turned out to be damaged where the check of the database sees nothing.
+    public var hiddenDamage: OldDatabaseFingerprint?
 
     public init(
         version: Int = currentVersion,

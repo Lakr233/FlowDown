@@ -105,6 +105,9 @@ public struct MigrationState: Codable, Equatable, Sendable {
     /// moved into it then and without a package now was deleted there, and is not made again. By `local`, what is not to be made
     /// again on this device once sync is turned off (`leaveOut`).
     public var completedConversationsByArea: [String: [String: Int64]]?
+    /// By data area, which of its `completedConversations` may still have to be moved although they have a deletion marker. 6.0.1
+    /// counted each of those as moved, also one 5.x went on with after the delete. No entry: nobody looked yet. Empty: all done.
+    public var deletionsToCompare: [String: Set<String>]?
     /// `"<kind>:<lowerId>" -> failure record` (auto-retried up to 3 launches; manual retry ignores cap).
     public var failedItems: [String: MigrationFailureRecord]
     /// The failure keys of what can only be moved once a file of this version is downloaded from iCloud. As long as there is one,
@@ -122,6 +125,11 @@ public struct MigrationState: Codable, Equatable, Sendable {
     /// Set when the old database is damaged and only what can be read of it was moved: what is lost, as far as it did not come
     /// from elsewhere, like the old iCloud history.
     public var oldDatabaseDamage: LegacyDatabaseDamage?
+    /// Those of `completedConversations` that were read before the old database turned out to be damaged where the check sees nothing:
+    /// a part of them may not have been found. Each is read once more.
+    public var conversationsToReadAgain: Set<String>?
+    /// `DataAreaMigrationOrchestrator.putBackLostSecrets` went through everything.
+    public var lookedForLostSecrets: Bool?
 
     public init(
         version: Int = currentVersion,
@@ -202,6 +210,19 @@ public struct MigrationState: Codable, Equatable, Sendable {
     /// The conversations moved into the data area `areaIdentity` so far, also while another one is in use.
     public func completedConversations(inArea areaIdentity: String) -> [String: Int64] {
         matchesAreaIdentity(areaIdentity) ? completedConversations : completedConversationsByArea?[areaIdentity] ?? [:]
+    }
+
+    /// Whether some conversations with a deletion marker were never compared with the old database.
+    public func hasDeletionsToCompare(inArea areaIdentity: String) -> Bool {
+        matchesAreaIdentity(areaIdentity) && deletionsToCompare?[areaIdentity]?.isEmpty != true
+    }
+
+    /// Up to when the rows of a conversation with a deletion marker were compared with it; nil when they were not.
+    func comparedMs(_ lowerId: String) -> Int64? {
+        guard let area = targetAreaIdentity, let left = deletionsToCompare?[area], !left.contains(lowerId),
+              failedItems[Self.failureKey(kind: .conversation, id: lowerId)] == nil
+        else { return nil }
+        return completedConversations[lowerId]
     }
 
     // MARK: Legacy Pull Completion
@@ -338,6 +359,8 @@ public struct MigrationState: Codable, Equatable, Sendable {
         conversationsCompleted = false
         completedSmallFiles = [:]
         completedConversations = completedBefore
+        // Whatever is moved from now on is compared at once.
+        if completedBefore.isEmpty { deletionsToCompare = (deletionsToCompare ?? [:]).merging([areaIdentity: []]) { $1 } }
         failedItems = [:]
         itemsNotDownloaded = nil
         deviceConversationCount = nil
@@ -346,6 +369,7 @@ public struct MigrationState: Codable, Equatable, Sendable {
         deviceConversationTotal = nil
         addedConversationTotal = nil
         oldDatabaseDamage = nil
+        conversationsToReadAgain = nil
     }
 }
 
@@ -421,11 +445,15 @@ public enum MigrationStateStore {
                 current.deviceConversationTotal = snapshot.deviceConversationTotal ?? current.deviceConversationTotal
                 current.addedConversationTotal = snapshot.addedConversationTotal ?? current.addedConversationTotal
                 current.oldDatabaseDamage = snapshot.oldDatabaseDamage
+                current.conversationsToReadAgain = snapshot.conversationsToReadAgain
                 for (key, ms) in snapshot.completedSmallFiles {
                     current.completedSmallFiles[key] = max(current.completedSmallFiles[key] ?? .min, ms)
                 }
                 for (key, ms) in snapshot.completedConversations {
                     current.completedConversations[key] = max(current.completedConversations[key] ?? .min, ms)
+                }
+                if let left = snapshot.deletionsToCompare {
+                    current.deletionsToCompare = (current.deletionsToCompare ?? [:]).merging(left) { $0.intersection($1) }
                 }
                 for key in touchedFailureKeys {
                     if let record = snapshot.failedItems[key] {

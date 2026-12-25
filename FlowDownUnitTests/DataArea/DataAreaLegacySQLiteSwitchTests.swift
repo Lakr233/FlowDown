@@ -134,7 +134,7 @@ struct DataAreaLegacySQLiteSwitchTests {
                 $0.update(\.creation, to: baseDate.addingTimeInterval(101))
             }
             _ = try seeder.attachmentMake(with: m1.objectId) {
-                $0.update(\.type, to: "document")
+                $0.update(\.type, to: "text")
                 $0.update(\.name, to: "wal-brief.txt")
                 $0.update(\.representedDocument, to: "Attached text")
                 $0.update(\.creation, to: baseDate.addingTimeInterval(101.5))
@@ -159,7 +159,7 @@ struct DataAreaLegacySQLiteSwitchTests {
                 $0.update(\.creation, to: baseDate.addingTimeInterval(91))
             }
             _ = try seeder.attachmentMake(with: fbMsg.objectId) {
-                $0.update(\.type, to: "document")
+                $0.update(\.type, to: "text")
                 $0.update(\.name, to: "fallback-doc.md")
                 $0.update(\.representedDocument, to: "Fallback attachment")
                 $0.update(\.creation, to: baseDate.addingTimeInterval(91.5))
@@ -453,6 +453,7 @@ struct DataAreaLegacySQLiteSwitchTests {
                 let primarySession = ConversationSessionManager.shared.session(for: primaryLower)
                 await primarySession.waitUntilOpen()
                 #expect(primarySession.messages.contains { $0.document == "Uncheckpointed WAL reply prism-wal-only-99" })
+                #expect(primarySession.attachments(for: ids.primaryUserMsgId).map(\.name) == ["wal-brief.txt"])
 
                 // Verify original Objects.db + -wal SHA-256 are 100% untouched with 0 -shm created!
                 #expect(try Self.sha256(of: dbFile) == dbHashBefore)

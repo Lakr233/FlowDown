@@ -302,7 +302,7 @@ extension MCPService {
         let shown = Dictionary(servers.value.map { ($0.objectId.lowercased(), $0) }, uniquingKeysWith: { $1 })
         return result.items.allSatisfy { item in
             let key = item.objectId.lowercased()
-            return result.deletedIds.contains(key) || shown[key]?.header == store.readMCPHeader(for: item.objectId) ?? ""
+            return result.deletedIds.contains(key) || shown[key]?.header == store.readMCPHeader(for: item) ?? ""
         }
     }
 
@@ -321,7 +321,7 @@ extension MCPService {
             return .available
         }
 
-        if let header = secretStore.readMCPHeader(for: file.objectId), !header.isEmpty {
+        if let header = secretStore.readMCPHeader(for: file), !header.isEmpty {
             if let area {
                 let failureFile = LocalSecretFailures.fileURL(for: area)
                 if LocalSecretFailures.hasFailure(kind: .mcp, id: file.objectId, in: failureFile) {
@@ -392,7 +392,7 @@ extension MCPService {
         }
         // Data-area `.fdmcp` files override DB rows, hydrate header live from Keychain, and overlay runtime status.
         for (key, file) in snapshot.files where !snapshot.deletedIds.contains(key) {
-            let liveHeader = store.readMCPHeader(for: file.objectId) ?? ""
+            let liveHeader = store.readMCPHeader(for: file) ?? ""
             let rt = snapshot.runtimeStatus[key]
             mergedByLowerId[key] = file.makeServer(
                 header: liveHeader,
@@ -413,7 +413,7 @@ extension MCPService {
         let lookup = mcpDataArea.file(for: identifier, areaRootPath: area?.rootURL.standardizedFileURL.path)
         guard !lookup.isDeleted else { return nil }
         if let file = lookup.file {
-            let liveHeader = secretStore.readMCPHeader(for: file.objectId) ?? ""
+            let liveHeader = secretStore.readMCPHeader(for: file) ?? ""
             if !liveHeader.isEmpty, let area {
                 let failureFile = LocalSecretFailures.fileURL(for: area)
                 if LocalSecretFailures.hasFailure(kind: .mcp, id: file.objectId, in: failureFile) {
@@ -445,6 +445,7 @@ extension MCPService {
     func saveServerInDataArea(
         _ server: ModelContextServer,
         secretPolicy: SmallFileSecretSavePolicy = .updateFromModel,
+        replacing replaced: MCPServerFile? = nil,
     ) {
         server.repairEmptyObjectIdIfNeeded()
         let area = dataAreaForMCP
@@ -458,7 +459,7 @@ extension MCPService {
         let now = Date.now
         let nowMs = ConversationTimestamp.milliseconds(of: now)
         let previousMs = mcpDataArea.existingModifiedMs(for: server.objectId)
-        let modifiedMs = previousMs.map { max($0 + 1, nowMs) } ?? nowMs
+        let modifiedMs = previousMs.map { max(ConversationTimestamp.after($0), nowMs) } ?? nowMs
         server.markModified(now)
         server.update(\.removed, to: false)
 
@@ -474,6 +475,7 @@ extension MCPService {
             expectsSecret = preservedHasSecret
             headerToStore = nil
             shouldUpdateKeychain = false
+            if let replaced { secretStore.goOnWithOwnMCPHeader(from: replaced, to: modifiedMs, endpoint: server.endpoint) }
         }
 
         let store = secretStore
@@ -600,8 +602,10 @@ extension MCPService {
 
         let previous: ModelContextServer
         let liveHeader: String?
+        let replaced: MCPServerFile
         if let file = lookup.file {
-            liveHeader = secretStore.readMCPHeader(for: file.objectId)
+            replaced = file
+            liveHeader = secretStore.readMCPHeader(for: file)
             if let liveHeader, !liveHeader.isEmpty, let area {
                 let failureFile = LocalSecretFailures.fileURL(for: area)
                 if LocalSecretFailures.hasFailure(kind: .mcp, id: file.objectId, in: failureFile) {
@@ -621,6 +625,9 @@ extension MCPService {
                   let row = legacyDB.modelContextServerWith(identifier)
             else { return }
             liveHeader = nil
+            replaced = MCPServerFile(server: row, stripSecrets: false)
+            // Another device's header may be stored already.
+            _ = try? secretStore.keepMCPHeaderBesideAnother(of: replaced)
             if let rt = lookup.runtime {
                 previous = row.clone(
                     lastConnected: .some(rt.lastConnected ?? row.lastConnected),
@@ -638,7 +645,16 @@ extension MCPService {
         let sameObjectId = current.objectId.lowercased() == previous.objectId.lowercased()
         let secretFieldChanged = current.header != previous.header
         let secretPolicy: SmallFileSecretSavePolicy
-        if sameObjectId, !updatesSecrets, !secretFieldChanged, let existingFile = lookup.file {
+        if sameObjectId, !secretFieldChanged || current.header.isEmpty, secretStore.ownMCPSecret(inUseFor: replaced) != nil {
+            // What only this device keeps stays here until another header is entered. Taking it away leaves the one for all devices
+            // alone, which was never seen here.
+            if secretFieldChanged {
+                do { try secretStore.deleteLocalFallbackMCPHeader(for: previous.objectId) } catch {
+                    Logger.network.errorFile("[SmallFiles] cannot delete the header of MCP server \(previous.objectId): \(error.logCode)")
+                }
+            }
+            secretPolicy = .preserveExisting(hasSecret: true)
+        } else if sameObjectId, !updatesSecrets, !secretFieldChanged, let existingFile = lookup.file {
             let hasLocalFailure: Bool = if let area {
                 LocalSecretFailures.hasFailure(kind: .mcp, id: previous.objectId, in: LocalSecretFailures.fileURL(for: area))
             } else {
@@ -654,7 +670,7 @@ extension MCPService {
             secretPolicy = .updateFromModel
         }
 
-        saveServerInDataArea(current, secretPolicy: secretPolicy)
+        saveServerInDataArea(current, secretPolicy: secretPolicy, replacing: replaced)
 
         if previous.endpoint != current.endpoint {
             oauth.removeAll(for: identifier)

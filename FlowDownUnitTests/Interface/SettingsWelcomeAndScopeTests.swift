@@ -79,6 +79,39 @@ struct WelcomeExperienceTests {
             #expect(WelcomeModelPage.footerReason(local: local, privateCloudCompute: pcc) == expected)
         }
     }
+
+    @Test
+    func `iCloud that does not answer in time counts as no iCloud`() async {
+        #expect(await WelcomeSyncPage.answer(within: .seconds(30)) { true })
+        #expect(await !WelcomeSyncPage.answer(within: .seconds(30)) { false })
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let began = ContinuousClock.now
+        #expect(await !WelcomeSyncPage.answer(within: .milliseconds(100)) {
+            _ = release.wait(timeout: .now() + 20)
+            return true
+        })
+        #expect(began.duration(to: .now) < .seconds(10))
+    }
+
+    @Test @MainActor
+    func `Next shows that something is going on while iCloud is looked up`() async throws {
+        let (answers, answer) = AsyncStream.makeStream(of: Bool.self)
+        let flow = WelcomeFlow(), bar = WelcomeActionBar(title: "Next") {}
+        var asked = 0
+        flow.isSyncOffered = {
+            asked += 1
+            return await answers.first { _ in true } ?? false
+        }
+        func isBusy() -> Bool { bar.primaryButton.configuration?.showsActivityIndicator == true }
+        #expect(!isBusy())
+        flow.showSync(from: bar)
+        flow.showSync(from: bar)
+        #expect(isBusy())
+        answer.yield(true)
+        for _ in 0 ..< 100 where isBusy() { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(!isBusy() && asked == 1)
+    }
 }
 
 struct BrandingLabelTests {

@@ -514,7 +514,7 @@ public enum DataAreaMerger {
             Logger.database.errorFile("[DataAreaSwitch] refusing to copy unreadable .fdmodel \(SyncLog.file(label)) that failed secret inspection")
             return nil
         }
-        let existingSecret = secretStore?.readModelSecret(for: modelFile.objectId)
+        let existingSecret = secretStore?.readModelSecret(for: modelFile)
         let sanitized = CloudModelSecretSanitizer.sanitize(modelFile, existingSecret: existingSecret, isInAppEdit: false)
         guard !sanitized.hasUnsanitizableContent else {
             Logger.database.errorFile("[DataAreaSwitch] refusing to copy .fdmodel \(SyncLog.file(label)) with unsanitizable credentials")

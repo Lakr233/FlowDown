@@ -157,6 +157,20 @@ struct ConversationMergeTests {
         #expect(ConversationErasure.erase(ids: ["a1"], rev: 99, in: file) == erased)
     }
 
+    @Test
+    func `a file that says the largest change number there is can still be changed`() throws {
+        let kept = PIToolCallContent(id: "kept", name: "search", arguments: .object([:])), gone = PIToolCallContent(id: "gone", name: "search", arguments: .object([:]))
+        let assistant = ConversationEntry(
+            id: "a1", parentId: nil, timestamp: Self.ts(1), fd: EntryFD(rev: .max),
+            body: .message(.assistant(PIAssistantMessage(content: [.toolCall(kept), .toolCall(gone)], api: "", provider: "", model: "", stopReason: "toolUse", timestamp: 1))),
+        )
+        let erased = try ConversationErasure.erase(ids: [], rev: 99, in: Self.file([assistant]), calls: ["a1": ["gone"]])
+        let line = try #require(FDConv.entry(erased, id: "a1"))
+        #expect(line["message"]?["content"]?.arrayValue?.map { $0["id"] } == [.string("kept")])
+        #expect(line["fd"]?["rev"] == .int(.max))
+        #expect(ConversationTimestamp.after(5) == 6 && ConversationTimestamp.after(.max) == .max)
+    }
+
     /// Review rounds 5 and 6: devices erase the same reply at the same time (same `fd.rev` and `fd.pts`) and differ only
     /// in what they could keep: the calls the converter rebuilt from their tool rows (all, some or none) and the model
     /// (from metadata one device had already cleared). The copy that kept more calls wins, whatever its bytes: by bytes

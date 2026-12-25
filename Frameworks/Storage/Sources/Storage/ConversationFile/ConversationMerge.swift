@@ -157,7 +157,7 @@ public enum ConversationErasure {
         }
         fields[holder] = .object(message)
         var fd = line.entryFD
-        fd["rev"] = .int(max(rev, line.rev.map { $0 + 1 } ?? .min))
+        fd["rev"] = .int(max(rev, line.rev.map(ConversationTimestamp.after) ?? .min))
         fields["fd"] = .object(fd)
         return ConversationLine(json: .object(fields))
     }
@@ -172,11 +172,16 @@ public enum ConversationErasure {
 ///    stand-in's own pts; left out under an assistant the converter had to guess. So the version of a device that has
 ///    the real parent wins, then the stand-in's place, then the guess); between two directly erased versions, the one
 ///    that kept more toolCall blocks (`keptCallCount`); larger bytes.
+///    The two records the conversion of 5.x data makes of the conversation's title and of its icon, favourite and auto-rename
+///    are the exception: the winner's fields that are the same in the other one keep the time that one has for them
+///    (`ConversationInfo.line(_:unchangedSince:)`), so what 6.0 changed in between stays. A value that 5.x changed and changed
+///    back counts as not changed. With three or more versions of such a record the time can depend on the order they are merged
+///    in; it only ever gets earlier, so devices agree once their results are merged again.
 /// 3. Closure (Ato 5186): an entry whose `message.fd.versionOf` target is erased is erased too (`fd.erasedBy`).
 /// 4. Order: parents before children; among entries ready to be written, smaller (timestamp, id) first; entries whose
 ///    parent is missing are roots.
 ///
-/// The closure has to keep the merge associative with three or more inputs. A closure-erased entry therefore does not
+/// But for the times of those two records, the closure has to keep the merge associative with three or more inputs. A closure-erased entry therefore does not
 /// win by being erased: it ranks exactly like the entry it was made from, just above it. For entries that carry
 /// `fd.versionOf`, step 2's byte comparison compares the erased forms first (then the full bytes), so the order of
 /// two candidates is the order of their erased forms and erasing never reorders them. Entries without `fd.versionOf`
@@ -214,12 +219,19 @@ public enum ConversationMerge {
         if sessionIds.count > 1 { throw MergeError.headerMismatch(sessionIds.sorted()) }
         let header = headers.min { lessBytes($0.raw, $1.raw) }
 
+        let convertedIds = Set(sessionIds.flatMap(ConversationInfo.convertedIds))
         var winners: [String: ConversationLine] = [:]
         for input in inputs {
             for line in input.lines {
                 guard let id = line.id else { continue }
                 if let current = winners[id] {
-                    if ranks(line, above: current) { winners[id] = line }
+                    let isNewer = ranks(line, above: current)
+                    let (winner, other) = isNewer ? (line, current) : (current, line)
+                    if convertedIds.contains(id) {
+                        winners[id] = ConversationInfo.line(winner, unchangedSince: other)
+                    } else if isNewer {
+                        winners[id] = winner
+                    }
                 } else {
                     winners[id] = line
                 }

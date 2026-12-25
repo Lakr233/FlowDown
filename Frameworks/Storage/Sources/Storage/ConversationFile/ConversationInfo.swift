@@ -66,28 +66,28 @@ public struct ConversationInfo: Equatable, Hashable, Sendable {
         var modelStamp: Stamp?
         for line in lines where !line.isErased {
             guard let id = line.id else { continue }
-            let stamp = Stamp(milliseconds: line.timestampMilliseconds ?? .min, id: id)
+            func stamp(_ field: String) -> Stamp { Stamp(milliseconds: Self.time(of: field, in: line), id: id) }
             switch line.type {
             case ConversationFileFormat.EntryType.sessionInfo:
-                guard let name = line.json["name"]?.stringValue, Self.isNewer(stamp, than: titleStamp) else { continue }
-                titleStamp = stamp
+                guard let name = line.json["name"]?.stringValue, Self.isNewer(stamp("name"), than: titleStamp) else { continue }
+                titleStamp = stamp("name")
                 title = name
             case ConversationFileFormat.EntryType.custom:
                 guard line.json["customType"]?.stringValue == ConversationFileFormat.CustomType.meta, let data = line.json["data"]?.objectValue else { continue }
-                if let icon = Self.icon(in: data), Self.isNewer(stamp, than: iconStamp) {
-                    iconStamp = stamp
+                if let icon = Self.icon(in: data), Self.isNewer(stamp(Key.icon), than: iconStamp) {
+                    iconStamp = stamp(Key.icon)
                     self.icon = icon
                 }
-                if let value = data[Key.isFavorite]?.boolValue, Self.isNewer(stamp, than: favoriteStamp) {
-                    favoriteStamp = stamp
+                if let value = data[Key.isFavorite]?.boolValue, Self.isNewer(stamp(Key.isFavorite), than: favoriteStamp) {
+                    favoriteStamp = stamp(Key.isFavorite)
                     isFavorite = value
                 }
-                if let value = data[Key.autoRename]?.boolValue, Self.isNewer(stamp, than: renameStamp) {
-                    renameStamp = stamp
+                if let value = data[Key.autoRename]?.boolValue, Self.isNewer(stamp(Key.autoRename), than: renameStamp) {
+                    renameStamp = stamp(Key.autoRename)
                     autoRename = value
                 }
-                if let value = data[Key.modelId]?.stringValue, !value.isEmpty, Self.isNewer(stamp, than: modelStamp) {
-                    modelStamp = stamp
+                if let value = data[Key.modelId]?.stringValue, !value.isEmpty, Self.isNewer(stamp(Key.modelId), than: modelStamp) {
+                    modelStamp = stamp(Key.modelId)
                     modelId = value
                 }
             default:
@@ -139,6 +139,65 @@ public struct ConversationInfo: Equatable, Hashable, Sendable {
         if let emoji = data[Key.iconEmoji]?.stringValue { return emoji.isEmpty ? .removed : .emoji(emoji) }
         if let name = data[Key.icon]?.stringValue { return name.isEmpty ? .removed : .attachment(name) }
         return nil
+    }
+
+    // MARK: Converted From 5.x
+
+    /// In the `fd` of a converted record: the times of its fields that are older than the record itself.
+    static let sinceKey = "since"
+
+    /// When the field with this name in `line` was changed.
+    static func time(of field: String, in line: ConversationLine) -> Int64 {
+        line.entryFD[sinceKey]?[field]?.int64Value ?? line.timestampMilliseconds ?? .min
+    }
+
+    /// The records the conversion of 5.x data makes of the title and of the other fields. Every device with that data makes the same.
+    static func convertedIds(_ conversationId: String) -> [String] {
+        [".title", ".meta"].map { conversationId.lowercased() + $0 }
+    }
+
+    /// `line`, whose fields that are the same in `other`, another version of the record, are as old as the older of the two.
+    /// Only these two are compared: of three versions with a value that went there and back, the order they meet in decides how old it is,
+    /// until the results are merged once more.
+    static func line(_ line: ConversationLine, unchangedSince other: ConversationLine) -> ConversationLine {
+        guard !line.isErased, !other.isErased, case var .object(json) = line.json, let own = line.timestampMilliseconds, let its = other.timestampMilliseconds
+        else { return line }
+        func fields(_ line: ConversationLine) -> [String: ConversationJSON] {
+            line.json["data"]?.objectValue ?? line.json["name"].map { ["name": $0] } ?? [:]
+        }
+        let values = fields(line), otherValues = fields(other)
+        let times = line.entryFD[sinceKey], otherTimes = other.entryFD[sinceKey]
+        var since: [String: Int64] = [:]
+        for (field, value) in values {
+            let time = times?[field]?.int64Value ?? own
+            since[field] = otherValues[field] == value ? min(time, otherTimes?[field]?.int64Value ?? its) : time
+        }
+        guard let latest = since.values.max() else { return line }
+        since = since.filter { $0.value < latest }
+        json["timestamp"] = .string(ConversationTimestamp.string(milliseconds: latest))
+        var fd = line.entryFD
+        fd[sinceKey] = since.isEmpty ? nil : .object(since.mapValues(ConversationJSON.int))
+        json["fd"] = .object(fd)
+        let result = ConversationJSON.object(json)
+        return result == line.json ? line : ConversationLine(json: result)
+    }
+
+    /// Whether `merged` is `existing` but for earlier times of the converted records, which change nothing of what is shown.
+    static func onlyDatesDiffer(_ merged: ConversationFileContents, from existing: ConversationFileContents) -> Bool {
+        let ids = Set((existing.sessionId ?? merged.sessionId).map(convertedIds) ?? [])
+        let before = Dictionary(existing.lines.compactMap { line in line.id.map { ($0, line) } }) { $1 }
+        guard existing.skippedLineNumbers.isEmpty, existing.header?.raw == merged.header?.raw,
+              before.count == existing.lines.count, merged.lines.count == existing.lines.count
+        else { return false }
+        func undated(_ line: ConversationLine) -> [String: ConversationJSON]? {
+            var json = line.json.objectValue
+            json?["timestamp"] = nil
+            return json
+        }
+        return merged.lines.allSatisfy { line in
+            guard let id = line.id, let old = before[id] else { return false }
+            return line.raw == old.raw || ids.contains(id) && undated(line) == undated(old)
+        } && ConversationInfo(contents: merged) == ConversationInfo(contents: existing)
     }
 
     struct Stamp: Comparable {

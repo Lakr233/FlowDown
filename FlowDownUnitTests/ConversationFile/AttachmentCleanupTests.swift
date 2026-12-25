@@ -442,6 +442,30 @@ struct AttachmentCleanupTests {
         }
     }
 
+    @Test
+    func `a first look during which the network went away does not count for the connection after it`() throws {
+        let network = Self.network(isOnline: true), drops = OSAllocatedUnfairLock(initialState: false)
+        try Self.withICloud("cleanup-dropped", isUpToDate: {
+            // Right after it was asked whether the app is online.
+            if drops.withLock({ $0 }) {
+                Self.answer(false, on: network)
+                Self.answer(true, on: network)
+            }
+            return true
+        }, network: network) { _, place in
+            let start = Self.now()
+            try place.write([Self.message("a", [Self.block(Self.one)])], [Self.one])
+            try place.erase(["a"], at: start - 8 * Self.day)
+            drops.withLock { $0 = true }
+            try place.index(at: start)
+            drops.withLock { $0 = false }
+            try place.look(at: start + Self.hour)
+            #expect(place.files.count == 1, "it has not heard yet what other devices did meanwhile")
+            try place.look(at: start + 2 * Self.hour)
+            #expect(place.files.isEmpty && place.waiting.isEmpty)
+        }
+    }
+
     @Test @MainActor
     func `the app going to the background, and coming back, begins a new connection`() async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()

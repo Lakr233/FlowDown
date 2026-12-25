@@ -25,6 +25,7 @@ struct EraseOldDatabaseTests {
     private static let manyMissing = "The old data still has %lld conversations that are not in this version. They can't be recovered after this."
     private static let unreadable = "The old data can't be read. Conversations in it may not be in this version, and they can't be recovered after this."
     private static let forDeleteOldData = "This deletes the data an earlier version of FlowDown kept on this device and in iCloud. It can't be undone. Devices still using an earlier version of FlowDown will no longer see this data. Your data in this version is not affected."
+    private static let unread = "Anything other devices added with an earlier version of FlowDown since you erased all data has not been moved to this version and will be deleted too."
     private static let forDeviceOnly = "This deletes the data an earlier version of FlowDown kept on this device. It can't be undone. Your data in this version is not affected."
     private static let stillInICloud = "The data an earlier version of FlowDown kept in iCloud is still there. To delete it, use Delete Old Data in Maintenance."
 
@@ -50,7 +51,7 @@ struct EraseOldDatabaseTests {
 
             try await Self.withPage(device) { page, deletedZones, defaults in
                 #expect(page.deleteLegacyDataContainer?.isHidden == false)
-                try await page.performLegacyDataDeletion()
+                try await Self.askAndDelete(page, Self.text(Self.unread) + "\n\n" + Self.text(Self.forDeleteOldData))
                 #expect(deletedZones() == 1 && LegacyDataCleanup.isDeleted(defaults: defaults))
                 #expect(page.deleteLegacyDataContainer?.isHidden == true)
             }
@@ -255,6 +256,133 @@ struct EraseOldDatabaseTests {
         }
     }
 
+    enum LeftByAnother: CaseIterable, Sendable { case moved, notAllMoved, damaged }
+
+    @Test(arguments: LeftByAnother.allCases) @MainActor
+    func `Delete Old Data leaves the old database of another account, which can still delete it itself`(_ left: LeftByAnother) async throws {
+        typealias History = EraseInterruptedTests.LateHistory
+        let cloud = Cloud(history: History.delta)
+        try await SyncedDevice.with("old-delete-of-another-\(left)", puller: cloud, oldDatabase: OldAppData.seed) { device in
+            let notMoved = OldAppData.chatIds[0]
+            if left == .notAllMoved { DataAreaMigrationCoordinator.shared.itemFailureHook = { if $0.id == notMoved { throw CocoaError(.fileReadUnknown) } } }
+            let first = try await device.launch()
+            try #require(first.kind == .iCloud && device.conversationIds(in: first).contains(notMoved) == (left != .notAllMoved))
+            DataAreaMigrationCoordinator.shared.itemFailureHook = nil
+            if left == .damaged { try Self.damage(.pages) }
+
+            cloud.signIn("user-2")
+            let other = try await device.changeAccount(container: device.containerB, token: DataAreaSandbox.tokenB)
+            await device.settle()
+            try #require(other.kind == .iCloud && device.conversationIds(in: other) == [History.id])
+            try await Self.withPage(device) { page, deletedZones, defaults in
+                await Self.look(page)
+                #expect(page.deleteLegacyDataContainer?.isHidden == false)
+                var shown: [DeletionViewState] = []
+                let progress = DeletionKind.oldData.viewState.sink { $0.map { shown.append($0) } }
+                defer { progress.cancel() }
+                try await Self.askAndDelete(page, Self.text(Self.forDeleteOldData))
+                await device.settle()
+                #expect(Self.hasOldDatabase(device) && deletedZones() == 1)
+                #expect(Self.stepsWhenDone() == [.check, .previousCloud])
+                #expect(!shown.contains { $0.rows.contains { $0.kind == .device && $0.status != .pending } })
+                #expect(!shown.contains { $0.subtitle.contains(String(localized: "The data an earlier version of FlowDown kept on this device and in iCloud is being deleted. Your data in this version is not affected.")) })
+                for _ in 1 ... 2 {
+                    await Self.look(page)
+                    #expect(page.deleteLegacyDataContainer?.isHidden == true, "nothing is left that this account may delete")
+                    await device.startAgain()
+                    await device.settle()
+                }
+
+                cloud.signIn("user-1")
+                let back = try await device.changeAccount(container: device.sandbox.container, token: DataAreaSandbox.tokenA)
+                await device.settle()
+                try #require(back.identity == first.identity && device.conversationIds(in: back) == (OldAppData.chatIds + [History.id]).sorted())
+                await Self.look(page)
+                #expect(page.reimportICloudContainer?.isHidden == false)
+                #expect(page.deleteLegacyDataContainer?.isHidden == false)
+                let isUnreadable = left == .damaged
+                try await Self.askAndDelete(page, (isUnreadable ? Self.text(Self.unreadable) + "\n\n" : "") + Self.text(Self.forDeleteOldData))
+                #expect(!Self.hasOldDatabase(device) && deletedZones() == 2 && LegacyDataCleanup.isDeleted(defaults: defaults))
+                #expect(Self.stepsWhenDone() == [.check, .device, .previousCloud])
+                #expect(page.deleteLegacyDataContainer?.isHidden == true)
+            }
+        }
+    }
+
+    @Test @MainActor
+    func `another account without old data of its own is not offered to delete any`() async throws {
+        let cloud = Cloud()
+        try await SyncedDevice.with("old-only-of-another", puller: cloud, oldDatabase: OldAppData.seed) { device in
+            _ = try await device.launch()
+            try await Self.withPage(device) { page, deletedZones, _ in
+                cloud.signIn("user-2")
+                _ = try await device.changeAccount(container: device.containerB, token: DataAreaSandbox.tokenB)
+                await device.settle()
+                await Self.look(page)
+                #expect(page.deleteLegacyDataContainer?.isHidden == true)
+
+                cloud.signIn("user-1")
+                _ = try await device.changeAccount(container: device.sandbox.container, token: DataAreaSandbox.tokenA)
+                await device.settle()
+                await Self.look(page)
+                #expect(page.deleteLegacyDataContainer?.isHidden == false)
+                try await page.performLegacyDataDeletion()
+                #expect(!Self.hasOldDatabase(device) && deletedZones() == 1)
+            }
+        }
+    }
+
+    /// With iCloud Drive off nothing says whether the person signed in is the one whose database it is.
+    @Test @MainActor
+    func `without iCloud Drive Delete Old Data leaves the old database of an account`() async throws {
+        typealias History = EraseInterruptedTests.LateHistory
+        let cloud = Cloud(history: History.delta)
+        try await SyncedDevice.with("old-without-drive", puller: cloud, oldDatabase: OldAppData.seed) { device in
+            _ = try await device.launch()
+            cloud.signIn("user-2")
+            let local = try await device.changeAccount(container: nil, token: nil)
+            await device.settle()
+            try #require(local.kind == .local && !device.conversationIds(in: local).contains(History.id))
+            try await Self.withPage(device) { page, deletedZones, _ in
+                await Self.look(page)
+                #expect(page.deleteLegacyDataContainer?.isHidden == true, "nothing was moved here")
+                DataAreaMigrationCoordinator.shared.endSessionOverBeforeCheck()
+                try await Self.migrateData(on: device, until: .finished)
+                try #require(device.conversationIds(in: local).contains(History.id))
+                await Self.look(page)
+                #expect(page.deleteLegacyDataContainer?.isHidden == false)
+                try await Self.askAndDelete(page, Self.text(Self.forDeleteOldData))
+                #expect(Self.hasOldDatabase(device) && deletedZones() == 1)
+                #expect(Self.stepsWhenDone() == [.check, .previousCloud])
+                #expect(page.deleteLegacyDataContainer?.isHidden == true)
+
+                // The next one has old iCloud data of their own.
+                func areRowsHidden() -> [Bool?] { [page.reimportICloudContainer, page.deleteLegacyDataContainer].map { $0?.isHidden } }
+                for (user, isHidden) in [("user-3", false), ("user-2", true)] {
+                    cloud.signIn(user)
+                    await Self.look(page)
+                    #expect(areRowsHidden() == [isHidden, isHidden], "\(user)")
+                }
+                DataAreaSyncStatusMonitor.shared.accountStatusProbe = { .available }
+                cloud.isSlow = true
+                await Self.look(page)
+                #expect(areRowsHidden() == [false, false], "it may be anybody")
+                cloud.isSlow = false
+                cloud.signIn("user-3")
+                try await Self.askAndDelete(page, Self.text(Self.forDeleteOldData))
+                #expect(Self.hasOldDatabase(device) && deletedZones() == 2 && areRowsHidden() == [true, true])
+
+                cloud.signIn("user-1")
+                _ = try await device.changeAccount(container: device.sandbox.container, token: DataAreaSandbox.tokenA)
+                await device.settle()
+                await Self.look(page)
+                #expect(page.deleteLegacyDataContainer?.isHidden == false)
+                try await page.performLegacyDataDeletion()
+                #expect(!Self.hasOldDatabase(device))
+            }
+        }
+    }
+
     @Test(arguments: [true, false]) @MainActor
     func `what 5 x writes after the tap keeps the old database, until everything is erased once more`(isClosed: Bool) async throws {
         try await E.withChats(4, "old-written-\(isClosed)", isSynced: false) { device, area, old in
@@ -380,7 +508,7 @@ struct EraseOldDatabaseTests {
             await device.startAgain()
             try await Self.withPage(device) { page, deletedZones, _ in
                 await Self.look(page)
-                try await Self.askAndDelete(page, Self.text(Self.forDeleteOldData))
+                try await Self.askAndDelete(page, Self.text(Self.unread) + "\n\n" + Self.text(Self.forDeleteOldData))
                 #expect(!Self.hasOldDatabase(device) && deletedZones() == 1)
             }
         }
@@ -410,6 +538,39 @@ struct EraseOldDatabaseTests {
 
             try await DataMaintenance.eraseAllData()
             #expect(!Self.hasOldDatabase(device))
+        }
+    }
+
+    // MARK: A Move That Stopped Half-Way
+
+    enum HalfMoved: CaseIterable, Sendable { case emptyPackage, noPackage, notDownloaded, deletedInTheApp, wholeByNow }
+
+    @Test(arguments: HalfMoved.allCases) @MainActor
+    func `one that was only half moved is counted once, as nothing else has all of it`(_ halfMoved: HalfMoved) async throws {
+        try await SyncedDevice.with("old-half-\(halfMoved)", puller: Cloud(), oldDatabase: OldAppData.seed) { device in
+            let id = OldAppData.chatIds[0]
+            DataAreaMigrationCoordinator.shared.itemFailureHook = { if $0.id == id { throw CocoaError(.fileWriteUnknown) } }
+            let area = try await device.launch()
+            try #require(device.conversationIds(in: area) == [OldAppData.chatIds[1]])
+            try #require(MigrationStateStore.read(from: MigrationStateStore.fileURL(for: area)).failedConversationIds == [id])
+            let package = ConversationPackage.packageURL(root: area.conversationsURL, conversationId: id, creationMilliseconds: ConversationTimestamp.milliseconds(of: OldAppData.date))
+            switch halfMoved {
+            case .emptyPackage, .deletedInTheApp: try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
+            case .noPackage: break
+            case .notDownloaded: try F.placeholder(for: package)
+            case .wholeByNow:
+                try F.package(id: id, entries: ["a"], root: area.conversationsURL, creationMs: ConversationTimestamp.milliseconds(of: OldAppData.date))
+            }
+            if halfMoved == .deletedInTheApp {
+                ConversationManager.shared.deleteConversation(identifier: id)
+                await device.settle()
+                try #require(area.deletionMarkers().count == 1)
+            }
+
+            let isLost = [.emptyPackage, .noPackage].contains(halfMoved)
+            #expect(await LegacyDataCleanup.conversationsNotInThisVersion() == (isLost ? 1 : 0))
+            let message = (isLost ? Self.text(Self.oneMissing) + "\n\n" : "") + Self.text(Self.withOldData)
+            #expect(await LegacyDataCleanup.eraseMessage(hasSetAsideDatabases: false) == message)
         }
     }
 
@@ -467,7 +628,7 @@ struct EraseOldDatabaseTests {
                 if before == .moved {
                     try await page.performLegacyDataDeletion()
                 } else {
-                    try await Self.askAndDelete(page, Self.text(Self.oneMissing) + "\n\n" + Self.text(Self.forDeleteOldData))
+                    try await Self.askAndDelete(page, Self.text(Self.unread) + "\n\n" + Self.text(Self.oneMissing) + "\n\n" + Self.text(Self.forDeleteOldData))
                 }
                 #expect(!Self.hasOldDatabase(device) && deletedZones() == 1 && LegacyDataCleanup.isDeleted(defaults: defaults))
             }
@@ -677,6 +838,152 @@ struct EraseOldDatabaseTests {
         }
     }
 
+    enum History: CaseIterable, Sendable {
+        case erased, erasedWithoutICloudDrive
+        /// It is on by now.
+        case erasedBeforeICloudDrive
+        /// Migrate Data read it once more since.
+        case readAgain
+        case neverErased, erasedAndSignedOut
+        /// What was erased is the history of another account.
+        case erasedByAnother
+    }
+
+    @Test(arguments: History.allCases) @MainActor
+    func `after an erase the question begins with what other devices added since, unless that was read or stays`(_ history: History) async throws {
+        let cloud = Cloud()
+        try await SyncedDevice.with("old-question-\(history)", puller: cloud, oldDatabase: OldAppData.seed) { device in
+            if [.erasedWithoutICloudDrive, .erasedBeforeICloudDrive].contains(history) {
+                SyncSettings.setSyncEnabled(false)
+                device.account.withLock { $0 = .init(container: nil, token: nil) }
+            }
+            _ = try await device.launch()
+            if history != .neverErased {
+                try await DataMaintenance.eraseAllData()
+                await device.settle()
+            }
+            switch history {
+            case .erased, .erasedWithoutICloudDrive, .neverErased: break
+            case .erasedBeforeICloudDrive: _ = try await device.changeAccount(container: device.sandbox.container, token: DataAreaSandbox.tokenA)
+            case .readAgain:
+                DataAreaMigrationCoordinator.shared.endSessionOverBeforeCheck()
+                try await Self.migrateData(on: device, until: .finished)
+            case .erasedAndSignedOut:
+                cloud.signIn(nil)
+                _ = try await device.changeAccount(container: nil, token: nil)
+            case .erasedByAnother:
+                cloud.signIn("user-2")
+                _ = try await device.changeAccount(container: device.containerB, token: DataAreaSandbox.tokenB)
+            }
+            let isSaid = [.erased, .erasedWithoutICloudDrive, .erasedBeforeICloudDrive].contains(history)
+            let usual = Self.text(history == .erasedAndSignedOut ? Self.forDeviceOnly : Self.forDeleteOldData)
+            for _ in 1 ... 2 {
+                #expect(await LegacyDataCleanup.confirmation().message == (isSaid ? Self.text(Self.unread) + "\n\n" : "") + usual)
+                await device.startAgain()
+                await device.settle()
+            }
+        }
+    }
+
+    /// `isFoundInTime`: the connection is good enough to tell who is signed in without iCloud Drive.
+    @Test(arguments: [true, false]) @MainActor
+    func `what goes unread is only deleted once the question said so`(isFoundInTime: Bool) async throws {
+        let cloud = Cloud()
+        try await SyncedDevice.with("old-said-\(isFoundInTime)", puller: cloud, oldDatabase: OldAppData.seed) { device in
+            _ = try await Self.moveEverythingAndSignOut(device, cloud)
+            DataAreaSyncStatusMonitor.shared.accountStatusProbe = { .available }
+            cloud.signIn("user-1")
+            try await DataMaintenance.eraseAllData()
+            await device.settle()
+            cloud.signIn("user-2")
+            let (message, asked) = await LegacyDataCleanup.confirmation()
+            #expect(message == Self.text(Self.forDeleteOldData))
+            cloud.signIn("user-1")
+            cloud.isSlow = !isFoundInTime
+            try await Self.withPage(device) { page, deletedZones, defaults in
+                let run = OldDataDeletionRun.shared, reads = cloud.reads
+                defer { run.forgetResult() }
+                await run.start(onOwnPage: true, asked: asked) { try await page.performLegacyDataDeletion() }?.value
+                guard case let .failed(error) = run.phase.value else {
+                    Issue.record("it was deleted")
+                    return
+                }
+                #expect(error as? LegacyDataCleanupError == .notChecked && run.asksAgain)
+                #expect(deletedZones() == 0, "nobody was told")
+
+                // Also for somebody who is never found in time.
+                try await Self.askAndDelete(page, Self.text(Self.unread) + "\n\n" + Self.text(Self.forDeleteOldData))
+                #expect(deletedZones() == 1 && cloud.reads == reads && LegacyDataCleanup.isDeleted(defaults: defaults))
+            }
+        }
+    }
+
+    @Test @MainActor
+    func `somebody who is never found in time and erased nothing is asked as always, and the old data goes`() async throws {
+        let cloud = Cloud()
+        try await SyncedDevice.with("old-never-found", puller: cloud, oldDatabase: OldAppData.seed) { device in
+            _ = try await Self.moveEverythingAndSignOut(device, cloud)
+            DataAreaSyncStatusMonitor.shared.accountStatusProbe = { .available }
+            cloud.signIn("user-1")
+            cloud.isSlow = true
+            try await Self.withPage(device) { page, deletedZones, _ in
+                try await Self.askAndDelete(page, Self.text(Self.forDeleteOldData))
+                #expect(!Self.hasOldDatabase(device) && deletedZones() == 1)
+            }
+        }
+    }
+
+    @Test(arguments: [true, false]) @MainActor
+    func `Try Again asks once more when the question may not have said everything, and not after another error`(isAsked: Bool) async throws {
+        try await SyncedDevice.with("old-try-again-\(isAsked)", puller: Cloud(), oldDatabase: OldAppData.seed) { device in
+            _ = try await device.launch()
+            try await DataMaintenance.eraseAllData()
+            await device.settle()
+            let run = OldDataDeletionRun.shared, tries = OSAllocatedUnfairLock(initialState: 0)
+            defer { run.forgetResult() }
+            await run.start(onOwnPage: true) {
+                tries.withLock { $0 += 1 }
+                throw isAsked ? LegacyDataCleanupError.notChecked : .cloudDeleteFailed
+            }?.value
+            let page = DeletionPage(flow: MigrationFlow(entry: .deletion(.oldData)), kind: .oldData)
+            try await withAsyncWindow(size: CGSize(width: 390, height: 844), root: page) { window, _ in
+                // In a window that is not drawn, an alert is taken down again as soon as it is presented.
+                window.windowScene = try #require(UIApplication.shared.connectedScenes.first { $0 is UIWindowScene } as? UIWindowScene)
+                #expect(page.viewState?.actionBar == .deletionFailed)
+                page.handleAction(.tryAgain)
+                try await ConvTest.waitUntil(timeout: .seconds(20)) { page.presentedViewController != nil || tries.withLock { $0 } == 2 }
+                let message = (page.presentedViewController as? UIAlertController)?.message
+                #expect(message == (isAsked ? Self.text(Self.unread) + "\n\n" + Self.text(Self.forDeleteOldData) : nil))
+                #expect(tries.withLock { $0 } == (isAsked ? 1 : 2))
+                page.dismiss(animated: false)
+            }
+        }
+    }
+
+    @Test(arguments: [true, false]) @MainActor
+    func `the page does not say that everything is moved first when the old iCloud history is not read`(isErased: Bool) async throws {
+        let cloud = Cloud()
+        try await SyncedDevice.with("old-page-\(isErased)", puller: cloud, oldDatabase: OldAppData.seed) { device in
+            _ = try await device.launch()
+            if isErased { try await DataMaintenance.eraseAllData() }
+            await device.settle()
+            let reads = cloud.reads
+            var shown: [DeletionViewState] = []
+            let page = DeletionKind.oldData.viewState.sink { $0.map { shown.append($0) } }
+            defer { page.cancel() }
+            try await Self.withPage(device) { page, deletedZones, _ in
+                try await Self.askAndDelete(page, (isErased ? Self.text(Self.unread) + "\n\n" : "") + Self.text(Self.forDeleteOldData))
+                #expect(deletedZones() == 1)
+            }
+            #expect((cloud.reads == reads) == isErased)
+            let saysChecking = shown.contains { $0.title == String(localized: "Checking Old Data") }
+            let hasCheck = shown.contains { $0.rows.contains { $0.kind == .check } }
+            #expect(saysChecking == !isErased && hasCheck == !isErased)
+            #expect(shown.last?.title == String(localized: "Old Data Deleted"))
+            #expect(shown.last?.rows.map(\.kind) == (isErased ? [] : [.check]) + [.device, .previousCloud])
+        }
+    }
+
     // MARK: Erased by an Earlier Version
 
     enum Again: CaseIterable, Sendable { case eraseAllData, deleteOldData }
@@ -698,7 +1005,7 @@ struct EraseOldDatabaseTests {
             case .eraseAllData: try await DataMaintenance.eraseAllData()
             case .deleteOldData:
                 try await Self.withPage(device) { page, deletedZones, _ in
-                    try await page.performLegacyDataDeletion()
+                    try await Self.askAndDelete(page, Self.text(Self.unread) + "\n\n" + Self.text(Self.forDeleteOldData))
                     #expect(deletedZones() == 1)
                 }
             }
@@ -736,18 +1043,36 @@ struct EraseOldDatabaseTests {
 
     /// What 5.x kept in iCloud: `history`, or nothing that is not in the old database. Without a user it cannot be read.
     private final class Cloud: LegacyCloudKitPulling, @unchecked Sendable {
-        private let state: OSAllocatedUnfairLock<(user: String?, reads: Int)>
+        private let state: OSAllocatedUnfairLock<(user: String?, reads: Int, isSlow: Bool)>
         private let history: LegacyPullDelta
 
         init(user: String? = "user-1", history: LegacyPullDelta = .init()) {
-            state = .init(initialState: (user, 0))
+            state = .init(initialState: (user, 0, false))
             self.history = history
         }
 
         var reads: Int { state.withLock { $0.reads } }
         func signIn(_ user: String?) { state.withLock { $0.user = user } }
 
-        func account(timeout _: TimeInterval) async -> String? { state.withLock { $0.user } }
+        /// Who is signed in is never found in time, while the history can be read.
+        var isSlow: Bool {
+            get { state.withLock { $0.isSlow } }
+            set { state.withLock { $0.isSlow = newValue } }
+        }
+
+        func account(timeout _: TimeInterval) async -> String? { state.withLock { $0.isSlow ? nil : $0.user } }
+
+        /// What was erased is not read, as in `LegacyPullRunner`.
+        func pull(_ request: LegacyPullRequest) async -> LegacyCloudKitPullResult {
+            if let user = state.withLock({ $0.user }), request.erasedAccounts.contains(user) {
+                var nothing = LegacyPullDelta()
+                nothing.account = user
+                return .completed(nothing)
+            }
+            request.onFetching(true)
+            defer { request.onFetching(false) }
+            return await pull(sinceChangeToken: request.sinceChangeToken, force: request.force, timeout: request.timeout)
+        }
 
         func pull(sinceChangeToken _: Data?, force _: Bool, timeout _: TimeInterval) async -> LegacyCloudKitPullResult {
             let isSignedOut = state.withLock { state in
@@ -899,6 +1224,7 @@ struct EraseOldDatabaseTests {
     @MainActor
     private static func look(_ page: Page) async {
         await LegacyDataCleanup.lookWhetherSignedOut()
+        await LegacyDataCleanup.lookWhoIsSignedIn(defaults: page.legacyCleanupDependencies?.defaults ?? .standard)
         page.applyLegacyDataRows(DataAreaMigrationCoordinator.shared.uiSnapshot.value)
     }
 }

@@ -109,7 +109,8 @@ public struct FilesRequestStore: Sendable {
     public func add(_ request: FilesRequest, payload: ((URL) throws -> Void)? = nil) throws -> FilesRequest {
         var request = request
         let last = names().compactMap { $0.split(separator: "-").first.flatMap { Int64($0) } }.max() ?? 0
-        request.order = max(request.createdMs, last + 1)
+        // The time may be the largest number there is, from the file of a model. Others still come after it.
+        request.order = max(min(request.createdMs, .max / 2), ConversationTimestamp.after(last))
         let manager = FileManager.default
         let temporary = folderURL.appendingPathComponent(Self.temporaryPrefix + request.id, isDirectory: true)
         try manager.createDirectory(at: temporary, withIntermediateDirectories: true)

@@ -10,14 +10,14 @@ public enum FilesModelFile {
     /// and does not contain the key.
     case unusable(keepsKey: Bool, FilesModelPayload?, name: String?)
 
-    /// `storedSecret`: the model's key in the Keychain, when the caller can read it. It must not be anywhere in the file either.
-    public init(data: Data, storedSecret: ModelSecret? = nil) {
+    /// `storedSecrets`: the model's keys in the Keychain, when the caller can read them. They must not be anywhere in the file either.
+    public init(data: Data, storedSecrets: [ModelSecret] = []) {
         guard let payload = try? FilesModelPayload(data: data) else {
             self = .unusable(keepsKey: false, nil, name: nil)
             return
         }
         guard CloudModelSecretSanitizer.hasPlaintextSecrets(in: data) else {
-            let stored = storedSecret.map { Self.secretValues(in: Data(), takenOut: $0) } ?? []
+            let stored = Set(storedSecrets.flatMap { Self.secretValues(in: Data(), takenOut: $0) })
             guard stored.isEmpty || !Self.contains(stored, in: data) else {
                 self = .unusable(keepsKey: true, payload, name: Self.contains(stored, in: payload.displayName) ? nil : payload.displayName)
                 return
@@ -32,7 +32,7 @@ public enum FilesModelFile {
         let sanitized = CloudModelSecretSanitizer.sanitize(file, isInAppEdit: true)
         // Taking the key out of its field leaves it in the name, the comment, a URL's path or the middle of a text.
         let secrets = Self.secretValues(in: data, takenOut: sanitized.secret)
-            .union(storedSecret.map { Self.secretValues(in: Data(), takenOut: $0) } ?? [])
+            .union(storedSecrets.flatMap { Self.secretValues(in: Data(), takenOut: $0) })
         guard let cleaned = try? sanitized.file.encode(),
               !CloudModelSecretSanitizer.hasPlaintextSecrets(in: cleaned),
               !Self.contains(secrets, in: cleaned)

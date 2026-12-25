@@ -139,6 +139,77 @@ struct ConversationFromOutsideTests {
         }
     }
 
+    private static func meta(_ id: String, _ parent: String?, _ ms: Int64, _ info: ConversationInfo) throws -> ConversationEntry {
+        try entry(id, parent, ms, #require(info.records(parentId: parent).first).body)
+    }
+
+    @Test
+    func `a friend's title, icon, favourite and auto-rename do not change those of the conversation here`() throws {
+        try Self.with("outside-title") { here, friend in
+            try here.write([Self.entry("title", "a", 3, .sessionInfo(name: "Mine"))])
+            try here.write([Self.meta("meta", "a", 4, ConversationInfo(icon: .emoji("🌱"), isFavorite: true, autoRename: true, modelId: "my model"))])
+            try friend.write([Self.entry("their title", "a", 200, .sessionInfo(name: "Theirs"))])
+            try friend.write([Self.meta("their meta", "their title", 201, ConversationInfo(icon: .emoji("🔥"), isFavorite: false, autoRename: false, modelId: "their model"))])
+            // As pi writes on: below the last line, whatever it is.
+            try friend.write([Self.question("b", "their meta", 202), Self.answer("c", "b", 203)])
+            let before = try ConversationInfo(contents: here.contents())
+            for _ in 0 ..< 2 {
+                let imported = try Self.open(friend)
+                #expect(imported.conversationId == here.id && imported.title == "Mine")
+                #expect(try ConversationInfo(contents: here.contents()) == before)
+                #expect(try Self.shown(here.package) == ["q", "a", "b", "c"])
+                #expect(Self.count(here) == 1)
+            }
+        }
+    }
+
+    @Test(arguments: [true, false], [true, false])
+    func `a title or an icon the conversation here does not have comes from the file, and nothing else about it`(hasTitle: Bool, hasIcon: Bool) throws {
+        try Self.with("outside-title-missing-\(hasTitle)-\(hasIcon)") { here, friend in
+            let mine = ConversationInfo(title: hasTitle ? "Mine" : nil, icon: hasIcon ? .emoji("🌱") : nil, autoRename: true)
+            if let title = mine.title { try here.write([Self.entry("title", "a", 3, .sessionInfo(name: title))]) }
+            try here.write([Self.meta("meta", "a", 4, ConversationInfo(icon: mine.icon, autoRename: true))])
+            try friend.write([Self.entry("their title", "a", 200, .sessionInfo(name: "Theirs"))])
+            try friend.write([Self.meta("their meta", "their title", 201, ConversationInfo(icon: .emoji("🔥"), isFavorite: true, autoRename: false, modelId: "their model"))])
+            try friend.write([Self.question("b", "their meta", 202), Self.answer("c", "b", 203)])
+            let expected = ConversationInfo(title: mine.title ?? "Theirs", icon: mine.icon ?? .emoji("🔥"), autoRename: true)
+            for _ in 0 ..< 2 {
+                #expect(try Self.open(friend).conversationId == here.id)
+                #expect(try ConversationInfo(contents: here.contents()) == expected)
+                #expect(try Self.shown(here.package) == ["q", "a", "b", "c"])
+            }
+            // From now on it has its own.
+            try friend.write([Self.entry("title 2", "c", 300, .sessionInfo(name: "Two")), Self.meta("meta 2", "c", 301, ConversationInfo(icon: .emoji("❄️")))])
+            #expect(try Self.open(friend).conversationId == here.id)
+            #expect(try ConversationInfo(contents: here.contents()) == expected)
+        }
+    }
+
+    @Test
+    func `the title and the icon of a conversation made from a file follow the file until others are chosen here`() throws {
+        try Self.with("outside-title-follows") { here, friend in
+            try here.write([Self.question("mine", "a", 10)])
+            try friend.write([Self.question("theirs", "a", 50), Self.entry("title 1", "theirs", 51, .sessionInfo(name: "One"))])
+            let first = try Self.open(friend)
+            let new = C.Place(area: here.area, versions: here.versions, id: first.conversationId, package: first.package)
+            func info() throws -> ConversationInfo { try ConversationInfo(contents: new.contents()) }
+            #expect(try info().title == "One")
+
+            try friend.write([Self.entry("title 2", "theirs", 60, .sessionInfo(name: "Two")), Self.meta("meta 2", "theirs", 61, ConversationInfo(icon: .emoji("🌱")))])
+            #expect(try Self.open(friend).package == first.package)
+            #expect(try info() == ConversationInfo(title: "Two", icon: .emoji("🌱")))
+
+            let leaf = try ConversationTree(contents: new.contents()).activeLeafId
+            try new.write([Self.entry("chosen here", leaf, 70, .sessionInfo(name: "Mine"))])
+            try friend.write([Self.entry("title 3", "theirs", 80, .sessionInfo(name: "Three")), Self.meta("meta 3", "theirs", 81, ConversationInfo(icon: .emoji("🔥")))])
+            try friend.write([Self.answer("their answer", "theirs", 82)])
+            let later = try Self.open(friend)
+            #expect(later.package == first.package && later.title == "Mine")
+            #expect(try info() == ConversationInfo(title: "Mine", icon: .emoji("🔥")))
+            #expect(try Self.shown(first.package) == ["q", "a", "theirs", "their answer"])
+        }
+    }
+
     // MARK: The Same One Again
 
     @Test

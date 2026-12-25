@@ -221,8 +221,8 @@ public enum FilesRequestArchive {
 
         let existing = try existingModel(at: url)
         if let existing {
-            // Also when this very change is what is there.
-            guard existing.effectiveModifiedMs < request.createdMs else { return .superseded("the model here is as new, or newer") }
+            // Also when this very change is what is there. No time is later than the largest number there is: that change is made again.
+            guard existing.effectiveModifiedMs < request.createdMs || request.createdMs == .max else { return .superseded("the model here is as new, or newer") }
             try mayWrite()
             try keepKey(of: existing, id: id, in: secretStore)
         } else if request.action == .renameModel {
@@ -232,7 +232,7 @@ public enum FilesRequestArchive {
         if request.action == .renameModel, let existing, let name = request.name {
             var model = existing
             if CloudModelSecretSanitizer.hasPlaintextSecrets(in: existing) {
-                model = CloudModelSecretSanitizer.sanitize(existing, existingSecret: secretStore.readModelSecret(for: id), isInAppEdit: false).file
+                model = CloudModelSecretSanitizer.sanitize(existing, existingSecret: secretStore.readModelSecret(for: existing), isInAppEdit: false).file
             }
             try write(FilesModelPayload.plist(model).updating(name: name, modifiedMs: request.createdMs), id: id, in: area)
         } else {
@@ -244,6 +244,7 @@ public enum FilesRequestArchive {
             }
             try write(model, id: id, in: area)
         }
+        if let existing { secretStore.goOnWithOwnModelSecret(from: existing, to: request.createdMs) }
         return .done(path: nil, conversationId: nil)
     }
 
@@ -256,7 +257,7 @@ public enum FilesRequestArchive {
     /// Puts a key the file still holds into the Keychain, and binds a key that is bound to no server yet to the ones in the
     /// file as it is now. A change of the endpoint or the model list in Files is then noticed, and the person is asked before the key goes there.
     private static func keepKey(of model: CloudModelFile, id: String, in secretStore: SecretStore) throws {
-        let stored = secretStore.readModelSecret(for: id)
+        let stored = secretStore.readModelSecret(for: model)
         let hasKey = CloudModelSecretSanitizer.hasPlaintextSecrets(in: model)
         guard hasKey || (stored != nil && (stored?.boundEndpointOrigin == nil || stored?.boundModelListOrigin == nil)) else { return }
         let sanitized = CloudModelSecretSanitizer.sanitize(model, existingSecret: stored, isInAppEdit: false)

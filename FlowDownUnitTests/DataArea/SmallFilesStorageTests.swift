@@ -736,4 +736,18 @@ struct SmallFilesStorageTests {
         #expect(Self.voidError(lockedBackend.deleteAll(service: service, synchronizable: false)) == .osStatus(errSecInteractionNotAllowed))
         #expect(lockedSim.count(service: service) == 0)
     }
+
+    @Test
+    func `a place in the order that is no possible number leaves the template without one`() throws {
+        let file = ChatTemplateFile(id: UUID(), name: "T", avatar: Data(), prompt: "p", inheritApplicationPrompt: true, sortIndex: 7)
+        let text = try String(decoding: file.encode(), as: UTF8.self)
+        let numbers: [(String, Int?)] = [
+            ("<integer>7</integer>", 7), ("<real>6.6</real>", 7), ("<real>1e300</real>", nil), ("<real>-1e300</real>", nil), ("<integer>\(Int.max)</integer>", .max),
+        ]
+        for (written, expected) in numbers {
+            let changed = text.replacingOccurrences(of: #"<key>sortIndex</key>\s*<integer>7</integer>"#, with: "<key>sortIndex</key>\(written)", options: .regularExpression)
+            #expect(changed.contains("</key>\(written)"))
+            #expect(try ChatTemplateFile.decode(from: Data(changed.utf8)).sortIndex == expected, "\(written)")
+        }
+    }
 }

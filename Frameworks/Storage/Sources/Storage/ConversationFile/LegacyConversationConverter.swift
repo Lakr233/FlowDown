@@ -754,7 +754,12 @@ public enum LegacyConversationConverter {
             let conversation = snapshot.conversation
             let conversationRev = ConversationTimestamp.milliseconds(of: conversation.modified)
             let creationMs = ConversationTimestamp.milliseconds(of: conversation.creation)
-            try append(id: conversationId + ".title", ms: chainEnd.map { $0.ms + 1 } ?? creationMs, rev: conversationRev, body: .sessionInfo(name: conversation.title))
+            // They are as old as the last change 5.x made to the conversation itself, not as its last message: what was chosen in 6.0
+            // since then is newer. A title 5.x would still replace by itself is older than any that was chosen.
+            let latestMs = chainEnd.map { $0.ms + 1 } ?? creationMs
+            let changedMs = min(latestMs, max(conversationRev, creationMs))
+            let titleMs = conversation.shouldAutoRename ? min(latestMs, creationMs) : changedMs
+            try append(id: conversationId + ".title", ms: titleMs, rev: conversationRev, body: .sessionInfo(name: conversation.title))
             var meta: [String: ConversationJSON] = [
                 "isFavorite": .bool(conversation.isFavorite),
                 "autoRename": .bool(conversation.shouldAutoRename),
@@ -765,7 +770,7 @@ public enum LegacyConversationConverter {
                 files[name] = conversation.icon
                 meta["icon"] = .string(name)
             }
-            try append(id: conversationId + ".meta", ms: (chainEnd?.ms ?? creationMs) + 1, rev: conversationRev, body: .custom(customType: ConversationFileFormat.CustomType.meta, data: .object(meta)))
+            try append(id: conversationId + ".meta", ms: changedMs, rev: conversationRev, body: .custom(customType: ConversationFileFormat.CustomType.meta, data: .object(meta)))
         }
 
         // MARK: Records

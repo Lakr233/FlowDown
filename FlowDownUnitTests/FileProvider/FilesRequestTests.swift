@@ -331,6 +331,99 @@
             }
         }
 
+        /// More than the extension reads at once.
+        @Test @MainActor
+        func `a very large conversation is renamed and deleted in Files as any other`() async throws {
+            try await with("files-large") { d in
+                try await d.launch()
+                let ahead = Self.nowMs + 3_600_000
+                let items = try [d.add([]), d.add([])]
+                for item in items {
+                    // Another device's clock is ahead, and its message is not the last one in the file.
+                    try Self.append(Self.message("ahead", after: nil, ms: ahead), to: item)
+                    let long = ConversationEntry(
+                        id: "long", parentId: "ahead", timestamp: ConversationTimestamp.string(milliseconds: Self.base),
+                        body: .message(.user(PIUserMessage(content: .text(String(repeating: "long ", count: 1 << 20)), timestamp: Self.base))),
+                    )
+                    try Self.append(long, to: item)
+                }
+                await d.quit()
+                try await d.launch()
+                await d.quit()
+                let copied = ConversationPackage.jsonlURL(package: FilesCopy.conversationsURL(root: d.copy).appendingPathComponent(items[0].path))
+                let before = try Data(contentsOf: copied)
+                #expect(before.count > 5 << 20)
+
+                let files = d.files()
+                #expect(try files.renameItem(withIdentifier: items[0].fileId, toName: "New.fdconv").entry.name == "New.fdconv")
+                #expect(try files.entry(for: items[0].fileId).name == "New.fdconv")
+                #expect(try Data(contentsOf: copied) == before)
+                _ = try files.deleteItem(withIdentifier: items[1].fileId)
+                let requests = d.requests.all()
+                #expect(requests.map(\.action) == [.renameConversation, .deleteConversation] && requests.map(\.conversationId) == items.map(\.id))
+                #expect(requests.allSatisfy { $0.createdMs == ahead + 1 }, "later than all the person saw")
+
+                try await d.launch()
+                #expect(d.requests.all().isEmpty)
+                #expect(try Self.title(d.contents(items[0])) == "New")
+                #expect(!DataAreaFixtures.exists(items[1].url) && d.deletedAt(items[1]) != nil)
+            }
+        }
+
+        /// The copy does not say the first name, so both had the same time.
+        @Test @MainActor
+        func `the last name a very large conversation gets in Files counts, and deleting it after that deletes it`() async throws {
+            try await with("files-large-twice") { d in
+                try await d.launch()
+                let ahead = Self.nowMs + 3_600_000
+                let items = try [d.add([]), d.add([])]
+                for item in items {
+                    try Self.append(ConversationEntry(
+                        id: "long", parentId: nil, timestamp: ConversationTimestamp.string(milliseconds: ahead),
+                        body: .message(.user(PIUserMessage(content: .text(String(repeating: "long ", count: 1 << 20)), timestamp: ahead))),
+                    ), to: item)
+                }
+                await d.quit()
+                try await d.launch()
+                await d.quit()
+                for item in items {
+                    for name in ["One", "Two", "Three"] { _ = try d.files().renameItem(withIdentifier: item.fileId, toName: "\(name).fdconv") }
+                }
+                try d.files().deleteItem(withIdentifier: items[1].fileId)
+                #expect(d.requests.all().map { $0.createdMs - ahead } == [1, 2, 3, 1, 2, 3, 4])
+
+                try await d.launch()
+                #expect(d.requests.all().isEmpty)
+                #expect(try Self.title(d.contents(items[0])) == "Three")
+                #expect(!DataAreaFixtures.exists(items[1].url) && d.deletedAt(items[1]) != nil)
+            }
+        }
+
+        /// The change after the first one crashed the extension, and the first one was dropped.
+        @Test @MainActor
+        func `a model with the largest time there is can be changed in Files, and so can everything after it`() async throws {
+            try await with("files-largest-time") { d in
+                try await d.launch()
+                let item = try d.add(["a"]), url = try d.addModel("m1")
+                var model = try d.model(url)
+                model.modifiedMs = .max
+                try model.encode().write(to: url)
+                await d.quit()
+                try await d.launch()
+                await d.quit()
+                for name in ["One", "Two", "Three"] {
+                    _ = try d.files().renameItem(withIdentifier: NSFileProviderItemIdentifier("cmodel:m1.fdmodel"), toName: "\(name).fdmodel")
+                }
+                _ = try d.files().renameItem(withIdentifier: item.fileId, toName: "New.fdconv")
+                #expect(d.requests.all().map(\.name) == ["One", "Two", "Three", "New"])
+
+                try await d.launch()
+                #expect(d.requests.all().isEmpty)
+                #expect(try d.model(url).name == "Three")
+                #expect(try Self.title(d.contents(item)) == "New")
+            }
+        }
+
         @Test @MainActor
         func `both sides changing one conversation keep every message`() async throws {
             try await with("files-both") { d in
@@ -579,6 +672,32 @@
             }
         }
 
+        @Test @MainActor
+        func `a model edited in Files goes on with the key that only this device keeps`() async throws {
+            try await with("files-model-own-key") { d in
+                try await d.launch()
+                let url = try d.addModel("m1")
+                try d.secrets.writeModelSecret(ModelSecret(token: "canary-other"), for: "m1")
+                var own = try d.model(url)
+                own.token = "canary-own"
+                #expect(try d.secrets.keepModelSecretBesideAnother(of: own))
+                await d.quit()
+                try await d.launch()
+                await d.quit()
+                let files = d.files()
+                let mirror = try #require(files.urlForItem(withPersistentIdentifier: Self.modelId("m1")))
+                try files.startProvidingItem(at: mirror)
+                var model = try d.model(mirror)
+                model.comment = "Changed in Files"
+                try model.encode().write(to: mirror)
+                try files.itemChanged(at: mirror)
+                try await d.launch()
+                #expect(try d.model(url).comment == "Changed in Files")
+                #expect(try d.secrets.readModelSecret(for: d.model(url))?.token == "canary-own")
+                #expect(d.secrets.readModelSecret(for: "m1")?.token == "canary-other")
+            }
+        }
+
         // MARK: Older And Newer
 
         private static func modelId(_ id: String) -> NSFileProviderItemIdentifier { NSFileProviderItemIdentifier("cmodel:\(id).fdmodel") }
@@ -761,6 +880,44 @@
                 #expect(there.lines.count == 3 && texts.contains("theirs") && !texts.contains("mine"))
                 let id = try #require(there.header?.id)
                 #expect(ConversationManager.shared.conversationExists(id))
+            }
+        }
+
+        /// Files showed an error for it: its own conversation is gone, and the one it goes into instead is still in iCloud.
+        @Test @MainActor
+        func `an import for a conversation that is still in iCloud works in Files at once`() async throws {
+            try await with("files-friend-in-icloud") { d in
+                try await d.launch()
+                let (item, friend) = try differing(d)
+                await d.quit()
+                try await d.launch()
+                await d.quit()
+                _ = try d.files().importDocument(at: friend, toParentItemIdentifier: MappedRootKind.conversations.itemIdentifier)
+                try await d.launch()
+                let new = try #require(FDConvStore.packages(root: d.area.conversationsURL).first { $0.lastPathComponent != item.url.lastPathComponent })
+                let path = try #require(FDConvStore.relativePath(ofPackage: new, root: d.area.conversationsURL))
+                await d.quit()
+                _ = try d.files().deleteItem(withIdentifier: item.fileId)
+                try await d.launch()
+                #expect(!DataAreaFixtures.exists(item.url) && d.deletedAt(item) != nil)
+                await d.quit()
+
+                // iCloud took it off this device.
+                let aside = d.sandbox.folder.appendingPathComponent("aside.fdconv")
+                try FileManager.default.moveItem(at: new, to: aside)
+                let placeholder = try DataAreaFixtures.placeholder(for: new)
+                try await d.launch()
+                await d.quit()
+
+                let entry = try d.files().importDocument(at: friend, toParentItemIdentifier: MappedRootKind.conversations.itemIdentifier).entry
+                #expect(entry.identifier == "convpkg:\(path)")
+                #expect(d.requests.all().map(\.action) == [.importConversation])
+
+                try FileManager.default.removeItem(at: placeholder)
+                try FileManager.default.moveItem(at: aside, to: new)
+                try await d.launch()
+                #expect(d.requests.all().isEmpty)
+                #expect(FDConvStore.packages(root: d.area.conversationsURL).map(\.lastPathComponent) == [new.lastPathComponent])
             }
         }
 

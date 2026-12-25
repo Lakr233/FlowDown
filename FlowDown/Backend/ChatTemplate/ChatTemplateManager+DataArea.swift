@@ -263,7 +263,9 @@ extension ChatTemplateManager {
             return
         }
         let existing = mergedTemplateFilesInDataArea()
-        let nextSort = (existing.compactMap(\.sortIndex).max() ?? -1) + 1
+        let lastSort = existing.compactMap(\.sortIndex).max() ?? -1
+        // A file can say the largest number there is.
+        let nextSort = lastSort == .max ? lastSort : lastSort + 1
         let now = Date.now
         let file = ChatTemplateFile(
             id: template.id,
@@ -295,7 +297,7 @@ extension ChatTemplateManager {
         }
         let now = Date.now
         let nowMs = ConversationTimestamp.milliseconds(of: now)
-        let modifiedMs = max(existing.effectiveModifiedMs + 1, nowMs)
+        let modifiedMs = max(ConversationTimestamp.after(existing.effectiveModifiedMs), nowMs)
         let file = ChatTemplateFile(
             id: template.id,
             name: template.name,
@@ -384,7 +386,7 @@ extension ChatTemplateManager {
             guard var file = byId[id] else { continue }
             let alreadyOnDisk = templateDataArea.file(for: id, areaRootPath: areaRootPath) != nil
             guard file.sortIndex != index || !alreadyOnDisk else { continue }
-            let nextMs = max(file.effectiveModifiedMs + 1, nowMs)
+            let nextMs = max(ConversationTimestamp.after(file.effectiveModifiedMs), nowMs)
             file.sortIndex = index
             file.deviceId = file.deviceId ?? Storage.deviceId
             file.creation = file.creation ?? now

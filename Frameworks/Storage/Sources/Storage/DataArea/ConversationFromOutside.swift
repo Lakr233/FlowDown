@@ -102,7 +102,7 @@ struct ConversationFromOutside {
         if firstNew == nil || known == nil {
             // A merge compares the ids as they are written.
             let copy = try FilesConversationChange.withId(here.header?.id ?? id, contents(besides: here))
-            let theirs = Self.withoutEdits(of: Set(here.lines.filter(\.isErased).compactMap(\.id)), copy)
+            let theirs = Self.withoutEdits(of: Set(here.lines.filter(\.isErased).compactMap(\.id)), withoutDescription(copy, of: here))
             if isFromCopy, Self.hasNothingOfItsOwn(here, besides: theirs) { return .merge(theirs) }
             let new = Self.withoutLosses(theirs, to: here)
             if try Self.showsBoth(here, theirs, merged: ConversationMerge.merge(contents: [here, new]).contents) { return .merge(new) }
@@ -120,6 +120,50 @@ struct ConversationFromOutside {
         }
         goOn(in: known ?? otherId(from: firstNew))
         return .goOn
+    }
+
+    /// `copy` without the new title, icon, favourite, auto-rename and model that `here` does not take from it. The person's own
+    /// conversation takes only a title or an icon, and only when it has none. One made from a copy follows it, until the person chose
+    /// something else here. One with the id of the file counts as the person's own: nothing in it says that it came from a file.
+    private func withoutDescription(_ copy: ConversationFileContents, of here: ConversationFileContents) -> ConversationFileContents {
+        typealias T = ConversationFileFormat.EntryType
+        func isDescription(_ line: ConversationLine, _ type: String) -> Bool {
+            line.type == type && (type == T.sessionInfo || line.json["customType"]?.stringValue == ConversationFileFormat.CustomType.meta)
+        }
+        let copyIds = Set(copy.lines.compactMap(\.id)), hereIds = Set(here.lines.compactMap(\.id))
+        let isOwn = id == ownId, mine = ConversationInfo(contents: here)
+        let types = [T.sessionInfo, T.custom].filter { type in
+            if isOwn { return type != T.sessionInfo || mine.title != nil }
+            return here.lines.contains { isDescription($0, type) && $0.id.map(copyIds.contains) == false }
+        }
+        /// The line with nothing but its icon.
+        func icon(of line: ConversationLine) -> ConversationLine? {
+            guard isOwn, mine.icon == nil, var fields = line.json.objectValue,
+                  let data = fields["data"]?.objectValue?.filter({ [ConversationInfo.Key.icon, ConversationInfo.Key.iconEmoji].contains($0.key) }), !data.isEmpty
+            else { return nil }
+            fields["data"] = .object(data)
+            return ConversationLine(json: .object(fields))
+        }
+        var parents: [String: ConversationJSON] = [:]
+        var result = copy
+        result.lines = copy.lines.compactMap { line in
+            guard let id = line.id, !hereIds.contains(id), types.contains(where: { isDescription(line, $0) }) else { return line }
+            if let icon = icon(of: line) { return icon }
+            parents[id] = line.json["parentId"] ?? .null
+            return nil
+        }
+        // What another app wrote may hang below them.
+        result.lines = result.lines.map { line in
+            guard var parent = line.parentId, parents[parent] != nil, var fields = line.json.objectValue else { return line }
+            var seen: Set<String> = []
+            while let next = parents[parent], seen.insert(parent).inserted {
+                fields["parentId"] = next
+                guard let id = next.stringValue else { break }
+                parent = id
+            }
+            return ConversationLine(json: .object(fields))
+        }
+        return result
     }
 
     /// Whether every message and every edit in `here`, which was made from an earlier copy, is in this one too.
