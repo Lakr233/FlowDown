@@ -1,11 +1,11 @@
 # Download from the App Store
 
-FlowDown is on the App Store as a single purchase for iPhone, iPad, and Mac (Catalyst). Download: [https://apps.apple.com/us/app/flowdown-open-fast-ai/id6740553198](https://apps.apple.com/us/app/flowdown-open-fast-ai/id6740553198). For a product overview and setup notes, see [Welcome](./welcome.md).
+FlowDown is free on the App Store for iPhone, iPad, and Mac (Catalyst). Download: [https://apps.apple.com/us/app/flowdown-open-fast-ai/id6740553198](https://apps.apple.com/us/app/flowdown-open-fast-ai/id6740553198). For a product overview and setup notes, see [Welcome](./welcome.md).
 
 ## Availability & Pricing
 
 - **Price**: See the [Pricing Timeline](./pricing_timeline.md) for current pricing (regional pricing varies).
-- **Size**: About 99.6 MB.
+- **Size**: See the App Store page.
 - **Requirements**: iOS 17.0, iPadOS 17.0, or macOS 14.0 and above.
 - **Languages**: English, Simplified Chinese, Traditional Chinese, Japanese, Korean, French, German, and Spanish.
 - **Age rating**: 17+ (Unrestricted Web Access).

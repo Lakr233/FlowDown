@@ -15,7 +15,7 @@ export default function PricingPage() {
     <ResourcePage
       eyebrow="Pricing"
       title="FlowDown AI Pricing"
-      description="FlowDown is distributed through the App Store for iPhone, iPad, and Mac. The US storefront pricing timeline steps down toward a free base app in June 2026."
+      description="FlowDown is distributed through the App Store for iPhone, iPad, and Mac. It is free on the App Store now. Before that, the US storefront price stepped down as listed below."
       sections={[
         {
           title: "Pricing timeline",

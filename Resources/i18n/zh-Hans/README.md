@@ -15,13 +15,13 @@
 
 **关于定价更新**
 
-FlowDown 计划于今年转为免费应用。随着社区支持的增加和功能成熟，维护成本已降低。在此之前，我们将分阶段下调价格。核心聊天功能将始终免费，订阅费用仅适用于未来的个性化选项。
+FlowDown 现已在 App Store 免费提供。随着社区支持的增加和功能成熟，维护成本已降低。核心聊天功能将始终免费，订阅费用仅适用于未来的个性化选项。
 
 **保持联系**
 
 加入 [TestFlight](https://testflight.apple.com/join/StpMeybv) 公开测试体验新功能。
 
-FlowDown 内置了免费模型供您快速上手。如需更多控制权，可连接自托管服务或 OpenAI 兼容提供商。详情请参阅[在线文档](https://flowdown.ai/docs/)。
+开始使用时，您可以使用 Apple 智能（需设备支持）、下载本地 MLX 模型，或连接自托管服务及 OpenAI 兼容提供商。详情请参阅[在线文档](https://flowdown.ai/docs/)。
 
 欢迎加入 [Discord](https://discord.gg/UHKMRyJcgc) 社区交流反馈。
 

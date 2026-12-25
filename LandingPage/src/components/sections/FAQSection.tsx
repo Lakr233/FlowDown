@@ -137,10 +137,8 @@ const faqs = [
     answer: (
       <>
         <p>
-          FlowDown follows a public App Store pricing timeline. The US
-          storefront price steps down to a zero-dollar base app on June
-          10, 2026, while regional App Store pricing remains the final
-          purchase source.
+          FlowDown is free on the App Store now. Regional App Store
+          pricing remains the final purchase source.
         </p>
         <ul className="list-disc ml-6 space-y-1">
           <li>Core chat, model configuration, and local storage are included.</li>
