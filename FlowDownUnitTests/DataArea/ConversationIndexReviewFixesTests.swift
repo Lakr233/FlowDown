@@ -634,6 +634,8 @@ struct ConversationIndexReviewFixesTests {
                 title: "Emoji Indexed Conversation",
                 icon: .emoji("🦚"),
                 isFavorite: true,
+                // The app's own window may open it meanwhile, and gives a title that is not final a better one.
+                autoRename: false,
                 messages: [("u1", "user", "hello"), ("a1", "assistant", "world")],
                 creationMs: creationMs,
                 root: root,
@@ -714,7 +716,7 @@ struct ConversationIndexReviewFixesTests {
             #expect(bgResult.title1 == "Emoji Indexed Conversation")
             #expect(bgResult.title2 == "Pending With Uncached Emoji")
             #expect(bgResult.scriptTitle == "Emoji Indexed Conversation")
-            #expect(draws.all.isEmpty, "background lookupConversation/ScriptConversationAPI must NEVER trigger UIKit emoji drawing (got \(draws.all))")
+            #expect(!draws.all.contains { !$0.isMain }, "background lookupConversation/ScriptConversationAPI must NEVER trigger UIKit emoji drawing (got \(draws.all))")
         }
     }
 

@@ -253,16 +253,17 @@ struct DamagedOldDatabaseTests {
             case .withoutDate:
                 try Self.seedChanged(id, in: seeder)
                 try seeder.exec("UPDATE Conversation SET modified = 1e300 WHERE objectId = '\(Self.other(id))'")
+            // The old row of these is behind the new one: the last one read is not the one that was changed last.
             case .message:
                 _ = try seeder.makeMessage(with: id) {
                     $0.update(\.objectId, to: Self.other(Self.messageId(id)))
                     $0.update(\.role, to: .user)
                     $0.update(\.document, to: "Written here")
                     $0.update(\.creation, to: OldAppData.date.addingTimeInterval(1))
-                    $0.markModified(OldAppData.date.addingTimeInterval(60))
+                    $0.markModified(OldAppData.date)
                 }
             case .attachment:
-                for (fileId, name, seconds) in [(file, "old.txt", 1.0), (Self.other(file), "new.txt", 60)] {
+                for (fileId, name, seconds) in [(file, "new.txt", 60.0), (Self.other(file), "old.txt", 1)] {
                     _ = try seeder.attachmentMake(with: Self.messageId(id)) {
                         $0.update(\.objectId, to: fileId)
                         $0.update(\.name, to: name)
@@ -279,8 +280,7 @@ struct DamagedOldDatabaseTests {
                 #expect(device.conversationIds(in: area) == Self.ids.filter { copy != .deletedSince || $0 != id })
                 #expect(device.titlesInApp.filter { $0 == "New title" }.count == (copy == .conversation ? 1 : 0))
                 #expect(device.titlesInApp.contains(Self.title(id)) == ![.conversation, .deletedSince].contains(copy))
-                let texts = Self.ids.filter { $0 != id || ![.deletedSince, .message].contains(copy) }.map(Self.message)
-                #expect(try Self.texts(in: area) == texts + (copy == .message ? ["Written here"] : []))
+                #expect(try Self.texts(in: area) == Self.ids.filter { copy != .deletedSince || $0 != id }.map(Self.message))
                 guard copy == .attachment else { continue }
                 let package = try #require(FDConvStore.existingPackage(conversationId: id, root: area.conversationsURL))
                 let text = try String(decoding: ConversationPackage.read(package: package).jsonl, as: UTF8.self)
