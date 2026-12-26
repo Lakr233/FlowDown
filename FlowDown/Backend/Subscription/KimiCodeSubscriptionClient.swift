@@ -295,7 +295,7 @@ enum KimiCodePayloadGuard {
             let transformed = transformImages(in: current, maxDimension: pass.maxDimension, quality: pass.quality, didShrink: &didShrink)
             guard didShrink else { break }
             current = transformed
-            if let encoded = try? JSONSerialization.data(withJSONObject: current), encoded.count <= maxPayloadBytes {
+            if let encoded = try? JSONSerialization.data(withJSONObject: current, options: [.withoutEscapingSlashes]), encoded.count <= maxPayloadBytes {
                 return encoded
             }
         }

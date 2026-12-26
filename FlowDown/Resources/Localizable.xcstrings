@@ -85281,58 +85281,6 @@
         }
       }
     },
-    "Generate an authorization token in your Kimi Code Console and paste it below." : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Generate an authorization token in your Kimi Code Console and paste it below."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "在 Kimi Code 控制台创建授权令牌后粘贴到下方。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "在 Kimi Code 控制台建立授權權杖後貼到下方。"
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Erstelle ein Autorisierungs-Token in deiner Kimi Code Console und füge es unten ein."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Genera un token de autorización en tu Kimi Code Console y pégalo abajo."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Générez un jeton d’autorisation dans votre console Kimi Code et collez-le ci-dessous."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Kimi Code コンソールで認証トークンを生成し、下に貼り付けてください。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Kimi Code 콘솔에서 인증 토큰을 생성한 뒤 아래에 붙여넣으세요."
-          }
-        }
-      }
-    },
     "Get Authorization Token" : {
       "localizations" : {
         "en" : {
@@ -86633,58 +86581,6 @@
         }
       }
     },
-    "Use the default Models only permission in the OpenCode Console and paste the token below." : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Use the default Models only permission in the OpenCode Console and paste the token below."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "在 OpenCode 控制台使用默认的“Models only”（仅模型）权限创建令牌，粘贴到下方。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "在 OpenCode 控制台使用預設的「Models only」（僅模型）權限建立權杖，貼上到下方。"
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Verwende in der OpenCode Console die Standardberechtigung „Models only“ und füge das Token unten ein."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Usa el permiso predeterminado «Models only» en OpenCode Console y pega el token abajo."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Utilisez l’autorisation par défaut « Models only » dans la console OpenCode et collez le jeton ci-dessous."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "OpenCode コンソールでデフォルトの Models only 権限を使ってトークンを作成し、下に貼り付けてください。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "OpenCode 콘솔에서 기본 Models only 권한으로 토큰을 생성한 뒤 아래에 붙여넣으세요."
-          }
-        }
-      }
-    },
     "Using Kimi Code Plan (China Mainland)" : {
       "localizations" : {
         "en" : {
@@ -87565,6 +87461,110 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "已在這台裝置上登出，但未能取得 %1$@ 的確認。你也可以在 %2$@ 設定中中斷浮望的連線。"
+          }
+        }
+      }
+    },
+    "Generate an authorization token in your Kimi Code Console and paste it above." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erstelle ein Autorisierungs-Token in deiner Kimi Code Console und füge es oben ein."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Generate an authorization token in your Kimi Code Console and paste it above."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Genera un token de autorización en tu Kimi Code Console y pégalo arriba."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Générez un jeton d’autorisation dans votre console Kimi Code et collez-le ci-dessus."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kimi Code コンソールで認証トークンを生成し、上に貼り付けてください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kimi Code 콘솔에서 인증 토큰을 생성한 뒤 위에 붙여넣으세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在 Kimi Code 控制台创建授权令牌后粘贴到上方。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在 Kimi Code 控制台建立授權權杖後貼到上方。"
+          }
+        }
+      }
+    },
+    "Use the default Models only permission in the OpenCode Console and paste the token above." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verwende in der OpenCode Console die Standardberechtigung „Models only“ und füge das Token oben ein."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use the default Models only permission in the OpenCode Console and paste the token above."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Usa el permiso predeterminado «Models only» en OpenCode Console y pega el token arriba."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Utilisez l’autorisation par défaut « Models only » dans la console OpenCode et collez le jeton ci-dessus."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OpenCode コンソールでデフォルトの Models only 権限を使ってトークンを作成し、上に貼り付けてください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OpenCode 콘솔에서 기본 Models only 권한으로 토큰을 생성한 뒤 위에 붙여넣으세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在 OpenCode 控制台使用默认的“Models only”（仅模型）权限创建令牌，粘贴到上方。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在 OpenCode 控制台使用預設的「Models only」（僅模型）權限建立權杖，貼上到上方。"
           }
         }
       }

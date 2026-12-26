@@ -118,7 +118,7 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
     // MARK: Tokens
 
     func accessToken(for accountID: String) async throws -> String {
-        try await accessToken(for: accountID, provider: provider(for: accountID) ?? .chatGPT)
+        try await accessToken(for: accountID, provider: .chatGPT)
     }
 
     func accessToken(for accountID: String, provider expectedProvider: SubscriptionProvider) async throws -> String {
@@ -133,7 +133,7 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
     }
 
     func accessToken(for accountID: String, replacing rejected: String) async throws -> String {
-        try await accessToken(for: accountID, replacing: rejected, provider: provider(for: accountID) ?? .chatGPT)
+        try await accessToken(for: accountID, replacing: rejected, provider: .chatGPT)
     }
 
     func accessToken(for accountID: String, replacing rejected: String, provider expectedProvider: SubscriptionProvider) async throws -> String {
