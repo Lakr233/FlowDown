@@ -7,7 +7,7 @@ final class SubscriptionSignInController: SettingPageController {
 
     init(provider: SubscriptionProvider) {
         self.provider = provider
-        super.init(title: "\(provider.name)")
+        super.init(title: "\(provider.title)")
     }
 
     @available(*, unavailable)
@@ -24,24 +24,24 @@ final class SubscriptionSignInController: SettingPageController {
         super.setupContentViews()
         addRow(SettingController.SettingContent.SettingHeaderView().with { header in
             header.iconImageView.image = nil
-            header.label.text = String(localized: provider.signInTitle)
-            header.descriptionLabel.text = String(localized: provider.signInSummary)
-            let logo = UIImageView(image: provider.icon).with { $0.tintColor = .label }
+            header.label.text = String(localized: provider.page.signInTitle)
+            header.descriptionLabel.text = String(localized: provider.page.signInSummary)
+            let logo = UIImageView(image: provider.page.icon).with { $0.tintColor = .label }
             header.iconImageView.addSubview(logo)
             logo.snp.makeConstraints { make in
                 make.center.equalToSuperview()
                 make.width.height.equalTo(40)
             }
         })
-        for point in provider.signInPoints { addTextRow(icon: point.icon, title: point.title, description: point.description) }
+        for point in provider.page.signInPoints { addTextRow(icon: point.icon, title: point.title, description: point.description) }
     }
 
     private func configureButton() {
         let button = actionBar.primaryButton
-        switch provider.signInButton {
+        switch provider.page.signInButton {
         case let .branded(title):
             button.configuration?.title = title
-            button.configuration?.image = provider.icon
+            button.configuration?.image = provider.page.icon
             button.configuration?.imagePadding = 8
             button.configuration?.baseBackgroundColor = UIColor { $0.userInterfaceStyle == .dark ? .white : .black }
             button.configuration?.baseForegroundColor = UIColor { $0.userInterfaceStyle == .dark ? .black : .white }
@@ -69,7 +69,7 @@ final class SubscriptionSignInController: SettingPageController {
         actionBar.primaryButton.configuration?.showsActivityIndicator = true
         signingIn = Task { [weak self, provider] in
             guard let self else { return }
-            let result = await SubscriptionAccounts.signIn(to: provider, from: self)
+            let result = await SubscriptionAccountSource.shared.signIn(to: provider, isAccountPageNext: true, from: self)
             signingIn = nil
             actionBar.primaryButton.configuration?.showsActivityIndicator = false
             guard let result, let navigationController else { return }

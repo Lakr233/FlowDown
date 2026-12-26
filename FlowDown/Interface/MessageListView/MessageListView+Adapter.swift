@@ -62,11 +62,20 @@ extension MessageListView {
             )
             makeRow(
                 ErrorMessageView.self,
-                match: { if case let .error(_, _, description) = $0 { description } else { nil } },
+                match: { if case let .error(_, message, description) = $0, message.notice == nil { description } else { nil } },
                 height: { list, _, _ in ErrorMessageView.height(font: list.theme.fonts.body) },
                 configure: { list, row, description in
                     row.show(description)
                     row.onOpenDetails = { [weak list] view, rect in list?.presentErrorDetails(description, from: view, at: rect) }
+                },
+            )
+            makeRow(
+                SubscriptionNoticeView.self,
+                match: { if case let .error(_, message, _) = $0 { message.notice } else { nil } },
+                height: { list, notice, width in SubscriptionNoticeView.height(for: notice, theme: list.theme, width: width) },
+                configure: { list, row, notice in
+                    row.show(notice)
+                    row.onAction = { [weak list] in if let controller = list?.parentViewController { notice.act(from: controller) } }
                 },
             )
             ListRow(AiMessageView.self)
@@ -111,15 +120,6 @@ extension MessageListView {
                 match: { if case let .hint(_, content) = $0 { content } else { nil } },
                 height: { list, content, width in HintMessageView.height(for: content, font: list.theme.fonts.footnote, width: width) },
                 configure: { _, row, content in row.text = content },
-            )
-            makeRow(
-                SubscriptionNoticeView.self,
-                match: { if case let .subscriptionNotice(notice) = $0 { notice } else { nil } },
-                height: { list, notice, width in SubscriptionNoticeView.height(for: notice, theme: list.theme, width: width) },
-                configure: { list, row, notice in
-                    row.show(notice)
-                    row.onAction = { [weak list] in if let controller = list?.parentViewController { notice.act(from: controller) } }
-                },
             )
             makeRow(
                 ActivityReportingView.self,

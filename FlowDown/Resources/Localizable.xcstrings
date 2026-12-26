@@ -84448,6 +84448,58 @@
           }
         }
       }
+    },
+    "You're signed out on this device, but OpenAI couldn't confirm it. You can also disconnect FlowDown in %@ settings." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "You're signed out on this device, but OpenAI couldn't confirm it. You can also disconnect FlowDown in %@ settings."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已在这台设备上退出登录，但未能得到 OpenAI 的确认。你也可以在 %@ 设置中断开浮望。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已在這台裝置上登出，但未能取得 OpenAI 的確認。你也可以在 %@ 設定裡中斷浮望的連線。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このデバイスからはサインアウトしましたが、OpenAIの確認を得られませんでした。%@の設定でFlowDownの接続を解除することもできます。"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Du bist auf diesem Gerät abgemeldet, OpenAI konnte dies aber nicht bestätigen. Du kannst FlowDown auch in den %@-Einstellungen trennen."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vous êtes déconnecté sur cet appareil, mais OpenAI n’a pas pu le confirmer. Vous pouvez aussi déconnecter FlowDown dans les réglages de %@."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Has cerrado sesión en este dispositivo, pero OpenAI no pudo confirmarlo. También puedes desconectar FlowDown en los ajustes de %@."
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 기기에서는 로그아웃되었지만 OpenAI의 확인을 받지 못했습니다. %@ 설정에서 FlowDown 연결을 해제할 수도 있습니다."
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

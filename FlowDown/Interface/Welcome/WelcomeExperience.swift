@@ -20,7 +20,8 @@ enum WelcomeExperience {
     }
 
     static var hasExistingModel: Bool {
-        hasExistingModel(cloudModels: ModelManager.shared.cloudModels.value, localModelCount: ModelManager.shared.localModels.value.count)
+        !SubscriptionAccountStore.shared.accounts.value.isEmpty
+            || hasExistingModel(cloudModels: ModelManager.shared.cloudModels.value, localModelCount: ModelManager.shared.localModels.value.count)
     }
 
     static func hasExistingModel(cloudModels: [CloudModel], localModelCount: Int) -> Bool {

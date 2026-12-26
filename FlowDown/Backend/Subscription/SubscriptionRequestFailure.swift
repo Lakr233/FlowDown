@@ -5,6 +5,7 @@ import KWWKAI
 /// (https://developers.openai.com/siwc/token-sharing-open-source/errors-and-recovery).
 enum SubscriptionRequestFailure {
     static let usageLimitCode = "subscription_sharing_usage_limit_exceeded"
+    static let signInExpiredCode = "subscription_sharing_invalid_user"
 
     /// What an answer or an event says about its error.
     struct Details: Equatable {
@@ -42,7 +43,7 @@ enum SubscriptionRequestFailure {
         case "subscription_sharing_user_not_eligible", "subscription_sharing_route_not_supported": return .notEligible(provider)
         case let code where code.hasPrefix("chatpass_v2_"): return .notEligible(provider)
         case "subscription_sharing_usage_unavailable", "subscription_sharing_user_unavailable": return .temporarilyUnavailable(provider)
-        case "subscription_sharing_invalid_user": return .signInExpired(provider)
+        case signInExpiredCode: return .signInExpired(provider)
         default: break
         }
         switch status {
@@ -59,10 +60,19 @@ enum SubscriptionRequestFailure {
         return .requestRefused(message)
     }
 
+    /// The one code of the errors a conversation shows as a `SubscriptionNotice`, however they were met.
+    static func code(of error: any Error) -> String? {
+        switch error as? SubscriptionError {
+        case .usageLimitReached: usageLimitCode
+        case .signInExpired: signInExpiredCode
+        default: (error as? ProviderFailure)?.providerCode
+        }
+    }
+
     /// kwwk's error for `error`: its text is what the person reads, and nothing is asked again. The code stays beside it, so
     /// a reply that met the usage limit can be told from the others in every language.
     static func failure(_ error: SubscriptionError, status: Int? = nil, code: String? = nil, requestID: String? = nil) -> ProviderFailure {
-        ProviderFailure(message: error.errorDescription ?? "", httpStatus: status, providerCode: code, requestId: requestID, shouldRetry: false)
+        ProviderFailure(message: error.errorDescription ?? "", httpStatus: status, providerCode: Self.code(of: error) ?? code, requestId: requestID, shouldRetry: false)
     }
 
     static func failure(status: Int, body: Data, requestID: String?, provider: SubscriptionProvider) -> ProviderFailure {

@@ -5,13 +5,15 @@ import UIKit
 final class SubscriptionAccountController: SettingPageController {
     private let accountID: SubscriptionAccountInfo.ID
     private var announcesPlan: Bool
+    /// Why there are no models to show.
+    private var listFailure: String?
     private lazy var menuHost = MenuHost.makeModelHost(viewController: self, screen: .modelEditorBar)
     private var cancellables: Set<AnyCancellable> = []
 
     init(accountID: SubscriptionAccountInfo.ID, announcesPlan: Bool = false) {
         self.accountID = accountID
         self.announcesPlan = announcesPlan
-        super.init(title: "\(SubscriptionAccounts.account(accountID)?.provider.name ?? "")")
+        super.init(title: "\(SubscriptionAccountSource.shared.account(accountID)?.provider.title ?? "")")
     }
 
     @available(*, unavailable)
@@ -19,39 +21,42 @@ final class SubscriptionAccountController: SettingPageController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        guard let accounts = SubscriptionAccounts.store?.accounts else { return }
+        let accounts = SubscriptionAccountSource.shared.accounts
         // A switch the person turns changes nothing else on the page.
-        accounts.compactMap { [accountID] in $0.first { $0.id == accountID } }
-            .removeDuplicates { $0.state == $1.state && $0.models.map(\.id) == $1.models.map(\.id) }
-            .dropFirst().ensureMainThread().sink { [weak self] _ in self?.refreshUI() }.store(in: &cancellables)
+        accounts.map { [accountID] in $0.first { $0.id == accountID }?.withAllModelsOn }
+            .removeDuplicates().dropFirst().ensureMainThread()
+            .sink { [weak self] in if $0 != nil { self?.refreshUI() } }.store(in: &cancellables)
         observePopWhenRemoved(accounts, contains: { [accountID] in $0.contains { $0.id == accountID } }, storeIn: &cancellables)
+        Task { [weak self, accountID] in
+            do { try await SubscriptionAccountSource.shared.refreshModels(of: accountID) } catch {
+                guard let self, SubscriptionAccountSource.shared.account(accountID)?.models.isEmpty == true else { return }
+                listFailure = error.localizedDescription
+                refreshUI()
+            }
+        }
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        guard announcesPlan, let name = SubscriptionAccounts.account(accountID)?.provider.name else { return }
+        guard announcesPlan, let provider = SubscriptionAccountSource.shared.account(accountID)?.provider else { return }
         announcesPlan = false
-        presentSettingAlert(
-            title: "You're using your \(name) plan",
-            message: "Messages you send with these models use your \(name) plan. Manage usage in your \(name) settings.",
-            confirmTitle: "Got it",
-        )
+        SubscriptionAccountSource.announcePlan(of: provider, on: self)
     }
 
     override func setupContentViews() {
         super.setupContentViews()
-        guard let account = SubscriptionAccounts.account(accountID) else { return }
+        guard let account = SubscriptionAccountSource.shared.account(accountID) else { return }
         let provider = account.provider
 
         addHeader("Account")
-        addTextRow(icon: "person.crop.circle", title: "\(account.email)", description: account.problem.map { "\($0)" } ?? "Using \(provider.name) Plan")
+        addTextRow(icon: "person.crop.circle", title: "\(account.email.nilIfEmpty ?? provider.title)", description: account.problem.map { "\($0)" } ?? "Using \(provider.title) Plan")
         if account.state != .signedIn {
             addActionRow(icon: "person.badge.key", title: "Sign In on This Device", description: "Your sign-in isn't synced. Sign in once on each device.") { controller in
-                Task { await SubscriptionAccounts.signIn(to: provider, accountID: account.id, from: controller) }
+                Task { await SubscriptionAccountSource.shared.signIn(to: provider, accountID: account.id, from: controller) }
             }
         }
-        addActionRow(icon: "chart.bar", title: "Manage Usage", description: "View your usage or adjust FlowDown's limit in \(provider.name) settings.") { controller in
-            SubscriptionAccounts.manageUsage(of: provider, from: controller)
+        addActionRow(icon: "chart.bar", title: "Manage Usage", description: "View your usage or adjust FlowDown's limit in \(provider.title) settings.") { controller in
+            SubscriptionAccountSource.manageUsage(of: provider, from: controller)
         }
 
         addHeader("Models")
@@ -60,11 +65,13 @@ final class SubscriptionAccountController: SettingPageController {
                 $0.configure(icon: .modelCloud)
                 $0.configure(title: "\(model.name)")
                 $0.configure(description: "\(model.capabilitiesText)")
+                $0.switchView.accessibilityLabel = model.name
                 $0.boolValue = model.isOn
-                $0.actionBlock = { SubscriptionAccounts.store?.setModel(model.id, isOn: $0, accountID: account.id) }
+                $0.actionBlock = { SubscriptionAccountSource.shared.setModel(model.id, isOn: $0, accountID: account.id) }
             })
         }
-        addFooter("Models you turn off don't appear in the model menu. The model list comes from \(provider.name) and updates automatically.")
+        if account.models.isEmpty, let listFailure { addRawFooter(listFailure, separator: false) }
+        addFooter("Models you turn off don't appear in the model menu. The model list comes from \(provider.title) and updates automatically.")
 
         addHeader("Sign-In")
         if account.state == .signedIn {
@@ -72,12 +79,20 @@ final class SubscriptionAccountController: SettingPageController {
                 controller.presentSettingAlert(
                     title: "Sign Out?", message: "You'll need to sign in again to use these models on this device.",
                     confirmTitle: "Sign Out", cancelTitle: "Cancel",
-                    onConfirm: { SubscriptionAccounts.store?.signOut(accountID: account.id) },
+                    onConfirm: { SubscriptionAccountSource.shared.signOut(account, from: controller) },
                 )
             }
         }
         addActionRow(icon: "trash", title: "Remove Account", description: "Remove this account and its models. Your conversations are kept.", destructive: true) { [weak self] _ in
             self?.menuHost.execute(MenuLayout.item(.removeSubscriptionAccount), subject: account.menuSubject)
         }
+    }
+}
+
+private extension SubscriptionAccountInfo {
+    var withAllModelsOn: Self {
+        var copy = self
+        for index in copy.models.indices { copy.models[index].isOn = true }
+        return copy
     }
 }

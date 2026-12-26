@@ -6,7 +6,14 @@ import UIKit
 
 /// The sign-ins of this device: hands out access tokens, renews and ends them. Account ids are compared without case.
 final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendable {
-    static let shared = SubscriptionSessions(store: SubscriptionCredentialKeychainStore.shared)
+    static let shared: SubscriptionSessions = {
+        #if DEBUG
+            if let server = DebugChatGPTServer.url {
+                return SubscriptionSessions(store: DebugChatGPTServer.credentials, client: .init(endpoints: DebugChatGPTServer.endpoints(at: server)))
+            }
+        #endif
+        return SubscriptionSessions(store: SubscriptionCredentialKeychainStore.shared)
+    }()
 
     enum State: Sendable {
         case signedIn

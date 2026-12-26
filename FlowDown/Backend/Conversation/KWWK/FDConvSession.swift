@@ -2530,7 +2530,7 @@ final class FDConvSession: @unchecked Sendable {
                 interrupt(live, turn: turn)
                 turn.live = nil
             }
-            writeError(error.localizedDescription, turn: turn, reply: nil)
+            writeError(error.localizedDescription, code: SubscriptionRequestFailure.code(of: error), turn: turn, reply: nil)
         }
         if let live = turn.live {
             // The run ended without the reply's end (it should not): what arrived is kept.
@@ -3088,7 +3088,7 @@ final class FDConvSession: @unchecked Sendable {
             if ChatServiceBridgeProvider.isPrivateCloudComputeFailureText(reply) {
                 appendHint(description)
             } else {
-                writeError(description, turn: turn, reply: reply)
+                writeError(description, code: reply.failure?.providerCode, turn: turn, reply: reply)
             }
         case .stop, .toolUse, .length:
             let hasCalls = reply.content.contains { if case .toolCall = $0 { true } else { false } }
@@ -3382,16 +3382,22 @@ final class FDConvSession: @unchecked Sendable {
         )
     }
 
-    /// Today's error reply (`ReplyErrorDocument`): stop reason "error", the description in `errorMessage`.
-    private func writeError(_ description: String, turn: Turn, reply: KWWKAI.AssistantMessage?) {
+    /// Today's error reply (`ReplyErrorDocument`): stop reason "error", the description in `errorMessage`. The code is kept
+    /// in `rawStopReason` when it makes a `SubscriptionNotice`; everybody else reads an ordinary error.
+    private func writeError(_ description: String, code: String? = nil, turn: Turn, reply: KWWKAI.AssistantMessage?) {
         let document = ReplyErrorDocument.document(for: description)
         let row = newRow(.assistant)
         row.update(\.document, to: document)
-        let message = PIAssistantMessage(
+        var message = PIAssistantMessage(
             content: [.text(PITextContent(text: document))], api: reply?.api ?? "", provider: reply?.provider ?? "", model: reply?.model ?? "",
             stopReason: "error", errorMessage: description, timestamp: Self.now(), fd: MessageFD(modelId: turn.modelID),
         )
-        session?.encodeAdditionalInfoAndAttachToMessage(row, dic: [FDConvDisplayRows.Key.modelId: turn.modelID])
+        var info: [String: Any] = [FDConvDisplayRows.Key.modelId: turn.modelID]
+        if let code, SubscriptionNotice(code: code, modelID: turn.modelID) != nil {
+            message.rawStopReason = code
+            info[FDConvDisplayRows.Key.errorCode] = code
+        }
+        session?.encodeAdditionalInfoAndAttachToMessage(row, dic: info)
         append(FDConvStore.Record(id: row.objectId, parentId: turn.parentId, body: .message(.assistant(message))), in: turn)
         tail.append(row)
         show()

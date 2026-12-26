@@ -33,6 +33,7 @@ private func boot() throws -> Never {
     #endif
 
     _ = ModelManager.shared
+    MainActor.assumeIsolated { SubscriptionAccountSource.shared.connect() }
     _ = ModelToolsManager.shared
     _ = ConversationManager.shared
     _ = MCPService.shared

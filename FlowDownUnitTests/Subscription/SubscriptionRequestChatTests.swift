@@ -15,7 +15,7 @@ struct SubscriptionRequestChatTests {
     typealias Call = KWWKToolBridgeTests.Call
 
     @MainActor
-    private static func run(
+    static func run(
         tools: [any ModelTool] = [], tokens: FakeSubscriptionTokens? = FakeSubscriptionTokens(), server: SubscriptionServer, problem: SubscriptionError? = nil,
         _ body: @MainActor (S.Harness) async throws -> Void,
     ) async throws {
@@ -29,7 +29,7 @@ struct SubscriptionRequestChatTests {
     }
 
     @MainActor
-    private static func send(_ text: String, in h: S.Harness, attachments: [RichEditorView.Object.Attachment] = [], tools: Bool = false) async throws {
+    static func send(_ text: String, in h: S.Harness, attachments: [RichEditorView.Object.Attachment] = [], tools: Bool = false) async throws {
         let finished = ConvTest.Flag()
         let queue = DataAreaQueue.conversation(h.conversation.id)
         h.session.doInfere(modelID: T.chat, inputObject: .init(text: text, attachments: attachments, options: [.tools: .bool(tools)])) {

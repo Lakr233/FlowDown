@@ -63,6 +63,9 @@ final class SubscriptionSignIn: @unchecked Sendable {
         return try await withTaskCancellationHandler { try await attempt.value } onCancel: { attempt.cancel() }
     }
 
+    /// Closes the page of a sign-in that is under way. Nothing is kept of it.
+    func cancel() { current.withLock { $0 }?.cancel() }
+
     private func perform(_ purpose: Purpose) async throws -> Outcome {
         do {
             let (accountID, account) = try await withTimeLimit(timeLimit, orThrow: SubscriptionError.signInTimedOut) { [self] in
@@ -111,6 +114,7 @@ final class SubscriptionSignIn: @unchecked Sendable {
         case let .newAccount(chooseID): try await chooseID(account)
         case let .again(accountID, _): accountID
         }
+        try Task.checkCancellation()
         try sessions.adopt(SubscriptionCredential(tokens, clientID: grant.clientID, subject: identity.subject), for: accountID)
         return (accountID, account)
     }

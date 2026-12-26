@@ -51,7 +51,10 @@ enum KWWKModelRegistry {
             let configuration = KWWKModelFactory.Configuration(cloud)
             let provider: any APIProvider
             if let missingMessage = manager.missingSecretMessage(forCloudModel: cloud.id) {
-                provider = KWWKFailingProvider(api: configuration.api, message: missingMessage)
+                provider = KWWKFailingProvider(
+                    api: configuration.api, message: missingMessage,
+                    code: manager.subscriptionProblem(forModel: cloud.id).flatMap(SubscriptionRequestFailure.code(of:)),
+                )
             } else {
                 do {
                     provider = try KWWKModelFactory.provider(
@@ -75,12 +78,13 @@ enum KWWKModelRegistry {
 struct KWWKFailingProvider: APIProvider {
     let api: String
     let message: String
+    var code: String?
 
     func stream(model: KWWKAI.Model, context _: KWWKAI.Context, options _: StreamOptions?) -> AssistantMessageStream {
         let (stream, continuation) = AssistantMessageStream.makeStream()
         let failed = KWWKAI.AssistantMessage(
             content: [], api: api, provider: model.provider, model: model.id, stopReason: .error, errorMessage: message,
-            failure: ProviderFailure(message: message, shouldRetry: false),
+            failure: ProviderFailure(message: message, providerCode: code, shouldRetry: false),
         )
         continuation.push(.error(reason: .error, error: failed))
         continuation.end(failed)

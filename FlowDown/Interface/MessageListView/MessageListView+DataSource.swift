@@ -12,7 +12,6 @@ extension MessageListView {
         /// The button of a turn that shows no reply to put it below.
         case previousVersions(Message.ID, count: Int)
         case hint(String, String)
-        case subscriptionNotice(SubscriptionNotice)
         case activityReporting(String)
 
         var id: String {
@@ -24,7 +23,6 @@ extension MessageListView {
             case let .error(_, message, _): "Error.\(message.id)"
             case let .previousVersions(id, _): "PreviousVersions.\(id)"
             case let .hint(id, _): "Hint.\(id)"
-            case let .subscriptionNotice(notice): "SubscriptionNotice.\(notice.accountID)"
             case .activityReporting: "ActivityReporting"
             }
         }
@@ -37,6 +35,8 @@ extension MessageListView {
         var content: String
         var isStreaming = false
         var previousVersionCount = 0
+        /// Shown instead of the text of an error.
+        var notice: SubscriptionNotice?
         init(from message: Message) {
             id = message.objectId
             createAt = message.creation
@@ -167,6 +167,7 @@ extension MessageListView {
                     rep.isStreaming = message.objectId == streamingMessageID
                     rep.previousVersionCount = session.previousVersions(of: message).count
                     if !content.isEmpty, items.isEmpty, let description = ReplyErrorDocument.description(in: content, isStreaming: rep.isStreaming) {
+                        rep.notice = session.subscriptionNotice(of: message)
                         entries.append(.error(message.objectId, rep, description))
                         noteVersions(of: message)
                     } else {
@@ -205,9 +206,6 @@ extension MessageListView {
         summary?.isRunning = isExecuting
         endTurn()
         if !isExecuting { endTurnVersions() }
-        #if DEBUG
-            if let notice = SubscriptionPrototype.notice { entries.append(.subscriptionNotice(notice)) }
-        #endif
         return entries
     }
 

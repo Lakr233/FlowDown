@@ -5,7 +5,10 @@ import Storage
 extension SubscriptionProvider {
     /// Where every request of the provider's models goes, in the Responses format.
     var responsesEndpoint: String {
-        switch self {
+        #if DEBUG
+            if let server = DebugChatGPTServer.url { return server.appending(path: "v1/responses").absoluteString }
+        #endif
+        return switch self {
         case .chatGPT: "https://api.openai.com/v1/responses"
         }
     }

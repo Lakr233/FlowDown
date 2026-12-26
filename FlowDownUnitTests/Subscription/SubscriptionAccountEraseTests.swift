@@ -78,8 +78,9 @@ struct SubscriptionAccountEraseTests {
         try await Self.withAccount("erase-before-keychain", isSynced: false) { device, _, file in
             let support = device.sandbox.directories.applicationSupport
             let copy = device.sandbox.folder.appendingPathComponent("closed", isDirectory: true)
+            let erase = SubscriptionAccountStore.eraseCredentials
             SubscriptionAccountStore.eraseCredentials = { try? FileManager.default.copyItem(at: support, to: copy) }
-            defer { SubscriptionAccountStore.eraseCredentials = {} }
+            defer { SubscriptionAccountStore.eraseCredentials = erase }
             try await DataMaintenance.eraseAllData()
             try #require(F.exists(copy))
             let signOuts = SubscriptionSignOuts()

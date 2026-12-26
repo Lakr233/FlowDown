@@ -8,17 +8,31 @@ struct SubscriptionNotice: Hashable {
     let provider: SubscriptionProvider
     let accountID: SubscriptionAccountInfo.ID
     let reason: Reason
+    /// When the reply stopped.
+    let date: Date
+
+    /// Nil for every other error, and for every model that is not of a subscription.
+    init?(code: String, modelID: String, date: Date = .now) {
+        guard let model = SubscriptionModelID(modelID) else { return nil }
+        switch code {
+        case SubscriptionRequestFailure.usageLimitCode: (provider, reason) = (.chatGPT, .usageLimit)
+        case SubscriptionRequestFailure.signInExpiredCode: (provider, reason) = (.chatGPT, .signInExpired)
+        default: return nil
+        }
+        accountID = model.accountID
+        self.date = date
+    }
 
     var title: String {
         switch reason {
         case .usageLimit: String(localized: "Usage limit reached")
-        case .signInExpired: String(localized: "Your \(provider.name) sign-in has expired")
+        case .signInExpired: String(localized: "Your \(provider.title) sign-in has expired")
         }
     }
 
     var message: String {
         switch reason {
-        case .usageLimit: String(localized: "Review your plan or this app's limit in \(provider.name) settings.")
+        case .usageLimit: String(localized: "Review your plan or this app's limit in \(provider.title) settings.")
         case .signInExpired: String(localized: "Sign in again to continue.")
         }
     }
@@ -33,8 +47,12 @@ struct SubscriptionNotice: Hashable {
     @MainActor
     func act(from controller: UIViewController) {
         switch reason {
-        case .usageLimit: SubscriptionAccounts.manageUsage(of: provider, from: controller)
-        case .signInExpired: Task { await SubscriptionAccounts.signIn(to: provider, accountID: accountID, from: controller) }
+        case .usageLimit: SubscriptionAccountSource.manageUsage(of: provider, from: controller)
+        case .signInExpired:
+            let source = SubscriptionAccountSource.shared
+            // The reply says so until it is asked for again.
+            guard !source.isSignedIn(to: accountID, since: date) else { return Indicator.present(title: "Signed In", referencingView: controller.view) }
+            Task { await source.signIn(to: provider, accountID: accountID, from: controller) }
         }
     }
 }
@@ -64,7 +82,7 @@ final class SubscriptionNoticeView: MessageListRowView {
     }
 
     func show(_ notice: SubscriptionNotice) {
-        logoView.image = notice.provider.icon
+        logoView.image = notice.provider.page.icon
         titleLabel.text = notice.title
         messageLabel.text = notice.message
         button.textLabel.text = notice.action.title

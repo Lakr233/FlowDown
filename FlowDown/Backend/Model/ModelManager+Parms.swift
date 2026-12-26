@@ -144,9 +144,12 @@ extension ModelManager {
         let pccListed = cloudCenter.isListedInModelMenu && requiresCapabilities.isSubset(of: modelCapabilities(identifier: PrivateCloudComputeCenter.modelIdentifier))
 
         func subscriptionModels(of account: SubscriptionAccountInfo) -> [SubscriptionAccountInfo.Model] {
-            account.state == .signedIn ? account.models.filter { $0.isOn && requiresCapabilities.isSubset(of: $0.capabilities) } : []
+            account.models.filter { $0.isOn && requiresCapabilities.isSubset(of: $0.capabilities) }
         }
-        let subscriptions = SubscriptionAccounts.all.filter { $0.state != .signedIn || !subscriptionModels(of: $0).isEmpty }
+        // Without its list yet, an account can still be signed in to.
+        let subscriptions = SubscriptionAccountSource.shared.accounts.value.filter {
+            !subscriptionModels(of: $0).isEmpty || ($0.models.isEmpty && $0.state != .signedIn)
+        }
 
         if localEntries.isEmpty, cloudEntries.isEmpty, !appleAvailable, !pccListed, subscriptions.isEmpty {
             return [UIAction(title: String(localized: "(None)"), attributes: [.disabled]) { _ in }]
@@ -166,23 +169,23 @@ extension ModelManager {
         func subscriptionMenus(for account: SubscriptionAccountInfo) -> [UIMenu] {
             let provider = account.provider
             guard account.state == .signedIn else {
-                return [UIMenu(title: provider.name, options: [.displayInline], children: [
+                return [UIMenu(title: provider.title, options: [.displayInline], children: [
                     UIAction(title: String(localized: "Sign In on This Device")) { [weak presenter] _ in
                         guard let presenter else { return }
-                        Task { await SubscriptionAccounts.signIn(to: provider, accountID: account.id, from: presenter) }
+                        Task { await SubscriptionAccountSource.shared.signIn(to: provider, accountID: account.id, from: presenter) }
                     },
                 ])]
             }
             let models = subscriptionModels(of: account).map { makeAction($0.name, id: $0.id) }
             let manageUsage = UIAction(title: String(localized: "Manage Usage")) { [weak presenter] _ in
-                if let presenter { SubscriptionAccounts.manageUsage(of: provider, from: presenter) }
+                if let presenter { SubscriptionAccountSource.manageUsage(of: provider, from: presenter) }
             }
             // The plan in use and its usage page stay next to the models, also inside the submenu.
             let sections = [
-                UIMenu(title: String(localized: "Using \(provider.name) Plan"), options: [.displayInline], children: models),
+                UIMenu(title: String(localized: "Using \(provider.title) Plan"), options: [.displayInline], children: models),
                 UIMenu(options: [.displayInline], children: [manageUsage]),
             ]
-            return models.count < 4 ? sections : [UIMenu(options: [.displayInline], children: [UIMenu(title: provider.name, children: sections)])]
+            return models.count < 4 ? sections : [UIMenu(options: [.displayInline], children: [UIMenu(title: provider.title, children: sections)])]
         }
 
         let localGroups = Dictionary(grouping: localEntries) { $0.group }
@@ -196,7 +199,7 @@ extension ModelManager {
         if localGroups.count + cloudGroups.count + subscriptions.count > 2, let currentSelection, !currentSelection.isEmpty {
             let peers = localEntries.first { $0.id == currentSelection }.flatMap { localGroups[$0.group] }
                 ?? cloudEntries.first { $0.id == currentSelection }.flatMap { cloudGroups[$0.group] }
-                ?? subscriptions.map(subscriptionModels(of:)).first { $0.contains { $0.id == currentSelection } }?.map { ($0.id, "", $0.name) } ?? []
+                ?? subscriptions.filter { $0.state == .signedIn }.map(subscriptionModels(of:)).first { $0.contains { $0.id == currentSelection } }?.map { ($0.id, "", $0.name) } ?? []
             if peers.count > 1 {
                 let sorted = peers.sorted { $0.id == currentSelection ? true : ($1.id == currentSelection ? false : $0.title < $1.title) }
                 finalChildren.append(contentsOf: sorted.map { makeAction($0.title, id: $0.id) })

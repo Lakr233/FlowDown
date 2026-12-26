@@ -52,6 +52,7 @@ final class SubscriptionSignOuts {
     private let erased = OSAllocatedUnfairLock(initialState: 0)
     /// How often all sign-ins of this device had to go.
     var eraseCount: Int { erased.withLock { $0 } }
+    private let eraseBefore = SubscriptionAccountStore.eraseCredentials
 
     init() {
         subscription = SubscriptionAccountStore.shared.removals.sink { [weak self] id in
@@ -60,5 +61,5 @@ final class SubscriptionSignOuts {
         SubscriptionAccountStore.eraseCredentials = { [erased] in erased.withLock { $0 += 1 } }
     }
 
-    deinit { SubscriptionAccountStore.eraseCredentials = {} }
+    deinit { SubscriptionAccountStore.eraseCredentials = eraseBefore }
 }

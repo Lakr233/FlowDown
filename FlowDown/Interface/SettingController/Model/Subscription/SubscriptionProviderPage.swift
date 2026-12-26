@@ -1,7 +1,7 @@
 import UIKit
 
-/// A subscription people already pay for that FlowDown can use. Adding one means adding a description here.
-struct SubscriptionProvider: Identifiable {
+/// What the pages say about a provider and how they look. One more provider means one more of these.
+struct SubscriptionProviderPage {
     struct Point {
         let icon: String
         let title: String.LocalizationValue
@@ -14,27 +14,23 @@ struct SubscriptionProvider: Identifiable {
         case plain(String.LocalizationValue)
     }
 
-    let id: String
-    let name: String
     let icon: UIImage
     let signInTitle: String.LocalizationValue
     let signInSummary: String.LocalizationValue
     let signInPoints: [Point]
     let signInButton: SignInButton
-    let usageURL: URL
-}
-
-extension SubscriptionProvider: Hashable {
-    static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
-    func hash(into hasher: inout Hasher) { hasher.combine(id) }
 }
 
 extension SubscriptionProvider {
-    static let all = [chatGPT]
+    var page: SubscriptionProviderPage {
+        switch self {
+        case .chatGPT: .chatGPT
+        }
+    }
+}
 
-    static let chatGPT = SubscriptionProvider(
-        id: "chatgpt",
-        name: "ChatGPT",
+private extension SubscriptionProviderPage {
+    static let chatGPT = SubscriptionProviderPage(
         icon: .providerChatgpt,
         signInTitle: "Use Your ChatGPT Plan",
         signInSummary: "Chat with the models included in your ChatGPT plan.",
@@ -44,6 +40,5 @@ extension SubscriptionProvider {
             .init(icon: "key", title: "Sign-In Stays on This Device", description: "If iCloud Sync is on, your account name and model choices appear on your other devices, where you sign in again."),
         ],
         signInButton: .branded("Continue with ChatGPT"),
-        usageURL: URL(string: "https://chatgpt.com/settings/usage")!,
     )
 }
