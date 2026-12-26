@@ -4,7 +4,7 @@ import MarkdownView
 import Storage
 import UIKit
 
-final class AiMessageView: MessageListRowView {
+final class AiMessageView: MessageListRowView, AttachmentRowView {
     static let previousVersionsTopSpacing: CGFloat = 10
 
     private(set) lazy var markdownView = ChatMarkdownView().with {
@@ -291,7 +291,7 @@ final class AiMessageView: MessageListRowView {
     }
 }
 
-final class ToolAttachmentsView: MessageListRowView {
+final class ToolAttachmentsView: MessageListRowView, AttachmentRowView {
     private(set) lazy var attachmentsView = MessageAttachmentsView().with {
         $0.alignment = .leading
     }

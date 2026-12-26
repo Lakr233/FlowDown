@@ -110,6 +110,10 @@ final class MessageListView: UIView, UIScrollViewDelegate {
     }
     let markdownPackageCache = MarkdownPackageCache()
     let toolReasons = ToolReasonCache()
+    /// How high the pictures of a row may be. The height kept free for a row and the row on the screen go by the same number,
+    /// also after the screen has turned: `setAttachmentLimits` hands a new one to both.
+    private(set) var attachmentPreviewHeightLimit: CGFloat = 240
+    private(set) lazy var attachmentDisplayScale: CGFloat = traitCollection.displayScale
     private var inlineStepsUpstream = InlineStepsUpstream()
     private var pendingThoughtFlush: DispatchWorkItem?
     /// The session's `loadState` as last received (read and written on `updateQueue` only).
@@ -151,7 +155,6 @@ final class MessageListView: UIView, UIScrollViewDelegate {
         listView.showsHorizontalScrollIndicator = false
         addSubview(listView)
         listView.snp.makeConstraints { $0.edges.equalToSuperview() }
-        listView.gestureRecognizers?.compactMap { $0 as? UIPanGestureRecognizer }.forEach { $0.cancelsTouchesInView = false }
 
         MarkdownTheme.fontScaleDidChange.ensureMainThread().sink { [weak self] _ in
             guard let self else { return }
@@ -167,6 +170,7 @@ final class MessageListView: UIView, UIScrollViewDelegate {
 
     override func layoutSubviews() {
         let wasNearBottom = isContentOffsetNearBottom()
+        updateAttachmentLimits()
         super.layoutSubviews()
         listView.contentInset = contentSafeAreaInsets
         listView.scrollIndicatorInsets = scrollIndicatorInsets
@@ -177,6 +181,30 @@ final class MessageListView: UIView, UIScrollViewDelegate {
             if abs(listView.contentOffset.y - targetOffset.y) > autoScrollTolerance { listView.scroll(to: targetOffset) }
             if wasNearBottom { isAutoScrollingToBottom = true }
         }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        setNeedsLayout()
+    }
+
+    private func updateAttachmentLimits() {
+        // Out of a window the list keeps what it had.
+        guard let screen = window?.windowScene?.screen else { return }
+        setAttachmentLimits(height: max(120, (screen.bounds.height * 0.3).rounded()), displayScale: screen.scale)
+    }
+
+    func setAttachmentLimits(height: CGFloat, displayScale: CGFloat) {
+        guard height != attachmentPreviewHeightLimit || displayScale != attachmentDisplayScale else { return }
+        attachmentPreviewHeightLimit = height
+        attachmentDisplayScale = displayScale
+        for case let row as AttachmentRowView in listView.mountedAndRetainedRows { applyAttachmentLimits(to: row) }
+        listView.invalidateLayout()
+    }
+
+    func applyAttachmentLimits(to row: AttachmentRowView) {
+        row.attachmentHeightLimit = attachmentPreviewHeightLimit
+        row.displayScale = attachmentDisplayScale
     }
 
     private func updateAutoScrolling() { if isContentOffsetNearBottom() { isAutoScrollingToBottom = true } }

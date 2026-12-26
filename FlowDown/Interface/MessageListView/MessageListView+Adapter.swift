@@ -34,8 +34,7 @@ extension MessageListView {
                     UserMessageView.height(for: p.0, attachments: p.1, containerWidth: w, theme: list.theme, attachmentHeightLimit: list.attachmentPreviewHeightLimit, displayScale: list.attachmentDisplayScale)
                 },
                 configure: { list, row, p in
-                    row.attachmentHeightLimit = list.attachmentPreviewHeightLimit
-                    row.displayScale = list.attachmentDisplayScale
+                    list.applyAttachmentLimits(to: row)
                     row.attachmentMenuContext = list.attachmentMenuContext(for: p.0.id)
                     row.show(p.0, attachments: p.1)
                 },
@@ -56,8 +55,7 @@ extension MessageListView {
                     ToolAttachmentsView.height(for: p.1, containerWidth: w, attachmentHeightLimit: list.attachmentPreviewHeightLimit, displayScale: list.attachmentDisplayScale)
                 },
                 configure: { list, row, p in
-                    row.attachmentHeightLimit = list.attachmentPreviewHeightLimit
-                    row.displayScale = list.attachmentDisplayScale
+                    list.applyAttachmentLimits(to: row)
                     row.attachmentMenuContext = list.attachmentMenuContext(for: p.0)
                     row.show(p.1, for: p.0)
                 },
@@ -84,8 +82,7 @@ extension MessageListView {
                 .configure { [weak self] row, entry, _ in
                     guard let self, case let .aiContent(messageID, message, attachments) = entry else { return }
                     prepare(row, for: entry)
-                    row.attachmentHeightLimit = attachmentPreviewHeightLimit
-                    row.displayScale = attachmentDisplayScale
+                    applyAttachmentLimits(to: row)
                     row.attachmentMenuContext = attachmentMenuContext(for: messageID)
                     let package = message.content.isEmpty ? nil : markdownPackageCache.package(for: message, theme: theme)
                     row.setMarkdownPackage(package, for: messageID, isStreaming: message.isStreaming)
@@ -160,8 +157,7 @@ extension MessageListView {
     private func makeAiRow(showing package: MarkdownContent, attachments: Attachments, for message: MessageRepresentation) -> AiMessageView {
         let row = AiMessageView()
         row.theme = theme
-        row.attachmentHeightLimit = attachmentPreviewHeightLimit
-        row.displayScale = attachmentDisplayScale
+        applyAttachmentLimits(to: row)
         row.setMarkdownPackage(package, for: message.id, isStreaming: false)
         row.setAttachments(attachments.items, for: message.id)
         row.setPreviousVersionCount(message.previousVersionCount, isStreaming: false)
@@ -191,9 +187,6 @@ extension MessageListView {
         let width = max(0, listWidth - insets.horizontal)
         return width > 0 ? content(width) + insets.bottom : 0
     }
-
-    private var attachmentPreviewHeightLimit: CGFloat { max(120, ((window?.windowScene?.screen.bounds.height ?? 800) * 0.3).rounded()) }
-    private var attachmentDisplayScale: CGFloat { window?.windowScene?.screen.scale ?? traitCollection.displayScale }
 
     // Render from the layer tree so tiled replies (>4096pt) include all text.
     static func image(ofRow rowView: UIView) -> UIImage {

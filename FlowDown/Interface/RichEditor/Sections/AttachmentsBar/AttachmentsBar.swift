@@ -124,17 +124,6 @@ class AttachmentsBar: EditorSectionView {
 
     func deleteAllItems() { attachments.removeAll() }
 
-    /// For the bar in a message, for the reason `MessageImageTile` gives: a selection came at the end of a scroll too.
-    func opensItemsByTapGesture() {
-        collectionView.allowsSelection = false
-        collectionView.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(openItem)))
-    }
-
-    @objc private func openItem(at tap: UITapGestureRecognizer) {
-        guard let indexPath = collectionView.indexPathForItem(at: tap.location(in: collectionView)) else { return }
-        collectionView(collectionView, didSelectItemAt: indexPath)
-    }
-
     func indexPath(for itemID: ItemIdentifier) -> IndexPath? {
         dataSource.indexPath(for: itemID)
     }

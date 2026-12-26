@@ -66,34 +66,6 @@ final class MessageAttachmentPreviews {
     }
 }
 
-/// One picture of a message; a tap opens it. Not a button: the message list leaves its rows their touches while it scrolls
-/// (`cancelsTouchesInView`), so a button opened the picture when the finger that had scrolled the list was lifted. The list's
-/// pan does stop a tap gesture.
-final class MessageImageTile: UIImageView {
-    private let onTap: () -> Void
-
-    init(image: UIImage?, name: String, onTap: @escaping () -> Void) {
-        self.onTap = onTap
-        super.init(image: image)
-        contentMode = .scaleAspectFill
-        clipsToBounds = true
-        isUserInteractionEnabled = true
-        isAccessibilityElement = true
-        accessibilityTraits = .button
-        accessibilityLabel = name
-        addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(open)))
-    }
-
-    @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
-
-    @objc private func open() { onTap() }
-
-    override func accessibilityActivate() -> Bool {
-        onTap()
-        return true
-    }
-}
-
 final class MessageImageGrid: UIView {
     typealias Item = MessageListView.Attachments.Item
     private static let contentInset: CGFloat = 1
@@ -119,7 +91,7 @@ final class MessageImageGrid: UIView {
     var maximumSize: CGSize = .zero { didSet { if maximumSize != oldValue { setNeedsLayout() } } }
     var displayScale: CGFloat = 0 { didSet { if displayScale != oldValue { setNeedsLayout() } } }
     private var items: [Item] = []
-    private(set) var tiles: [MessageImageTile] = []
+    private(set) var tiles: [UIButton] = []
     private(set) var tileInteractions: [MessageAttachmentTileInteraction] = []
     private var aspectRatios: [CGFloat] = []
     private var pixelSizes: [CGSize?] = []
@@ -153,7 +125,16 @@ final class MessageImageGrid: UIView {
         let previews = MessageAttachmentPreviews.shared
         (aspectRatios, pixelSizes) = previews.metrics(for: images)
         for item in images {
-            let tile = MessageImageTile(image: previews.image(for: item), name: item.name) { [weak self] in self?.onPreview?(item) }
+            let tile = UIButton(type: .custom)
+            tile.addSubview(UIImageView(image: previews.image(for: item)).with {
+                $0.contentMode = .scaleAspectFill
+                $0.clipsToBounds = true
+                $0.isUserInteractionEnabled = false
+                $0.frame = tile.bounds
+                $0.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            })
+            tile.accessibilityLabel = item.name
+            tile.addAction(UIAction { [weak self] _ in self?.onPreview?(item) }, for: .touchUpInside)
             content.addSubview(tile)
             tiles.append(tile)
         }
@@ -246,7 +227,6 @@ final class MessageAttachmentsView: UIView {
         $0.collectionViewLayout.sectionInset = .zero
         $0.isDeletable = false
         $0.collectionView.alwaysBounceHorizontal = false
-        $0.opensItemsByTapGesture()
         $0.isHidden = true
     }
     private var items: [Item] = []

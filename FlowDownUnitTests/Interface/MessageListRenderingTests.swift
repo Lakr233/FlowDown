@@ -642,35 +642,50 @@ struct MessageListAssistantAndToolAttachmentsTests {
         }
     }
 
-    /// The list leaves its rows their touches while it scrolls: a button or a selection opened the file when the finger was lifted.
+    /// The list left its rows their touches while it scrolled: lifting the finger opened the picture, the file or the error it was on.
     @Test
-    func `pictures and files of a message open by a tap gesture, which a scroll of the list stops, and by VoiceOver`() async throws {
+    func `a scroll of the list takes the finger from whatever is under it, a button too`() async throws {
         try await withTemporarySession { session in
             let picture = Self.makeImageItem(width: 120, height: 80)
-            let file = MessageListView.Attachments.Item(
-                type: .text, name: "notes.txt", previewImage: .init(), imageRepresentation: .init(), textRepresentation: "Notes", storageSuffix: UUID().uuidString,
-            )
-            session.addAttachments([picture, file], to: session.addUser("What is this?"))
+            session.addAttachments([picture], to: session.addUser("What is this?"))
+            try withWindow(size: CGSize(width: 600, height: 800)) { window, _ in
+                let list = makeHostedList(in: window, entries: session.nonHintEntries()).listView
+                let button = try #require(Self.descendants(of: list, MessageImageGrid.self).first?.tiles.first)
+                #expect(list.panGestureRecognizer.cancelsTouchesInView && list.canCancelContentTouches && list.touchesShouldCancel(in: button))
+            }
+        }
+    }
+
+    /// The heights went by the turned screen while the rows on it kept the old one: a picture covered the rows below it.
+    @Test
+    func `a picture stays as high as the room its row keeps for it when the screen turns, either way, on the screen or scrolled away`() async throws {
+        try await withTemporarySession { session in
+            let picture = Self.makeImageItem(width: 1200, height: 900)
+            session.addAttachments([picture], to: session.addUser("What is this?"))
             session.addAttachments([picture], to: session.addTool("flowdown_script", state: 1, message: "Done"))
-            session.addAttachments([picture, file], to: session.addAssistant("A square."))
-            try withWindow(size: CGSize(width: 600, height: 1200)) { window, _ in
-                let list = makeHostedList(in: window, entries: session.nonHintEntries())
-                let grids = Self.descendants(of: list, MessageImageGrid.self)
-                #expect(grids.count == 3, "sent, from a tool, in the reply")
-                for grid in grids {
-                    let tile = try #require(grid.tiles.first)
-                    #expect(!tile.isKind(of: UIControl.self) && tile.gestureRecognizers?.contains { $0 is UITapGestureRecognizer } == true)
-                    #expect(tile.isAccessibilityElement && tile.accessibilityTraits.contains(.button))
-                    var opened: [UUID] = []
-                    grid.onPreview = { opened.append($0.id) }
-                    #expect(tile.accessibilityActivate() && opened == [picture.id])
+            session.addAttachments([picture], to: session.addAssistant("A square."))
+            try withWindow(size: CGSize(width: 600, height: 500)) { window, _ in
+                let entries = session.nonHintEntries()
+                let list = makeHostedList(in: window, entries: entries)
+                var besidesThePicture: [String: CGFloat] = [:]
+                for limit in [285, 201, 285] as [CGFloat] {
+                    list.setAttachmentLimits(height: limit, displayScale: 3)
+                    for showsEnd in [false, true] {
+                        list.listView.layoutIfNeeded()
+                        list.listView.contentOffset.y = showsEnd ? list.listView.maximumContentOffset.y : 0
+                        list.listView.layoutIfNeeded()
+                        for entry in entries {
+                            guard let row = list.listView.rowView(for: entry.id) as? AttachmentRowView else { continue }
+                            row.layoutIfNeeded()
+                            let grid = try #require(Self.descendants(of: row, MessageImageGrid.self).first)
+                            #expect(abs(grid.bounds.height - limit) <= 3, "\(entry.id): \(grid.bounds.height) of \(limit)")
+                            let rest = row.contentView.bounds.height - grid.bounds.height
+                            #expect(abs(rest - besidesThePicture[entry.id, default: rest]) <= 1, "\(entry.id): \(rest) at \(limit)")
+                            besidesThePicture[entry.id] = rest
+                        }
+                    }
                 }
-                let cards = Self.descendants(of: list, AttachmentsBar.self).filter { !$0.isHidden }.map(\.collectionView)
-                #expect(cards.count == 2)
-                for card in cards {
-                    #expect(!card.allowsSelection)
-                    #expect(card.gestureRecognizers?.contains { type(of: $0) == UITapGestureRecognizer.self } == true)
-                }
+                #expect(besidesThePicture.count == 3, "sent, from a tool, in the reply")
             }
         }
     }
