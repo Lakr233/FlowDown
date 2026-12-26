@@ -108,7 +108,7 @@ extension ModelManager {
 
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 30)
         if !model.token.isEmpty { request.setValue("Bearer \(model.token)", forHTTPHeaderField: "Authorization") }
-        for (key, value) in model.headers { request.setValue(value, forHTTPHeaderField: key) }
+        for (key, value) in Self.headersWithAttribution(model.headers, endpoint: endpoint) { request.setValue(value, forHTTPHeaderField: key) }
 
         let modelID = model.id
         let deliver: ([String]) -> Void = { input in Task { @MainActor in block(input) } }

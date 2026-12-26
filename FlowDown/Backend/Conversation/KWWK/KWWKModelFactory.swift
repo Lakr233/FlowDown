@@ -51,7 +51,8 @@ enum KWWKModelFactory {
 
         init(_ model: CloudModel) {
             self.init(
-                identifier: model.model_identifier, endpoint: model.endpoint, token: model.token, headers: model.headers,
+                identifier: model.model_identifier, endpoint: model.endpoint, token: model.token,
+                headers: ModelManager.headersWithAttribution(model.headers, endpoint: model.endpoint),
                 bodyFields: model.bodyFields, capabilities: model.capabilities, contextWindow: model.context.rawValue,
                 responseFormat: model.response_format, providerScope: KWWKModelFactory.providerScope(for: model.id),
             )
