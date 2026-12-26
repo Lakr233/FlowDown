@@ -12,6 +12,7 @@ extension MessageListView {
         /// The button of a turn that shows no reply to put it below.
         case previousVersions(Message.ID, count: Int)
         case hint(String, String)
+        case subscriptionNotice(SubscriptionNotice)
         case activityReporting(String)
 
         var id: String {
@@ -23,6 +24,7 @@ extension MessageListView {
             case let .error(_, message, _): "Error.\(message.id)"
             case let .previousVersions(id, _): "PreviousVersions.\(id)"
             case let .hint(id, _): "Hint.\(id)"
+            case let .subscriptionNotice(notice): "SubscriptionNotice.\(notice.accountID)"
             case .activityReporting: "ActivityReporting"
             }
         }
@@ -203,6 +205,9 @@ extension MessageListView {
         summary?.isRunning = isExecuting
         endTurn()
         if !isExecuting { endTurnVersions() }
+        #if DEBUG
+            if let notice = SubscriptionPrototype.notice { entries.append(.subscriptionNotice(notice)) }
+        #endif
         return entries
     }
 

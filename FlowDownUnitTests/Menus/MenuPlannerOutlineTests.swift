@@ -467,6 +467,20 @@ struct MenuPlannerOutlineTests {
     }
 
     @Test
+    func subscriptionAccountOutlines() {
+        let account = MenuSubject.subscriptionAccount(MenuSubscriptionAccountRef(id: "chatgpt-1", displayName: "ChatGPT"))
+        let place = MenuPlace(screen: .modelListRow)
+        #expect(
+            MenuPlanner.plan(subject: account, place: place, surface: .contextMenu, facts: MenuFacts()).outline
+                == "«ChatGPT» [Manage Usage] [Remove Account!⚠]",
+        )
+        #expect(
+            MenuPlanner.plan(subject: account, place: place, surface: .trailingSwipe, facts: MenuFacts()).outline
+                == "[Remove Account!⚠]",
+        )
+    }
+
+    @Test
     func templateMCPServerEvaluationAndLogOutlines() {
         let templatePlan = MenuPlanner.plan(
             subject: .chatTemplate(MenuChatTemplateRef(id: templateID, name: "Code Review")),

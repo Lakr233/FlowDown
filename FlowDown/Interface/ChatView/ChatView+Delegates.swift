@@ -124,7 +124,7 @@ extension ChatView: RichEditorView.Delegate {
 
     func onRichEditorBuildModelSelectionMenu(completion: @escaping () -> Void) -> [UIMenuElement] {
         guard conversationIdentifier != nil else { return [] }
-        return ModelManager.shared.buildModelSelectionMenu(currentSelection: modelIdentifier()) { id in
+        return ModelManager.shared.buildModelSelectionMenu(currentSelection: modelIdentifier(), presenter: parentViewController) { id in
             ModelManager.ModelIdentifier.defaultModelForConversation = id
             completion()
         }

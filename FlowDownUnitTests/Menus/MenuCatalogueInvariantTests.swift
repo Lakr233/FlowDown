@@ -123,6 +123,7 @@ struct MenuCatalogueInvariantTests {
             .traceSearchSource(MenuTraceSourceRef(id: "flowdown://open", host: "open", urlString: "flowdown://open", opensInBrowser: false)),
             .model(MenuModelRef(id: "local-1", displayName: "Qwen", isLocal: true, modelIdentifier: "mlx-community/Qwen2.5-7B-Instruct-4bit")),
             .model(MenuModelRef(id: "cloud-1", displayName: "GPT", isLocal: false, modelIdentifier: "gpt-4.1", canDuplicate: true)),
+            .subscriptionAccount(MenuSubscriptionAccountRef(id: "chatgpt-1", displayName: "ChatGPT")),
             .chatTemplate(MenuChatTemplateRef(id: templateID, name: "Translator")),
             .mcpServer(MenuMCPServerRef(id: mcpID, displayName: "GitHub", isEnabled: true, requiresLogin: true, isLoggedIn: false)),
             .mcpServer(MenuMCPServerRef(id: mcpID, displayName: "Linear", isEnabled: false, requiresLogin: true, isLoggedIn: true)),

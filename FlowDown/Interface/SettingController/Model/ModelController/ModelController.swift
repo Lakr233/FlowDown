@@ -15,7 +15,7 @@ extension SettingController.SettingContent {
             UTType.fileURL.identifier,
         ]
 
-        enum ModelType: String { case local, cloud }
+        enum ModelType: String { case subscription, local, cloud }
         struct ModelViewModel: Hashable {
             let type: ModelType
             let identifier: String
@@ -43,6 +43,8 @@ extension SettingController.SettingContent {
                     model.tags.joinedWithLocalizedComma()
                 }
                 cell.configure(icon: .modelCloud, title: model.modelDisplayName, description: description)
+            } else if item.type == .subscription, let account = SubscriptionAccounts.account(item.identifier) {
+                cell.configure(icon: account.provider.icon, title: account.provider.name, description: account.listDescription)
             }
             if let self, let subject = self.menuSubject(for: item) {
                 cell.accessibilityCustomActions = self.menuHost.accessibilityCustomActions(for: subject, facts: MenuFacts())
@@ -88,6 +90,8 @@ extension SettingController.SettingContent {
             title = String(localized: "Model Management")
             Publishers.CombineLatest(ModelManager.shared.localModels.removeDuplicates(), ModelManager.shared.cloudModels.removeDuplicates())
                 .ensureMainThread().sink { [weak self] _ in self?.updateDataSource() }.store(in: &cancellable)
+            SubscriptionAccounts.store?.accounts.dropFirst()
+                .ensureMainThread().sink { [weak self] _ in self?.updateDataSource() }.store(in: &cancellable)
             ModelManager.shared.secretStateChangedPublisher
                 .ensureMainThread().sink { [weak self] _ in self?.updateVisibleItems() }.store(in: &cancellable)
         }
@@ -130,6 +134,8 @@ extension SettingController.SettingContent {
 
         func menuSubject(for item: ModelViewModel) -> MenuSubject? {
             switch item.type {
+            case .subscription:
+                SubscriptionAccounts.account(item.identifier)?.menuSubject
             case .local:
                 ModelMenuExecutor.subject(forLocalModelID: item.identifier)
             case .cloud:
@@ -148,7 +154,7 @@ extension SettingController.SettingContent {
                 let localIDs = Set(ModelManager.shared.localModels.value.map(\.id))
                 let cloudIDs = Set(ModelManager.shared.cloudModels.value.map(\.id))
                 menuHost.dismissContextMenu(in: tableView) { itemID in
-                    localIDs.contains(itemID.payload) || cloudIDs.contains(itemID.payload)
+                    localIDs.contains(itemID.payload) || cloudIDs.contains(itemID.payload) || SubscriptionAccounts.account(itemID.payload) != nil
                 }
                 guard !hasPendingDataSourceUpdate else { return }
                 hasPendingDataSourceUpdate = true
@@ -167,6 +173,7 @@ extension SettingController.SettingContent {
                 snapshot.appendSections([type])
                 snapshot.appendItems(ids.map { ModelViewModel(type: type, identifier: $0) }, toSection: type)
             }
+            appendSection(.subscription, SubscriptionAccounts.all.filter { $0.matches(searchKey) }.map(\.id), showCloudModels)
             appendSection(.local, ModelManager.shared.localModels.value.filter { matches($0.model_identifier) || matches($0.modelDisplayName) }.map(\.id), showLocalModels)
             appendSection(.cloud, ModelManager.shared.cloudModels.value.filter { matches($0.model_identifier) || matches($0.modelDisplayName) }.map(\.id), showCloudModels)
             dataSource.apply(snapshot, animatingDifferences: true)
@@ -210,11 +217,19 @@ extension SettingController.SettingContent {
                     }
                 },
             )
+            let subscriptionsMenu = UIMenu(
+                title: String(localized: "Use Existing Subscription"), image: UIImage(systemName: "person.crop.circle"),
+                children: SubscriptionProvider.all.map { provider in
+                    UIAction(title: provider.name, image: provider.icon) { [weak self] _ in
+                        self?.navigationController?.pushViewController(SubscriptionSignInController(provider: provider), animated: true)
+                    }
+                },
+            )
             return [
                 inlineMenu("Cloud Model", [
                     menuAction("Empty Model", icon: "square.dashed") { [weak self] in self?.openNewCloudModelEditor() },
                     providersMenu,
-                ]),
+                ] + (SubscriptionAccounts.store == nil ? [] : [subscriptionsMenu])),
                 inlineMenu("Local Model", [
                     menuAction("Download Model", icon: "icloud.and.arrow.down") { [weak self] in
                         guard let self else { return }
@@ -254,7 +269,11 @@ extension SettingController.SettingContent.ModelController: UITableViewDelegate,
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
         guard let item = dataSource.itemIdentifier(for: indexPath) else { return }
-        let controller: UIViewController = item.type == .local ? LocalModelEditorController(identifier: item.identifier) : CloudModelEditorController(identifier: item.identifier)
+        let controller: UIViewController = switch item.type {
+        case .subscription: SubscriptionAccountController(accountID: item.identifier)
+        case .local: LocalModelEditorController(identifier: item.identifier)
+        case .cloud: CloudModelEditorController(identifier: item.identifier)
+        }
         navigationController?.pushViewController(controller, animated: true)
     }
 

@@ -223,7 +223,7 @@ enum MessageMenuExecutor {
                 MenuPlace(screen: .toolAttachmentsRow),
             )
 
-        case .hint, .previousVersions, .activity, .activityReporting:
+        case .hint, .subscriptionNotice, .previousVersions, .activity, .activityReporting:
             return nil
         }
     }
