@@ -31,7 +31,12 @@ extension MessageListView {
         private var preparationTimer: Timer?
         private var isPreparationScheduled = false
 
+        /// As in a table view: a scroll takes the finger from whatever row content it is on, a button too. Without it, lifting
+        /// the finger opened the picture, the file or the error it was on.
+        override func touchesShouldCancel(in _: UIView) -> Bool { true }
+
         func landOnEnd() { if let last = content.indices.last { scrollToRow(at: last, at: .bottom, animated: false) } }
+        var mountedAndRetainedRows: [ListRowView] { visibleRowViews + retainedRows.values.map(\.view) }
         func row(for identifier: Entry.ID) -> ListRowView? { rowView(for: identifier) ?? retainedRows[identifier]?.view }
         func keep(_ view: ListRowView, for identifier: Entry.ID, registration: Int) {
             if row(for: identifier) == nil { retainedRows[identifier] = (view, registration) }

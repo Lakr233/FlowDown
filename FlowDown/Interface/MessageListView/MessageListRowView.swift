@@ -99,6 +99,12 @@ final class MessageAccentGradientView: UIView {
     }
 }
 
+/// A row that shows pictures.
+protocol AttachmentRowView: MessageListRowView {
+    var attachmentHeightLimit: CGFloat { get set }
+    var displayScale: CGFloat { get set }
+}
+
 class MessageListRowView: ListRowView, UIContextMenuInteractionDelegate {
     var theme: MarkdownTheme = .default {
         didSet {

@@ -3,7 +3,7 @@ import Litext
 import MarkdownView
 import UIKit
 
-final class UserMessageView: MessageListRowView, TextLabelViewDelegate {
+final class UserMessageView: MessageListRowView, AttachmentRowView, TextLabelViewDelegate {
     static let contentPadding: CGFloat = 20
     static let textPadding: CGFloat = 12
     static let maximumIdealWidth: CGFloat = 800

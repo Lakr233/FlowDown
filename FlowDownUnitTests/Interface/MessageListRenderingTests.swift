@@ -642,6 +642,54 @@ struct MessageListAssistantAndToolAttachmentsTests {
         }
     }
 
+    /// The list left its rows their touches while it scrolled: lifting the finger opened the picture, the file or the error it was on.
+    @Test
+    func `a scroll of the list takes the finger from whatever is under it, a button too`() async throws {
+        try await withTemporarySession { session in
+            let picture = Self.makeImageItem(width: 120, height: 80)
+            session.addAttachments([picture], to: session.addUser("What is this?"))
+            try withWindow(size: CGSize(width: 600, height: 800)) { window, _ in
+                let list = makeHostedList(in: window, entries: session.nonHintEntries()).listView
+                let button = try #require(Self.descendants(of: list, MessageImageGrid.self).first?.tiles.first)
+                #expect(list.panGestureRecognizer.cancelsTouchesInView && list.canCancelContentTouches && list.touchesShouldCancel(in: button))
+            }
+        }
+    }
+
+    /// The heights went by the turned screen while the rows on it kept the old one: a picture covered the rows below it.
+    @Test
+    func `a picture stays as high as the room its row keeps for it when the screen turns, either way, on the screen or scrolled away`() async throws {
+        try await withTemporarySession { session in
+            let picture = Self.makeImageItem(width: 1200, height: 900)
+            session.addAttachments([picture], to: session.addUser("What is this?"))
+            session.addAttachments([picture], to: session.addTool("flowdown_script", state: 1, message: "Done"))
+            session.addAttachments([picture], to: session.addAssistant("A square."))
+            try withWindow(size: CGSize(width: 600, height: 500)) { window, _ in
+                let entries = session.nonHintEntries()
+                let list = makeHostedList(in: window, entries: entries)
+                var besidesThePicture: [String: CGFloat] = [:]
+                for limit in [285, 201, 285] as [CGFloat] {
+                    list.setAttachmentLimits(height: limit, displayScale: 3)
+                    for showsEnd in [false, true] {
+                        list.listView.layoutIfNeeded()
+                        list.listView.contentOffset.y = showsEnd ? list.listView.maximumContentOffset.y : 0
+                        list.listView.layoutIfNeeded()
+                        for entry in entries {
+                            guard let row = list.listView.rowView(for: entry.id) as? AttachmentRowView else { continue }
+                            row.layoutIfNeeded()
+                            let grid = try #require(Self.descendants(of: row, MessageImageGrid.self).first)
+                            #expect(abs(grid.bounds.height - limit) <= 3, "\(entry.id): \(grid.bounds.height) of \(limit)")
+                            let rest = row.contentView.bounds.height - grid.bounds.height
+                            #expect(abs(rest - besidesThePicture[entry.id, default: rest]) <= 1, "\(entry.id): \(rest) at \(limit)")
+                            besidesThePicture[entry.id] = rest
+                        }
+                    }
+                }
+                #expect(besidesThePicture.count == 3, "sent, from a tool, in the reply")
+            }
+        }
+    }
+
     @Test
     func `PreviousVersionsController renders image-only previous version card without markdown or Copy button`() throws {
         let item = Self.makeImageItem(width: 220, height: 140)
