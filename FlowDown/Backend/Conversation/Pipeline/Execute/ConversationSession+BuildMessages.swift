@@ -282,6 +282,13 @@ extension ConversationSession {
         message.metadata.flatMap { try? JSONSerialization.jsonObject(with: $0, options: [.fragmentsAllowed]) as? [String: Any] }
     }
 
+    func subscriptionNotice(of message: Message) -> SubscriptionNotice? {
+        guard let info = metadataDictionary(of: message), let code = info[FDConvDisplayRows.Key.errorCode] as? String,
+              let modelID = info[FDConvDisplayRows.Key.modelId] as? String
+        else { return nil }
+        return SubscriptionNotice(code: code, modelID: modelID, date: message.creation)
+    }
+
     private func writeMetadata(_ dict: [String: Any], to message: Message) {
         message.update(\.metadata, to: dict.isEmpty ? nil : (try? JSONSerialization.data(withJSONObject: dict, options: [.fragmentsAllowed])))
     }

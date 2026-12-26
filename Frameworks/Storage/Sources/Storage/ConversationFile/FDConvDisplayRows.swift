@@ -44,6 +44,8 @@ public enum FDConvDisplayRows {
         public static let modelOutput = "model_output"
         public static let placeholderDocument = "placeholder_document"
         public static let attachmentHolder = "attachment_holder"
+        /// The provider's code of an error reply.
+        public static let errorCode = "error_code"
     }
 
     /// The rows of the branch that ends at `leafId` (the active branch when nil).
@@ -263,6 +265,7 @@ public enum FDConvDisplayRows {
         if let modelId = reply.fd?.modelId { metadata[Key.modelId] = modelId }
         if let group = reply.fd?.toolCallGroup { metadata[Key.toolCallGroup] = group }
         if let placeholder { metadata[Key.placeholderDocument] = placeholder }
+        if reply.stopReason == "error", let code = reply.rawStopReason { metadata[Key.errorCode] = code }
         if let entryMs = ConversationTimestamp.milliseconds(of: entry.timestamp), reply.timestamp != entryMs {
             metadata[Key.versionCreatedAt] = Double(reply.timestamp)
         }

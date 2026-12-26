@@ -35,6 +35,8 @@ extension MessageListView {
         var content: String
         var isStreaming = false
         var previousVersionCount = 0
+        /// Shown instead of the text of an error.
+        var notice: SubscriptionNotice?
         init(from message: Message) {
             id = message.objectId
             createAt = message.creation
@@ -165,6 +167,7 @@ extension MessageListView {
                     rep.isStreaming = message.objectId == streamingMessageID
                     rep.previousVersionCount = session.previousVersions(of: message).count
                     if !content.isEmpty, items.isEmpty, let description = ReplyErrorDocument.description(in: content, isStreaming: rep.isStreaming) {
+                        rep.notice = session.subscriptionNotice(of: message)
                         entries.append(.error(message.objectId, rep, description))
                         noteVersions(of: message)
                     } else {

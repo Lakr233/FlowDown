@@ -90,6 +90,13 @@ extension SettingPageController {
         return view
     }
 
+    /// Only tells something: without a control, the text has the full width.
+    func addTextRow(icon: String, title: String.LocalizationValue, description: String.LocalizationValue) {
+        let view = configureRow(ConfigurableView(), icon: icon, title: title, description: description)
+        view.contentContainer.isHidden = true
+        addRow(view)
+    }
+
     func makeInfoRow(icon: String, title: String.LocalizationValue, description: String.LocalizationValue, value: String? = nil, tap: ((ConfigurableInfoView) -> Void)? = nil) -> ConfigurableInfoView {
         configureRow(ConfigurableInfoView(), icon: icon, title: title, description: description).with {
             if let value { $0.configure(value: value) }
@@ -160,6 +167,15 @@ extension SettingPageController {
         return addContextLengthRow(current: { selected }, menuTitle: menuTitle) { item in
             selected = item
             onSelect(item)
+        }
+    }
+
+    func refreshUI() {
+        stackView.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        setupContentViews()
+        for case let separator as SeparatorView in stackView.subviews {
+            separator.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([separator.heightAnchor.constraint(equalToConstant: 1), separator.widthAnchor.constraint(equalTo: stackView.widthAnchor)])
         }
     }
 

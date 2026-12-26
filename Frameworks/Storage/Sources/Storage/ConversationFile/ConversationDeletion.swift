@@ -66,7 +66,7 @@ public enum ConversationDeletion {
     }
 
     /// Whether `conversationId` is a valid flat filename under `Deleted/`: never empty, never hidden, never containing
-    /// path separators, never a `fdconv-pending:` placeholder id, and never a small-file marker (`.fdmodel`/`.fdmcp`/`.fdtemplate`).
+    /// path separators, never a `fdconv-pending:` placeholder id, and never a small-file marker (`.fdmodel`/`.fdmcp`/`.fdtemplate`/`.fdmm`).
     public static func isValidMarkerConversationId(_ conversationId: String) -> Bool {
         let lower = conversationId.lowercased()
         guard !lower.isEmpty, lower != "..", !lower.hasPrefix(".") else { return false }

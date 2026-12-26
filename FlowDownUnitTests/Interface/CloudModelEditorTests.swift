@@ -264,14 +264,22 @@ struct CloudModelProviderPresetTests {
         #expect(!everyTitle.contains { $0.contains("ollama") || $0.contains("lm studio") || $0.contains("hugging face") })
         let importMenu = try #require(addMenuItems[2] as? UIMenu)
         #expect(importMenu.title == String(localized: "Import Model") && importMenu.children.count == 1)
-        #expect(cloudMenu.options.contains(.displayInline) && cloudMenu.children.count == 2)
+        #expect(cloudMenu.options.contains(.displayInline) && cloudMenu.children.count == 3)
         let emptyAction = try #require(cloudMenu.children.first as? UIAction)
         #expect(emptyAction.title == String(localized: "Empty Model") && emptyAction.image == UIImage(systemName: "square.dashed"))
-        let externalMenu = try #require(cloudMenu.children.last as? UIMenu)
+        let externalMenu = try #require(cloudMenu.children[1] as? UIMenu)
         #expect(externalMenu.title == String(localized: "External Provider") && externalMenu.image == UIImage(systemName: "cloud") && !externalMenu.options.contains(.displayInline))
         let providerActions = try externalMenu.children.map { try #require($0 as? UIAction) }
         #expect(providerActions.count == 20 && providerActions.map(\.title) == presets.map(\.name) && providerActions.allSatisfy { $0.image == nil })
-        for title in [emptyAction.title, externalMenu.title] + providerActions.map(\.title) { checkCopy(title) }
+        let subscriptionMenu = try #require(cloudMenu.children.last as? UIMenu)
+        #expect(subscriptionMenu.title == String(localized: "Use Existing Subscription") && subscriptionMenu.image == UIImage(systemName: "person.crop.circle"))
+        let subscriptionActions = try subscriptionMenu.children.map { try #require($0 as? UIAction) }
+        #expect(subscriptionActions.map(\.title) == ["ChatGPT", "OpenRouter", "Kimi Code", "OpenCode Go"])
+        #expect(subscriptionActions.allSatisfy { $0.image != nil })
+        for (action, provider) in zip(subscriptionActions, SubscriptionProvider.allCases) {
+            #expect(action.title == provider.title && action.image == provider.page.icon)
+        }
+        for title in [emptyAction.title, externalMenu.title, subscriptionMenu.title] + providerActions.map(\.title) + subscriptionActions.map(\.title) { checkCopy(title) }
     }
 
     @Test

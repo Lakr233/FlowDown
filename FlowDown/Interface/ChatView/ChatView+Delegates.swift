@@ -45,7 +45,7 @@ extension ChatView: RichEditorView.Delegate {
                 Task { @MainActor in picker.performPrimaryAction() }
                 return
             }
-            if hasNoFileModels {
+            if hasNoFileModels, SubscriptionAccountSource.shared.accounts.value.isEmpty {
                 parentViewController?.presentSimpleAlert(title: "Error", message: "You need to add a model to use.", cancel: "Cancel", confirm: "Add Model") {
                     SettingController.setNextEntryPage(.modelManagement)
                     self.parentViewController?.present(SettingController(), animated: true)
@@ -124,7 +124,7 @@ extension ChatView: RichEditorView.Delegate {
 
     func onRichEditorBuildModelSelectionMenu(completion: @escaping () -> Void) -> [UIMenuElement] {
         guard conversationIdentifier != nil else { return [] }
-        return ModelManager.shared.buildModelSelectionMenu(currentSelection: modelIdentifier()) { id in
+        return ModelManager.shared.buildModelSelectionMenu(currentSelection: modelIdentifier(), presenter: parentViewController) { id in
             ModelManager.ModelIdentifier.defaultModelForConversation = id
             completion()
         }

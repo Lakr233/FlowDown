@@ -2530,7 +2530,7 @@ final class FDConvSession: @unchecked Sendable {
                 interrupt(live, turn: turn)
                 turn.live = nil
             }
-            writeError(error.localizedDescription, turn: turn, reply: nil)
+            writeError(error.localizedDescription, code: SubscriptionRequestFailure.code(of: error), turn: turn, reply: nil)
         }
         if let live = turn.live {
             // The run ended without the reply's end (it should not): what arrived is kept.
@@ -2729,9 +2729,12 @@ final class FDConvSession: @unchecked Sendable {
         let leaf = turn.parentId
         let output = await Task.detached { await projection.convert(tree, leafId: leaf) }.value
         let cloudModels = manager.cloudModel(identifier: modelID).map { [$0] } ?? []
-        let registry = await KWWKModelRegistry.registry(cloudModels: cloudModels, tools: bridge.definitions, client: httpClient, manager: manager)
+        let registry = await KWWKModelRegistry.registry(
+            cloudModels: cloudModels, tools: bridge.definitions, client: httpClient, manager: manager, sessionID: conversationId,
+        )
         var options = KWWKModelFactory.agentOptions(
             model: model, capabilities: capabilities, registry: registry, systemPrompt: output.systemPrompt, messages: output.messages, tools: [],
+            keepsSealedReasoning: SubscriptionModels.isSubscriptionModel(modelID),
         )
         bridge.install(into: &options)
         installTrim(
@@ -3087,7 +3090,7 @@ final class FDConvSession: @unchecked Sendable {
             if ChatServiceBridgeProvider.isPrivateCloudComputeFailureText(reply) {
                 appendHint(description)
             } else {
-                writeError(description, turn: turn, reply: reply)
+                writeError(description, code: reply.failure?.providerCode, turn: turn, reply: reply)
             }
         case .stop, .toolUse, .length:
             let hasCalls = reply.content.contains { if case .toolCall = $0 { true } else { false } }
@@ -3128,7 +3131,7 @@ final class FDConvSession: @unchecked Sendable {
         for block in reply.content {
             switch block {
             case let .thinking(thinking):
-                content.append(.thinking(PIThinkingContent(thinking: thinking.thinking, thinkingSignature: thinking.thinkingSignature, redacted: thinking.redacted)))
+                content.append(.thinking(Self.stored(thinking, modelID: turn.modelID)))
             case let .text(text):
                 content.append(.text(PITextContent(text: ConversationSession.resolveReferences(in: text.text, with: links), textSignature: text.textSignature)))
             case let .toolCall(call):
@@ -3347,6 +3350,13 @@ final class FDConvSession: @unchecked Sendable {
         }
     }
 
+    /// A reply's thinking as the file keeps it. The sealed reasoning of a subscription's model stays out: it is large, only
+    /// the provider can read it, and a later turn does not send it (`KWWKRequestPasses.isSealedReasoning`).
+    private static func stored(_ thinking: KWWKAI.ThinkingContent, modelID: ModelManager.ModelIdentifier) -> PIThinkingContent {
+        let isLeftOut = SubscriptionModels.isSubscriptionModel(modelID) && KWWKRequestPasses.isSealedReasoning(thinking)
+        return PIThinkingContent(thinking: thinking.thinking, thinkingSignature: isLeftOut ? nil : thinking.thinkingSignature, redacted: thinking.redacted)
+    }
+
     private static func interrupted(
         _ reply: KWWKAI.AssistantMessage, modelID: ModelManager.ModelIdentifier,
         thinkingDuration: TimeInterval, imageBlocks: [PIContentBlock] = [],
@@ -3355,7 +3365,7 @@ final class FDConvSession: @unchecked Sendable {
         for block in reply.content {
             switch block {
             case let .thinking(thinking) where !thinking.thinking.isEmpty:
-                content.append(.thinking(PIThinkingContent(thinking: thinking.thinking, thinkingSignature: thinking.thinkingSignature, redacted: thinking.redacted)))
+                content.append(.thinking(stored(thinking, modelID: modelID)))
             case let .text(text) where !text.text.isEmpty:
                 content.append(.text(PITextContent(text: text.text, textSignature: text.textSignature)))
             default:
@@ -3374,16 +3384,22 @@ final class FDConvSession: @unchecked Sendable {
         )
     }
 
-    /// Today's error reply (`ReplyErrorDocument`): stop reason "error", the description in `errorMessage`.
-    private func writeError(_ description: String, turn: Turn, reply: KWWKAI.AssistantMessage?) {
+    /// Today's error reply (`ReplyErrorDocument`): stop reason "error", the description in `errorMessage`. The code is kept
+    /// in `rawStopReason` when it makes a `SubscriptionNotice`; everybody else reads an ordinary error.
+    private func writeError(_ description: String, code: String? = nil, turn: Turn, reply: KWWKAI.AssistantMessage?) {
         let document = ReplyErrorDocument.document(for: description)
         let row = newRow(.assistant)
         row.update(\.document, to: document)
-        let message = PIAssistantMessage(
+        var message = PIAssistantMessage(
             content: [.text(PITextContent(text: document))], api: reply?.api ?? "", provider: reply?.provider ?? "", model: reply?.model ?? "",
             stopReason: "error", errorMessage: description, timestamp: Self.now(), fd: MessageFD(modelId: turn.modelID),
         )
-        session?.encodeAdditionalInfoAndAttachToMessage(row, dic: [FDConvDisplayRows.Key.modelId: turn.modelID])
+        var info: [String: Any] = [FDConvDisplayRows.Key.modelId: turn.modelID]
+        if let code, SubscriptionNotice(code: code, modelID: turn.modelID) != nil {
+            message.rawStopReason = code
+            info[FDConvDisplayRows.Key.errorCode] = code
+        }
+        session?.encodeAdditionalInfoAndAttachToMessage(row, dic: info)
         append(FDConvStore.Record(id: row.objectId, parentId: turn.parentId, body: .message(.assistant(message))), in: turn)
         tail.append(row)
         show()

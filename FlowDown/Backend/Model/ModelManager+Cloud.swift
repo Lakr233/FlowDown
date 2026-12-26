@@ -32,9 +32,11 @@ extension LocalModel: ModelDescribing {
 }
 
 extension CloudModel: ModelDescribing {
-    var inferenceHost: String { URL(string: endpoint)?.host ?? "" }
+    var inferenceHost: String { hostName ?? "" }
     var modelDisplayName: String { name.isEmpty ? scopelessModelName : name }
-    var modelFullName: String { [model_identifier, URL(string: endpoint)?.host].compactMap(\.self).joined(separator: "@") }
+    var modelFullName: String { [model_identifier, hostName].compactMap(\.self).joined(separator: "@") }
+    /// A subscription goes by its own name: its server is the one of the same provider's paid models.
+    private var hostName: String? { subscriptionHostLabel ?? subscriptionProvider?.title ?? URL(string: endpoint)?.host }
 }
 
 extension CloudModel.ResponseFormat {
@@ -82,6 +84,7 @@ extension ModelManager {
 
     func cloudModel(identifier: CloudModelIdentifier?) -> CloudModel? {
         guard let identifier else { return nil }
+        if SubscriptionModels.isSubscriptionModel(identifier) { return SubscriptionModels.model(identifier, in: subscriptionAccounts()) }
         return cloudModelInDataArea(identifier: identifier)
     }
 
@@ -99,7 +102,7 @@ extension ModelManager {
     }
 
     func fetchModelList(identifier: CloudModelIdentifier?, block: @escaping ([String]) -> Void) {
-        guard let model = cloudModel(identifier: identifier) else { return block([]) }
+        guard let model = cloudModel(identifier: identifier), !SubscriptionModels.isSubscriptionModel(model.id) else { return block([]) }
         if isMissingSecret(forCloudModel: model.id) { return block([]) }
         guard !model.endpoint.isEmpty || !model.model_list_endpoint.contains("$INFERENCE_ENDPOINT$") else { return block([]) }
         let endpoint = CloudModelSecretSanitizer.expandedModelListEndpoint(model.model_list_endpoint, endpoint: model.endpoint)

@@ -292,7 +292,9 @@ final class DataEraser: @unchecked Sendable {
         await MainActor.run { ConversationManager.shared.forgetUnsent { !erased.contains($0.lowercased()) } }
         ConversationsBeingErased.set(run.record, root: area.conversationsURL)
         await attach(area, listed: ids)
-        await DataMaintenance.forgetModelsAndServers(models: { _ in true }, servers: { _ in true })
+        await DataMaintenance.forgetModelsAndServers(
+            models: { _ in true }, servers: { _ in true }, accounts: Self.ids(.managedModel, in: run.record.toForget ?? []),
+        )
         do { try await noteForgotten(run) } catch {
             Logger.app.errorFile("[Erase] cannot store that the servers are forgotten: \(error.logCode)")
         }
@@ -338,6 +340,7 @@ final class DataEraser: @unchecked Sendable {
             // The keys in the iCloud Keychain are the other devices', too.
             try DataMaintenance.secretStore.clearLocalFallbackSecrets()
         }
+        SubscriptionAccountStore.eraseCredentials()
         DataMaintenance.removeContents(of: DataMaintenance.localModelDirProvider())
         eraseLocalStateOnQueue(run)
         try modelsAreErasedOnQueue(run)
@@ -362,8 +365,12 @@ final class DataEraser: @unchecked Sendable {
             switch kind {
             case .model: try isSynced ? store.deleteModelSecret(for: id) : store.deleteLocalFallbackModelSecret(for: id)
             case .mcp: try isSynced ? store.deleteMCPHeader(for: id) : store.deleteLocalFallbackMCPHeader(for: id)
-            case .template: break
+            case .template, .managedModel: break
             }
+        }
+        // Someone may have signed in since the tap. Then only the sign-ins of the erased accounts go (`reloadModels`).
+        if !Self.hasSubscriptionAccounts(in: [run.area, DataMaintenance.resolveActiveDataArea() ?? run.area]) {
+            SubscriptionAccountStore.eraseCredentials()
         }
         let localModels = DataMaintenance.localModelDirProvider()
         for name in rest.localModels {
@@ -480,6 +487,12 @@ final class DataEraser: @unchecked Sendable {
         Set(names.compactMap { kind.parseFileName($0)?.lowercased() })
     }
 
+    private static func hasSubscriptionAccounts(in areas: [any DataArea]) -> Bool {
+        areas.contains { area in
+            DataAreaItems.list(in: area.managedModelsURL).contains { SmallFileKind.managedModel.parseFileName($0.name) != nil }
+        }
+    }
+
     private func reloadModels(erased names: [String]) async {
         await SmallFilesCoordinator.shared.reloadNow()
         let gone = names.filter { name in
@@ -487,7 +500,9 @@ final class DataEraser: @unchecked Sendable {
             return area.status(of: file.kind.fileURL(in: area, id: file.id)) == .missing
         }
         let models = Self.ids(.model, in: gone), servers = Self.ids(.mcp, in: gone)
-        await DataMaintenance.forgetModelsAndServers(models: { models.contains($0) }, servers: { servers.contains($0) })
+        await DataMaintenance.forgetModelsAndServers(
+            models: { models.contains($0) }, servers: { servers.contains($0) }, accounts: Self.ids(.managedModel, in: gone),
+        )
         await MainActor.run { ModelManager.shared.localModels.send(ModelManager.shared.scanLocalModels()) }
     }
 

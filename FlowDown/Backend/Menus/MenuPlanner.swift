@@ -21,6 +21,8 @@ enum MenuPlanner {
             return planTraceSearchSource(ref)
         case let .model(ref):
             return planModel(ref, place: place, surface: surface)
+        case let .subscriptionAccount(ref):
+            return planSubscriptionAccount(ref, surface: surface)
         case let .chatTemplate(ref):
             return planChatTemplate(ref, place: place, surface: surface)
         case let .mcpServer(ref):
@@ -348,6 +350,20 @@ enum MenuPlanner {
         }
         let group4: [MenuPlanNode] = [.item(deleteItem)]
         return MenuPlan(header: header, sections: [group1, group2, group3, group4])
+    }
+
+    // MARK: - Subscription Account
+
+    private static func planSubscriptionAccount(_ ref: MenuSubscriptionAccountRef, surface: MenuSurface) -> MenuPlan {
+        let removeItem = MenuPlanNode.item(MenuLayout.item(.removeSubscriptionAccount))
+        switch surface {
+        case .leadingSwipe:
+            return MenuPlan(sections: [])
+        case .trailingSwipe:
+            return MenuPlan(sections: [[removeItem]])
+        default:
+            return MenuPlan(header: ref.displayName, sections: [[.item(MenuLayout.item(.manageSubscriptionUsage))], [removeItem]])
+        }
     }
 
     // MARK: - Chat Template

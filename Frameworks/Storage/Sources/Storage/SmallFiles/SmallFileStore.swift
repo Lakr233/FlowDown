@@ -7,11 +7,14 @@ public enum SmallFileStoreError: Error, Equatable, Sendable, CustomStringConvert
     case invalidObjectId(String)
     /// A deletion marker already exists for this object id; tombstones always win for small files.
     case deleted(kind: SmallFileKind, id: String)
+    /// The file there is of a newer FlowDown, which knows more than this one could write.
+    case newerVersion(kind: SmallFileKind, id: String)
 
     public var description: String {
         switch self {
         case let .invalidObjectId(id): "invalid small-file object id: \(id)"
         case let .deleted(kind, id): "\(kind.fileExtension) \(id) has a deletion marker"
+        case let .newerVersion(kind, id): "\(kind.fileExtension) \(id) is of a newer version"
         }
     }
 }
@@ -84,7 +87,7 @@ public struct SmallFileBackgroundDownloadResult: Equatable, Sendable {
 }
 
 /// Coordinated small-file storage for FlowDown 6.0 (`Models/*.fdmodel`, `MCP/*.fdmcp`, `Templates/*.fdtemplate`,
-/// and `Deleted/<id>.<ext>`; step 3, commit 5; mapping sections 2.4, 2.6, 2.7, 2.13, 4; Ato review 2.M.1-2).
+/// `ManagedModels/*.fdmm`, and `Deleted/<id>.<ext>`; step 3, commit 5; mapping sections 2.4, 2.6, 2.7, 2.13, 4; Ato review 2.M.1-2).
 ///
 /// - Every file read, atomic write, conflict merge, and delete runs through `NSFileCoordinator` (`DataAreaFiles`) on
 ///   a background serial `DataAreaQueue.smallFiles(kind)`.
@@ -132,6 +135,10 @@ public enum SmallFileStore {
         }
         if hasDeletionMarker(id: id, kind: T.kind, in: area) {
             throw SmallFileStoreError.deleted(kind: T.kind, id: id)
+        }
+        // Another device can have written it since the last load.
+        if T.kind == .managedModel, let there = try DataAreaFiles.readIfPresent(targetURL), T.isFromNewerVersion(there) {
+            throw SmallFileStoreError.newerVersion(kind: T.kind, id: id)
         }
         var data = try payload.encode()
         var recordedModifiedMs = payload.effectiveModifiedMs
@@ -221,7 +228,7 @@ public enum SmallFileStore {
                         }
                     }
                     try? LocalSecretFailures.clearFailure(kind: .mcp, id: id, in: LocalSecretFailures.fileURL(for: area))
-                case .template:
+                case .template, .managedModel:
                     break
                 }
             }
@@ -452,7 +459,8 @@ public enum SmallFileStore {
         do {
             decoded = try type.decode(from: data)
         } catch {
-            Logger.database.errorFile("[SmallFiles] corrupt \(SyncLog.file(name)), leaving untouched: \(error.logCode)")
+            let problem = type.isFromNewerVersion(data) ? "newer version of" : "corrupt"
+            Logger.database.errorFile("[SmallFiles] \(problem) \(SyncLog.file(name)), leaving untouched: \(error.logCode)")
             unreadable.append(name)
             return nil
         }
@@ -539,6 +547,10 @@ public enum SmallFileStore {
     ) throws -> SmallFileConflictResolution<T> {
         let waiting = area.conflictVersions(of: url)
         guard !waiting.isEmpty else { return .noConflicts }
+        if let current = try DataAreaFiles.readIfPresent(url), type.isFromNewerVersion(current) {
+            Logger.database.infoFile("[SmallFiles] \(SyncLog.file(url.lastPathComponent)) is of a newer version; its conflict versions wait for it")
+            return .unreadable
+        }
         /// Nil for a version that cannot be read: it stays until it can be.
         func read(_ version: DataAreaConflictVersion) -> (data: Data, payload: T)? {
             guard let data = try? Data(contentsOf: version.url), let payload = try? type.decode(from: data) else { return nil }
@@ -660,7 +672,7 @@ public enum SmallFileStore {
         return false
     }
 
-    /// Merges small-file deletion markers (`Deleted/<id>.fdmodel | .fdmcp | .fdtemplate`) both ways between two data
+    /// Merges small-file deletion markers (`Deleted/<id>.fdmodel | .fdmcp | .fdtemplate | .fdmm`) both ways between two data
     /// areas (`Local` <-> `iCloud`, commit 6 switching; Ato review 2.M.2).
     ///
     /// Small-file tombstones ALWAYS win: the union of markers on both sides is written to each writable area, any
@@ -727,7 +739,7 @@ public enum SmallFileStore {
         }
     }
 
-    /// Scans `Deleted/` (small-file markers) and `Models/`, `MCP/`, `Templates/` metadata without materializing
+    /// Scans `Deleted/` (small-file markers) and the metadata of every small-file folder without materializing
     /// dataless files, issuing at most `limit` one-shot `startDownloading` requests while respecting `shouldCancel`.
     public static func requestBoundedDownloads(
         in area: any DataArea,

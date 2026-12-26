@@ -93,6 +93,7 @@ extension UIView {
     func hideKeyboardWhenTappedAround() {
         let tap = UITapGestureRecognizer(target: self, action: #selector(dismissKeyboard))
         tap.cancelsTouchesInView = false
+        tap.delegate = DismissKeyboardTapDelegate.shared
         addGestureRecognizer(tap)
     }
 
@@ -160,5 +161,23 @@ extension UIBezierPath {
         }
         path.close()
         return path
+    }
+}
+
+@MainActor
+final class DismissKeyboardTapDelegate: NSObject, UIGestureRecognizerDelegate {
+    static let shared = DismissKeyboardTapDelegate()
+
+    static func shouldDismiss(forTouchIn view: UIView?) -> Bool {
+        var current = view
+        while let node = current {
+            if node is UITextField || node is UITextView || node is UIControl { return false }
+            current = node.superview
+        }
+        return true
+    }
+
+    func gestureRecognizer(_: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        Self.shouldDismiss(forTouchIn: touch.view)
     }
 }

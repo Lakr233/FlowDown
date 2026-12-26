@@ -97,6 +97,10 @@ enum MenuActionID: String, CaseIterable, Hashable, Sendable {
     case duplicateModel
     case deleteModel
 
+    // Subscription accounts
+    case manageSubscriptionUsage
+    case removeSubscriptionAccount
+
     // Chat templates
     case editChatTemplate
     case duplicateChatTemplate
@@ -187,6 +191,7 @@ enum MenuCatalogue {
         .duplicateConversation,
         .deleteConversation,
         .deleteModel,
+        .removeSubscriptionAccount,
         .deleteChatTemplate,
         .deleteMCPServer,
         .deleteEvaluationSession,
@@ -523,6 +528,29 @@ enum MenuCatalogue {
                     title: String(localized: "Delete Model"),
                     message: String(localized: "Are you sure you want to delete this model? This action cannot be undone."),
                     confirmTitle: String(localized: "Delete"),
+                    cancelTitle: String(localized: "Cancel"),
+                    isDestructive: true,
+                ),
+            )
+
+        // Subscription Account
+        case .manageSubscriptionUsage:
+            MenuActionDefinition(
+                id: .manageSubscriptionUsage,
+                title: String(localized: "Manage Usage"),
+                symbol: "chart.bar",
+            )
+        case .removeSubscriptionAccount:
+            MenuActionDefinition(
+                id: .removeSubscriptionAccount,
+                title: String(localized: "Remove Account"),
+                shortTitle: String(localized: "Remove"),
+                symbol: "trash",
+                isDestructive: true,
+                confirmation: MenuConfirmation(
+                    title: String(localized: "Remove Account"),
+                    message: String(localized: "This removes the account and its models. If iCloud Sync is on, they are also removed from your other devices. Your conversations are kept."),
+                    confirmTitle: String(localized: "Remove"),
                     cancelTitle: String(localized: "Cancel"),
                     isDestructive: true,
                 ),
