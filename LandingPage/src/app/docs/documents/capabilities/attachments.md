@@ -4,13 +4,13 @@ Attachments let you add documents, screenshots, audio clips, and notes to a conv
 
 ## Availability
 
-- Tap the **+** button above the composer to manage attachments, or drag and drop/paste files directly.
-- Supported formats: plain text/Markdown, PDF, common images (PNG/JPEG/WebP/HEIC), and audio (m4a/wav; other audio is transcoded automatically). Unsupported formats are skipped.
+- Tap the **+** button in the composer to add a photo, a file, or a web page, or paste them. You can also drop files, pictures, text, or a folder anywhere on a chat.
+- Supported formats: plain text/Markdown, PDF, common images (PNG/JPEG/WebP/HEIC), and audio (m4a/wav; other audio is transcoded automatically). FlowDown shows an error for formats it cannot read.
 - Attachments work with every model. Choose a **Visual** model for images and an **Audio** model for audio clips.
 
 ## Processing Pipeline
 
-1. **Import and archive** – Extract text, alt text, and metadata locally by file type. PDFs import as text or convert to per-page images; audio is transcoded to a compact WAV.
+1. **Import and archive** – Extract text, alt text, and metadata locally by file type. For PDFs, you choose between importing the text and converting the pages to images; audio is transcoded to a compact WAV.
 2. **Context assembly** – Each attachment becomes a user message before your prompt:
    - Text/PDF/web: `[filename]` plus extracted text.
    - Images: visual models receive the image directly. Non-visual models receive no image; a hint under the input box asks you to switch models before sending.
@@ -29,5 +29,5 @@ Attachments let you add documents, screenshots, audio clips, and notes to a conv
 ## Troubleshooting
 
 - **Upload failed**: Usually due to limited storage or unsupported formats; convert to PDF or Markdown and retry.
-- **Sync differences**: Try toggling iCloud Sync off and on under **Settings → Data**. To start over, see [Data Backup & Reset](../settings/data_backup.md).
+- **Sync differences**: Check the sync status at the bottom of the sidebar. See [Data, Sync & Reset](/docs/documents/settings/data_backup#if-something-does-not-sync).
 - **Privacy review**: Attachments leave the device only when you use cloud models, tool calls, or iCloud sync.

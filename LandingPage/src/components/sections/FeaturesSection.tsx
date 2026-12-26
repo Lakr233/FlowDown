@@ -117,11 +117,12 @@ export default function FeaturesSection() {
             accentColor="#3b82f6" // Blue
             description={
               <>
-                Your conversations and API credentials never leave your device.{" "}
+                Your conversations and API keys{" "}
                 <strong>
-                  All data is stored locally or synced via your private iCloud
+                  stay on your devices and in your own iCloud
                 </strong>
-                . We collect nothing.
+                . Messages go only to the model services and tools you choose.
+                We collect nothing.
               </>
             }
           />
@@ -213,7 +214,7 @@ export default function FeaturesSection() {
             iconSrc="/why-choose-flowdown/icloud-sync.svg"
             title="iCloud Sync"
             accentColor="#0ea5e9" // Sky Blue
-            description="Seamlessly syncs your conversations, settings, and custom models across all your Apple devices."
+            description="Syncs your conversations, model and MCP server settings, and chat templates across your iPhone, iPad, and Mac when you turn it on."
           />
         </StaggerItem>
         <StaggerItem className="flex-1 min-w-[280px]">

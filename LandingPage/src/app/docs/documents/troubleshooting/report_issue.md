@@ -10,7 +10,7 @@ We prioritize feedback submitted through the following channels. Remove keys and
   - Steps to reproduce
   - Expected behavior and actual result
   - Logs collected right after reproducing: **Settings → Support → View Logs → Share** (please redact sensitive information)
-  - If sync is involved, describe the iCloud Sync toggle status under **Settings → Data**
+  - If sync is involved, describe the iCloud Sync toggle status under **Settings → Data** and what the bottom of the sidebar shows
 - Add a label (bug/request/question) if possible.
 
 ## 2. Discord Community

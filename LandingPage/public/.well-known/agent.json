@@ -38,6 +38,6 @@
     "public_discovery": "none",
     "provider_keys": "user-supplied in the installed app",
     "mcp_credentials": "user-supplied headers in the installed app",
-    "cloud_sync": "Apple CloudKit through the user's iCloud account"
+    "cloud_sync": "off by default; iCloud Drive through the user's own iCloud account"
   }
 }

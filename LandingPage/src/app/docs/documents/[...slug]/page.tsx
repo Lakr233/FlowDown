@@ -1,6 +1,11 @@
 import { Metadata } from "next";
 import { notFound } from "next/navigation";
-import { getDocBySlug, getAllDocPaths, fixImagePaths } from "@/lib/docs";
+import {
+  getDocBySlug,
+  getAllDocPaths,
+  fixImagePaths,
+  remarkDocLinks,
+} from "@/lib/docs";
 import { MDXRemote } from "next-mdx-remote/rsc";
 import remarkGfm from "remark-gfm";
 import rehypeSlug from "rehype-slug";
@@ -63,7 +68,7 @@ export default async function DocPage({ params }: PageProps) {
         source={processedContent}
         options={{
           mdxOptions: {
-            remarkPlugins: [remarkGfm],
+            remarkPlugins: [remarkGfm, remarkDocLinks(slug)],
             rehypePlugins: [
               rehypeSlug,
               [rehypeAutolinkHeadings, { behavior: "wrap" }],

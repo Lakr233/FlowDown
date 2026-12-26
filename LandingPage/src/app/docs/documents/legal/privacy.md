@@ -9,15 +9,18 @@ FlowDown respects and protects your privacy. This policy explains our principles
 ## Core Privacy Principles
 
 - **No data collection**: we do not upload personal data or usage metrics.
-- **Local storage**: conversations and model configurations stay on-device. iCloud sync is your choice.
+- **Data Stays on Your Device**: The content and configurations you create stay on your device unless you turn on iCloud Sync or send content to a model service or tool yourself.
+- **Optional iCloud Sync**: iCloud Sync is off by default. When it is on, your conversations with their images and files, your model and MCP server settings, and your chat templates are stored in your own iCloud. We cannot access them. You can turn it off in Settings at any time.
+- **API Keys**: API keys are stored in the system Keychain. If you use iCloud Keychain, Apple syncs them to your other devices, whether or not iCloud Sync is on. In FlowDown 5 and earlier, API keys are saved with the model on your device and, if iCloud sync is on, in your own iCloud.
 - **Log export**: logs stay on your device unless you export and share them. Remove sensitive info before sharing.
 - **Crash reports**: if you opt into system-level crash sharing, Apple forwards reports; we do not add extra uploads.
 
-### CloudKit Sync
+### iCloud Sync
 
-- iCloud storage is provided by Apple; data is stored in your personal iCloud container with Apple encryption.
-- You can disable **Settings → Data Control → iCloud Sync** anytime. Turning it off stops new uploads; to clear existing cloud data, use **Erase All Data** while sync is on, or **Reset and Delete iCloud Data**, under **Settings → Data → Maintenance**.
-- Operations such as “reset sync state” run locally only; we do not operate developer servers for sync.
+- iCloud storage is provided by Apple; data is stored in your own iCloud through iCloud Drive.
+- You can turn off **Settings → Data → iCloud Sync** anytime. Turning it off stops new uploads and does not delete the data in iCloud; to clear existing cloud data, use **Erase All Data** while sync is on, or **Reset and Delete iCloud Data**, under **Settings → Data → Maintenance**.
+- If the address of an MCP server contains a key, that key is saved with the server's settings and syncs with them.
+- We do not operate developer servers for sync.
 
 ## Support & Diagnostics
 
@@ -36,7 +39,7 @@ Using enterprise or custom configs may involve transmission risks. We are not re
 
 ### Tool calls & automations
 
-- Built-in tools (calendar, location, etc.) run only after the model requests them and you confirm.
+- Built-in tools run only after the model requests them. Tools that use your calendar, reminders, or location ask you first, unless you turn off **Require Confirmation**. Reading web pages never asks.
 - MCP integrations connect directly between device and server; we do not proxy or log.
 - Apple Shortcuts intents run locally and follow the same privacy standard as the app.
 
@@ -48,4 +51,4 @@ We update this policy periodically and will announce changes in the app or on th
 
 If you have questions or suggestions, please contact us through in-app feedback.
 
-_Last updated: November 5, 2025_
+_Last updated: December 27, 2026_
