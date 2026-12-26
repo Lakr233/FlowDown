@@ -273,13 +273,46 @@ struct OpenRouterSubscriptionTests {
                 let expectedModelID = SubscriptionModelID(accountID: result.accountID, modelIdentifier: "vendor/model-0").id
                 #expect(ModelManager.ModelIdentifier.defaultModelForConversation == expectedModelID)
 
-                // Turning it off removes it from .fdmm.
+                // Turning off the last enabled model clears defaultModelForConversation immediately;
+                // enabling a new model B then promotes B to default and keeps it after checkDefaultModels().
                 source.setOpenRouterModel(catalog[0], isOn: false, accountID: result.accountID)
+                #expect(SubscriptionAccountStore.shared.account(id: result.accountID)?.models.isEmpty == true)
+                #expect(ModelManager.ModelIdentifier.defaultModelForConversation.isEmpty)
+                source.setOpenRouterModel(catalog[1], isOn: true, accountID: result.accountID)
+                let secondModelID = SubscriptionModelID(accountID: result.accountID, modelIdentifier: "vendor/model-1").id
+                #expect(ModelManager.ModelIdentifier.defaultModelForConversation == secondModelID)
+                manager.checkDefaultModels()
+                #expect(ModelManager.ModelIdentifier.defaultModelForConversation == secondModelID)
+                source.setOpenRouterModel(catalog[1], isOn: false, accountID: result.accountID)
                 #expect(SubscriptionAccountStore.shared.account(id: result.accountID)?.models.isEmpty == true)
 
                 // Sign-out deletes local Keychain credential and returns true without remote revocation.
                 #expect(await source.signOut(accountID: result.accountID) == true)
                 #expect(try credentials.accountIDs().isEmpty)
+
+                // Signed-out OpenRouter account must NEVER report ChatGPT sign-in errors.
+                do {
+                    _ = try await source.fetchOpenRouterCatalog(accountID: result.accountID, forceRefresh: true)
+                    Issue.record("expected OpenRouter sign-in required")
+                } catch let error as SubscriptionError {
+                    #expect(error == .signInRequired(.openRouter))
+                    #expect(error.localizedDescription.contains("OpenRouter"))
+                    #expect(!error.localizedDescription.contains("ChatGPT"))
+                }
+                let racingClient = SubscriptionRequestClient(
+                    accountID: result.accountID, provider: .openRouter, responseFormat: .chatCompletions,
+                    tokens: sessions, inner: SubscriptionServer([]),
+                )
+                do {
+                    _ = try await racingClient.stream(
+                        url: URL(string: "https://openrouter.ai/api/v1/chat/completions")!,
+                        method: "POST", headers: [:], body: Data(#"{"model":"vendor/model-0","messages":[]}"#.utf8), cancellation: nil,
+                    )
+                    Issue.record("expected OpenRouter sign-in required on request")
+                } catch let failure as ProviderFailure {
+                    #expect(failure.message == SubscriptionError.signInRequired(.openRouter).errorDescription)
+                    #expect(!failure.message.contains("ChatGPT"))
+                }
             }
         }
     }

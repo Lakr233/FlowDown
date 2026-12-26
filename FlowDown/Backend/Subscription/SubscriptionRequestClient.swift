@@ -56,6 +56,14 @@ struct SubscriptionRequestClient: HTTPClient {
         if provider == .chatGPT {
             guard let rewritten = body.flatMap(SubscriptionRequestRewrite.body(from:)) else { throw CocoaError(.coderInvalidValue) }
             outgoingBody = rewritten
+        } else if provider == .kimiCode {
+            do {
+                outgoingBody = try KimiCodePayloadGuard.prepare(body)
+            } catch let error as SubscriptionError {
+                let failure = SubscriptionRequestFailure.failure(error)
+                log(failure)
+                throw failure
+            }
         } else {
             outgoingBody = body
         }
@@ -68,17 +76,17 @@ struct SubscriptionRequestClient: HTTPClient {
             return try await inner.stream(url: url, method: method, headers: outgoingHeaders, body: outgoingBody, cancellation: cancellation)
         }
 
-        let token = try await accessToken(cancellation) { try await $0.accessToken(for: accountID) }
+        let token = try await accessToken(cancellation) { try await $0.accessToken(for: accountID, provider: provider) }
         var (response, bytes) = try await send(token)
         if response.statusCode == 401 {
             let requestID = response.value(forHTTPHeaderField: "x-request-id")
             if provider.isRefreshingOAuth {
                 Logger.network.infoFile("[Subscription] the token was refused, asking for another one")
-                let other = try await accessToken(cancellation) { try await $0.accessToken(for: accountID, replacing: token) }
+                let other = try await accessToken(cancellation) { try await $0.accessToken(for: accountID, replacing: token, provider: provider) }
                 (response, bytes) = try await send(other)
             } else {
                 Logger.network.infoFile("[Subscription] the permanent token was refused, ending the sign-in")
-                _ = try await accessToken(cancellation, status: 401, requestID: requestID) { try await $0.accessToken(for: accountID, replacing: token) }
+                _ = try await accessToken(cancellation, status: 401, requestID: requestID) { try await $0.accessToken(for: accountID, replacing: token, provider: provider) }
                 let failure = SubscriptionRequestFailure.failure(.signInExpired(provider), status: 401, requestID: requestID)
                 log(failure)
                 throw failure
@@ -149,8 +157,9 @@ struct SubscriptionRequestClient: HTTPClient {
             for try await token in stream { return token }
             throw CancellationError()
         } catch let error as SubscriptionError {
-            Logger.network.errorFile("[Subscription] no token for the request: \(error.logCode)")
-            throw SubscriptionRequestFailure.failure(error, status: status, requestID: requestID)
+            let attributed: SubscriptionError = if case .signInRequired = error { .signInRequired(provider) } else { error }
+            Logger.network.errorFile("[Subscription] no token for the request: \(attributed.logCode)")
+            throw SubscriptionRequestFailure.failure(attributed, status: status, requestID: requestID)
         }
     }
 

@@ -169,9 +169,6 @@ struct OpenCodeGoSubscriptionClient: Sendable {
         let request = makeRequest(url: endpoints.usage, token: token)
         let (data, status) = try await perform(request)
         guard (200 ..< 300).contains(status) else {
-            if status == 403 {
-                throw SubscriptionError.subscriptionUnavailable(.openCodeGo)
-            }
             throw mapStatus(status, data: data)
         }
     }

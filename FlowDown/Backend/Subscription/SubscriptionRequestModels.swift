@@ -241,7 +241,8 @@ extension ModelManager {
     func waitsForSubscriptionModel(_ identifier: ModelIdentifier) -> Bool {
         guard let account = SubscriptionModels.account(of: identifier, in: subscriptionAccounts()) else { return true }
         let name = SubscriptionModelID(identifier)?.modelIdentifier.lowercased()
-        return account.models.isEmpty || account.models.contains { $0.identifier.lowercased() == name }
+        let usesOnDemandCatalog = SubscriptionProvider(rawValue: account.provider)?.usesOnDemandCatalog == true
+        return (!usesOnDemandCatalog && account.models.isEmpty) || account.models.contains { $0.identifier.lowercased() == name }
     }
 
     /// What the requests of this model go through, nil for a model that is not of a subscription.

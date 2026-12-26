@@ -1,5 +1,6 @@
 import Foundation
 import Storage
+import UIKit
 
 /// Regional API host for Kimi Code membership tokens. Never uses Moonshot open-platform hosts.
 enum KimiCodeRegion: String, CaseIterable, Sendable {
@@ -82,9 +83,9 @@ struct KimiCodeSubscriptionClient: Sendable {
 
     /// Official Kimi Code model identifiers (no suffix). Thinking stays enabled on all of them.
     static let builtInModels: [ManagedModelFile.Model] = [
-        .init(identifier: "k3.2-flash", name: "K3.2 Flash", capabilities: [.visual, .tool, .preservedThinking], contextLength: 1_000_000, isEnabled: true),
-        .init(identifier: "k3.1-pro", name: "K3.1 Pro", capabilities: [.visual, .tool, .preservedThinking], contextLength: 262_144, isEnabled: true),
-        .init(identifier: "k3.1-pro-highspeed", name: "K3.1 Pro Highspeed", capabilities: [.visual, .tool, .preservedThinking], contextLength: 1_000_000, isEnabled: true),
+        .init(identifier: "k3.2-flash", name: "K3.2 Flash", capabilities: [.visual, .tool, .preservedThinking], contextLength: 1_000_000, isEnabled: true, mandatoryReasoning: true),
+        .init(identifier: "k3.1-pro", name: "K3.1 Pro", capabilities: [.visual, .tool, .preservedThinking], contextLength: 262_144, isEnabled: true, mandatoryReasoning: true),
+        .init(identifier: "k3.1-pro-highspeed", name: "K3.1 Pro Highspeed", capabilities: [.visual, .tool, .preservedThinking], contextLength: 1_000_000, isEnabled: true, mandatoryReasoning: true),
         .init(identifier: "kimi-for-coding", name: "K2.8 Preview", capabilities: [.visual, .tool, .preservedThinking], contextLength: 1_000_000, isEnabled: true),
         .init(identifier: "kimi-for-coding-highspeed", name: "K2.7 Code HighSpeed", capabilities: [.visual, .tool, .preservedThinking], contextLength: 262_144, isEnabled: true),
         .init(identifier: "k3", name: "K3", capabilities: [.visual, .tool, .preservedThinking], contextLength: 262_144, isEnabled: false),
@@ -269,5 +270,80 @@ struct KimiCodeSubscriptionClient: Sendable {
 
     private static func invalidTokenOrRegionError() -> SubscriptionError {
         .requestRefused(String(localized: "This authorization token wasn't accepted. Check the token and the selected region."))
+    }
+}
+
+/// Enforces Kimi Code's 2 MB (`2_097_152` byte) request body limit before sending over the network.
+/// Inline base64 images are progressively downscaled and JPEG-recompressed first; payloads still over 2 MB fail locally.
+enum KimiCodePayloadGuard {
+    static let maxPayloadBytes = 2_097_152
+
+    private static let passes: [(maxDimension: CGFloat, quality: CGFloat)] = [
+        (1280, 0.72),
+        (960, 0.55),
+        (640, 0.42),
+    ]
+
+    static func prepare(_ body: Data?) throws -> Data? {
+        guard let body, body.count > maxPayloadBytes else { return body }
+        guard let json = try? JSONSerialization.jsonObject(with: body) else {
+            throw SubscriptionError.payloadTooLarge(.kimiCode)
+        }
+        var current = json
+        for pass in passes {
+            var didShrink = false
+            let transformed = transformImages(in: current, maxDimension: pass.maxDimension, quality: pass.quality, didShrink: &didShrink)
+            guard didShrink else { break }
+            current = transformed
+            if let encoded = try? JSONSerialization.data(withJSONObject: current), encoded.count <= maxPayloadBytes {
+                return encoded
+            }
+        }
+        throw SubscriptionError.payloadTooLarge(.kimiCode)
+    }
+
+    private static func transformImages(in value: Any, maxDimension: CGFloat, quality: CGFloat, didShrink: inout Bool) -> Any {
+        if let string = value as? String {
+            if let compressed = compressImageDataURI(string, maxDimension: maxDimension, quality: quality) {
+                didShrink = true
+                return compressed
+            }
+            return string
+        }
+        if let array = value as? [Any] {
+            return array.map { transformImages(in: $0, maxDimension: maxDimension, quality: quality, didShrink: &didShrink) }
+        }
+        if let dict = value as? [String: Any] {
+            var updated: [String: Any] = [:]
+            updated.reserveCapacity(dict.count)
+            for (key, nested) in dict {
+                updated[key] = transformImages(in: nested, maxDimension: maxDimension, quality: quality, didShrink: &didShrink)
+            }
+            return updated
+        }
+        return value
+    }
+
+    private static func compressImageDataURI(_ uri: String, maxDimension: CGFloat, quality: CGFloat) -> String? {
+        guard uri.hasPrefix("data:image/"), let comma = uri.range(of: ";base64,") else { return nil }
+        let base64 = String(uri[comma.upperBound...])
+        guard let raw = Data(base64Encoded: base64), let image = UIImage(data: raw) else { return nil }
+        let pixelWidth = image.size.width * image.scale
+        let pixelHeight = image.size.height * image.scale
+        let longest = max(pixelWidth, pixelHeight)
+        guard longest > 0 else { return nil }
+        let scale = min(1, maxDimension / longest)
+        let targetSize = CGSize(width: max(1, floor(pixelWidth * scale)), height: max(1, floor(pixelHeight * scale)))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let rendered = UIGraphicsImageRenderer(size: targetSize, format: format).image { context in
+            UIColor.white.setFill()
+            context.fill(CGRect(origin: .zero, size: targetSize))
+            image.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
+        guard let jpeg = rendered.jpegData(compressionQuality: quality) else { return nil }
+        let candidate = "data:image/jpeg;base64,\(jpeg.base64EncodedString())"
+        return candidate.utf8.count < uri.utf8.count ? candidate : nil
     }
 }

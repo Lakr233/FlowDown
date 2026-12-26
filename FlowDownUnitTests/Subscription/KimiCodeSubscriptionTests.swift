@@ -6,6 +6,7 @@ import KWWKAI
 import os
 @testable import Storage
 import Testing
+import UIKit
 
 /// Kimi Code regions, real FlowDown User-Agent, verification & 404 probe fallback, 7 built-in models, thinking preservation, and errors.
 @Suite(.serialized, .globalAppState)
@@ -142,6 +143,7 @@ struct KimiCodeSubscriptionTests {
         ])
         #expect(builtIn.filter { !$0.isEnabled }.map(\.identifier) == ["k3", "k3-256k"])
         #expect(builtIn.allSatisfy { $0.capabilities == [.visual, .tool, .preservedThinking] })
+        #expect(builtIn.prefix(3).allSatisfy { $0.mandatoryReasoning == true })
     }
 
     // MARK: Verification & Account Source
@@ -275,6 +277,13 @@ struct KimiCodeSubscriptionTests {
         )
         #expect(tooLarge == .payloadTooLarge(.kimiCode))
 
+        let tooLarge413 = SubscriptionRequestFailure.error(
+            status: 413,
+            details: .init([:]),
+            provider: .kimiCode,
+        )
+        #expect(tooLarge413 == .payloadTooLarge(.kimiCode))
+
         let quota = SubscriptionRequestFailure.error(
             status: 429,
             details: .init(["error": ["message": "5-hour usage quota exhausted"]]),
@@ -318,5 +327,78 @@ struct KimiCodeSubscriptionTests {
         #expect(server.requests.count == 1)
         Self.expectRealIdentity(try #require(server.requests.first?.headers))
         #expect(sessions.state(for: "kimi-acc") == .expired)
+    }
+
+    @Test
+    func `Kimi Code pre-flight 2MB guard compresses oversized inline PNG and rejects unshrinkable payloads locally`() async throws {
+        // 1. Oversized > 2 MB inline PNG image gets downscaled/JPEG-compressed under 2 MB and sent cleanly.
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 2400, height: 1800))
+        let bigPNG = renderer.pngData { ctx in
+            for stripe in 0 ..< 120 {
+                UIColor(hue: CGFloat(stripe) / 120.0, saturation: 0.9, brightness: 0.9, alpha: 1).setFill()
+                ctx.fill(CGRect(x: 0, y: stripe * 15, width: 2400, height: 15))
+            }
+            // Add high-frequency detail so PNG exceeds 1.6 MB raw (> 2.1 MB base64).
+            for x in stride(from: 0, to: 2400, by: 6) {
+                UIColor(white: CGFloat((x * 37) % 255) / 255.0, alpha: 1).setFill()
+                ctx.fill(CGRect(x: x, y: (x * 13) % 1750, width: 4, height: 40))
+            }
+        }
+        var imageBody = try JSONSerialization.data(withJSONObject: [
+            "model": "k3.2-flash",
+            "input": [[
+                "role": "user",
+                "content": [[
+                    "type": "input_image",
+                    "image_url": "data:image/png;base64,\(bigPNG.base64EncodedString())",
+                ]],
+            ]],
+        ])
+        // Ensure body exceeds 2 MB even if PNG compresses efficiently by repeating the image attachment if needed.
+        var attachments: [[String: Any]] = [["type": "input_image", "image_url": "data:image/png;base64,\(bigPNG.base64EncodedString())"]]
+        while imageBody.count <= KimiCodePayloadGuard.maxPayloadBytes {
+            attachments.append(["type": "input_image", "image_url": "data:image/png;base64,\(bigPNG.base64EncodedString())"])
+            imageBody = try JSONSerialization.data(withJSONObject: [
+                "model": "k3.2-flash",
+                "input": [["role": "user", "content": attachments]],
+            ])
+        }
+        #expect(imageBody.count > KimiCodePayloadGuard.maxPayloadBytes)
+
+        let okServer = SubscriptionServer([.events(SubscriptionEvents.text("Compressed ok"))])
+        let okClient = SubscriptionRequestClient(
+            accountID: "kimi-ok", provider: .kimiCode, responseFormat: .responses,
+            tokens: FakeSubscriptionTokens(), inner: okServer,
+        )
+        let (_, stream) = try await okClient.stream(
+            url: KimiCodeRegion.global.responsesURL, method: "POST",
+            headers: [:], body: imageBody, cancellation: nil,
+        )
+        for try await _ in parseSSE(bytes: stream) {}
+        let sent = try #require(okServer.requests.first)
+        #expect(sent.data.count <= KimiCodePayloadGuard.maxPayloadBytes)
+        let sentText = String(decoding: sent.data, as: UTF8.self)
+        #expect(sentText.contains("data:image/jpeg;base64,"))
+
+        // 2. Unshrinkable > 2 MB text payload fails locally with .payloadTooLarge(.kimiCode) and sends 0 requests.
+        let hugeTextBody = try JSONSerialization.data(withJSONObject: [
+            "model": "k3.2-flash",
+            "input": String(repeating: "a", count: KimiCodePayloadGuard.maxPayloadBytes + 1024),
+        ])
+        let blockedServer = SubscriptionServer([])
+        let blockedClient = SubscriptionRequestClient(
+            accountID: "kimi-big", provider: .kimiCode, responseFormat: .responses,
+            tokens: FakeSubscriptionTokens(), inner: blockedServer,
+        )
+        do {
+            _ = try await blockedClient.stream(
+                url: KimiCodeRegion.global.responsesURL, method: "POST",
+                headers: [:], body: hugeTextBody, cancellation: nil,
+            )
+            Issue.record("expected local payloadTooLarge failure")
+        } catch let failure as ProviderFailure {
+            #expect(failure.message == SubscriptionError.payloadTooLarge(.kimiCode).errorDescription)
+        }
+        #expect(blockedServer.requests.isEmpty, "must reject locally without uploading > 2 MB")
     }
 }

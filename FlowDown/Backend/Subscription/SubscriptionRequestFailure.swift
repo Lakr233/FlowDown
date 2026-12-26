@@ -125,6 +125,8 @@ enum SubscriptionRequestFailure {
             if details.message?.contains("2097152") == true || details.code?.contains("2097152") == true {
                 return .payloadTooLarge(.kimiCode)
             }
+        case 413:
+            return .payloadTooLarge(.kimiCode)
         case 403:
             return .requestRefused(details.message ?? "HTTP 403")
         case 429:

@@ -9,4 +9,17 @@ protocol SubscriptionTokenProviding: AnyObject, Sendable {
     /// For a request the provider answered with 401: another token than `rejected`, renewed when that one is still the
     /// current one. The request is sent once more with it, not again after that.
     func accessToken(for accountID: String, replacing rejected: String) async throws -> String
+
+    func accessToken(for accountID: String, provider: SubscriptionProvider) async throws -> String
+    func accessToken(for accountID: String, replacing rejected: String, provider: SubscriptionProvider) async throws -> String
+}
+
+extension SubscriptionTokenProviding {
+    func accessToken(for accountID: String, provider _: SubscriptionProvider) async throws -> String {
+        try await accessToken(for: accountID)
+    }
+
+    func accessToken(for accountID: String, replacing rejected: String, provider _: SubscriptionProvider) async throws -> String {
+        try await accessToken(for: accountID, replacing: rejected)
+    }
 }

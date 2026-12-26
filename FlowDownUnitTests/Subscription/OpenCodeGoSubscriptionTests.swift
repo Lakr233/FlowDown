@@ -137,6 +137,16 @@ struct OpenCodeGoSubscriptionTests {
                 }
                 #expect(try source.accounts.value.isEmpty && credentials.accountIDs().isEmpty)
 
+                // 1b. Non-entitlement 403 (e.g. missing_scope) reports the actual refusal rather than subscriptionUnavailable.
+                server.update {
+                    $0.usageStatus = 403
+                    $0.usagePayload = ["error": ["code": "missing_scope", "message": "Token lacks models scope."]]
+                }
+                await #expect(throws: SubscriptionError.requestRefused("Token lacks models scope.")) {
+                    _ = try await source.connectToken(to: .openCodeGo, token: "oc_sk_bad_scope")
+                }
+                #expect(try source.accounts.value.isEmpty && credentials.accountIDs().isEmpty)
+
                 // 2. Full 3-step success with mixed model types, training flag, featured flags, and dual recommended_api.
                 server.update {
                     $0.requests = []

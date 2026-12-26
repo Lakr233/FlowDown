@@ -82432,7 +82432,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Das ist ein anderer %@-Account. Melde dich als %@ an."
+            "value" : "Das ist ein anderes %1$@-Konto. Melde dich als %2$@ an."
           }
         },
         "es" : {
@@ -84449,58 +84449,6 @@
         }
       }
     },
-    "You're signed out on this device, but OpenAI couldn't confirm it. You can also disconnect FlowDown in %@ settings." : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "You're signed out on this device, but OpenAI couldn't confirm it. You can also disconnect FlowDown in %@ settings."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "已在这台设备上退出登录，但未能得到 OpenAI 的确认。你也可以在 %@ 设置中断开浮望。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "已在這台裝置上登出，但未能取得 OpenAI 的確認。你也可以在 %@ 設定裡中斷浮望的連線。"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "このデバイスからはサインアウトしましたが、OpenAIの確認を得られませんでした。%@の設定でFlowDownの接続を解除することもできます。"
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Du bist auf diesem Gerät abgemeldet, OpenAI konnte dies aber nicht bestätigen. Du kannst FlowDown auch in den %@-Einstellungen trennen."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Vous êtes déconnecté sur cet appareil, mais OpenAI n’a pas pu le confirmer. Vous pouvez aussi déconnecter FlowDown dans les réglages de %@."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Has cerrado sesión en este dispositivo, pero OpenAI no pudo confirmarlo. También puedes desconectar FlowDown en los ajustes de %@."
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "이 기기에서는 로그아웃되었지만 OpenAI의 확인을 받지 못했습니다. %@ 설정에서 FlowDown 연결을 해제할 수도 있습니다."
-          }
-        }
-      }
-    },
     "%@ (%@)" : {
       "localizations" : {
         "en" : {
@@ -84692,7 +84640,7 @@
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Solde ou limite atteint"
+            "value" : "Solde épuisé ou limite atteinte"
           }
         },
         "ja" : {
@@ -86696,13 +86644,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在 OpenCode 控制台使用默认的仅模型权限创建令牌，粘贴到下方。"
+            "value" : "在 OpenCode 控制台使用默认的“Models only”（仅模型）权限创建令牌，粘贴到下方。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在 OpenCode 控制台使用預設的僅模型權限建立權杖，貼到下方。"
+            "value" : "在 OpenCode 控制台使用預設的「Models only」（僅模型）權限建立權杖，貼上到下方。"
           }
         },
         "de" : {
@@ -87565,6 +87513,58 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "보낸 메시지와 첨부한 이미지 및 파일이 OpenRouter로 전송됩니다."
+          }
+        }
+      }
+    },
+    "You're signed out on this device, but %@ couldn't confirm it. You can also disconnect FlowDown in %@ settings." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Du bist auf diesem Gerät abgemeldet, %1$@ konnte dies aber nicht bestätigen. Du kannst FlowDown auch in den %2$@-Einstellungen trennen."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "You're signed out on this device, but %1$@ couldn't confirm it. You can also disconnect FlowDown in %2$@ settings."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Has cerrado sesión en este dispositivo, pero %1$@ no pudo confirmarlo. También puedes desconectar FlowDown en los ajustes de %2$@."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vous êtes déconnecté sur cet appareil, mais %1$@ n’a pas pu le confirmer. Vous pouvez aussi déconnecter FlowDown dans les réglages de %2$@."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このデバイスからはサインアウトしましたが、%1$@ の確認を得られませんでした。%2$@ の設定で FlowDown の接続を解除することもできます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 기기에서는 로그아웃되었지만 %1$@의 확인을 받지 못했습니다. %2$@ 설정에서 FlowDown 연결을 해제할 수도 있습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已在这台设备上退出登录，但未能得到 %1$@ 的确认。你也可以在 %2$@ 设置中断开浮望。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已在這台裝置上登出，但未能取得 %1$@ 的確認。你也可以在 %2$@ 設定中中斷浮望的連線。"
           }
         }
       }

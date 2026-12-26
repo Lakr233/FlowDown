@@ -378,27 +378,35 @@ struct SubscriptionPickerTests {
                     #expect(!desc.contains("·") && !desc.contains("•"))
                 }
 
-                // 1. OpenRouter account page: "Using OpenRouter", empty hint, "Choose Models".
+                // 1. OpenRouter account page: "Using OpenRouter", empty hint, "Choose Models" when signed in,
+                //    and hides "Choose Models" when signed out so user cannot tap into an unauthenticated catalog error.
                 try await withAsyncWindow(root: UINavigationController(rootViewController: SubscriptionAccountController(accountID: orFile.objectId))) { _, root in
                     let page = try #require((root as? UINavigationController)?.topViewController)
                     page.loadViewIfNeeded()
-                    let pageTexts = Self.texts(page.view)
-                    #expect(pageTexts.contains(String(localized: "Using OpenRouter")))
-                    #expect(pageTexts.contains(String(localized: "No models enabled yet. Tap Choose Models below to select models.")))
-                    #expect(pageTexts.contains(String(localized: "Choose Models")))
-                    #expect(pageTexts.allSatisfy { !$0.contains("·") && !$0.contains("•") })
+                    @MainActor func pageTexts() -> [String] { Self.texts(page.view) }
+                    #expect(pageTexts().contains(String(localized: "Using OpenRouter")))
+                    #expect(pageTexts().contains(String(localized: "No models enabled yet. Tap Choose Models below to select models.")))
+                    #expect(pageTexts().contains(String(localized: "Choose Models")))
+                    #expect(pageTexts().allSatisfy { !$0.contains("·") && !$0.contains("•") })
+                    _ = await source.signOut(accountID: orFile.objectId)
+                    try await ConvTest.waitUntil(timeout: .seconds(10)) { pageTexts().contains(String(localized: "Sign In on This Device")) }
+                    #expect(!pageTexts().contains(String(localized: "Choose Models")))
+                    #expect(!pageTexts().contains(String(localized: "No models enabled yet. Tap Choose Models below to select models.")))
                 }
 
-                // 2. Kimi Code account page: China Mainland status, NO auto-update promise, "Enter Token on This Device" when signed out.
+                // 2. Kimi Code account page: China Mainland header + status, NO auto-update promise,
+                //    keeps region visible and shows "Enter Token on This Device" when signed out.
                 try await withAsyncWindow(root: UINavigationController(rootViewController: SubscriptionAccountController(accountID: kimiFile.objectId))) { _, root in
                     let page = try #require((root as? UINavigationController)?.topViewController)
                     page.loadViewIfNeeded()
                     @MainActor func pageTexts() -> [String] { Self.texts(page.view) }
+                    #expect(pageTexts().contains(String(localized: "China Mainland")))
                     #expect(pageTexts().contains(String(localized: "Using Kimi Code Plan (China Mainland)")))
                     #expect(pageTexts().contains(String(localized: "Models you turn off don't appear in the model menu.")))
                     #expect(!pageTexts().contains { $0.contains("updates automatically") })
                     _ = await source.signOut(accountID: kimiFile.objectId)
                     try await ConvTest.waitUntil(timeout: .seconds(10)) { pageTexts().contains(String(localized: "Enter Token on This Device")) }
+                    #expect(pageTexts().contains(String(localized: "China Mainland")))
                     #expect(!pageTexts().contains(String(localized: "Sign In on This Device")))
                 }
 
@@ -483,5 +491,17 @@ struct SubscriptionPickerTests {
         let plain = UIView()
         page.view.addSubview(plain)
         #expect(DismissKeyboardTapDelegate.shouldDismiss(forTouchIn: plain))
+
+        // Token sign-in pages (Kimi Code & OpenCode Go) place the input section ABOVE the 3 explanation rows.
+        for provider in [SubscriptionProvider.kimiCode, .openCodeGo] {
+            let signIn = SubscriptionSignInController(provider: provider)
+            signIn.loadViewIfNeeded()
+            let ordered = Self.texts(signIn.view)
+            let tokenIdx = try #require(ordered.firstIndex(of: String(localized: "Authorization Token")))
+            let consoleIdx = try #require(ordered.firstIndex(of: String(localized: "Get Authorization Token")))
+            let firstPoint = String(localized: provider.page.signInPoints[0].title)
+            let pointIdx = try #require(ordered.firstIndex(of: firstPoint))
+            #expect(tokenIdx < pointIdx && consoleIdx < pointIdx)
+        }
     }
 }

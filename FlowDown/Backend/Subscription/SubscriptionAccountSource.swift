@@ -231,6 +231,12 @@ final class SubscriptionAccountSource {
                 file.models.removeAll { $0.identifier == model.identifier }
             }
         }
+        if !isOn {
+            let removedID = SubscriptionModelID(accountID: accountID, modelIdentifier: model.identifier).id
+            if ModelManager.ModelIdentifier.defaultModelForConversation.lowercased() == removedID.lowercased() {
+                ModelManager.ModelIdentifier.defaultModelForConversation = ""
+            }
+        }
         update()
         if isOn { chooseDefaultModel(of: accountID) }
     }
@@ -271,6 +277,9 @@ final class SubscriptionAccountSource {
             } else {
                 for index in file.models.indices where file.models[index].identifier == identifier { file.models[index].isEnabled = isOn }
             }
+        }
+        if isOnDemand, !isOn, ModelManager.ModelIdentifier.defaultModelForConversation.lowercased() == modelID.lowercased() {
+            ModelManager.ModelIdentifier.defaultModelForConversation = ""
         }
     }
 

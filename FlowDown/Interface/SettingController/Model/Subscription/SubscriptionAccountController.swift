@@ -52,7 +52,7 @@ final class SubscriptionAccountController: SettingPageController {
 
         addHeader("Account")
         let statusDescription = account.problem ?? account.accountStatusText
-        addTextRow(icon: "person.crop.circle", title: "\(account.email.nilIfEmpty ?? provider.title)", description: "\(statusDescription)")
+        addTextRow(icon: "person.crop.circle", title: "\(account.identityLabel.nilIfEmpty ?? provider.title)", description: "\(statusDescription)")
         if account.state != .signedIn {
             if provider.isTokenSignIn {
                 addActionRow(icon: "person.badge.key", title: "Enter Token on This Device", description: "Your authorization token isn't synced. Enter it once on each device.") { controller in
@@ -81,11 +81,13 @@ final class SubscriptionAccountController: SettingPageController {
                     $0.actionBlock = { SubscriptionAccountSource.shared.setModel(model.id, isOn: $0, accountID: account.id) }
                 })
             }
-            if enabledModels.isEmpty {
-                addFooter("No models enabled yet. Tap Choose Models below to select models.")
-            }
-            addActionRow(icon: "checklist", title: "Choose Models", description: "Browse and enable models from OpenRouter.") { controller in
-                controller.navigationController?.pushViewController(SubscriptionModelPickerController(accountID: account.id), animated: true)
+            if account.state == .signedIn {
+                if enabledModels.isEmpty {
+                    addFooter("No models enabled yet. Tap Choose Models below to select models.")
+                }
+                addActionRow(icon: "checklist", title: "Choose Models", description: "Browse and enable models from OpenRouter.") { controller in
+                    controller.navigationController?.pushViewController(SubscriptionModelPickerController(accountID: account.id), animated: true)
+                }
             }
         } else {
             for model in account.models {

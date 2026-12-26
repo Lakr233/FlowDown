@@ -46,45 +46,45 @@ final class SubscriptionSignInController: SettingPageController, UITextFieldDele
                 make.width.height.equalTo(40)
             }
         })
+        if provider.isTokenSignIn {
+            if provider == .kimiCode {
+                regionRow = addInfoRow(
+                    icon: "globe",
+                    title: "Region",
+                    description: "\(selectedRegion.hostLabel)",
+                    value: selectedRegion.localizedTitle,
+                    menu: { [weak self] _ in
+                        guard let self else { return [] }
+                        return KimiCodeRegion.allCases.map { region in
+                            UIAction(
+                                title: region.localizedTitle,
+                                subtitle: region.hostLabel,
+                                state: region == self.selectedRegion ? .on : .off,
+                            ) { [weak self] _ in
+                                self?.selectRegion(region)
+                            }
+                        }
+                    },
+                )
+            }
+
+            let inputRow = SubscriptionTokenInputRow()
+            inputRow.textField.delegate = self
+            inputRow.textField.addTarget(self, action: #selector(tokenTextDidChange), for: .editingChanged)
+            tokenTextField = inputRow.textField
+            addRow(inputRow)
+
+            consoleRow = addActionRow(
+                icon: "arrow.up.right.square",
+                title: "Get Authorization Token",
+                description: "\(provider.consoleHostDisplay(region: selectedRegion))",
+            ) { [weak self] controller in
+                guard let self else { return }
+                Indicator.present(provider.consoleURL(region: selectedRegion), referencedView: controller.view)
+            }
+        }
         for point in provider.page.signInPoints {
             addTextRow(icon: point.icon, title: point.title, description: point.description)
-        }
-        guard provider.isTokenSignIn else { return }
-
-        if provider == .kimiCode {
-            regionRow = addInfoRow(
-                icon: "globe",
-                title: "Region",
-                description: "\(selectedRegion.hostLabel)",
-                value: selectedRegion.localizedTitle,
-                menu: { [weak self] _ in
-                    guard let self else { return [] }
-                    return KimiCodeRegion.allCases.map { region in
-                        UIAction(
-                            title: region.localizedTitle,
-                            subtitle: region.hostLabel,
-                            state: region == self.selectedRegion ? .on : .off,
-                        ) { [weak self] _ in
-                            self?.selectRegion(region)
-                        }
-                    }
-                },
-            )
-        }
-
-        let inputRow = SubscriptionTokenInputRow()
-        inputRow.textField.delegate = self
-        inputRow.textField.addTarget(self, action: #selector(tokenTextDidChange), for: .editingChanged)
-        tokenTextField = inputRow.textField
-        addRow(inputRow)
-
-        consoleRow = addActionRow(
-            icon: "arrow.up.right.square",
-            title: "Get Authorization Token",
-            description: "\(provider.consoleHostDisplay(region: selectedRegion))",
-        ) { [weak self] controller in
-            guard let self else { return }
-            Indicator.present(provider.consoleURL(region: selectedRegion), referencedView: controller.view)
         }
     }
 

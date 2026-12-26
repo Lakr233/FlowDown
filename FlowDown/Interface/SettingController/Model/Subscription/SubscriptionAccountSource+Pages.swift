@@ -136,9 +136,10 @@ extension SubscriptionAccountSource {
 
     private func tellUnconfirmed(_ isConfirmed: Bool, of provider: SubscriptionProvider, on controller: UIViewController) {
         guard !isConfirmed, provider.supportsRemoteRevocation else { return }
+        let serviceName = provider == .chatGPT ? "OpenAI" : provider.title
         controller.topPresentableController?.presentSettingAlert(
             title: "Sign Out",
-            message: "You're signed out on this device, but OpenAI couldn't confirm it. You can also disconnect FlowDown in \(provider.title) settings.",
+            message: "You're signed out on this device, but \(serviceName) couldn't confirm it. You can also disconnect FlowDown in \(provider.title) settings.",
             allowSimpleDispose: true,
         )
     }
