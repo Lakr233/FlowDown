@@ -2,7 +2,9 @@
 
 This log tracks FlowDown version history and key changes.
 
-## 6.0.1
+## 6.0.3
+
+The Mac app is available on [GitHub](https://github.com/Lakr233/FlowDown/releases/tag/6.0.3). On the App Store, version 6 for iPhone, iPad, and Mac is waiting for review.
 
 - Your data moves to a new format. The first launch asks you to continue, then moves your conversations, models, MCP servers, and templates. Your earlier data is not changed and stays on your device until you delete it.
 - 6.0 does not sync with earlier versions. Update all your devices around the same time.
@@ -14,6 +16,7 @@ This log tracks FlowDown version history and key changes.
 - Files the model writes appear below its answer.
 - Local models can be downloaded from ModelScope as well as Hugging Face, and an interrupted download can continue where it stopped.
 - Added menu bar shortcuts and more drag and drop on the Mac.
+- More equations are drawn, for example those with `\pmod`, `\leqslant`, or `\overrightarrow`.
 - The whole app is now in Traditional Chinese, too.
 
 See [Update from FlowDown 5](/docs/documents/settings/data_backup#update-from-flowdown-5) before you update.

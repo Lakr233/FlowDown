@@ -6,6 +6,8 @@ FlowDown is a privacy-first AI workspace that blends local inference with OpenAI
 
 We recommend installing the production build from the [App Store](./app_store) for the best experience. Advanced users can also build from source on GitHub.
 
+> **FlowDown 6:** These docs describe FlowDown 6. The Mac app is available on [GitHub](https://github.com/Lakr233/FlowDown/releases/tag/6.0.3). On the App Store, version 6 for iPhone, iPad, and Mac is waiting for review, so some names and steps differ in the version you get there today. Read [Update from FlowDown 5](/docs/documents/settings/data_backup#update-from-flowdown-5) before you update.
+
 ## About FlowDown
 
 FlowDown aims to balance a lightweight interface with powerful model capabilities. Whether you need everyday Q&A or want to explore advanced features of new models, you can switch freely among on-device MLX, Apple Intelligence, and self-hosted or hosted cloud endpoints.
