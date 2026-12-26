@@ -642,6 +642,39 @@ struct MessageListAssistantAndToolAttachmentsTests {
         }
     }
 
+    /// The list leaves its rows their touches while it scrolls: a button or a selection opened the file when the finger was lifted.
+    @Test
+    func `pictures and files of a message open by a tap gesture, which a scroll of the list stops, and by VoiceOver`() async throws {
+        try await withTemporarySession { session in
+            let picture = Self.makeImageItem(width: 120, height: 80)
+            let file = MessageListView.Attachments.Item(
+                type: .text, name: "notes.txt", previewImage: .init(), imageRepresentation: .init(), textRepresentation: "Notes", storageSuffix: UUID().uuidString,
+            )
+            session.addAttachments([picture, file], to: session.addUser("What is this?"))
+            session.addAttachments([picture], to: session.addTool("flowdown_script", state: 1, message: "Done"))
+            session.addAttachments([picture, file], to: session.addAssistant("A square."))
+            try withWindow(size: CGSize(width: 600, height: 1200)) { window, _ in
+                let list = makeHostedList(in: window, entries: session.nonHintEntries())
+                let grids = Self.descendants(of: list, MessageImageGrid.self)
+                #expect(grids.count == 3, "sent, from a tool, in the reply")
+                for grid in grids {
+                    let tile = try #require(grid.tiles.first)
+                    #expect(!tile.isKind(of: UIControl.self) && tile.gestureRecognizers?.contains { $0 is UITapGestureRecognizer } == true)
+                    #expect(tile.isAccessibilityElement && tile.accessibilityTraits.contains(.button))
+                    var opened: [UUID] = []
+                    grid.onPreview = { opened.append($0.id) }
+                    #expect(tile.accessibilityActivate() && opened == [picture.id])
+                }
+                let cards = Self.descendants(of: list, AttachmentsBar.self).filter { !$0.isHidden }.map(\.collectionView)
+                #expect(cards.count == 2)
+                for card in cards {
+                    #expect(!card.allowsSelection)
+                    #expect(card.gestureRecognizers?.contains { type(of: $0) == UITapGestureRecognizer.self } == true)
+                }
+            }
+        }
+    }
+
     @Test
     func `PreviousVersionsController renders image-only previous version card without markdown or Copy button`() throws {
         let item = Self.makeImageItem(width: 220, height: 140)

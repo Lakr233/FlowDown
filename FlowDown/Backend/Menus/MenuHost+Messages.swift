@@ -613,7 +613,7 @@ final class MessageAttachmentTileInteraction: NSObject, UIContextMenuInteraction
         return ref
     }
 
-    func attach(to tile: UIButton) {
+    func attach(to tile: UIView) {
         tileView = tile
         let menuInteraction = UIContextMenuInteraction(delegate: self)
         tile.addInteraction(menuInteraction)
@@ -631,7 +631,7 @@ final class MessageAttachmentTileInteraction: NSObject, UIContextMenuInteraction
         )
     }
 
-    func detach(from tile: UIButton) {
+    func detach(from tile: UIView) {
         if let menuInteraction = contextMenuInteractionRef {
             tile.removeInteraction(menuInteraction)
         }
