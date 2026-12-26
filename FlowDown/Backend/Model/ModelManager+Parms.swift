@@ -118,8 +118,11 @@ extension ModelManager {
         }
     }
 
+    /// `presenter` shows what a subscription's group opens: its usage page or its sign-in window.
+    @MainActor
     func buildModelSelectionMenu(
         currentSelection: ModelIdentifier? = nil,
+        presenter: UIViewController? = nil,
         requiresCapabilities: Set<ModelCapabilities> = [],
         allowSelectionWithNone: Bool = false,
         onCompletion: @escaping (ModelIdentifier) -> Void,
@@ -140,7 +143,12 @@ extension ModelManager {
         let cloudCenter = PrivateCloudComputeCenter.shared
         let pccListed = cloudCenter.isListedInModelMenu && requiresCapabilities.isSubset(of: modelCapabilities(identifier: PrivateCloudComputeCenter.modelIdentifier))
 
-        if localEntries.isEmpty, cloudEntries.isEmpty, !appleAvailable, !pccListed {
+        func subscriptionModels(of account: SubscriptionAccountInfo) -> [SubscriptionAccountInfo.Model] {
+            account.state == .signedIn ? account.models.filter { $0.isOn && requiresCapabilities.isSubset(of: $0.capabilities) } : []
+        }
+        let subscriptions = SubscriptionAccounts.all.filter { $0.state != .signedIn || !subscriptionModels(of: $0).isEmpty }
+
+        if localEntries.isEmpty, cloudEntries.isEmpty, !appleAvailable, !pccListed, subscriptions.isEmpty {
             return [UIAction(title: String(localized: "(None)"), attributes: [.disabled]) { _ in }]
         }
 
@@ -155,6 +163,28 @@ extension ModelManager {
             }
         }
 
+        func subscriptionMenus(for account: SubscriptionAccountInfo) -> [UIMenu] {
+            let provider = account.provider
+            guard account.state == .signedIn else {
+                return [UIMenu(title: provider.name, options: [.displayInline], children: [
+                    UIAction(title: String(localized: "Sign In on This Device")) { [weak presenter] _ in
+                        guard let presenter else { return }
+                        Task { await SubscriptionAccounts.signIn(to: provider, accountID: account.id, from: presenter) }
+                    },
+                ])]
+            }
+            let models = subscriptionModels(of: account).map { makeAction($0.name, id: $0.id) }
+            let manageUsage = UIAction(title: String(localized: "Manage Usage")) { [weak presenter] _ in
+                if let presenter { SubscriptionAccounts.manageUsage(of: provider, from: presenter) }
+            }
+            // The plan in use and its usage page stay next to the models, also inside the submenu.
+            let sections = [
+                UIMenu(title: String(localized: "Using \(provider.name) Plan"), options: [.displayInline], children: models),
+                UIMenu(options: [.displayInline], children: [manageUsage]),
+            ]
+            return models.count < 4 ? sections : [UIMenu(options: [.displayInline], children: [UIMenu(title: provider.name, children: sections)])]
+        }
+
         let localGroups = Dictionary(grouping: localEntries) { $0.group }
         let cloudGroups = Dictionary(grouping: cloudEntries) { $0.group }
         let localMenus = sectionMenus(from: localGroups, count: localEntries.count)
@@ -163,9 +193,10 @@ extension ModelManager {
         let finalOptions: UIMenu.Options = inlineGroups ? [.displayInline] : []
 
         var finalChildren: [UIMenuElement] = []
-        if localGroups.count + cloudGroups.count > 2, let currentSelection, !currentSelection.isEmpty {
+        if localGroups.count + cloudGroups.count + subscriptions.count > 2, let currentSelection, !currentSelection.isEmpty {
             let peers = localEntries.first { $0.id == currentSelection }.flatMap { localGroups[$0.group] }
-                ?? cloudEntries.first { $0.id == currentSelection }.flatMap { cloudGroups[$0.group] } ?? []
+                ?? cloudEntries.first { $0.id == currentSelection }.flatMap { cloudGroups[$0.group] }
+                ?? subscriptions.map(subscriptionModels(of:)).first { $0.contains { $0.id == currentSelection } }?.map { ($0.id, "", $0.name) } ?? []
             if peers.count > 1 {
                 let sorted = peers.sorted { $0.id == currentSelection ? true : ($1.id == currentSelection ? false : $0.title < $1.title) }
                 finalChildren.append(contentsOf: sorted.map { makeAction($0.title, id: $0.id) })
@@ -181,6 +212,7 @@ extension ModelManager {
             appleActions.append(makeAction(AppleIntelligenceModelNames.privateCloudComputeModel, id: PrivateCloudComputeCenter.modelIdentifier, disabled: cloudCenter.unavailableText != nil))
         }
         if !appleActions.isEmpty { finalChildren.append(UIMenu(options: [.displayInline], children: appleActions)) }
+        finalChildren.append(contentsOf: subscriptions.flatMap(subscriptionMenus(for:)))
         if !localMenus.isEmpty { finalChildren.append(UIMenu(title: inlineGroups ? "" : String(localized: "Local Models"), options: finalOptions, children: localMenus)) }
         if !cloudMenus.isEmpty { finalChildren.append(UIMenu(title: inlineGroups ? "" : String(localized: "Cloud Models"), options: finalOptions, children: cloudMenus)) }
         return finalChildren

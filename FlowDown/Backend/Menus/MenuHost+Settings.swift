@@ -5,7 +5,7 @@ import UIKit
 
 // MARK: - Model Menu Executor
 
-/// Single action executor for local and cloud models across `ModelController`,
+/// Single action executor for local and cloud models, and subscription accounts, across `ModelController`,
 /// `CloudModelEditorController`, and `LocalModelEditorController`.
 @MainActor
 enum ModelMenuExecutor {
@@ -53,6 +53,10 @@ enum ModelMenuExecutor {
         onDuplicateCloud: (@MainActor (CloudModel.ID) -> Void)? = nil,
         onDidDelete: (@MainActor (String, Bool) -> Void)? = nil,
     ) {
+        if case let .subscriptionAccount(ref) = subject {
+            performSubscription(item, accountID: ref.id, from: host.resolvedViewController)
+            return
+        }
         guard case let .model(ref) = subject else { return }
         let controller = host.resolvedViewController
         let barItem = barItemProvider?()
@@ -93,6 +97,18 @@ enum ModelMenuExecutor {
                 ModelManager.shared.removeCloudModel(identifier: ref.id)
             }
             onDidDelete?(ref.id, ref.isLocal)
+        default:
+            break
+        }
+    }
+
+    private static func performSubscription(_ item: MenuPlanItem, accountID: SubscriptionAccountInfo.ID, from controller: UIViewController?) {
+        switch item.action {
+        case .manageSubscriptionUsage:
+            guard let controller, let provider = SubscriptionAccounts.account(accountID)?.provider else { return }
+            SubscriptionAccounts.manageUsage(of: provider, from: controller)
+        case .removeSubscriptionAccount:
+            SubscriptionAccounts.store?.remove(accountID: accountID)
         default:
             break
         }

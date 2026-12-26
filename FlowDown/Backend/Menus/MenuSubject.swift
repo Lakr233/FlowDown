@@ -148,6 +148,11 @@ struct MenuModelRef: Hashable, Sendable {
     }
 }
 
+struct MenuSubscriptionAccountRef: Hashable, Sendable {
+    var id: String
+    var displayName: String
+}
+
 struct MenuMCPServerRef: Hashable, Sendable {
     var id: String
     var displayName: String
@@ -273,6 +278,7 @@ enum MenuSubject: Hashable, Sendable {
     case toolAttachments(messageID: String, conversationID: String, imageCount: Int)
     case traceSearchSource(MenuTraceSourceRef)
     case model(MenuModelRef)
+    case subscriptionAccount(MenuSubscriptionAccountRef)
     case mcpServer(MenuMCPServerRef)
     case chatTemplate(MenuChatTemplateRef)
     case evaluationSession(MenuEvaluationSessionRef)

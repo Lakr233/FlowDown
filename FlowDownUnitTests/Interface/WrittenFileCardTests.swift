@@ -25,6 +25,7 @@ struct WrittenFileCardTests {
             case .activity: "activity"
             case .error: "error"
             case let .hint(id, text): id.hasPrefix("message.") ? "hint \(text)" : "date"
+            case .subscriptionNotice: "notice"
             case .previousVersions: "versions"
             case .activityReporting: "running"
             }

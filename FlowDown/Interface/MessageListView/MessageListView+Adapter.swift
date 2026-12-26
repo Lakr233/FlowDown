@@ -113,6 +113,15 @@ extension MessageListView {
                 configure: { _, row, content in row.text = content },
             )
             makeRow(
+                SubscriptionNoticeView.self,
+                match: { if case let .subscriptionNotice(notice) = $0 { notice } else { nil } },
+                height: { list, notice, width in SubscriptionNoticeView.height(for: notice, theme: list.theme, width: width) },
+                configure: { list, row, notice in
+                    row.show(notice)
+                    row.onAction = { [weak list] in if let controller = list?.parentViewController { notice.act(from: controller) } }
+                },
+            )
+            makeRow(
                 ActivityReportingView.self,
                 match: { if case let .activityReporting(content) = $0 { content } else { nil } },
                 height: { list, _, _ in ActivityReportingView.height(font: list.theme.fonts.body) },

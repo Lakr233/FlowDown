@@ -158,15 +158,6 @@ class MCPEditorController: SettingPageController {
         addRow(statusView)
     }
 
-    func refreshUI() {
-        stackView.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        setupContentViews()
-        for case let separator as SeparatorView in stackView.subviews {
-            separator.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([separator.heightAnchor.constraint(equalToConstant: 1), separator.widthAnchor.constraint(equalTo: stackView.widthAnchor)])
-        }
-    }
-
     func testConfiguration() {
         MCPServerMenuExecutor.verifyConfiguration(serverID: serverId, from: self)
     }
