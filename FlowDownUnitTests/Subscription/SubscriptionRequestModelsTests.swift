@@ -36,6 +36,38 @@ struct SubscriptionRequestModelsTests {
         #expect(SubscriptionModels.models(of: T.account(provider: "another")).isEmpty)
     }
 
+    @Test
+    func `multiple accounts of the same provider disambiguate modelFullName and resolve provider from account`() throws {
+        let first = ManagedModelFile(
+            objectId: "AAAAAAAA-1111-4111-8111-111111111111",
+            provider: SubscriptionProvider.chatGPT.rawValue,
+            account: .init(subject: "sub-1", email: "work@example.com", clientID: "c1"),
+            models: [.init(identifier: "gpt-6.1-sol", name: "GPT-6.1 Sol", capabilities: [.tool], contextLength: 200_000)],
+        )
+        let second = ManagedModelFile(
+            objectId: "BBBBBBBB-2222-4222-8222-222222222222",
+            provider: SubscriptionProvider.chatGPT.rawValue,
+            account: .init(subject: "sub-2", email: "personal@example.com", clientID: "c2"),
+            models: [.init(identifier: "gpt-6.1-sol", name: "GPT-6.1 Sol", capabilities: [.tool], contextLength: 200_000)],
+        )
+        let openCode = ManagedModelFile(
+            objectId: "CCCCCCCC-3333-4333-8333-333333333333",
+            provider: SubscriptionProvider.openCodeGo.rawValue,
+            account: .init(subject: "wrk-1", email: "Studio", clientID: ""),
+            models: [.init(identifier: "claude-haiku-5-5", name: "Claude Haiku 5.5", capabilities: [.tool], contextLength: 1_000_000, wireFormat: "chatCompletions")],
+        )
+        let accounts = [first, second, openCode]
+        let firstModel = try #require(SubscriptionModels.model(SubscriptionModelID(accountID: first.objectId, modelIdentifier: "gpt-6.1-sol").id, in: accounts))
+        let secondModel = try #require(SubscriptionModels.model(SubscriptionModelID(accountID: second.objectId, modelIdentifier: "gpt-6.1-sol").id, in: accounts))
+        let ocModel = try #require(SubscriptionModels.model(SubscriptionModelID(accountID: openCode.objectId, modelIdentifier: "claude-haiku-5-5").id, in: accounts))
+
+        #expect(firstModel.modelFullName == "gpt-6.1-sol@ChatGPT (work@example.com)")
+        #expect(secondModel.modelFullName == "gpt-6.1-sol@ChatGPT (personal@example.com)")
+        #expect(firstModel.subscriptionProvider == .chatGPT && secondModel.subscriptionProvider == .chatGPT)
+        #expect(ocModel.modelFullName == "claude-haiku-5-5@OpenCode Go")
+        #expect(ocModel.subscriptionProvider == .openCodeGo && ocModel.response_format == .chatCompletions)
+    }
+
     @Test(arguments: [
         (nil, ModelContextLength.long_200k), (0, .long_200k), (1000, .short_4k), (4000, .short_4k), (128_000, .long_100k), (199_999, .long_100k), (200_000, .long_200k),
         (400_000, .long_200k), (1_050_000, .huge_1m),

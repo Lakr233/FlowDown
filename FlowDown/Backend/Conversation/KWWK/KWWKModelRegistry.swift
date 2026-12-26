@@ -44,7 +44,7 @@ enum KWWKModelRegistry {
     /// are the run's definitions (MCP tools make every tool strict, as today).
     static func registry(
         cloudModels: [CloudModel], tools: [ChatRequestBody.Tool]?, client: any HTTPClient = KWWKModelFactory.httpClient,
-        manager: ModelManager = .shared,
+        manager: ModelManager = .shared, sessionID: String? = nil,
     ) async -> APIRegistry {
         let registry = APIRegistry()
         for cloud in cloudModels {
@@ -58,7 +58,8 @@ enum KWWKModelRegistry {
             } else {
                 do {
                     provider = try KWWKModelFactory.provider(
-                        configuration, tools: tools, client: manager.subscriptionRequestClient(forModel: cloud.id, sendingThrough: client) ?? client,
+                        configuration, tools: tools,
+                        client: manager.subscriptionRequestClient(forModel: cloud.id, sessionID: sessionID, sendingThrough: client) ?? client,
                     )
                 } catch {
                     // An endpoint that makes no URL: the model fails with today's error when it is used, not before.

@@ -2729,7 +2729,9 @@ final class FDConvSession: @unchecked Sendable {
         let leaf = turn.parentId
         let output = await Task.detached { await projection.convert(tree, leafId: leaf) }.value
         let cloudModels = manager.cloudModel(identifier: modelID).map { [$0] } ?? []
-        let registry = await KWWKModelRegistry.registry(cloudModels: cloudModels, tools: bridge.definitions, client: httpClient, manager: manager)
+        let registry = await KWWKModelRegistry.registry(
+            cloudModels: cloudModels, tools: bridge.definitions, client: httpClient, manager: manager, sessionID: conversationId,
+        )
         var options = KWWKModelFactory.agentOptions(
             model: model, capabilities: capabilities, registry: registry, systemPrompt: output.systemPrompt, messages: output.messages, tools: [],
             keepsSealedReasoning: SubscriptionModels.isSubscriptionModel(modelID),

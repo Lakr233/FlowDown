@@ -36,7 +36,7 @@ extension CloudModel: ModelDescribing {
     var modelDisplayName: String { name.isEmpty ? scopelessModelName : name }
     var modelFullName: String { [model_identifier, hostName].compactMap(\.self).joined(separator: "@") }
     /// A subscription goes by its own name: its server is the one of the same provider's paid models.
-    private var hostName: String? { subscriptionProvider?.title ?? URL(string: endpoint)?.host }
+    private var hostName: String? { subscriptionHostLabel ?? subscriptionProvider?.title ?? URL(string: endpoint)?.host }
 }
 
 extension CloudModel.ResponseFormat {

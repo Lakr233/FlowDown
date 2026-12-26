@@ -242,7 +242,9 @@ extension ModelManager {
             try ensureCloudModelSecretAvailable(for: model.id)
             let endpoint = Self.resolveEndpointComponents(from: model.endpoint)
             var deps = Self.remoteChatClientDependencies
-            if let client = subscriptionRequestClient(forModel: model.id) { deps.eventSourceFactory = SubscriptionEventSourceFactory(client: client) }
+            if let client = subscriptionRequestClient(forModel: model.id, sessionID: UUID().uuidString.lowercased()) {
+                deps.eventSourceFactory = SubscriptionEventSourceFactory(client: client)
+            }
             return switch model.response_format {
             case .chatCompletions: RemoteCompletionsChatClient(model: model.model_identifier, baseURL: endpoint.baseURL, path: endpoint.path, apiKey: model.token, additionalHeaders: model.headers, additionalBodyField: additionalBodyField, dependencies: deps)
             case .responses: RemoteResponsesChatClient(model: model.model_identifier, baseURL: endpoint.baseURL, path: endpoint.path, apiKey: model.token, additionalHeaders: model.headers, additionalBodyField: additionalBodyField, dependencies: deps)

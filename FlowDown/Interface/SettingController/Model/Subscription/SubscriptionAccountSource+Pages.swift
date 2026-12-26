@@ -10,7 +10,11 @@ extension SubscriptionAccountSource {
         do {
             let result = try await signIn(to: provider, accountID: accountID)
             if isAccountPageNext { return result }
-            if result.isFirst { Self.announcePlan(of: provider, on: controller) } else { Indicator.present(title: "Signed In", referencingView: controller.view) }
+            if result.isFirst, provider.announcesPlanOnFirstSignIn {
+                Self.announcePlan(of: provider, on: controller)
+            } else {
+                Indicator.present(title: "Signed In", referencingView: controller.view)
+            }
             return result
         } catch SubscriptionError.cancelled {
             return nil
@@ -49,5 +53,9 @@ extension SubscriptionAccountSource {
 
     static func manageUsage(of provider: SubscriptionProvider, from controller: UIViewController) {
         Indicator.present(provider.usageURL, referencedView: controller.view)
+    }
+
+    static func manageUsage(of account: SubscriptionAccountInfo, from controller: UIViewController) {
+        Indicator.present(account.usageURL, referencedView: controller.view)
     }
 }

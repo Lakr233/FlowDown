@@ -68,6 +68,24 @@ struct SubscriptionPickerTests {
     }
 
     @Test(.timeLimit(.minutes(1)))
+    func `more than eight enabled subscription models are not flattened to top level`() async throws {
+        try await Self.with("cap-eight") { desk in
+            let names = (1 ... 9).map { "m\($0)" }
+            desk.server.update { $0.models = Self.list(names) }
+            let id = try await desk.signIn().accountID
+            // Ensure >2 groups so the flattening branch is eligible.
+            let extra1 = SubscriptionAccounts.file(id: UUID().uuidString, provider: "kimi-code", email: "")
+            let extra2 = SubscriptionAccounts.file(id: UUID().uuidString, provider: "opencode-go", email: "Work")
+            desk.files.save(extra1)
+            desk.files.save(extra2)
+            let selected = Source.model(id, "m1")
+            let elements = ModelManager.shared.buildModelSelectionMenu(currentSelection: selected) { _ in }
+            let topLevelActions = elements.compactMap { $0 as? UIAction }
+            #expect(!topLevelActions.contains { $0.title == "M1" }, "9 models must remain in their submenu instead of flattening")
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)))
     func `an account that is not signed in here offers just that`() async throws {
         try await Self.with("signed-out") { desk in
             let id = try await desk.signIn().accountID

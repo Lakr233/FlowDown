@@ -178,7 +178,7 @@ extension ModelManager {
             }
             let models = subscriptionModels(of: account).map { makeAction($0.name, id: $0.id) }
             let manageUsage = UIAction(title: String(localized: "Manage Usage")) { [weak presenter] _ in
-                if let presenter { SubscriptionAccountSource.manageUsage(of: provider, from: presenter) }
+                if let presenter { SubscriptionAccountSource.manageUsage(of: account, from: presenter) }
             }
             // The plan in use and its usage page stay next to the models, also inside the submenu.
             let sections = [
@@ -197,9 +197,13 @@ extension ModelManager {
 
         var finalChildren: [UIMenuElement] = []
         if localGroups.count + cloudGroups.count + subscriptions.count > 2, let currentSelection, !currentSelection.isEmpty {
+            let subscriptionPeers = subscriptions.filter { $0.state == .signedIn }
+                .map(subscriptionModels(of:))
+                .first { $0.contains { $0.id == currentSelection } }
+                .flatMap { $0.count <= 8 ? $0.map { ($0.id, "", $0.name) } : nil }
             let peers = localEntries.first { $0.id == currentSelection }.flatMap { localGroups[$0.group] }
                 ?? cloudEntries.first { $0.id == currentSelection }.flatMap { cloudGroups[$0.group] }
-                ?? subscriptions.filter { $0.state == .signedIn }.map(subscriptionModels(of:)).first { $0.contains { $0.id == currentSelection } }?.map { ($0.id, "", $0.name) } ?? []
+                ?? subscriptionPeers ?? []
             if peers.count > 1 {
                 let sorted = peers.sorted { $0.id == currentSelection ? true : ($1.id == currentSelection ? false : $0.title < $1.title) }
                 finalChildren.append(contentsOf: sorted.map { makeAction($0.title, id: $0.id) })

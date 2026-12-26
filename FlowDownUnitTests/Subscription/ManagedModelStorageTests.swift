@@ -49,6 +49,49 @@ struct ManagedModelStorageTests {
     }
 
     @Test
+    func `new optional account and model fields round-trip while formatVersion stays 1 and old files still decode`() throws {
+        #expect(ManagedModelFile.currentFormatVersion == 1)
+        let rich = ManagedModelFile(
+            objectId: UUID().uuidString,
+            provider: "openrouter",
+            account: .init(subject: "hash-1", email: "key-label", clientID: "", region: "global", keyHash: "abcdef0123456789"),
+            models: [
+                .init(
+                    identifier: "vendor/reasoning-model",
+                    name: "Reasoning Model",
+                    capabilities: [.visual, .tool],
+                    contextLength: 262_144,
+                    isEnabled: true,
+                    wireFormat: "chatCompletions",
+                    mandatoryReasoning: true,
+                ),
+            ],
+            creation: Date(timeIntervalSince1970: 1_766_000_000),
+        )
+        let encoded = try rich.encode()
+        let decoded = try ManagedModelFile.decode(from: encoded)
+        #expect(decoded == rich)
+        #expect(decoded.formatVersion == 1)
+        #expect(decoded.account.region == "global" && decoded.account.keyHash == "abcdef0123456789")
+        #expect(decoded.models[0].wireFormat == "chatCompletions" && decoded.models[0].mandatoryReasoning == true)
+
+        // Legacy v1 plist written without region, keyHash, wireFormat, or mandatoryReasoning decodes with nil defaults.
+        var plist = try #require(PropertyListSerialization.propertyList(from: encoded, format: nil) as? [String: Any])
+        var accountDict = try #require(plist["account"] as? [String: Any])
+        accountDict.removeValue(forKey: "region")
+        accountDict.removeValue(forKey: "keyHash")
+        plist["account"] = accountDict
+        var modelsArr = try #require(plist["models"] as? [[String: Any]])
+        modelsArr[0].removeValue(forKey: "wireFormat")
+        modelsArr[0].removeValue(forKey: "mandatoryReasoning")
+        plist["models"] = modelsArr
+        let legacyData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        let legacyDecoded = try ManagedModelFile.decode(from: legacyData)
+        #expect(legacyDecoded.account.region == nil && legacyDecoded.account.keyHash == nil)
+        #expect(legacyDecoded.models[0].wireFormat == nil && legacyDecoded.models[0].mandatoryReasoning == nil)
+    }
+
+    @Test
     func `an account is saved, read and removed, and a removal is final`() throws {
         try Sandbox.with("fdmm-file") { sandbox in
             let area = try Self.area(sandbox)

@@ -21,11 +21,37 @@ public struct ManagedModelFile: SmallFilePayload {
         public var email: String
         /// Which FlowDown the provider knows for this account. Not a secret: the account's other devices sign in with it too.
         public var clientID: String
+        /// Provider region for regional endpoints (such as `"global"` or `"china"` for Kimi Code), nil otherwise.
+        public var region: String?
+        /// Lowercase hex SHA-256 of an OpenRouter key for deep-linking to key management. Not a secret.
+        public var keyHash: String?
 
-        public init(subject: String, email: String, clientID: String) {
+        enum CodingKeys: String, CodingKey { case subject, email, clientID, region, keyHash }
+
+        public init(subject: String, email: String, clientID: String, region: String? = nil, keyHash: String? = nil) {
             self.subject = subject
             self.email = email
             self.clientID = clientID
+            self.region = region
+            self.keyHash = keyHash
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            subject = try c.decode(String.self, forKey: .subject)
+            email = try c.decode(String.self, forKey: .email)
+            clientID = try c.decode(String.self, forKey: .clientID)
+            region = try c.decodeIfPresent(String.self, forKey: .region)
+            keyHash = try c.decodeIfPresent(String.self, forKey: .keyHash)
+        }
+
+        public func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(subject, forKey: .subject)
+            try c.encode(email, forKey: .email)
+            try c.encode(clientID, forKey: .clientID)
+            try c.encodeIfPresent(region, forKey: .region)
+            try c.encodeIfPresent(keyHash, forKey: .keyHash)
         }
     }
 
@@ -37,15 +63,31 @@ public struct ManagedModelFile: SmallFilePayload {
         /// In tokens, nil when the provider does not say.
         public var contextLength: Int?
         public var isEnabled: Bool
+        /// `"responses"` or `"chatCompletions"`, nil when the provider default applies.
+        public var wireFormat: String?
+        /// True when the model requires reasoning to stay enabled (for example OpenRouter `reasoning.mandatory`).
+        public var mandatoryReasoning: Bool?
 
-        enum CodingKeys: String, CodingKey { case identifier, name, capabilities, contextLength, isEnabled }
+        enum CodingKeys: String, CodingKey {
+            case identifier, name, capabilities, contextLength, isEnabled, wireFormat, mandatoryReasoning
+        }
 
-        public init(identifier: String, name: String, capabilities: Set<ModelCapabilities>, contextLength: Int?, isEnabled: Bool = true) {
+        public init(
+            identifier: String,
+            name: String,
+            capabilities: Set<ModelCapabilities>,
+            contextLength: Int?,
+            isEnabled: Bool = true,
+            wireFormat: String? = nil,
+            mandatoryReasoning: Bool? = nil,
+        ) {
             self.identifier = identifier
             self.name = name
             self.capabilities = capabilities
             self.contextLength = contextLength
             self.isEnabled = isEnabled
+            self.wireFormat = wireFormat
+            self.mandatoryReasoning = mandatoryReasoning
         }
 
         public init(from decoder: Decoder) throws {
@@ -55,6 +97,8 @@ public struct ManagedModelFile: SmallFilePayload {
             capabilities = Set((try c.decodeIfPresent([String].self, forKey: .capabilities) ?? []).compactMap(ModelCapabilities.init(rawValue:)))
             contextLength = try c.decodeIfPresent(Int.self, forKey: .contextLength)
             isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+            wireFormat = try c.decodeIfPresent(String.self, forKey: .wireFormat)
+            mandatoryReasoning = try c.decodeIfPresent(Bool.self, forKey: .mandatoryReasoning)
         }
 
         public func encode(to encoder: Encoder) throws {
@@ -64,6 +108,8 @@ public struct ManagedModelFile: SmallFilePayload {
             try c.encode(capabilities.map(\.rawValue).sorted(), forKey: .capabilities)
             try c.encodeIfPresent(contextLength, forKey: .contextLength)
             try c.encode(isEnabled, forKey: .isEnabled)
+            try c.encodeIfPresent(wireFormat, forKey: .wireFormat)
+            try c.encodeIfPresent(mandatoryReasoning, forKey: .mandatoryReasoning)
         }
     }
 

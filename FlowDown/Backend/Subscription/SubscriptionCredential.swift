@@ -26,6 +26,28 @@ struct SubscriptionCredential: Codable, Equatable, Sendable {
     var clientID: String
     var subject: String
     var savedAt: Date
+    /// Which provider owns this credential. `nil` in older Keychain items resolves to `.chatGPT`.
+    var provider: String?
+
+    var resolvedProvider: SubscriptionProvider {
+        provider.flatMap(SubscriptionProvider.init(rawValue:)) ?? .chatGPT
+    }
+
+    init(
+        tokens: Tokens?,
+        idToken: String?,
+        clientID: String,
+        subject: String,
+        savedAt: Date,
+        provider: String? = nil,
+    ) {
+        self.tokens = tokens
+        self.idToken = idToken
+        self.clientID = clientID
+        self.subject = subject
+        self.savedAt = savedAt
+        self.provider = provider
+    }
 }
 
 extension SubscriptionCredential {
@@ -38,6 +60,18 @@ extension SubscriptionCredential {
         self.clientID = clientID
         self.subject = subject
         savedAt = .now
+        provider = SubscriptionProvider.chatGPT.rawValue
+    }
+
+    static func permanentToken(_ token: String, provider: SubscriptionProvider, subject: String) -> SubscriptionCredential {
+        SubscriptionCredential(
+            tokens: Tokens(access: token, refresh: nil, expiresAt: .distantFuture, earliestRefreshAt: nil, scopes: []),
+            idToken: nil,
+            clientID: "",
+            subject: subject,
+            savedAt: .now,
+            provider: provider.rawValue,
+        )
     }
 
     /// What a renewal leaves out stays as it was.
@@ -46,6 +80,7 @@ extension SubscriptionCredential {
         renewed.tokens?.refresh = answer.refresh ?? tokens?.refresh
         renewed.tokens?.scopes = answer.scopes ?? tokens?.scopes ?? []
         renewed.idToken = answer.id ?? idToken
+        renewed.provider = provider ?? SubscriptionProvider.chatGPT.rawValue
         return renewed
     }
 }

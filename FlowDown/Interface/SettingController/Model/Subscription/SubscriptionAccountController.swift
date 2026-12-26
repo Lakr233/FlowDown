@@ -56,7 +56,7 @@ final class SubscriptionAccountController: SettingPageController {
             }
         }
         addActionRow(icon: "chart.bar", title: "Manage Usage", description: "View your usage or adjust FlowDown's limit in \(provider.title) settings.") { controller in
-            SubscriptionAccountSource.manageUsage(of: provider, from: controller)
+            SubscriptionAccountSource.manageUsage(of: account, from: controller)
         }
 
         addHeader("Models")

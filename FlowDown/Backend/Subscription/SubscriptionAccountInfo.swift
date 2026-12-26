@@ -21,8 +21,20 @@ struct SubscriptionAccountInfo: Identifiable, Hashable {
     let id: String
     let provider: SubscriptionProvider
     let email: String
+    let region: KimiCodeRegion?
+    let keyHash: String?
     var state: State
     var models: [Model]
+
+    var usageURL: URL {
+        provider.usageURL(for: ManagedModelFile.Account(
+            subject: "",
+            email: email,
+            clientID: "",
+            region: region?.rawValue,
+            keyHash: keyHash,
+        ))
+    }
 }
 
 extension SubscriptionAccountInfo {
@@ -32,6 +44,8 @@ extension SubscriptionAccountInfo {
         id = file.objectId
         self.provider = provider
         email = file.account.email
+        region = file.account.region.flatMap(KimiCodeRegion.init(rawValue:))
+        keyHash = file.account.keyHash
         self.state = switch state {
         case .signedIn: .signedIn
         case .signedOut: .notSignedInHere

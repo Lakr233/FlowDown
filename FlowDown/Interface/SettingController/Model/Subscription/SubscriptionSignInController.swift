@@ -73,7 +73,7 @@ final class SubscriptionSignInController: SettingPageController {
             signingIn = nil
             actionBar.primaryButton.configuration?.showsActivityIndicator = false
             guard let result, let navigationController else { return }
-            let account = SubscriptionAccountController(accountID: result.accountID, announcesPlan: result.isFirst)
+            let account = SubscriptionAccountController(accountID: result.accountID, announcesPlan: result.isFirst && provider.announcesPlanOnFirstSignIn)
             navigationController.setViewControllers(navigationController.viewControllers.filter { $0 !== self } + [account], animated: true)
         }
     }

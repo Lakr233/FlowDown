@@ -105,7 +105,7 @@ enum ModelMenuExecutor {
     private static func performSubscription(_ item: MenuPlanItem, accountID: SubscriptionAccountInfo.ID, from controller: UIViewController?) {
         guard let controller, let account = SubscriptionAccountSource.shared.account(accountID) else { return }
         switch item.action {
-        case .manageSubscriptionUsage: SubscriptionAccountSource.manageUsage(of: account.provider, from: controller)
+        case .manageSubscriptionUsage: SubscriptionAccountSource.manageUsage(of: account, from: controller)
         case .removeSubscriptionAccount: SubscriptionAccountSource.shared.remove(account, from: controller)
         default: break
         }

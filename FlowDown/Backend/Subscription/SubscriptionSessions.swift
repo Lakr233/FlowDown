@@ -8,8 +8,18 @@ import UIKit
 final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendable {
     static let shared: SubscriptionSessions = {
         #if DEBUG
-            if let server = DebugChatGPTServer.url {
-                return SubscriptionSessions(store: DebugChatGPTServer.credentials, client: .init(endpoints: DebugChatGPTServer.endpoints(at: server)))
+            if DebugSubscriptionServer.hasAnyOverride {
+                let chatGPT = DebugChatGPTServer.url.map { ChatGPTOAuthClient(endpoints: DebugChatGPTServer.endpoints(at: $0)) } ?? ChatGPTOAuthClient()
+                let openRouter = DebugSubscriptionServer.openRouterURL.map { OpenRouterSubscriptionClient(endpoints: .debug(at: $0)) } ?? OpenRouterSubscriptionClient()
+                let kimiCode = DebugSubscriptionServer.kimiCodeURL.map { KimiCodeSubscriptionClient(endpoints: .debug(at: $0)) } ?? KimiCodeSubscriptionClient()
+                let openCodeGo = DebugSubscriptionServer.openCodeGoURL.map { OpenCodeGoSubscriptionClient(endpoints: .debug(at: $0)) } ?? OpenCodeGoSubscriptionClient()
+                return SubscriptionSessions(
+                    store: DebugChatGPTServer.credentials,
+                    client: chatGPT,
+                    openRouterClient: openRouter,
+                    kimiCodeClient: kimiCode,
+                    openCodeGoClient: openCodeGo,
+                )
             }
         #endif
         return SubscriptionSessions(store: SubscriptionCredentialKeychainStore.shared)
@@ -19,13 +29,16 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
         case signedIn
         /// Also an account that was never signed in to on this device.
         case signedOut
-        /// Signed in once, and OpenAI takes it no longer.
+        /// Signed in once, and the provider takes it no longer.
         case expired
     }
 
     /// By lowercased account id. `state(for:)` also answers for an account that is not in it.
     let states = CurrentValueSubject<[String: State], Never>([:])
     let client: ChatGPTOAuthClient
+    let openRouterClient: OpenRouterSubscriptionClient
+    let kimiCodeClient: KimiCodeSubscriptionClient
+    let openCodeGoClient: OpenCodeGoSubscriptionClient
 
     private struct Shared {
         var states: [String: State] = [:]
@@ -45,11 +58,19 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
     private var unlocking: AnyCancellable?
 
     init(
-        store: any SubscriptionCredentialStoring, client: ChatGPTOAuthClient = .init(),
-        signOutLimit: Duration = .seconds(10), revocationPauses: [Duration] = [.seconds(1), .seconds(2)],
+        store: any SubscriptionCredentialStoring,
+        client: ChatGPTOAuthClient = .init(),
+        openRouterClient: OpenRouterSubscriptionClient = .init(),
+        kimiCodeClient: KimiCodeSubscriptionClient = .init(),
+        openCodeGoClient: OpenCodeGoSubscriptionClient = .init(),
+        signOutLimit: Duration = .seconds(10),
+        revocationPauses: [Duration] = [.seconds(1), .seconds(2)],
     ) {
         self.store = store
         self.client = client
+        self.openRouterClient = openRouterClient
+        self.kimiCodeClient = kimiCodeClient
+        self.openCodeGoClient = openCodeGoClient
         self.signOutLimit = signOutLimit
         self.revocationPauses = revocationPauses
         reloadStates()
@@ -61,6 +82,13 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
     // MARK: State
 
     func state(for accountID: String) -> State { shared.withLock { $0.states[Self.key(accountID)] } ?? .signedOut }
+
+    func provider(for accountID: String) -> SubscriptionProvider? {
+        shared.withLock { state in
+            let id = Self.key(accountID)
+            return (try? state.unsaved[id] ?? store.credential(for: id))?.resolvedProvider
+        }
+    }
 
     func reloadStates() {
         change { state in
@@ -91,10 +119,10 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
 
     func accessToken(for accountID: String) async throws -> String {
         let id = Self.key(accountID)
-        let tokens = try currentCredential(id).tokens
+        let (_, tokens, provider) = try currentCredential(id)
         guard tokens.needsRenewal() else { return tokens.access }
         do { return try await renew(id, replacing: tokens.access) } catch {
-            let canPass = error is URLError || error as? SubscriptionError == .temporarilyUnavailable(.chatGPT)
+            let canPass = error is URLError || error as? SubscriptionError == .temporarilyUnavailable(provider)
             guard canPass, .now < tokens.expiresAt else { throw error }
             return tokens.access
         }
@@ -102,29 +130,69 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
 
     func accessToken(for accountID: String, replacing rejected: String) async throws -> String {
         let id = Self.key(accountID)
-        let tokens = try currentCredential(id).tokens
+        let (_, tokens, provider) = try currentCredential(id)
+        if tokens.refresh == nil {
+            if tokens.access != rejected { return tokens.access }
+            return try end(id, usedRefresh: nil, usedAccess: rejected, provider: provider)
+        }
         if tokens.access != rejected, !tokens.needsRenewal() { return tokens.access }
         return try await renew(id, replacing: rejected)
     }
 
-    /// The account's models now, in OpenAI's order and all of them on: `ChatGPTModelList.merging` brings in what was chosen.
+    /// The account's models now, in the provider's order.
     func modelList(for accountID: String) async throws -> [ManagedModelFile.Model] {
-        do {
-            let token = try await accessToken(for: accountID)
-            do { return try await client.models(accessToken: token) } catch let refusal as ChatGPTOAuthClient.Refusal where refusal.status == 401 {
-                return try await client.models(accessToken: accessToken(for: accountID, replacing: token))
+        try await modelList(for: accountID, provider: provider(for: accountID) ?? .chatGPT, account: nil)
+    }
+
+    func modelList(
+        for accountID: String,
+        provider: SubscriptionProvider,
+        account: ManagedModelFile.Account? = nil,
+    ) async throws -> [ManagedModelFile.Model] {
+        switch provider {
+        case .chatGPT:
+            do {
+                let token = try await accessToken(for: accountID)
+                do { return try await client.models(accessToken: token) } catch let refusal as ChatGPTOAuthClient.Refusal where refusal.status == 401 {
+                    return try await client.models(accessToken: accessToken(for: accountID, replacing: token))
+                }
+            } catch let refusal as ChatGPTOAuthClient.Refusal {
+                switch refusal.status {
+                case 401: throw SubscriptionError.signInExpired(.chatGPT)
+                case 403: throw SubscriptionError.notEligible(.chatGPT)
+                case _ where refusal.isTemporary: throw SubscriptionError.temporarilyUnavailable(.chatGPT)
+                default: throw SubscriptionError.requestRefused(refusal.reason)
+                }
             }
-        } catch let refusal as ChatGPTOAuthClient.Refusal {
-            switch refusal.status {
-            case 401: throw SubscriptionError.signInExpired(.chatGPT)
-            case 403: throw SubscriptionError.notEligible(.chatGPT)
-            case _ where refusal.isTemporary: throw SubscriptionError.temporarilyUnavailable(.chatGPT)
-            default: throw SubscriptionError.requestRefused(refusal.reason)
+        case .openRouter:
+            let token = try await accessToken(for: accountID)
+            do {
+                return try await openRouterClient.fetchCatalog(token: token)
+            } catch SubscriptionError.signInExpired(.openRouter) {
+                _ = try? await accessToken(for: accountID, replacing: token)
+                throw SubscriptionError.signInExpired(.openRouter)
+            }
+        case .kimiCode:
+            let token = try await accessToken(for: accountID)
+            let region = account?.region.flatMap(KimiCodeRegion.init(rawValue:)) ?? .defaultRegion
+            do {
+                return try await kimiCodeClient.fetchModels(token: token, region: region)
+            } catch SubscriptionError.signInExpired(.kimiCode) {
+                _ = try? await accessToken(for: accountID, replacing: token)
+                throw SubscriptionError.signInExpired(.kimiCode)
+            }
+        case .openCodeGo:
+            let token = try await accessToken(for: accountID)
+            do {
+                return try await openCodeGoClient.fetchModels(token: token)
+            } catch SubscriptionError.signInExpired(.openCodeGo) {
+                _ = try? await accessToken(for: accountID, replacing: token)
+                throw SubscriptionError.signInExpired(.openCodeGo)
             }
         }
     }
 
-    private func currentCredential(_ id: String) throws -> (credential: SubscriptionCredential, tokens: SubscriptionCredential.Tokens) {
+    private func currentCredential(_ id: String) throws -> (credential: SubscriptionCredential, tokens: SubscriptionCredential.Tokens, provider: SubscriptionProvider) {
         let credential: SubscriptionCredential? = try change { state in
             // Its tokens are about to go: nobody starts a request with them.
             if state.signingOut.contains(id) { return nil }
@@ -137,9 +205,12 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
             return credential
         }
         guard let credential else { throw SubscriptionError.signInRequired(.chatGPT) }
-        guard let tokens = credential.tokens else { throw SubscriptionError.signInExpired(.chatGPT) }
-        guard tokens.scopes.contains(ChatGPTOAuthClient.planScope) else { throw SubscriptionError.notAllowed(.chatGPT) }
-        return (credential, tokens)
+        let provider = credential.resolvedProvider
+        guard let tokens = credential.tokens else { throw SubscriptionError.signInExpired(provider) }
+        if provider == .chatGPT {
+            guard tokens.scopes.contains(ChatGPTOAuthClient.planScope) else { throw SubscriptionError.notAllowed(.chatGPT) }
+        }
+        return (credential, tokens, provider)
     }
 
     /// One renewal at a time for an account. Whoever comes while it runs gets its result, and it goes on when nobody waits any more.
@@ -157,13 +228,13 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
     }
 
     private func performRenewal(_ id: String, replacing used: String) async throws -> String {
-        let (credential, tokens) = try currentCredential(id)
+        let (credential, tokens, provider) = try currentCredential(id)
         if tokens.access != used, !tokens.needsRenewal() { return tokens.access }
-        guard let refresh = tokens.refresh else { return try end(id, used: nil) }
+        guard let refresh = tokens.refresh else { return try end(id, usedRefresh: nil, usedAccess: used, provider: provider) }
         let answer: ChatGPTOAuthClient.Tokens
         do { answer = try await client.refresh(refresh, clientID: credential.clientID) } catch let refusal as ChatGPTOAuthClient.Refusal {
-            if refusal.endsSignIn { return try end(id, used: refresh) }
-            throw refusal.isTemporary ? SubscriptionError.temporarilyUnavailable(.chatGPT) : .signInFailed(refusal.reason)
+            if refusal.endsSignIn { return try end(id, usedRefresh: refresh, provider: provider) }
+            throw refusal.isTemporary ? SubscriptionError.temporarilyUnavailable(provider) : .signInFailed(refusal.reason)
         }
         let renewed = credential.renewed(with: answer)
         try shared.withLock { state in
@@ -179,11 +250,14 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
         return try currentCredential(id).tokens.access
     }
 
-    /// OpenAI takes `used` no longer. Another pair may be there by now, else the sign-in is over.
-    private func end(_ id: String, used: String?) throws -> String {
+    /// The provider takes this token no longer. Another credential may be there by now, else the sign-in is over.
+    private func end(_ id: String, usedRefresh: String?, usedAccess: String? = nil, provider: SubscriptionProvider) throws -> String {
         let newer: String? = try change { state in
-            guard var credential = try store.credential(for: id) else { throw SubscriptionError.signInRequired(.chatGPT) }
-            if let tokens = credential.tokens, tokens.refresh != used { return tokens.access }
+            guard var credential = try store.credential(for: id) else { throw SubscriptionError.signInRequired(provider) }
+            if let tokens = credential.tokens {
+                if let usedRefresh, tokens.refresh != usedRefresh { return tokens.access }
+                if let usedAccess, tokens.access != usedAccess { return tokens.access }
+            }
             credential.tokens = nil
             try store.save(credential, for: id)
             state.states[id] = .expired
@@ -191,7 +265,7 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
         }
         if let newer { return newer }
         Logger.network.infoFile("[Subscription] the sign-in is over")
-        throw SubscriptionError.signInExpired(.chatGPT)
+        throw SubscriptionError.signInExpired(provider)
     }
 
     // MARK: Signing in and out
@@ -212,8 +286,8 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
         }
     }
 
-    /// Ends the sign-in at OpenAI, then deletes this device's tokens whatever came of it. `false` when OpenAI did not
-    /// confirm it. Also for an account that is removed, here or on another device.
+    /// Ends the sign-in at the provider when supported, then deletes this device's tokens whatever came of it.
+    /// `false` when remote revocation was attempted and not confirmed; always `true` for local-only providers.
     @discardableResult
     func signOut(_ accountID: String) async -> Bool {
         let id = Self.key(accountID)
@@ -222,15 +296,24 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
     }
 
     private func performSignOut(_ id: String) async -> Bool {
-        let renewal: Task<String, any Error>? = shared.withLock { state in
+        let (renewal, provider): (Task<String, any Error>?, SubscriptionProvider) = shared.withLock { state in
             state.signingOut.insert(id)
-            return state.renewals[id]
+            let existing = try? state.unsaved[id] ?? store.credential(for: id)
+            return (state.renewals[id], existing?.resolvedProvider ?? .chatGPT)
         }
-        let isConfirmed = try? await withTimeLimit(signOutLimit, orThrow: CancellationError()) { [self] () async throws -> Bool in
-            // It may be bringing the token that has to be revoked.
-            _ = try? await renewal?.sharedValue
-            guard let credential = try shared.withLock({ try $0.unsaved[id] ?? store.credential(for: id) }), let refresh = credential.tokens?.refresh else { return true }
-            return await revoke(refresh, clientID: credential.clientID)
+        let isConfirmed: Bool?
+        if provider.supportsRemoteRevocation {
+            isConfirmed = try? await withTimeLimit(signOutLimit, orThrow: CancellationError()) { [self] () async throws -> Bool in
+                // It may be bringing the token that has to be revoked.
+                _ = try? await renewal?.sharedValue
+                guard let credential = try shared.withLock({ try $0.unsaved[id] ?? store.credential(for: id) }),
+                      credential.resolvedProvider.supportsRemoteRevocation,
+                      let refresh = credential.tokens?.refresh
+                else { return true }
+                return await revoke(refresh, clientID: credential.clientID)
+            }
+        } else {
+            isConfirmed = true
         }
         change { state in
             // Signed in again meanwhile: that one stays.

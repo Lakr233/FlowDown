@@ -19,4 +19,15 @@
 
         static let credentials = SubscriptionCredentialKeychainStore(service: "wiki.qaq.flow.subscription.debug")
     }
+
+    /// Optional per-provider local test server overrides for end-to-end testing without live accounts.
+    enum DebugSubscriptionServer {
+        static let openRouterURL = ProcessInfo.processInfo.environment["FLOWDOWN_DEBUG_OPENROUTER_SERVER"].flatMap(URL.init(string:))
+        static let kimiCodeURL = ProcessInfo.processInfo.environment["FLOWDOWN_DEBUG_KIMI_CODE_SERVER"].flatMap(URL.init(string:))
+        static let openCodeGoURL = ProcessInfo.processInfo.environment["FLOWDOWN_DEBUG_OPENCODE_GO_SERVER"].flatMap(URL.init(string:))
+
+        static var hasAnyOverride: Bool {
+            DebugChatGPTServer.url != nil || openRouterURL != nil || kimiCodeURL != nil || openCodeGoURL != nil
+        }
+    }
 #endif

@@ -29,15 +29,26 @@ enum KWWKRequestPasses {
         return preservesThinking ? sent : strippingThinking(sent, exceptSealed: keepsSealedReasoning)
     }
 
-    /// Whether a thinking block carries a reasoning item of the Responses API with its sealed text. A server that keeps no
-    /// copy of a reply (`store: false`) gives a model its own reasoning back only when the next request of the turn, the one
-    /// with the tool results, brings the item along. Only the turn that is running has such blocks: the conversation file
-    /// keeps the readable text alone.
+    /// Whether a thinking block carries sealed provider reasoning that must round-trip across tool calls:
+    /// either a Responses API `reasoning` item with `encrypted_content`, or an OpenRouter `reasoning_details` array.
+    /// Only the turn that is running has such blocks: the conversation file keeps the readable text alone.
     static func isSealedReasoning(_ thinking: KWWKAI.ThinkingContent) -> Bool {
-        guard let signature = thinking.thinkingSignature, signature.hasPrefix("{"),
-              let item = (try? JSONSerialization.jsonObject(with: Data(signature.utf8))) as? [String: Any]
-        else { return false }
-        return item["type"] as? String == "reasoning" && (item["encrypted_content"] as? String)?.isEmpty == false
+        guard let signature = thinking.thinkingSignature else { return false }
+        if signature.hasPrefix("{"),
+           let item = (try? JSONSerialization.jsonObject(with: Data(signature.utf8))) as? [String: Any]
+        {
+            return item["type"] as? String == "reasoning" && (item["encrypted_content"] as? String)?.isEmpty == false
+        }
+        if signature.hasPrefix("["),
+           let items = (try? JSONSerialization.jsonObject(with: Data(signature.utf8))) as? [[String: Any]],
+           !items.isEmpty
+        {
+            return items.allSatisfy { item in
+                guard let type = item["type"] as? String else { return false }
+                return type == "reasoning.encrypted" || type == "reasoning.text" || type == "reasoning.summary"
+            }
+        }
+        return false
     }
 
     /// Projects generated images (`AssistantBlock.image`, yellowplushq/kwwk#392) out of `.assistant` turns at request

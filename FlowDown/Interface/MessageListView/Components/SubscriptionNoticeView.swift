@@ -1,9 +1,10 @@
 import MarkdownView
+import Storage
 import UIKit
 
 /// Something about a subscription account stopped the reply, and the person can do something about it.
 struct SubscriptionNotice: Hashable {
-    enum Reason: Hashable { case usageLimit, signInExpired }
+    enum Reason: Hashable { case usageLimit, balanceOrLimit, subscriptionUnavailable, signInExpired }
 
     let provider: SubscriptionProvider
     let accountID: SubscriptionAccountInfo.ID
@@ -12,12 +13,26 @@ struct SubscriptionNotice: Hashable {
     let date: Date
 
     /// Nil for every other error, and for every model that is not of a subscription.
-    init?(code: String, modelID: String, date: Date = .now) {
+    init?(code: String, modelID: String, date: Date = .now, accounts: [ManagedModelFile]? = nil) {
         guard let model = SubscriptionModelID(modelID) else { return nil }
-        switch code {
-        case SubscriptionRequestFailure.usageLimitCode: (provider, reason) = (.chatGPT, .usageLimit)
-        case SubscriptionRequestFailure.signInExpiredCode: (provider, reason) = (.chatGPT, .signInExpired)
-        default: return nil
+        let parts = code.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        let baseCode = String(parts[0])
+        let codedProvider = parts.count == 2 ? SubscriptionProvider(rawValue: String(parts[1])) : nil
+        let resolvedAccounts = accounts ?? (AppEnvironment.isBootstrapped ? ModelManager.shared.subscriptionAccounts() : [])
+        let accountProvider = SubscriptionModels.account(of: modelID, in: resolvedAccounts)
+            .flatMap { SubscriptionProvider(rawValue: $0.provider) }
+
+        switch baseCode {
+        case SubscriptionRequestFailure.usageLimitCode:
+            (provider, reason) = (codedProvider ?? accountProvider ?? .chatGPT, .usageLimit)
+        case SubscriptionRequestFailure.balanceOrLimitCode:
+            (provider, reason) = (codedProvider ?? accountProvider ?? .openRouter, .balanceOrLimit)
+        case SubscriptionRequestFailure.subscriptionUnavailableCode:
+            (provider, reason) = (codedProvider ?? accountProvider ?? .openCodeGo, .subscriptionUnavailable)
+        case SubscriptionRequestFailure.signInExpiredCode:
+            (provider, reason) = (codedProvider ?? accountProvider ?? .chatGPT, .signInExpired)
+        default:
+            return nil
         }
         accountID = model.accountID
         self.date = date
@@ -25,34 +40,79 @@ struct SubscriptionNotice: Hashable {
 
     var title: String {
         switch reason {
-        case .usageLimit: String(localized: "Usage limit reached")
-        case .signInExpired: String(localized: "Your \(provider.title) sign-in has expired")
+        case .usageLimit:
+            String(localized: "Usage limit reached")
+        case .balanceOrLimit:
+            String(localized: "Balance or limit reached")
+        case .subscriptionUnavailable:
+            String(localized: "\(provider.title) subscription unavailable")
+        case .signInExpired:
+            if provider.isTokenSignIn {
+                String(localized: "Your \(provider.title) authorization token is no longer valid")
+            } else {
+                String(localized: "Your \(provider.title) sign-in has expired")
+            }
         }
     }
 
     var message: String {
         switch reason {
-        case .usageLimit: String(localized: "Review your plan or this app's limit in \(provider.title) settings.")
-        case .signInExpired: String(localized: "Sign in again to continue.")
+        case .usageLimit:
+            switch provider {
+            case .chatGPT: String(localized: "Review your plan or this app's limit in \(provider.title) settings.")
+            case .kimiCode: String(localized: "Review your usage or add quota in the Kimi Code Console.")
+            case .openCodeGo: String(localized: "Review your subscription usage in the OpenCode Console.")
+            case .openRouter: String(localized: "Review your OpenRouter balance or this token's limit.")
+            }
+        case .balanceOrLimit:
+            String(localized: "Review your OpenRouter balance or this token's limit.")
+        case .subscriptionUnavailable:
+            String(localized: "Make sure this workspace has an active \(provider.title) subscription.")
+        case .signInExpired:
+            if provider.isTokenSignIn {
+                String(localized: "Update your authorization token to continue.")
+            } else {
+                String(localized: "Sign in again to continue.")
+            }
         }
     }
 
     var action: (title: String, icon: String) {
         switch reason {
-        case .usageLimit: (String(localized: "Manage Usage"), "chart.bar")
-        case .signInExpired: (String(localized: "Sign In"), "person.badge.key")
+        case .usageLimit, .balanceOrLimit, .subscriptionUnavailable:
+            (String(localized: "Manage Usage"), "chart.bar")
+        case .signInExpired:
+            if provider.isTokenSignIn {
+                (String(localized: "Update Token"), "key")
+            } else {
+                (String(localized: "Sign In"), "person.badge.key")
+            }
         }
     }
 
     @MainActor
     func act(from controller: UIViewController) {
+        let source = SubscriptionAccountSource.shared
         switch reason {
-        case .usageLimit: SubscriptionAccountSource.manageUsage(of: provider, from: controller)
+        case .usageLimit, .balanceOrLimit, .subscriptionUnavailable:
+            if let account = source.account(accountID) {
+                SubscriptionAccountSource.manageUsage(of: account, from: controller)
+            } else {
+                SubscriptionAccountSource.manageUsage(of: provider, from: controller)
+            }
         case .signInExpired:
-            let source = SubscriptionAccountSource.shared
             // The reply says so until it is asked for again.
             guard !source.isSignedIn(to: accountID, since: date) else { return Indicator.present(title: "Signed In", referencingView: controller.view) }
-            Task { await source.signIn(to: provider, accountID: accountID, from: controller) }
+            if provider.isBrowserSignIn {
+                Task { await source.signIn(to: provider, accountID: accountID, from: controller) }
+            } else {
+                let page = SubscriptionAccountController(accountID: accountID)
+                if let navigation = controller.navigationController {
+                    navigation.pushViewController(page, animated: true)
+                } else {
+                    controller.present(FadeBarNavigationController(rootViewController: page), animated: true)
+                }
+            }
         }
     }
 }
