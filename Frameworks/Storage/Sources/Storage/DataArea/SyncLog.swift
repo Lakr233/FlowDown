@@ -79,7 +79,7 @@ public enum SyncLog {
 
     private static let ownNames: Set<String> = [
         DataAreaLayout.conversations, DataAreaLayout.deleted, DataAreaLayout.models, DataAreaLayout.mcp, DataAreaLayout.templates,
-        ConversationFileFormat.jsonlFileName,
+        DataAreaLayout.managedModels, ConversationFileFormat.jsonlFileName,
     ]
     private static let ownSuffixes: Set<String> = Set(SmallFileKind.allCases.map(\.fileExtension) + [LocalModel.packageExtension, "json"])
 

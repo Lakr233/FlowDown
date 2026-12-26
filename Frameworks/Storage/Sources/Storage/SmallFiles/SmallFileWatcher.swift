@@ -1,11 +1,11 @@
 import Foundation
 import os
 
-/// Watches a data area's small-file folders (`Models/`, `MCP/`, `Templates/`, `Deleted/`) for foreign-device
+/// Watches a data area's small-file folders (`Models/`, `MCP/`, `Templates/`, `ManagedModels/`, `Deleted/`) for foreign-device
 /// additions, updates, conflict versions, and deletions, emitting affected `SmallFileKind` sets off the main thread.
 ///
 /// iCloud data areas use `UbiquitousSmallFileScanner` (`NSMetadataQuery` on its own serial `OperationQueue`);
-/// local data areas and sandboxed tests use `LocalSmallFileScanner` (4 lightweight `NSFilePresenter` directory
+/// local data areas and sandboxed tests use `LocalSmallFileScanner` (5 lightweight `NSFilePresenter` directory
 /// watchers registered strictly off-main via `DataAreaFilePresenterRegistry`).
 public protocol SmallFileScanner: AnyObject, Sendable {
     func start(onChange: @escaping @Sendable (Set<SmallFileKind>) -> Void)
@@ -32,7 +32,7 @@ public enum SmallFileScanners {
 
 // MARK: - Local Directory Watcher (NSFilePresenter via DataAreaFilePresenterRegistry)
 
-/// Off-main `NSFilePresenter` directory watcher for `Models/`, `MCP/`, `Templates/`, and `Deleted/`.
+/// Off-main `NSFilePresenter` directory watcher for `Models/`, `MCP/`, `Templates/`, `ManagedModels/`, and `Deleted/`.
 ///
 /// Uses a dedicated private serial `OperationQueue` (NEVER `.main`) and routes every `addFilePresenter` /
 /// `removeFilePresenter` call through `DataAreaFilePresenterRegistry` so main-thread callers never stall behind slow
@@ -76,6 +76,7 @@ public final class LocalSmallFileScanner: SmallFileScanner, @unchecked Sendable 
                 (area.modelsURL, [.model]),
                 (area.mcpURL, [.mcp]),
                 (area.templatesURL, [.template]),
+                (area.managedModelsURL, [.managedModel]),
                 (area.deletedURL, Set(SmallFileKind.allCases)),
             ]
             let made = entries.map { url, kinds in
@@ -193,7 +194,7 @@ private final class SmallFileDirectoryPresenter: NSObject, NSFilePresenter, @unc
 
 // MARK: - iCloud NSMetadataQuery Small-File Watcher
 
-/// `NSMetadataQuery` watcher for small files (`Models/`, `MCP/`, `Templates/`, `Deleted/`) in an iCloud `DataArea`.
+/// `NSMetadataQuery` watcher for small files (`Models/`, `MCP/`, `Templates/`, `ManagedModels/`, `Deleted/`) in an iCloud `DataArea`.
 ///
 /// Runs all query notifications on its own serial `OperationQueue` (never main), requests background download
 /// immediately for any not-downloaded small file or small-file marker (table 4), and exposes pure `parseItems` for
@@ -439,8 +440,8 @@ public final class UbiquitousSmallFileScanner: SmallFileScanner, @unchecked Send
         stop()
     }
 
-    /// Configures an `NSMetadataQuery` strictly filtered to small-file extensions (`.fdmodel`, `.fdmcp`, `.fdtemplate`
-    /// and their `.icloud` placeholders) so conversation updates never wake or rescan this query.
+    /// Configures an `NSMetadataQuery` strictly filtered to small-file extensions (`.fdmodel`, `.fdmcp`, `.fdtemplate`,
+    /// `.fdmm` and their `.icloud` placeholders) so conversation updates never wake or rescan this query.
     public func makeMetadataQuery() -> NSMetadataQuery {
         let query = NSMetadataQuery()
         query.searchScopes = [NSMetadataQueryUbiquitousDataScope]

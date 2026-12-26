@@ -253,11 +253,12 @@ final class DataAreaSyncStatusMonitor {
         // Manager list updates use a debounced lightweight refresh (unreadable counts + `.synced` <-> `.downloading`
         // when already active on iCloud) so routine chat/model edits never spawn ubiquity or CKAccountStatus probes
         // (Ato 5807 Medium 1).
-        Publishers.Merge4(
+        Publishers.Merge5(
             ConversationManager.shared.conversations.dropFirst().map { _ in () }.eraseToAnyPublisher(),
             ModelManager.shared.cloudModels.dropFirst().map { _ in () }.eraseToAnyPublisher(),
             MCPService.shared.servers.dropFirst().map { _ in () }.eraseToAnyPublisher(),
             ChatTemplateManager.shared.$templates.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            SubscriptionAccountStore.shared.accounts.dropFirst().map { _ in () }.eraseToAnyPublisher(),
         )
         .debounce(for: .milliseconds(100), scheduler: DispatchQueue.main)
         .sink { [weak self] _ in self?.refreshCountsOnly() }
@@ -389,6 +390,7 @@ final class DataAreaSyncStatusMonitor {
             + ModelManager.shared.cloudDataArea.downloadingFiles.count
             + MCPService.shared.mcpDataArea.downloadingFiles.count
             + ChatTemplateManager.shared.templateDataArea.downloadingFiles.count
+            + SubscriptionAccountStore.shared.downloadingFiles.count
     }
 
     /// Conversation transfer counts for the active iCloud data area; `.idle` when sync is off, switching,

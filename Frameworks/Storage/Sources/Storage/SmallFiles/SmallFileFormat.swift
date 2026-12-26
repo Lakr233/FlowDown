@@ -1,22 +1,25 @@
 import Foundation
 
-/// The three small-file object kinds kept in a FlowDown 6.0 data area (mapping sections 1, 2.4, 2.6, 2.7, appendix A):
+/// The small-file object kinds kept in a FlowDown 6.0 data area (mapping sections 1, 2.4, 2.6, 2.7, appendix A):
 ///
 /// - `Models/<objectId>.fdmodel`
 /// - `MCP/<objectId>.fdmcp`
 /// - `Templates/<objectId>.fdtemplate`
+/// - `ManagedModels/<objectId>.fdmm`
 ///
 /// Their deletion markers live beside conversation markers in `Deleted/<objectId>.<ext>`, where tombstones ALWAYS win.
 public enum SmallFileKind: String, CaseIterable, Codable, Hashable, Sendable {
     case model
     case mcp
     case template
+    case managedModel
 
     public var folderName: String {
         switch self {
         case .model: DataAreaLayout.models
         case .mcp: DataAreaLayout.mcp
         case .template: DataAreaLayout.templates
+        case .managedModel: DataAreaLayout.managedModels
         }
     }
 
@@ -25,6 +28,7 @@ public enum SmallFileKind: String, CaseIterable, Codable, Hashable, Sendable {
         case .model: "fdmodel"
         case .mcp: "fdmcp"
         case .template: "fdtemplate"
+        case .managedModel: "fdmm"
         }
     }
 
@@ -33,6 +37,7 @@ public enum SmallFileKind: String, CaseIterable, Codable, Hashable, Sendable {
         case .model: area.modelsURL
         case .mcp: area.mcpURL
         case .template: area.templatesURL
+        case .managedModel: area.managedModelsURL
         }
     }
 
@@ -59,6 +64,7 @@ public enum SmallFileKind: String, CaseIterable, Codable, Hashable, Sendable {
         case .model: (try? CloudModelFile.decode(from: data))?.effectiveModifiedMs
         case .mcp: (try? MCPServerFile.decode(from: data))?.effectiveModifiedMs
         case .template: (try? ChatTemplateFile.decode(from: data))?.effectiveModifiedMs
+        case .managedModel: (try? ManagedModelFile.decode(from: data))?.effectiveModifiedMs
         }
     }
 
@@ -70,7 +76,7 @@ public enum SmallFileKind: String, CaseIterable, Codable, Hashable, Sendable {
         return Self.isValidObjectId(id) ? id : nil
     }
 
-    /// Parses a deletion marker name in `Deleted/` (`<objectId>.fdmodel | .fdmcp | .fdtemplate`).
+    /// Parses a deletion marker name in `Deleted/` (`<objectId>.fdmodel | .fdmcp | .fdtemplate | .fdmm`).
     /// Returns nil for conversation markers (which have no small-file extension) or invalid names.
     public static func parseMarkerName(_ name: String) -> (kind: SmallFileKind, id: String)? {
         for kind in allCases {
@@ -88,16 +94,20 @@ public enum SmallFileKind: String, CaseIterable, Codable, Hashable, Sendable {
     }
 }
 
-/// Common interface of the three XML PropertyList small-file records (`.fdmodel`, `.fdmcp`, `.fdtemplate`).
+/// Common interface of the XML PropertyList small-file records (`.fdmodel`, `.fdmcp`, `.fdtemplate`, `.fdmm`).
 public protocol SmallFilePayload: Codable, Equatable, Sendable {
     static var kind: SmallFileKind { get }
     var fileObjectId: String { get }
     var effectiveModifiedMs: Int64 { get }
     static func decode(from data: Data) throws -> Self
     func encode() throws -> Data
+    /// Whether a newer FlowDown wrote `data`. It cannot be decoded here, and nothing this version knows may replace it.
+    static func isFromNewerVersion(_ data: Data) -> Bool
 }
 
 public extension SmallFilePayload {
+    static func isFromNewerVersion(_: Data) -> Bool { false }
+
     static func decode(from data: Data) throws -> Self {
         try PropertyListDecoder().decode(Self.self, from: data)
     }

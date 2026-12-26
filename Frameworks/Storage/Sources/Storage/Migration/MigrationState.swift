@@ -16,11 +16,13 @@ public enum MigrationItemKind: String, CaseIterable, Codable, Hashable, Sendable
         }
     }
 
-    public init(_ smallFileKind: SmallFileKind) {
+    /// Nil for what 5.x did not have.
+    public init?(_ smallFileKind: SmallFileKind) {
         switch smallFileKind {
         case .model: self = .model
         case .mcp: self = .mcp
         case .template: self = .template
+        case .managedModel: return nil
         }
     }
 }

@@ -190,7 +190,7 @@ public enum DataAreaMerger {
                 }
             }
 
-            // 3. Merge small files (`Models/`, `MCP/`, `Templates/`) from local -> iCloud.
+            // 3. Merge small files (`Models/`, `MCP/`, `Templates/`, `ManagedModels/`) from local -> iCloud.
             mergeSmallFiles(
                 CloudModelFile.self, from: local, into: icloud, secretStore: secretStore, excluding: excluded, copied: copied,
                 isStillCurrent: isStillCurrent, report: &report,
@@ -201,6 +201,10 @@ public enum DataAreaMerger {
             )
             mergeSmallFiles(
                 ChatTemplateFile.self, from: local, into: icloud, secretStore: secretStore, excluding: excluded, copied: copied,
+                isStillCurrent: isStillCurrent, report: &report,
+            )
+            mergeSmallFiles(
+                ManagedModelFile.self, from: local, into: icloud, secretStore: secretStore, excluding: excluded, copied: copied,
                 isStillCurrent: isStillCurrent, report: &report,
             )
 
@@ -369,6 +373,14 @@ public enum DataAreaMerger {
                 secretStore: secretStore,
                 report: &report,
             )
+            copySmallFilesReadOnly(
+                ManagedModelFile.self,
+                from: icloud,
+                into: local,
+                deletedLowerIds: smallDeletedByKind[.managedModel] ?? [],
+                secretStore: secretStore,
+                report: &report,
+            )
 
             report.waitingForDownload = Array(Set(report.waitingForDownload)).sorted()
             report.failedItems = Array(Set(report.failedItems)).sorted()
@@ -398,7 +410,7 @@ public enum DataAreaMerger {
     }
 
     private static func ensureStandardFolders(in area: any DataArea) throws {
-        let folders = [area.conversationsURL, area.deletedURL, area.modelsURL, area.mcpURL, area.templatesURL]
+        let folders = [area.conversationsURL, area.deletedURL] + SmallFileKind.allCases.map { $0.folderURL(in: area) }
         for folder in folders where area.status(of: folder) == .missing {
             try DataAreaFiles.writing(folder) {
                 try FileManager.default.createDirectory(at: $0, withIntermediateDirectories: true)
@@ -617,6 +629,11 @@ public enum DataAreaMerger {
                         _ = try? SmallFileStore.resolveConflicts(at: target.url, as: type, in: icloud, secretStore: secretStore)
                     }
                     let targetData = try DataAreaFiles.read(target.url)
+                    if localData != targetData, type.isFromNewerVersion(targetData) {
+                        // Both stay until this device can read them.
+                        report.failedItems.append(label)
+                        continue
+                    }
                     let localPayload = try? type.decode(from: localData)
                     let targetPayload = try? type.decode(from: targetData)
                     var candidates: [(data: Data, payload: T)] = []
@@ -692,7 +709,9 @@ public enum DataAreaMerger {
                 if let decoded = try? type.decode(from: raw) {
                     candidates.append((raw, decoded))
                 }
-                for version in icloud.conflictVersions(of: item.url) {
+                // One of a newer version goes as it is: its older conflict versions cannot stand for it.
+                let versions = type.isFromNewerVersion(raw) ? [] : icloud.conflictVersions(of: item.url)
+                for version in versions {
                     if let versionData = try? Data(contentsOf: version.url),
                        let decoded = try? type.decode(from: versionData)
                     {
@@ -732,6 +751,10 @@ public enum DataAreaMerger {
                     report.smallFilesCopied += 1
                 case .downloaded:
                     let localData = try DataAreaFiles.read(target.url)
+                    if type.isFromNewerVersion(localData) {
+                        if localData != sourceData { report.failedItems.append(label) }
+                        continue
+                    }
                     let localPayload = try? type.decode(from: localData)
                     var candidates: [(data: Data, payload: T)] = []
                     if let sourcePayload { candidates.append((sourceData, sourcePayload)) }
