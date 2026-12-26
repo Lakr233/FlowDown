@@ -25,7 +25,7 @@ public struct EraseRecord: Codable, Equatable, Sendable {
 
     /// What goes before the conversations.
     public struct Rest: Codable, Equatable, Sendable {
-        /// The files of `Models/`, `MCP/` and `Templates/`, by name.
+        /// The files of `Models/`, `MCP/`, `Templates/` and `ManagedModels/`, by name.
         public var smallFiles: [String]
         /// The names in the folder of the models installed on this device.
         public var localModels: [String]
@@ -127,7 +127,7 @@ public struct EraseRecord: Codable, Equatable, Sendable {
         }
     }
 
-    /// Whether a model, server or template says of itself that it was changed after `time`. A migration or a move into iCloud that
+    /// Whether a model, server, template or account says of itself that it was changed after `time`. A migration or a move into iCloud that
     /// went on since gives an old one a new file. True when it cannot be read.
     public static func wasChanged(_ kind: SmallFileKind, at url: URL, after time: Int64) -> Bool {
         guard isNewer(url, than: time) else { return false }

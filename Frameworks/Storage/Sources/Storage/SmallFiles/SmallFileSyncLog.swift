@@ -1,7 +1,7 @@
 import Foundation
 import os
 
-/// What the log said last of the models, tool servers or templates of a data area (`[Sync]`, see `SyncLog`): they are read
+/// What the log said last of the models, tool servers, templates or accounts of a data area (`[Sync]`, see `SyncLog`): they are read
 /// again often, and only what changed is said. The time is the one a file says it was changed at, the same on every device.
 public final class SmallFileSyncLog: Sendable {
     private struct Told: Equatable {

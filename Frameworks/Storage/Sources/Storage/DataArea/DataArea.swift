@@ -165,6 +165,7 @@ public extension DataArea {
     var modelsURL: URL { rootURL.appendingPathComponent(DataAreaLayout.models, isDirectory: true) }
     var mcpURL: URL { rootURL.appendingPathComponent(DataAreaLayout.mcp, isDirectory: true) }
     var templatesURL: URL { rootURL.appendingPathComponent(DataAreaLayout.templates, isDirectory: true) }
+    var managedModelsURL: URL { rootURL.appendingPathComponent(DataAreaLayout.managedModels, isDirectory: true) }
     var formatURL: URL { rootURL.appendingPathComponent(DataAreaFormat.fileName, isDirectory: false) }
 
     /// The entries of a folder of the data area, placeholders as not downloaded (`DataAreaItems.list(in:)`).
@@ -191,6 +192,7 @@ public enum DataAreaLayout {
     public static let models = "Models"
     public static let mcp = "MCP"
     public static let templates = "Templates"
+    public static let managedModels = "ManagedModels"
     /// The iCloud container's folder of the data area: Debug builds keep theirs apart (iCloud Documents has no development
     /// environment, as CloudKit has), as the database does (`Objects+Debug`).
     public static func iCloudFolderName(isDebug: Bool) -> String { isDebug ? "FlowDown-Debug" : "FlowDown" }

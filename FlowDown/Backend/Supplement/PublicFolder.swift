@@ -187,17 +187,14 @@ enum PublicFolder {
     // MARK: Saving
 
     /// Credential-bearing configuration exports (`.fdmodel`, `.fdmcp`) carry plaintext credentials by design and must
-    /// NEVER be duplicated into the public `Exports` folder.
+    /// NEVER be duplicated into the public `Exports` folder. An `.fdmm` says whose account it is, and is for the app alone.
     static func shouldExcludeFromPublicExports(_ url: URL) -> Bool {
         let ext = url.pathExtension.lowercased()
-        if ext == SmallFileKind.model.fileExtension || ext == SmallFileKind.mcp.fileExtension {
-            return true
-        }
-        return false
+        return [SmallFileKind.model, .mcp, .managedModel].contains { $0.fileExtension == ext }
     }
 
     /// Copies each eligible item in `items` into the Exports folder in `root`.
-    /// Excludes credential-bearing `.fdmodel` and `.fdmcp` exports. Returns what was written.
+    /// Excludes `.fdmodel`, `.fdmcp` and `.fdmm`. Returns what was written.
     @discardableResult
     static func saveExport(_ items: [URL], into root: URL, fileManager: FileManager = .default) -> [URL] {
         let allowedItems = items.filter { !shouldExcludeFromPublicExports($0) }

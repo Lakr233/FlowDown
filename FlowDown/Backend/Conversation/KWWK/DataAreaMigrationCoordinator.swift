@@ -1586,7 +1586,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
 
         guard isCurrentGeneration(generation) else { return }
 
-        // Reload all three small-file managers BEFORE revealing the conversation list so default model & keys are live.
+        // Reload all small-file managers BEFORE revealing the conversation list so default model & keys are live.
         await SmallFilesCoordinator.shared.activate(area: area, secretStore: secretStore)
         LaunchLoadCoordinator.shared.finish(.models)
         LaunchLoadCoordinator.shared.finish(.tools)

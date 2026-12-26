@@ -345,7 +345,7 @@ public enum DataAreaSetup {
             }
             let format = DataAreaFormat.prepare(area, downloadWait: formatDownloadWait)
             if !format.access.isReadOnly {
-                let folders = [area.conversationsURL, area.deletedURL, area.modelsURL, area.mcpURL, area.templatesURL]
+                let folders = [area.conversationsURL, area.deletedURL] + SmallFileKind.allCases.map { $0.folderURL(in: area) }
                 for folder in folders where area.status(of: folder) == .missing {
                     try DataAreaFiles.writing(folder) { try FileManager.default.createDirectory(at: $0, withIntermediateDirectories: true) }
                 }
@@ -457,7 +457,7 @@ public enum SharedLocalStorageMigrator {
     /// - `.fdconv` packages are treated atomically as whole package units (merged via `ConversationPackage.write`
     ///   when the same conversation already exists at destination, or placed beside it on session mismatch).
     /// - `format.json` preserves the higher format version when both exist.
-    /// - Small files (`.fdmodel`, `.fdmcp`, `.fdtemplate`) keep the higher `effectiveModifiedMs`.
+    /// - Small files (`.fdmodel`, `.fdmcp`, `.fdtemplate`, `.fdmm`) keep the higher `effectiveModifiedMs`.
     /// - `Deleted/` markers preserve the higher `deletedAt` timestamp.
     /// - Empty legacy directories are removed only after every child is verified at destination.
     /// - Never marks `sharedRoot` excluded from backups (`LocalData/` stays in device backups).
@@ -804,7 +804,7 @@ public enum SharedLocalStorageMigrator {
             }
         }
 
-        // 3. Small files (`Models/*.fdmodel`, `MCP/*.fdmcp`, `Templates/*.fdtemplate`): keep newer `effectiveModifiedMs`.
+        // 3. Small files (`Models/*.fdmodel`, `MCP/*.fdmcp`, `Templates/*.fdtemplate`, `ManagedModels/*.fdmm`): keep newer `effectiveModifiedMs`.
         if let sourceMs = SmallFileKind(fileExtension: source.pathExtension)?.modifiedMs(of: sourceData),
            let destMs = SmallFileKind(fileExtension: dest.pathExtension)?.modifiedMs(of: destData)
         {

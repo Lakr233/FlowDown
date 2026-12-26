@@ -4,9 +4,16 @@ import Foundation
 ///
 /// FlowDown keeps it, there is nothing in it to edit by hand. It goes to every device, so it holds no token of any kind:
 /// those stay in the Keychain of the device that signed in.
-public struct ManagedModelFile: Codable, Equatable, Sendable {
+public struct ManagedModelFile: SmallFilePayload {
+    public static let kind: SmallFileKind = .managedModel
     /// A file with a higher version is left alone: this version of FlowDown would lose what it does not know.
     public static let currentFormatVersion = 1
+
+    private struct Header: Decodable { let formatVersion: Int }
+
+    public static func isFromNewerVersion(_ data: Data) -> Bool {
+        (try? PropertyListDecoder().decode(Header.self, from: data)).map { $0.formatVersion > currentFormatVersion } ?? false
+    }
 
     public struct Account: Codable, Equatable, Hashable, Sendable {
         /// The account's lasting id at the provider (`sub`).

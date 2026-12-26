@@ -5,10 +5,11 @@ import Storage
 import UIKit
 
 /// Coordinates FlowDown 6.0 small-file storage (`Models/*.fdmodel`, `MCP/*.fdmcp`, `Templates/*.fdtemplate`,
-/// `Deleted/<id>.<ext>`) and live iCloud Keychain secret refreshes across `ModelManager`, `MCPService`, and
-/// `ChatTemplateManager` (step 3, commit 5; mapping sections 1, 2.4, 2.6, 2.7, 2.13, 3, 4).
+/// `ManagedModels/*.fdmm`, `Deleted/<id>.<ext>`) and live iCloud Keychain secret refreshes across `ModelManager`,
+/// `MCPService`, `ChatTemplateManager`, and `SubscriptionAccountStore` (step 3, commit 5; mapping sections 1, 2.4, 2.6, 2.7,
+/// 2.13, 3, 4).
 ///
-/// - Never blocks the main thread: launch opens the data area off-main, loads all three small-file folders off-main
+/// - Never blocks the main thread: launch opens the data area off-main, loads all small-file folders off-main
 ///   (immediately requesting background downloads for not-downloaded small files), and watches for foreign changes via
 ///   `SmallFileScanner` (whose `NSFilePresenter`s register strictly off-main through `DataAreaFilePresenterRegistry`).
 /// - On app foreground (`willEnterForegroundNotification` / `didBecomeActiveNotification`), triggers live Keychain
@@ -66,7 +67,7 @@ final class SmallFilesCoordinator: @unchecked Sendable {
     }
 
     /// Activates small-file storage against `area` (for tests and future commit-6 root switching), awaiting the
-    /// initial off-main load and main-thread adoption across all three managers.
+    /// initial off-main load and main-thread adoption across all managers.
     func activate(
         area: any DataArea,
         secretStore: SecretStore? = nil,
@@ -119,10 +120,11 @@ final class SmallFilesCoordinator: @unchecked Sendable {
             ModelManager.shared.resetDataAreaState()
             MCPService.shared.resetDataAreaState()
             ChatTemplateManager.shared.resetDataAreaState()
+            SubscriptionAccountStore.shared.resetDataAreaState()
         }
     }
 
-    /// Awaits every enqueued small-file read/write/delete across all three kinds without blocking the caller's thread.
+    /// Awaits every enqueued small-file read/write/delete across all kinds without blocking the caller's thread.
     func waitForPendingWrites() async {
         for kind in SmallFileKind.allCases {
             _ = try? await DataAreaQueue.smallFiles(kind).perform {}
@@ -149,6 +151,7 @@ final class SmallFilesCoordinator: @unchecked Sendable {
                 .model: ModelManager.shared.cloudDataArea.downloadingFiles,
                 .mcp: MCPService.shared.mcpDataArea.downloadingFiles,
                 .template: ChatTemplateManager.shared.templateDataArea.downloadingFiles,
+                .managedModel: SubscriptionAccountStore.shared.downloadingFiles,
             ]
         }
         var arrivedKinds: Set<SmallFileKind> = []
@@ -345,6 +348,23 @@ final class SmallFilesCoordinator: @unchecked Sendable {
                 DispatchQueue.main.async {
                     if self.isCurrentGeneration(token) {
                         ChatTemplateManager.shared.adoptDataAreaLoad(result, for: area)
+                    }
+                    group.leave()
+                }
+            }
+        }
+
+        if kinds.contains(.managedModel) {
+            group.enter()
+            DataAreaQueue.smallFiles(.managedModel).enqueue { [weak self] in
+                guard let self, isCurrentGeneration(token), DataAreaRegistry.area(containing: area.rootURL) === area else {
+                    group.leave()
+                    return
+                }
+                let result = SmallFileStore.loadAll(ManagedModelFile.self, in: area)
+                DispatchQueue.main.async {
+                    if self.isCurrentGeneration(token) {
+                        SubscriptionAccountStore.shared.adoptDataAreaLoad(result, for: area)
                     }
                     group.leave()
                 }

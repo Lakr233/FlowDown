@@ -39,7 +39,7 @@ public final class DataAreaQueue: @unchecked Sendable {
         }
     }
 
-    /// Serial background queue for one small-file kind (`Models/`, `MCP/`, `Templates/`).
+    /// Serial background queue for one small-file kind (`Models/`, `MCP/`, `Templates/`, `ManagedModels/`).
     public static func smallFiles(_ kind: SmallFileKind) -> DataAreaQueue {
         let key = "small-files.\(kind.rawValue)"
         return queues.withLock { queues in

@@ -198,14 +198,16 @@ enum DataMaintenance {
         ChatTemplateManager.shared.reloadFromStorage()
     }
 
-    /// The default model, which servers are on and their sign-ins belong to this device: nothing else forgets them when the
-    /// files are deleted without deletion markers. `models` and `servers` get lowercased ids.
+    /// The default model, which servers are on, their sign-ins and those to subscriptions belong to this device: nothing else
+    /// forgets them when the files are deleted without deletion markers. All ids are lowercased.
     static func forgetModelsAndServers(
         models: @escaping @Sendable (String) -> Bool,
         servers: @Sendable (String) -> Bool,
+        accounts: Set<String>,
     ) async {
         MCPService.shared.forgetServers(where: servers)
         await MainActor.run {
+            SubscriptionAccountStore.shared.didErase(accounts)
             MCPService.shared.syncEnabledStateFromStore()
             let defaultModel = ModelManager.ModelIdentifier.defaultModelForConversation
             if ModelManager.shared.isFileModel(defaultModel), models(defaultModel.lowercased()) {
@@ -214,11 +216,25 @@ enum DataMaintenance {
         }
     }
 
-    /// Lowercased ids of the models or servers under `root`, also those that are not downloaded.
-    private static func smallFileIds(_ kind: SmallFileKind, inAreaAt root: URL) throws -> Set<String> {
-        let folder = kind.folderURL(in: LocalDataArea(rootURL: root, versions: FDConvDataArea.versionProviderFactory()))
-        guard FileManager.default.fileExists(atPath: folder.path) else { return [] }
-        return try Set(DataAreaItems.contents(of: folder).compactMap { kind.parseFileName($0.name)?.lowercased() })
+    /// Lowercased ids of what this device keeps something for, also of files that are not downloaded.
+    private struct DeviceItemIds {
+        var models: Set<String> = []
+        var servers: Set<String> = []
+        var accounts: Set<String> = []
+
+        init() {}
+
+        init(inAreaAt root: URL) throws {
+            models = try Self.ids(.model, inAreaAt: root)
+            servers = try Self.ids(.mcp, inAreaAt: root)
+            accounts = try Self.ids(.managedModel, inAreaAt: root)
+        }
+
+        private static func ids(_ kind: SmallFileKind, inAreaAt root: URL) throws -> Set<String> {
+            let folder = kind.folderURL(in: LocalDataArea(rootURL: root, versions: FDConvDataArea.versionProviderFactory()))
+            guard FileManager.default.fileExists(atPath: folder.path) else { return [] }
+            return try Set(DataAreaItems.contents(of: folder).compactMap { kind.parseFileName($0.name)?.lowercased() })
+        }
     }
 
     /// `account`: the one that was signed in when the person asked for it.
@@ -271,9 +287,7 @@ enum DataMaintenance {
                 FDConvDataArea.clearActiveArea()
             }
 
-            let deleted: (models: Set<String>, servers: Set<String>) = await (try? DataAreaQueue.shared.perform {
-                try (models: smallFileIds(.model, inAreaAt: iCloudRoot), servers: smallFileIds(.mcp, inAreaAt: iCloudRoot))
-            }) ?? (models: [], servers: [])
+            let deleted = await (try? DataAreaQueue.shared.perform { try DeviceItemIds(inAreaAt: iCloudRoot) }) ?? DeviceItemIds()
 
             do {
                 try await DataAreaQueue.shared.perform {
@@ -292,6 +306,8 @@ enum DataMaintenance {
                 // Never delete the legacy 5.x CloudKit zone (`FlowDownSync`) from 6.0 so devices still running 5.x
                 // keep their sync history 100% intact.
                 try secretStore.clearAllFlowDownSecrets()
+                // Else the accounts in `LocalData/` are used on, with their sign-ins.
+                if willReset { SubscriptionAccountStore.eraseCredentials() }
             } catch {
                 if wasUsingICloud {
                     await recoverActiveAreaAfterFailedICloudDelete(
@@ -338,22 +354,20 @@ enum DataMaintenance {
 
             // What is also in `LocalData/`, or in the 5.x data that is shown until it is moved, is still there.
             // When that cannot be told, nothing is forgotten.
-            let kept: (models: Set<String>, servers: Set<String>)? = try? await DataAreaQueue.shared.perform {
-                let root = try FDConvDataArea.directoriesProvider().localData
-                return try (models: smallFileIds(.model, inAreaAt: root), servers: smallFileIds(.mcp, inAreaAt: root))
-            }
+            let kept = try? await DataAreaQueue.shared.perform { try DeviceItemIds(inAreaAt: FDConvDataArea.directoriesProvider().localData) }
             guard let kept else { return }
-            var shownModels: Set<String> = []
-            var shownServers: Set<String> = []
+            var shown = DeviceItemIds()
             if !willReset {
-                shownModels = await MainActor.run { Set(ModelManager.shared.cloudModels.value.map { $0.id.lowercased() }) }
-                shownServers = await MainActor.run { Set(MCPService.shared.servers.value.map { $0.id.lowercased() }) }
+                shown.models = await MainActor.run { Set(ModelManager.shared.cloudModels.value.map { $0.id.lowercased() }) }
+                shown.servers = await MainActor.run { Set(MCPService.shared.servers.value.map { $0.id.lowercased() }) }
+                shown.accounts = Set(SubscriptionAccountStore.shared.files.map { $0.objectId.lowercased() })
             }
-            let goneModels = deleted.models.subtracting(kept.models).subtracting(shownModels)
-            let goneServers = deleted.servers.subtracting(kept.servers).subtracting(shownServers)
+            let goneModels = deleted.models.subtracting(kept.models).subtracting(shown.models)
+            let goneServers = deleted.servers.subtracting(kept.servers).subtracting(shown.servers)
             await forgetModelsAndServers(
                 models: { goneModels.contains($0) },
                 servers: { goneServers.contains($0) },
+                accounts: deleted.accounts.subtracting(kept.accounts).subtracting(shown.accounts),
             )
         }
     }
@@ -370,6 +384,7 @@ enum DataMaintenance {
             // ("Reset and Delete iCloud Data" clears synchronizable Keychain via `deleteICloudData()` first).
             try? secretStore.clearLocalFallbackSecrets()
             MCPService.shared.forgetServers { _ in true }
+            SubscriptionAccountStore.eraseCredentials()
             let local = try? FDConvDataArea.directoriesProvider().local
             let pulledHistories = pulledHistoriesToKeep(local: local)
             // Right after the files are gone: the app may be closed at any time.
