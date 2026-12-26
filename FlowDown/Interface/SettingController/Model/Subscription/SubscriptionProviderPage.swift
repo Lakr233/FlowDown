@@ -19,6 +19,10 @@ struct SubscriptionProviderPage {
     let signInSummary: String.LocalizationValue
     let signInPoints: [Point]
     let signInButton: SignInButton
+    let manageUsageDescription: String.LocalizationValue
+    let modelsFooter: String.LocalizationValue
+    let signOutRowDescription: String.LocalizationValue
+    let signOutConfirmMessage: String.LocalizationValue
 }
 
 extension SubscriptionProvider {
@@ -33,6 +37,9 @@ extension SubscriptionProvider {
 }
 
 private extension SubscriptionProviderPage {
+    private static let chatGPTName = SubscriptionProvider.chatGPT.title
+    private static let openCodeName = "OpenCode"
+
     static let chatGPT = SubscriptionProviderPage(
         icon: .providerChatgpt,
         signInTitle: "Use Your ChatGPT Plan",
@@ -43,6 +50,10 @@ private extension SubscriptionProviderPage {
             .init(icon: "key", title: "Sign-In Stays on This Device", description: "If iCloud Sync is on, your account name and model choices appear on your other devices, where you sign in again."),
         ],
         signInButton: .branded("Continue with ChatGPT"),
+        manageUsageDescription: "View your usage or adjust FlowDown's limit in \(chatGPTName) settings.",
+        modelsFooter: "Models you turn off don't appear in the model menu. The model list comes from \(chatGPTName) and updates automatically.",
+        signOutRowDescription: "Sign out on this device. The account and its models are kept.",
+        signOutConfirmMessage: "You'll need to sign in again to use these models on this device.",
     )
 
     static let openRouter = SubscriptionProviderPage(
@@ -55,6 +66,10 @@ private extension SubscriptionProviderPage {
             .init(icon: "key", title: "Token Stays on This Device", description: "If iCloud Sync is on, your account and model choices appear on your other devices, where you sign in again."),
         ],
         signInButton: .plain("Continue with OpenRouter"),
+        manageUsageDescription: "View your balance, adjust limits, or revoke this authorization token in OpenRouter.",
+        modelsFooter: "Models you turn off don't appear in the model menu.",
+        signOutRowDescription: "Sign out on this device. Your account and model choices are kept. You can also revoke this authorization token in OpenRouter settings.",
+        signOutConfirmMessage: "You'll need to sign in again to use these models on this device. You can also revoke this authorization token in OpenRouter settings.",
     )
 
     static let kimiCode = SubscriptionProviderPage(
@@ -67,6 +82,10 @@ private extension SubscriptionProviderPage {
             .init(icon: "key", title: "Token Stays on This Device", description: "If iCloud Sync is on, your account and model choices appear on your other devices, where you enter the token again."),
         ],
         signInButton: .plain("Continue"),
+        manageUsageDescription: "View your quota or manage authorization tokens in the Kimi Code Console.",
+        modelsFooter: "Models you turn off don't appear in the model menu.",
+        signOutRowDescription: "Sign out on this device. The account and its models are kept.",
+        signOutConfirmMessage: "You'll need to enter your authorization token again to use these models on this device.",
     )
 
     static let openCodeGo = SubscriptionProviderPage(
@@ -79,5 +98,9 @@ private extension SubscriptionProviderPage {
             .init(icon: "key", title: "Token Stays on This Device", description: "If iCloud Sync is on, your account and model choices appear on your other devices, where you enter the token again."),
         ],
         signInButton: .plain("Continue"),
+        manageUsageDescription: "View your quota or manage authorization tokens in the OpenCode Console.",
+        modelsFooter: "Models you turn off don't appear in the model menu. The model list comes from \(openCodeName) and updates automatically.",
+        signOutRowDescription: "Sign out on this device. The account and its models are kept.",
+        signOutConfirmMessage: "You'll need to enter your authorization token again to use these models on this device.",
     )
 }

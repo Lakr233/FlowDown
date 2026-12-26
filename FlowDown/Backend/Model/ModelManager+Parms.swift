@@ -143,11 +143,12 @@ extension ModelManager {
         let cloudCenter = PrivateCloudComputeCenter.shared
         let pccListed = cloudCenter.isListedInModelMenu && requiresCapabilities.isSubset(of: modelCapabilities(identifier: PrivateCloudComputeCenter.modelIdentifier))
 
+        let allSubscriptionAccounts = SubscriptionAccountSource.shared.accounts.value
         func subscriptionModels(of account: SubscriptionAccountInfo) -> [SubscriptionAccountInfo.Model] {
             account.models.filter { $0.isOn && requiresCapabilities.isSubset(of: $0.capabilities) }
         }
         // Without its list yet, an account can still be signed in to.
-        let subscriptions = SubscriptionAccountSource.shared.accounts.value.filter {
+        let subscriptions = allSubscriptionAccounts.filter {
             !subscriptionModels(of: $0).isEmpty || ($0.models.isEmpty && $0.state != .signedIn)
         }
 
@@ -166,26 +167,40 @@ extension ModelManager {
             }
         }
 
+        func disambiguated(_ base: String, label: String?) -> String {
+            guard let label, !label.isEmpty else { return base }
+            return String(localized: "\(base) (\(label))")
+        }
+
         func subscriptionMenus(for account: SubscriptionAccountInfo) -> [UIMenu] {
             let provider = account.provider
+            let label = SubscriptionModels.accountDisplayLabel(for: account, among: allSubscriptionAccounts)
+            let groupTitle = disambiguated(provider.title, label: label)
             guard account.state == .signedIn else {
-                return [UIMenu(title: provider.title, options: [.displayInline], children: [
+                let action: UIAction = if provider.isTokenSignIn {
+                    UIAction(title: String(localized: "Enter Token on This Device")) { [weak presenter] _ in
+                        guard let presenter else { return }
+                        Task { await SubscriptionAccountSource.shared.updateToken(for: account, from: presenter) }
+                    }
+                } else {
                     UIAction(title: String(localized: "Sign In on This Device")) { [weak presenter] _ in
                         guard let presenter else { return }
                         Task { await SubscriptionAccountSource.shared.signIn(to: provider, accountID: account.id, from: presenter) }
-                    },
-                ])]
+                    }
+                }
+                return [UIMenu(title: groupTitle, options: [.displayInline], children: [action])]
             }
             let models = subscriptionModels(of: account).map { makeAction($0.name, id: $0.id) }
             let manageUsage = UIAction(title: String(localized: "Manage Usage")) { [weak presenter] _ in
                 if let presenter { SubscriptionAccountSource.manageUsage(of: account, from: presenter) }
             }
+            let sectionTitle = disambiguated(account.pickerUsingTitle, label: label)
             // The plan in use and its usage page stay next to the models, also inside the submenu.
             let sections = [
-                UIMenu(title: String(localized: "Using \(provider.title) Plan"), options: [.displayInline], children: models),
+                UIMenu(title: sectionTitle, options: [.displayInline], children: models),
                 UIMenu(options: [.displayInline], children: [manageUsage]),
             ]
-            return models.count < 4 ? sections : [UIMenu(options: [.displayInline], children: [UIMenu(title: provider.title, children: sections)])]
+            return models.count < 4 ? sections : [UIMenu(options: [.displayInline], children: [UIMenu(title: groupTitle, children: sections)])]
         }
 
         let localGroups = Dictionary(grouping: localEntries) { $0.group }

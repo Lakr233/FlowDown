@@ -23,6 +23,27 @@ enum KimiCodeRegion: String, CaseIterable, Sendable {
         }
     }
 
+    var localizedTitle: String {
+        switch self {
+        case .global: String(localized: "Global")
+        case .china: String(localized: "China Mainland")
+        }
+    }
+
+    var hostLabel: String {
+        switch self {
+        case .global: "kimi.ai"
+        case .china: "kimi.com"
+        }
+    }
+
+    var consoleHostDisplay: String {
+        switch self {
+        case .global: "kimi.ai/code/console"
+        case .china: "kimi.com/code/console"
+        }
+    }
+
     static var defaultRegion: KimiCodeRegion { defaultRegion(for: .current) }
 
     static func defaultRegion(for locale: Locale) -> KimiCodeRegion {

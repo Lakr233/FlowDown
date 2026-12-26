@@ -68,15 +68,55 @@ extension SubscriptionAccountInfo {
         }
     }
 
+    /// Account email/label, or the Kimi Code region when no account email exists.
+    var identityLabel: String {
+        if let nonEmpty = email.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty { return nonEmpty }
+        if provider == .kimiCode, let region { return region.localizedTitle }
+        return ""
+    }
+
+    /// Signed-in status description shown on the account page.
+    var accountStatusText: String {
+        switch provider {
+        case .chatGPT:
+            String(localized: "Using \(provider.title) Plan")
+        case .openRouter:
+            String(localized: "Using OpenRouter")
+        case .kimiCode:
+            switch region {
+            case .global: String(localized: "Using Kimi Code Plan (Global)")
+            case .china: String(localized: "Using Kimi Code Plan (China Mainland)")
+            case nil: String(localized: "Using \(provider.title) Plan")
+            }
+        case .openCodeGo:
+            String(localized: "Using OpenCode Go")
+        }
+    }
+
+    /// Signed-in group title shown in the conversation model picker.
+    var pickerUsingTitle: String {
+        switch provider {
+        case .chatGPT, .kimiCode:
+            String(localized: "Using \(provider.title) Plan")
+        case .openRouter:
+            String(localized: "Using OpenRouter")
+        case .openCodeGo:
+            String(localized: "Using OpenCode Go")
+        }
+    }
+
     var listDescription: String {
         let count = models.count(where: \.isOn)
         let models = count == 1 ? String(localized: "1 model") : String(localized: "\(count) models")
-        return [email, problem ?? models].filter { !$0.isEmpty }.joinedWithLocalizedComma()
+        return [identityLabel, problem ?? models].filter { !$0.isEmpty }.joinedWithLocalizedComma()
     }
 
     var menuSubject: MenuSubject { .subscriptionAccount(MenuSubscriptionAccountRef(id: id, displayName: provider.title)) }
 
     func matches(_ searchKey: String) -> Bool {
-        searchKey.isEmpty || ([provider.title, email] + models.map(\.name)).contains { $0.localizedCaseInsensitiveContains(searchKey) }
+        guard !searchKey.isEmpty else { return true }
+        let regionTerms = region.map { [$0.localizedTitle, $0.hostLabel] } ?? []
+        return ([provider.title, email] + regionTerms + models.map(\.name))
+            .contains { $0.localizedCaseInsensitiveContains(searchKey) }
     }
 }

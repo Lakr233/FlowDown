@@ -1,4 +1,5 @@
 import Combine
+import ConfigurableKit
 @preconcurrency @testable import FlowDown
 import Foundation
 @testable import Storage
@@ -92,11 +93,327 @@ struct SubscriptionPickerTests {
             _ = await desk.source.signOut(accountID: id)
             #expect(Self.picker() == ["ChatGPT[\(Self.signIn)]"])
 
-            // One another device added, whose list is not known yet, is there to sign in to as well.
+            // One another device added, whose list is not known yet, is there to sign in to as well;
+            // two accounts of the same provider are disambiguated by their account label (oldest first).
             var file = SubscriptionAccounts.file()
             file.models = []
             desk.files.save(file)
-            #expect(Self.picker() == ["ChatGPT[\(Self.signIn)]", "ChatGPT[\(Self.signIn)]"])
+            let olderTitle = String(localized: "\("ChatGPT") (\("someone@example.invalid"))")
+            let newerTitle = String(localized: "\("ChatGPT") (\("a+b@example.com"))")
+            #expect(Self.picker() == ["\(olderTitle)[\(Self.signIn)]", "\(newerTitle)[\(Self.signIn)]"])
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func `all four providers show provider-specific picker titles, multi-account disambiguation, and token re-auth action`() async throws {
+        try await Self.with("all-four-picker") { desk in
+            let chatID = try await desk.signIn().accountID
+
+            let orPersonal = ManagedModelFile(
+                objectId: UUID().uuidString,
+                provider: SubscriptionProvider.openRouter.rawValue,
+                account: .init(subject: "or-1", email: "personal", clientID: "", keyHash: "hash1"),
+                models: [
+                    .init(identifier: "v/m1", name: "OR One", capabilities: [.visual], contextLength: 100_000, isEnabled: true),
+                    .init(identifier: "v/m2", name: "OR Two", capabilities: [.tool], contextLength: 100_000, isEnabled: true),
+                ],
+            )
+            let orWork = ManagedModelFile(
+                objectId: UUID().uuidString,
+                provider: SubscriptionProvider.openRouter.rawValue,
+                account: .init(subject: "or-2", email: "work", clientID: "", keyHash: "hash2"),
+                models: (1 ... 4).map {
+                    .init(identifier: "v/w\($0)", name: "Work \($0)", capabilities: [.tool], contextLength: 100_000, isEnabled: true)
+                },
+            )
+            let kimiGlobal = ManagedModelFile(
+                objectId: UUID().uuidString,
+                provider: SubscriptionProvider.kimiCode.rawValue,
+                account: .init(subject: "global:k1", email: "", clientID: "", region: KimiCodeRegion.global.rawValue),
+                models: [.init(identifier: "k3.2-flash", name: "K3.2 Flash", capabilities: [.visual, .tool], contextLength: 1_000_000, isEnabled: true)],
+            )
+            let ocGo = ManagedModelFile(
+                objectId: UUID().uuidString,
+                provider: SubscriptionProvider.openCodeGo.rawValue,
+                account: .init(subject: "wrk_1", email: "Studio", clientID: ""),
+                models: [.init(identifier: "gpt-6-luna", name: "GPT-6 Luna", capabilities: [.visual, .tool], contextLength: 1_000_000, isEnabled: true)],
+            )
+            for file in [orPersonal, orWork, kimiGlobal, ocGo] {
+                desk.files.save(file)
+                try desk.sessions.adopt(.permanentToken("tok-\(file.objectId)", provider: SubscriptionProvider(rawValue: file.provider)!, subject: file.account.subject), for: file.objectId)
+            }
+            await desk.expectSoon("all accounts loaded") { desk.source.accounts.value.count == 5 }
+
+            let outlined = Self.outline(ModelManager.shared.buildModelSelectionMenu { _ in })
+            let usingChatGPT = String(localized: "Using \("ChatGPT") Plan")
+            let usingORPersonal = String(localized: "\(String(localized: "Using OpenRouter")) (\("personal"))")
+            let usingORWork = String(localized: "\(String(localized: "Using OpenRouter")) (\("work"))")
+            let orWorkGroup = String(localized: "\("OpenRouter") (\("work"))")
+            let usingKimi = String(localized: "Using \("Kimi Code") Plan")
+            let usingOpenCode = String(localized: "Using OpenCode Go")
+
+            #expect(outlined.contains("\(usingChatGPT)[GPT-6.2 Sol]"))
+            #expect(outlined.contains("\(usingORPersonal)[OR One, OR Two]"))
+            #expect(outlined.contains("[\(orWorkGroup)[\(usingORWork)[Work 1, Work 2, Work 3, Work 4], \(Self.usage)]]"))
+            #expect(outlined.contains("\(usingKimi)[K3.2 Flash]"))
+            #expect(outlined.contains("\(usingOpenCode)[GPT-6 Luna]"))
+            #expect(outlined.allSatisfy { !$0.contains("·") && !$0.contains("•") })
+
+            // Verify multi-account disambiguation in CloudModel.modelFullName as well.
+            let personalModelID = SubscriptionModelID(accountID: orPersonal.objectId, modelIdentifier: "v/m1").id
+            let workModelID = SubscriptionModelID(accountID: orWork.objectId, modelIdentifier: "v/w1").id
+            #expect(ModelManager.shared.cloudModel(identifier: personalModelID)?.modelFullName == "v/m1@OpenRouter (personal)")
+            #expect(ModelManager.shared.cloudModel(identifier: workModelID)?.modelFullName == "v/w1@OpenRouter (work)")
+
+            // Signed-out token providers show "Enter Token on This Device".
+            _ = await desk.source.signOut(accountID: kimiGlobal.objectId)
+            _ = await desk.source.signOut(accountID: ocGo.objectId)
+            let enterToken = String(localized: "Enter Token on This Device")
+            let signedOutOutline = Self.outline(ModelManager.shared.buildModelSelectionMenu { _ in })
+            #expect(signedOutOutline.contains("Kimi Code[\(enterToken)]"))
+            #expect(signedOutOutline.contains("OpenCode Go[\(enterToken)]"))
+            #expect(chatID.isEmpty == false)
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func `OpenRouter model picker loads 400 models, filters live, toggles one model into fdmm, and preserves accessibility labels`() async throws {
+        try await SyncedDevice.with("picker-openrouter-400") { device in
+            SyncSettings.setSyncEnabled(false)
+            let erase = SubscriptionAccountStore.eraseCredentials
+            let (defaults, suite) = try StorageUnitTestSupport.makeDefaults("OpenRouterPickerUI")
+            let previousShared = SubscriptionAccountSource.shared
+            defer {
+                SubscriptionAccountSource.shared = previousShared
+                SubscriptionAccountStore.eraseCredentials = erase
+                defaults.removePersistentDomain(forName: suite)
+            }
+            try await SubscriptionTest.with(accounts: []) { manager in
+                ModelManager.ModelIdentifier.defaultModelForConversation = ""
+                let server = OpenRouterSubscriptionTests.FakeOpenRouterServer()
+                let entries: [[String: Any]] = (0 ..< 400).map { idx in
+                    [
+                        "id": "vendor/model-\(idx)",
+                        "name": "Vendor: Model \(idx)",
+                        "context_length": 200_000,
+                        "architecture": [
+                            "input_modalities": idx == 0 ? ["text", "image"] : ["text"],
+                            "output_modalities": ["text"],
+                        ],
+                        "supported_parameters": idx % 2 == 0 ? ["tools"] : ["temperature"],
+                    ] as [String: Any]
+                }
+                server.update { $0.userModelsPayload = ["data": entries] }
+                let credentials = SubscriptionCredentialMemoryStore()
+                let browser = ChatGPTTestBrowser { page in try await ChatGPTTestBrowser.visit(server.allow(page)) }
+                let sessions = SubscriptionSessions(store: credentials, openRouterClient: server.client)
+                let signIn = SubscriptionSignIn(sessions: sessions, presenter: browser, timeLimit: .seconds(30), notifications: NotificationCenter())
+                let source = SubscriptionAccountSource(sessions: sessions, signIn: signIn, defaults: defaults)
+                source.connect(to: manager)
+                SubscriptionAccountSource.shared = source
+                _ = try await device.launch()
+
+                let signedIn = try await source.signIn(to: .openRouter)
+                let picker = SubscriptionModelPickerController(accountID: signedIn.accountID)
+                try await withAsyncWindow(root: UINavigationController(rootViewController: picker)) { window, _ in
+                    window.layoutIfNeeded()
+                    picker.loadViewIfNeeded()
+                    try await ConvTest.waitUntil(timeout: .seconds(15)) {
+                        picker.displayedModels.count == 400 && !picker.loadingIndicator.isAnimating
+                    }
+                    #expect(picker.dataSource.snapshot().numberOfItems == 400)
+                    #expect(SubscriptionAccountStore.shared.account(id: signedIn.accountID)?.models.isEmpty == true)
+
+                    // Filter by identifier and by display name.
+                    picker.applyFilter("vendor/model-399")
+                    #expect(picker.displayedModels.map(\.identifier) == ["vendor/model-399"] && picker.noMatchLabel.isHidden)
+                    picker.applyFilter("Model 123")
+                    #expect(picker.displayedModels.map(\.identifier) == ["vendor/model-123"])
+                    picker.applyFilter("definitely-missing-model")
+                    #expect(picker.displayedModels.isEmpty && !picker.noMatchLabel.isHidden)
+
+                    // Toggle model-0 on via the table cell switch and verify only 1 model is persisted in .fdmm.
+                    picker.applyFilter("vendor/model-0")
+                    picker.view.layoutIfNeeded()
+                    picker.tableView.layoutIfNeeded()
+                    let cell = try #require(picker.tableView.cellForRow(at: IndexPath(row: 0, section: 0)) as? SubscriptionCatalogModelCell)
+                    #expect(cell.content.switchView.accessibilityLabel == "Vendor: Model 0")
+                    let detail = cell.content.descriptionLabel.text ?? ""
+                    #expect(!detail.contains("·") && !detail.contains("•"))
+
+                    cell.content.switchView.setOn(true, animated: false)
+                    cell.content.switchView.sendActions(for: .valueChanged)
+                    #expect(SubscriptionAccountStore.shared.account(id: signedIn.accountID)?.models.map(\.identifier) == ["vendor/model-0"])
+
+                    cell.content.switchView.setOn(false, animated: false)
+                    cell.content.switchView.sendActions(for: .valueChanged)
+                    #expect(SubscriptionAccountStore.shared.account(id: signedIn.accountID)?.models.isEmpty == true)
+
+                    picker.applyFilter("")
+                    #expect(picker.displayedModels.count == 400)
+                }
+            }
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func `sign-in page renders browser and token forms accurately for all four providers`() async throws {
+        try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
+
+        // ChatGPT (Form A, branded)
+        let chatGPT = SubscriptionSignInController(provider: .chatGPT)
+        chatGPT.loadViewIfNeeded()
+        #expect(chatGPT.tokenTextField == nil && chatGPT.regionRow == nil)
+        #expect(chatGPT.actionBar.primaryButton.isEnabled)
+        #expect(chatGPT.actionBar.primaryButton.configuration?.title == "Continue with ChatGPT")
+
+        // OpenRouter (Form A, plain)
+        let openRouter = SubscriptionSignInController(provider: .openRouter)
+        openRouter.loadViewIfNeeded()
+        #expect(openRouter.tokenTextField == nil && openRouter.regionRow == nil)
+        #expect(openRouter.actionBar.primaryButton.isEnabled)
+        #expect(openRouter.actionBar.primaryButton.configuration?.title == String(localized: "Continue with OpenRouter"))
+
+        // Kimi Code (Form B + region picker + secure token input + disabled Continue when empty)
+        let kimi = SubscriptionSignInController(provider: .kimiCode)
+        kimi.loadViewIfNeeded()
+        #expect(kimi.regionRow != nil && kimi.consoleRow != nil)
+        #expect(kimi.selectedRegion == KimiCodeRegion.defaultRegion)
+        let kimiField = try #require(kimi.tokenTextField)
+        #expect(kimiField.isSecureTextEntry && kimiField.accessibilityLabel == String(localized: "Authorization Token"))
+        #expect(!kimi.actionBar.primaryButton.isEnabled)
+        #expect(kimi.actionBar.primaryButton.configuration?.title == String(localized: "Continue"))
+        kimiField.text = "   "
+        kimiField.sendActions(for: .editingChanged)
+        #expect(!kimi.actionBar.primaryButton.isEnabled)
+        kimiField.text = "sk-kimi-test-1"
+        kimiField.sendActions(for: .editingChanged)
+        #expect(kimi.actionBar.primaryButton.isEnabled)
+        kimi.selectRegion(.china)
+        #expect(kimi.consoleURL.absoluteString == "https://www.kimi.com/code/console")
+        #expect(kimi.regionRow?.value == String(localized: "China Mainland"))
+        kimi.selectRegion(.global)
+        #expect(kimi.consoleURL.absoluteString == "https://www.kimi.ai/code/console")
+        #expect(kimi.regionRow?.value == String(localized: "Global"))
+
+        // OpenCode Go (Form B, no region picker, secure token input, disabled Continue when empty)
+        let openCode = SubscriptionSignInController(provider: .openCodeGo)
+        openCode.loadViewIfNeeded()
+        #expect(openCode.regionRow == nil && openCode.consoleRow != nil)
+        #expect(openCode.consoleURL.absoluteString == "https://opencode.ai/console")
+        let ocField = try #require(openCode.tokenTextField)
+        #expect(ocField.isSecureTextEntry && !openCode.actionBar.primaryButton.isEnabled)
+        ocField.text = "oc_sk_test_1"
+        ocField.sendActions(for: .editingChanged)
+        #expect(openCode.actionBar.primaryButton.isEnabled)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func `account page renders provider-specific copy, OpenRouter Choose Models, Kimi region status, and token re-auth`() async throws {
+        try await SyncedDevice.with("picker-account-pages-all-four") { device in
+            SyncSettings.setSyncEnabled(false)
+            let erase = SubscriptionAccountStore.eraseCredentials
+            let (defaults, suite) = try StorageUnitTestSupport.makeDefaults("AccountPagesAllFour")
+            let previousShared = SubscriptionAccountSource.shared
+            defer {
+                SubscriptionAccountSource.shared = previousShared
+                SubscriptionAccountStore.eraseCredentials = erase
+                defaults.removePersistentDomain(forName: suite)
+            }
+            try await SubscriptionTest.with(accounts: []) { manager in
+                let orServer = OpenRouterSubscriptionTests.FakeOpenRouterServer()
+                let kimiServer = KimiCodeSubscriptionTests.FakeKimiServer()
+                let ocServer = OpenCodeGoSubscriptionTests.FakeOpenCodeServer()
+                ocServer.update {
+                    $0.modelsPayload = ["data": [
+                        ["id": "gpt-6-luna", "name": "GPT-6 Luna", "type": "chat", "recommended_api": "responses", "go": ["featured": true]],
+                    ]]
+                }
+                let credentials = SubscriptionCredentialMemoryStore()
+                let sessions = SubscriptionSessions(
+                    store: credentials,
+                    openRouterClient: orServer.client,
+                    kimiCodeClient: kimiServer.client,
+                    openCodeGoClient: ocServer.client,
+                )
+                let signIn = SubscriptionSignIn(sessions: sessions, presenter: ChatGPTTestBrowser { _ in }, notifications: NotificationCenter())
+                let source = SubscriptionAccountSource(sessions: sessions, signIn: signIn, defaults: defaults)
+                source.connect(to: manager)
+                SubscriptionAccountSource.shared = source
+                _ = try await device.launch()
+
+                let orFile = ManagedModelFile(
+                    objectId: UUID().uuidString,
+                    provider: SubscriptionProvider.openRouter.rawValue,
+                    account: .init(subject: "or-sub", email: "sk-or-v1-au7...890", clientID: "", keyHash: "deadbeef"),
+                    models: [],
+                )
+                let kimiFile = ManagedModelFile(
+                    objectId: UUID().uuidString,
+                    provider: SubscriptionProvider.kimiCode.rawValue,
+                    account: .init(subject: "china:sub", email: "", clientID: "", region: KimiCodeRegion.china.rawValue),
+                    models: KimiCodeSubscriptionClient.builtInModels,
+                )
+                let ocFile = ManagedModelFile(
+                    objectId: UUID().uuidString,
+                    provider: SubscriptionProvider.openCodeGo.rawValue,
+                    account: .init(subject: "wrk_9", email: "Studio Workspace", clientID: ""),
+                    models: [.init(identifier: "gpt-6-luna", name: "GPT-6 Luna", capabilities: [.visual, .tool], contextLength: 1_000_000, isEnabled: true)],
+                )
+                for file in [orFile, kimiFile, ocFile] {
+                    SubscriptionAccountStore.shared.save(file)
+                    try sessions.adopt(.permanentToken("tok-\(file.objectId)", provider: SubscriptionProvider(rawValue: file.provider)!, subject: file.account.subject), for: file.objectId)
+                }
+                try await ConvTest.waitUntil(timeout: .seconds(10)) { source.accounts.value.count == 3 }
+
+                // Check list descriptions & search matching for all 3 new providers.
+                let orInfo = try #require(source.account(orFile.objectId))
+                let kimiInfo = try #require(source.account(kimiFile.objectId))
+                let ocInfo = try #require(source.account(ocFile.objectId))
+                #expect(orInfo.listDescription == ["sk-or-v1-au7...890", String(localized: "\(0) models")].joinedWithLocalizedComma())
+                #expect(kimiInfo.listDescription == [String(localized: "China Mainland"), String(localized: "\(5) models")].joinedWithLocalizedComma())
+                #expect(kimiInfo.matches(String(localized: "China Mainland")) && kimiInfo.matches("kimi.com") && kimiInfo.matches("K3.2 Flash"))
+                #expect(ocInfo.listDescription == ["Studio Workspace", String(localized: "1 model")].joinedWithLocalizedComma())
+                for desc in [orInfo.listDescription, kimiInfo.listDescription, ocInfo.listDescription] {
+                    #expect(!desc.contains("·") && !desc.contains("•"))
+                }
+
+                // 1. OpenRouter account page: "Using OpenRouter", empty hint, "Choose Models".
+                try await withAsyncWindow(root: UINavigationController(rootViewController: SubscriptionAccountController(accountID: orFile.objectId))) { _, root in
+                    let page = try #require((root as? UINavigationController)?.topViewController)
+                    page.loadViewIfNeeded()
+                    let pageTexts = Self.texts(page.view)
+                    #expect(pageTexts.contains(String(localized: "Using OpenRouter")))
+                    #expect(pageTexts.contains(String(localized: "No models enabled yet. Tap Choose Models below to select models.")))
+                    #expect(pageTexts.contains(String(localized: "Choose Models")))
+                    #expect(pageTexts.allSatisfy { !$0.contains("·") && !$0.contains("•") })
+                }
+
+                // 2. Kimi Code account page: China Mainland status, NO auto-update promise, "Enter Token on This Device" when signed out.
+                try await withAsyncWindow(root: UINavigationController(rootViewController: SubscriptionAccountController(accountID: kimiFile.objectId))) { _, root in
+                    let page = try #require((root as? UINavigationController)?.topViewController)
+                    page.loadViewIfNeeded()
+                    @MainActor func pageTexts() -> [String] { Self.texts(page.view) }
+                    #expect(pageTexts().contains(String(localized: "Using Kimi Code Plan (China Mainland)")))
+                    #expect(pageTexts().contains(String(localized: "Models you turn off don't appear in the model menu.")))
+                    #expect(!pageTexts().contains { $0.contains("updates automatically") })
+                    _ = await source.signOut(accountID: kimiFile.objectId)
+                    try await ConvTest.waitUntil(timeout: .seconds(10)) { pageTexts().contains(String(localized: "Enter Token on This Device")) }
+                    #expect(!pageTexts().contains(String(localized: "Sign In on This Device")))
+                }
+
+                // 3. OpenCode Go account page: "Using OpenCode Go", OpenCode auto-update footer, "Enter Token on This Device" when signed out.
+                try await withAsyncWindow(root: UINavigationController(rootViewController: SubscriptionAccountController(accountID: ocFile.objectId))) { _, root in
+                    let page = try #require((root as? UINavigationController)?.topViewController)
+                    page.loadViewIfNeeded()
+                    @MainActor func pageTexts() -> [String] { Self.texts(page.view) }
+                    #expect(pageTexts().contains("Studio Workspace"))
+                    #expect(pageTexts().contains(String(localized: "Using OpenCode Go")))
+                    #expect(pageTexts().contains(String(localized: "Models you turn off don't appear in the model menu. The model list comes from \("OpenCode") and updates automatically.")))
+                    _ = await source.signOut(accountID: ocFile.objectId)
+                    try await ConvTest.waitUntil(timeout: .seconds(10)) { pageTexts().contains(String(localized: "Enter Token on This Device")) }
+                }
+            }
         }
     }
 

@@ -106,6 +106,15 @@ enum SubscriptionProvider: String, CaseIterable, Sendable {
         case .openCodeGo: URL(string: "https://opencode.ai/console")!
         }
     }
+
+    func consoleHostDisplay(region: KimiCodeRegion? = nil) -> String {
+        switch self {
+        case .chatGPT: "chatgpt.com/settings/usage"
+        case .openRouter: "openrouter.ai/settings/keys"
+        case .kimiCode: (region ?? .defaultRegion).consoleHostDisplay
+        case .openCodeGo: "opencode.ai/console"
+        }
+    }
 }
 
 /// The id a model of a subscription has everywhere in FlowDown (default model, conversations, Shortcuts). It is made of

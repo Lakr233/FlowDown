@@ -143,13 +143,30 @@ enum SubscriptionModels {
         if account.provider == SubscriptionProvider.kimiCode.rawValue,
            let region = account.account.region.flatMap(KimiCodeRegion.init(rawValue:))
         {
-            let label = region == .china ? String(localized: "China Mainland") : String(localized: "Global")
+            let label = region.localizedTitle
             let duplicate = sameProvider.filter {
                 $0.account.region == account.account.region && $0.account.email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             }.count > 1
             return duplicate ? "\(label) #\(account.objectId.prefix(4))" : label
         }
         return String(account.objectId.prefix(6))
+    }
+
+    static func accountDisplayLabel(for account: SubscriptionAccountInfo, among accounts: [SubscriptionAccountInfo]) -> String? {
+        let sameProvider = accounts.filter { $0.provider == account.provider }
+        guard sameProvider.count > 1 else { return nil }
+        if let email = account.email.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+            let duplicate = sameProvider.filter { $0.email.trimmingCharacters(in: .whitespacesAndNewlines) == email }.count > 1
+            return duplicate ? "\(email) #\(account.id.prefix(4))" : email
+        }
+        if account.provider == .kimiCode, let region = account.region {
+            let label = region.localizedTitle
+            let duplicate = sameProvider.filter {
+                $0.region == account.region && $0.email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }.count > 1
+            return duplicate ? "\(label) #\(account.id.prefix(4))" : label
+        }
+        return String(account.id.prefix(6))
     }
 
     static func hostLabel(for account: ManagedModelFile, among accounts: [ManagedModelFile]) -> String {

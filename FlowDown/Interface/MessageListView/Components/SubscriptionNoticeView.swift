@@ -106,12 +106,8 @@ struct SubscriptionNotice: Hashable {
             if provider.isBrowserSignIn {
                 Task { await source.signIn(to: provider, accountID: accountID, from: controller) }
             } else {
-                let page = SubscriptionAccountController(accountID: accountID)
-                if let navigation = controller.navigationController {
-                    navigation.pushViewController(page, animated: true)
-                } else {
-                    controller.present(FadeBarNavigationController(rootViewController: page), animated: true)
-                }
+                let region = source.account(accountID)?.region
+                Task { await source.updateToken(accountID: accountID, provider: provider, region: region, from: controller) }
             }
         }
     }

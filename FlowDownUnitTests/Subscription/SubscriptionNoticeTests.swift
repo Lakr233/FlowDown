@@ -135,8 +135,23 @@ struct SubscriptionNoticeTests {
     @Test(arguments: [280, 390, 744] as [CGFloat], [14, 17, 53] as [CGFloat]) @MainActor
     func `nothing of the notice is cut, and title, text and button come one after the other`(width: CGFloat, fontSize: CGFloat) async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
-        for code in [Failure.usageLimitCode, Failure.signInExpiredCode] {
-            let notice = try #require(SubscriptionNotice(code: code, modelID: T.chat))
+        let cases: [(SubscriptionError, String)] = [
+            (.usageLimitReached(.chatGPT), T.chat),
+            (.signInExpired(.chatGPT), T.chat),
+            (.balanceOrLimitReached(.openRouter), SubscriptionModelID(accountID: "ACC-OR", modelIdentifier: "vendor/m").id),
+            (.signInExpired(.openRouter), SubscriptionModelID(accountID: "ACC-OR", modelIdentifier: "vendor/m").id),
+            (.usageLimitReached(.kimiCode), SubscriptionModelID(accountID: "ACC-KIMI", modelIdentifier: "k3.2-flash").id),
+            (.signInExpired(.kimiCode), SubscriptionModelID(accountID: "ACC-KIMI", modelIdentifier: "k3.2-flash").id),
+            (.usageLimitReached(.openCodeGo), SubscriptionModelID(accountID: "ACC-OC", modelIdentifier: "gpt-6-luna").id),
+            (.subscriptionUnavailable(.openCodeGo), SubscriptionModelID(accountID: "ACC-OC", modelIdentifier: "gpt-6-luna").id),
+            (.signInExpired(.openCodeGo), SubscriptionModelID(accountID: "ACC-OC", modelIdentifier: "gpt-6-luna").id),
+        ]
+        for (error, modelID) in cases {
+            let code = try #require(Failure.code(of: error))
+            let notice = try #require(SubscriptionNotice(code: code, modelID: modelID))
+            #expect(!notice.title.contains("·") && !notice.title.contains("•"))
+            #expect(!notice.message.contains("·") && !notice.message.contains("•"))
+            #expect(!notice.action.title.contains("·") && !notice.action.title.contains("•"))
             var theme = MessageListView().theme
             theme.fonts.body = .systemFont(ofSize: fontSize)
             theme.fonts.footnote = .systemFont(ofSize: fontSize * 0.8)
@@ -159,6 +174,60 @@ struct SubscriptionNoticeTests {
     }
 
     // MARK: Button
+
+    @Test(.timeLimit(.minutes(1))) @MainActor
+    func `token provider expired notice opens Update Token alert directly and skips alert once updated`() async throws {
+        try await SyncedDevice.with("notice-token-update") { device in
+            SyncSettings.setSyncEnabled(false)
+            let erase = SubscriptionAccountStore.eraseCredentials
+            let (defaults, suite) = try StorageUnitTestSupport.makeDefaults("NoticeTokenSignIns")
+            let previousShared = SubscriptionAccountSource.shared
+            var told: [String] = []
+            Indicator.presentObserver = { title, _ in told.append(title) }
+            defer {
+                SubscriptionAccountSource.shared = previousShared
+                SubscriptionAccountStore.eraseCredentials = erase
+                Indicator.presentObserver = nil
+                defaults.removePersistentDomain(forName: suite)
+            }
+            try await T.with(accounts: []) { manager in
+                let server = KimiCodeSubscriptionTests.FakeKimiServer()
+                let credentials = SubscriptionCredentialMemoryStore()
+                let sessions = SubscriptionSessions(store: credentials, kimiCodeClient: server.client)
+                let signIn = SubscriptionSignIn(sessions: sessions, presenter: ChatGPTTestBrowser { _ in }, notifications: NotificationCenter())
+                let source = SubscriptionAccountSource(sessions: sessions, signIn: signIn, defaults: defaults)
+                source.connect(to: manager)
+                SubscriptionAccountSource.shared = source
+                _ = try await device.launch()
+
+                let connected = try await source.connectToken(to: .kimiCode, token: "sk-kimi-1", region: .global)
+                let modelID = SubscriptionModelID(accountID: connected.accountID, modelIdentifier: "k3.2-flash").id
+                let code = try #require(Failure.code(of: SubscriptionError.signInExpired(.kimiCode)))
+
+                try await withAsyncWindow { _, controller in
+                    // Notice dated after last sign-in: opens secure "Update Token" UIAlertController directly.
+                    let expired = try #require(SubscriptionNotice(code: code, modelID: modelID, date: Date()))
+                    #expect(expired.action.title == String(localized: "Update Token"))
+                    expired.act(from: controller)
+                    try await ConvTest.waitUntil(timeout: .seconds(5)) { controller.presentedViewController is UIAlertController }
+                    let alert = try #require(controller.presentedViewController as? UIAlertController)
+                    #expect(alert.title == String(localized: "Update Token"))
+                    #expect(alert.textFields?.first?.isSecureTextEntry == true)
+                    #expect(alert.actions.map(\.title) == [String(localized: "Cancel"), String(localized: "Continue")])
+                    alert.dismiss(animated: false)
+                    try await ConvTest.waitUntil(timeout: .seconds(5)) { controller.presentedViewController == nil }
+
+                    // After updating token, a notice from before the update shows "Signed In" instead of alerting.
+                    let beforeUpdate = Date().addingTimeInterval(-10)
+                    _ = try await source.connectToken(to: .kimiCode, token: "sk-kimi-2", region: .global, accountID: connected.accountID)
+                    let staleNotice = try #require(SubscriptionNotice(code: code, modelID: modelID, date: beforeUpdate))
+                    staleNotice.act(from: controller)
+                    #expect(told == [String(localized: "Signed In")])
+                    #expect(controller.presentedViewController == nil)
+                }
+            }
+        }
+    }
 
     @Test(.timeLimit(.minutes(1))) @MainActor
     func `the button of an ended sign-in opens the page, and not again once somebody signed in`() async throws {

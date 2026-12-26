@@ -273,8 +273,13 @@ struct CloudModelProviderPresetTests {
         #expect(providerActions.count == 20 && providerActions.map(\.title) == presets.map(\.name) && providerActions.allSatisfy { $0.image == nil })
         let subscriptionMenu = try #require(cloudMenu.children.last as? UIMenu)
         #expect(subscriptionMenu.title == String(localized: "Use Existing Subscription") && subscriptionMenu.image == UIImage(systemName: "person.crop.circle"))
-        #expect(subscriptionMenu.children.map(\.title) == SubscriptionProvider.allCases.map(\.title))
-        for title in [emptyAction.title, externalMenu.title, subscriptionMenu.title] + providerActions.map(\.title) { checkCopy(title) }
+        let subscriptionActions = try subscriptionMenu.children.map { try #require($0 as? UIAction) }
+        #expect(subscriptionActions.map(\.title) == ["ChatGPT", "OpenRouter", "Kimi Code", "OpenCode Go"])
+        #expect(subscriptionActions.allSatisfy { $0.image != nil })
+        for (action, provider) in zip(subscriptionActions, SubscriptionProvider.allCases) {
+            #expect(action.title == provider.title && action.image == provider.page.icon)
+        }
+        for title in [emptyAction.title, externalMenu.title, subscriptionMenu.title] + providerActions.map(\.title) + subscriptionActions.map(\.title) { checkCopy(title) }
     }
 
     @Test

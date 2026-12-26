@@ -27,11 +27,13 @@ final class SubscriptionAccountController: SettingPageController {
             .removeDuplicates().dropFirst().ensureMainThread()
             .sink { [weak self] in if $0 != nil { self?.refreshUI() } }.store(in: &cancellables)
         observePopWhenRemoved(accounts, contains: { [accountID] in $0.contains { $0.id == accountID } }, storeIn: &cancellables)
-        Task { [weak self, accountID] in
-            do { try await SubscriptionAccountSource.shared.refreshModels(of: accountID) } catch {
-                guard let self, SubscriptionAccountSource.shared.account(accountID)?.models.isEmpty == true else { return }
-                listFailure = error.localizedDescription
-                refreshUI()
+        if SubscriptionAccountSource.shared.account(accountID)?.provider.usesOnDemandCatalog != true {
+            Task { [weak self, accountID] in
+                do { try await SubscriptionAccountSource.shared.refreshModels(of: accountID) } catch {
+                    guard let self, SubscriptionAccountSource.shared.account(accountID)?.models.isEmpty == true else { return }
+                    listFailure = error.localizedDescription
+                    refreshUI()
+                }
             }
         }
     }
@@ -49,35 +51,62 @@ final class SubscriptionAccountController: SettingPageController {
         let provider = account.provider
 
         addHeader("Account")
-        addTextRow(icon: "person.crop.circle", title: "\(account.email.nilIfEmpty ?? provider.title)", description: account.problem.map { "\($0)" } ?? "Using \(provider.title) Plan")
+        let statusDescription = account.problem ?? account.accountStatusText
+        addTextRow(icon: "person.crop.circle", title: "\(account.email.nilIfEmpty ?? provider.title)", description: "\(statusDescription)")
         if account.state != .signedIn {
-            addActionRow(icon: "person.badge.key", title: "Sign In on This Device", description: "Your sign-in isn't synced. Sign in once on each device.") { controller in
-                Task { await SubscriptionAccountSource.shared.signIn(to: provider, accountID: account.id, from: controller) }
+            if provider.isTokenSignIn {
+                addActionRow(icon: "person.badge.key", title: "Enter Token on This Device", description: "Your authorization token isn't synced. Enter it once on each device.") { controller in
+                    Task { await SubscriptionAccountSource.shared.updateToken(for: account, from: controller) }
+                }
+            } else {
+                addActionRow(icon: "person.badge.key", title: "Sign In on This Device", description: "Your sign-in isn't synced. Sign in once on each device.") { controller in
+                    Task { await SubscriptionAccountSource.shared.signIn(to: provider, accountID: account.id, from: controller) }
+                }
             }
         }
-        addActionRow(icon: "chart.bar", title: "Manage Usage", description: "View your usage or adjust FlowDown's limit in \(provider.title) settings.") { controller in
+        addActionRow(icon: "chart.bar", title: "Manage Usage", description: provider.page.manageUsageDescription) { controller in
             SubscriptionAccountSource.manageUsage(of: account, from: controller)
         }
 
         addHeader("Models")
-        for model in account.models {
-            addRow(ConfigurableToggleActionView().with {
-                $0.configure(icon: .modelCloud)
-                $0.configure(title: "\(model.name)")
-                $0.configure(description: "\(model.capabilitiesText)")
-                $0.switchView.accessibilityLabel = model.name
-                $0.boolValue = model.isOn
-                $0.actionBlock = { SubscriptionAccountSource.shared.setModel(model.id, isOn: $0, accountID: account.id) }
-            })
+        if provider.usesOnDemandCatalog {
+            let enabledModels = account.models.filter(\.isOn)
+            for model in enabledModels {
+                addRow(ConfigurableToggleActionView().with {
+                    $0.configure(icon: .modelCloud)
+                    $0.configure(title: "\(model.name)")
+                    $0.configure(description: "\(model.capabilitiesText)")
+                    $0.switchView.accessibilityLabel = model.name
+                    $0.boolValue = model.isOn
+                    $0.actionBlock = { SubscriptionAccountSource.shared.setModel(model.id, isOn: $0, accountID: account.id) }
+                })
+            }
+            if enabledModels.isEmpty {
+                addFooter("No models enabled yet. Tap Choose Models below to select models.")
+            }
+            addActionRow(icon: "checklist", title: "Choose Models", description: "Browse and enable models from OpenRouter.") { controller in
+                controller.navigationController?.pushViewController(SubscriptionModelPickerController(accountID: account.id), animated: true)
+            }
+        } else {
+            for model in account.models {
+                addRow(ConfigurableToggleActionView().with {
+                    $0.configure(icon: .modelCloud)
+                    $0.configure(title: "\(model.name)")
+                    $0.configure(description: "\(model.capabilitiesText)")
+                    $0.switchView.accessibilityLabel = model.name
+                    $0.boolValue = model.isOn
+                    $0.actionBlock = { SubscriptionAccountSource.shared.setModel(model.id, isOn: $0, accountID: account.id) }
+                })
+            }
+            if account.models.isEmpty, let listFailure { addRawFooter(listFailure, separator: false) }
         }
-        if account.models.isEmpty, let listFailure { addRawFooter(listFailure, separator: false) }
-        addFooter("Models you turn off don't appear in the model menu. The model list comes from \(provider.title) and updates automatically.")
+        addFooter(provider.page.modelsFooter)
 
         addHeader("Sign-In")
         if account.state == .signedIn {
-            addActionRow(icon: "rectangle.portrait.and.arrow.right", title: "Sign Out", description: "Sign out on this device. The account and its models are kept.") { controller in
+            addActionRow(icon: "rectangle.portrait.and.arrow.right", title: "Sign Out", description: provider.page.signOutRowDescription) { controller in
                 controller.presentSettingAlert(
-                    title: "Sign Out?", message: "You'll need to sign in again to use these models on this device.",
+                    title: "Sign Out?", message: provider.page.signOutConfirmMessage,
                     confirmTitle: "Sign Out", cancelTitle: "Cancel",
                     onConfirm: { SubscriptionAccountSource.shared.signOut(account, from: controller) },
                 )
