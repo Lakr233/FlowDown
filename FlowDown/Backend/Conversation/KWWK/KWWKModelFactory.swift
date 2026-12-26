@@ -201,15 +201,16 @@ enum KWWKModelFactory {
     /// The agent around one model (a cloud model, or one the bridge runs): no compaction (it rewrites history), no tool
     /// catalog (it changes the tools and the system prompt as tools load; `AgentState.toolCatalog` stays nil), no thinking
     /// level, no session id (see `streamFn`), FlowDown's `convertToLlm`, one attempt per turn (`providerAttempts`).
+    /// `keepsSealedReasoning`: see `KWWKRequestPasses.isSealedReasoning`.
     static func agentOptions(
         model: KWWKAI.Model, capabilities: Set<ModelCapabilities>, registry: APIRegistry, systemPrompt: String,
-        messages: [KWWKAI.Message], tools: [AgentTool],
+        messages: [KWWKAI.Message], tools: [AgentTool], keepsSealedReasoning: Bool = false,
     ) -> AgentOptions {
         AgentOptions(
             initialState: AgentInitialState(systemPrompt: systemPrompt, model: model, thinkingLevel: .off, tools: tools, messages: messages),
             streamFn: streamFn(registry: registry),
             maxProviderAttempts: providerAttempts,
-            convertToLlm: KWWKRequestPasses.convertToLlm(capabilities: capabilities),
+            convertToLlm: KWWKRequestPasses.convertToLlm(capabilities: capabilities, keepsSealedReasoning: keepsSealedReasoning),
             compaction: nil,
         )
     }

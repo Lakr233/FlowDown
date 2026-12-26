@@ -12,16 +12,32 @@ enum KWWKRequestPasses {
 
     /// `AgentOptions.convertToLlm` for a model with `capabilities` (`.visual` for the generated images, `.preservedThinking`
     /// for thinking): the generated images of a live transcript as the file sends them, then the passes.
-    static func convertToLlm(capabilities: Set<ModelCapabilities>) -> ConvertToLlmHook {
+    static func convertToLlm(capabilities: Set<ModelCapabilities>, keepsSealedReasoning: Bool = false) -> ConvertToLlmHook {
         let preservesThinking = capabilities.contains(.preservedThinking)
-        return { messages in apply(await replacingGeneratedImages(messages, capabilities: capabilities), preservesThinking: preservesThinking) }
+        return { messages in
+            apply(
+                await replacingGeneratedImages(messages, capabilities: capabilities), preservesThinking: preservesThinking,
+                keepsSealedReasoning: keepsSealedReasoning,
+            )
+        }
     }
 
     /// The passes in today's order: failed turns as their rows are sent, adjacent assistants merged, a result for every
-    /// call, and thinking removed for a model that does not take it back.
-    static func apply(_ messages: [KWWKAI.Message], preservesThinking: Bool) -> [KWWKAI.Message] {
+    /// call, and thinking removed for a model that does not take it back, except sealed reasoning with `keepsSealedReasoning`.
+    static func apply(_ messages: [KWWKAI.Message], preservesThinking: Bool, keepsSealedReasoning: Bool = false) -> [KWWKAI.Message] {
         let sent = ensuringToolResults(mergingAdjacentAssistants(rewritingFailedTurns(messages)))
-        return preservesThinking ? sent : strippingThinking(sent)
+        return preservesThinking ? sent : strippingThinking(sent, exceptSealed: keepsSealedReasoning)
+    }
+
+    /// Whether a thinking block carries a reasoning item of the Responses API with its sealed text. A server that keeps no
+    /// copy of a reply (`store: false`) gives a model its own reasoning back only when the next request of the turn, the one
+    /// with the tool results, brings the item along. Only the turn that is running has such blocks: the conversation file
+    /// keeps the readable text alone.
+    static func isSealedReasoning(_ thinking: KWWKAI.ThinkingContent) -> Bool {
+        guard let signature = thinking.thinkingSignature, signature.hasPrefix("{"),
+              let item = (try? JSONSerialization.jsonObject(with: Data(signature.utf8))) as? [String: Any]
+        else { return false }
+        return item["type"] as? String == "reasoning" && (item["encrypted_content"] as? String)?.isEmpty == false
     }
 
     /// Projects generated images (`AssistantBlock.image`, yellowplushq/kwwk#392) out of `.assistant` turns at request
@@ -132,12 +148,15 @@ enum KWWKRequestPasses {
     /// Today sends reasoning back only to a model with `.preservedThinking`; kwwk sends every signed thinking block.
     /// An assistant turn that held only thinking (for example, thinking + generated images with no text) is omitted once
     /// thinking is stripped so no empty assistant message goes out on the wire.
-    static func strippingThinking(_ messages: [KWWKAI.Message]) -> [KWWKAI.Message] {
-        messages.compactMap { message in
+    static func strippingThinking(_ messages: [KWWKAI.Message], exceptSealed: Bool = false) -> [KWWKAI.Message] {
+        func isStripped(_ block: KWWKAI.AssistantBlock) -> Bool {
+            guard case let .thinking(thinking) = block else { return false }
+            return !(exceptSealed && isSealedReasoning(thinking))
+        }
+        return messages.compactMap { message in
             guard case var .assistant(turn) = message else { return message }
-            let hadThinking = turn.content.contains { if case .thinking = $0 { true } else { false } }
-            guard hadThinking else { return message }
-            turn.content.removeAll { if case .thinking = $0 { true } else { false } }
+            guard turn.content.contains(where: isStripped) else { return message }
+            turn.content.removeAll(where: isStripped)
             return turn.content.isEmpty ? nil : .assistant(turn)
         }
     }

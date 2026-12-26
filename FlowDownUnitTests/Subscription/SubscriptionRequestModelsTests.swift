@@ -1,0 +1,171 @@
+@testable import ChatClientKit
+import Combine
+@preconcurrency @testable import FlowDown
+import Foundation
+import KWWKAI
+@testable import Storage
+import Testing
+
+/// `SubscriptionModels` and what `ModelManager` does with one: known by its id everywhere, in no list that is exported,
+/// shared or chosen from.
+@Suite(.serialized, .globalAppState)
+struct SubscriptionRequestModelsTests {
+    typealias T = SubscriptionTest
+
+    init() async throws { try await FlowDownTestContext.shared.ensureBootstrappedEnvironment() }
+
+    // MARK: Models
+
+    @Test
+    func `a model is what its account's file says of it`() throws {
+        let account = T.account()
+        #expect(SubscriptionModels.models(of: account).map(\.id) == [T.chat])
+        #expect(SubscriptionModels.models(of: account, keeping: T.off.lowercased()).map(\.id) == [T.chat, T.off])
+        let model = try #require(SubscriptionModels.model(T.chat, in: [account]))
+        #expect(model.model_identifier == "gpt-6.1-sol" && model.name == "GPT-6.1 Sol" && model.endpoint == "https://api.openai.com/v1/responses")
+        #expect(model.response_format == .responses && model.context == .long_200k && model.capabilities == [.visual, .tool, .developerRole])
+        #expect(model.token.isEmpty && model.headers.isEmpty && model.bodyFields.isEmpty && model.model_list_endpoint.isEmpty)
+        #expect(model == SubscriptionModels.model(T.chat, in: [account]), "the same one each time, so nothing sees a change")
+        #expect(model.modelDisplayName == "GPT-6.1 Sol" && model.modelFullName == "gpt-6.1-sol@ChatGPT" && model.auxiliaryIdentifier == "@ChatGPT")
+
+        #expect(SubscriptionModels.model(T.off, in: [account])?.name == "GPT-6.1 mini", "a conversation may still name a model that is off")
+        #expect(SubscriptionModels.model(T.chat.lowercased(), in: [account])?.id == T.chat)
+        #expect(SubscriptionModels.model(T.chat, in: []) == nil)
+        #expect(SubscriptionModels.model(SubscriptionModelID(accountID: T.accountID, modelIdentifier: "gone").id, in: [account]) == nil)
+        for id in ["fdmm.", "fdmm.x", "fdmm..y", UUID().uuidString, ""] { #expect(SubscriptionModels.model(id, in: [account]) == nil) }
+        #expect(SubscriptionModels.models(of: T.account(provider: "another")).isEmpty)
+    }
+
+    @Test(arguments: [
+        (nil, ModelContextLength.long_200k), (0, .long_200k), (1000, .short_4k), (4000, .short_4k), (128_000, .long_100k), (199_999, .long_100k), (200_000, .long_200k),
+        (400_000, .long_200k), (1_050_000, .huge_1m),
+    ] as [(Int?, ModelContextLength)])
+    func `the context is the longest one FlowDown has that fits`(tokens: Int?, expected: ModelContextLength) {
+        #expect(SubscriptionModels.contextLength(tokens) == expected)
+    }
+
+    @Test @MainActor
+    func `the model manager knows it by its id`() async throws {
+        try await T.with { manager in
+            #expect(manager.cloudModel(identifier: T.chat)?.id == T.chat && manager.cloudModel(identifier: T.off)?.id == T.off)
+            #expect(manager.modelCapabilities(identifier: T.chat) == [.visual, .tool, .developerRole] && manager.modelContextLength(identifier: T.chat) == 200_000)
+            #expect(manager.modelName(identifier: T.chat) == "gpt-6.1-sol@ChatGPT" && manager.responseFormat(for: T.chat) == .responses)
+            #expect(manager.subscriptionModels().map(\.id) == [T.chat])
+            #expect(KWWKModelRegistry.route(for: T.chat) == .cloud(T.chat) && KWWKModelRegistry.model(for: T.chat)?.provider == "fd.\(T.chat)")
+            #expect(manager.cloudModelSecretStatus(for: T.chat) == .available && !manager.isMissingSecret(forCloudModel: T.chat))
+            try manager.ensureCloudModelSecretAvailable(for: T.chat)
+        }
+        #expect(ModelManager.shared.cloudModel(identifier: T.chat) == nil, "without an account there is none")
+    }
+
+    @Test @MainActor
+    func `a device that is not signed in says so`() async throws {
+        let problem = SubscriptionError.signInRequired(.chatGPT)
+        try await T.with(problem: problem) { manager in
+            #expect(manager.cloudModel(identifier: T.chat) != nil, "the model is there, only no request can go out")
+            #expect(manager.cloudModelSecretStatus(for: T.chat) == .missingOnDevice && manager.isMissingSecret(forCloudModel: T.chat))
+            #expect(manager.missingSecretMessage(forCloudModel: T.chat) == problem.errorDescription)
+            #expect(throws: problem) { try manager.ensureCloudModelSecretAvailable(for: T.chat) }
+        }
+    }
+
+    // MARK: Lists
+
+    @Test @MainActor
+    func `it is in no list, and nothing writes, exports or copies it as a cloud model`() async throws {
+        try await T.with { manager in
+            let before = manager.cloudModels.value.map(\.id)
+            func expectUnchanged(_ what: Comment) {
+                #expect(manager.cloudModels.value.map(\.id) == before, what)
+                #expect(manager.cloudModel(identifier: T.chat)?.name == "GPT-6.1 Sol", what)
+            }
+            let model = try #require(manager.cloudModel(identifier: T.chat))
+            #expect(!before.contains(T.chat))
+            manager.insertCloudModel(model)
+            expectUnchanged("inserted")
+            manager.editCloudModel(identifier: T.chat, updatesSecrets: true) { $0.update(\.name, to: "Other") }
+            expectUnchanged("edited")
+            manager.updateResponseFormat(for: T.chat, to: .chatCompletions)
+            expectUnchanged("another format")
+            manager.removeCloudModel(identifier: T.chat)
+            expectUnchanged("removed")
+            #expect(ModelActions.duplicateCloud(identifier: T.chat, insertCopy: true) == nil)
+            expectUnchanged("duplicated")
+            #expect(throws: (any Error).self) { try manager.exportCloudModelData(identifier: T.chat) }
+            var list: [String]?
+            manager.fetchModelList(identifier: T.chat) { list = $0 }
+            #expect(list == [], "nothing asks a server for the list with an empty token")
+
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("subscription-app-group-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            manager.dumpEligibleModelsToAppGroup(into: folder)
+            let shared = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            #expect(shared.count == before.count && !shared.contains { $0.lowercased().contains(SubscriptionModelID.prefix) }, "\(shared)")
+            for _ in 1 ... 20 { #expect(manager.automaticSelectionCandidate()?.hasPrefix(SubscriptionModelID.prefix) != true) }
+        }
+    }
+
+    // MARK: Default Model
+
+    @Test @MainActor
+    func `the default model stays while its account is there or only not here yet`() async throws {
+        typealias ID = ModelManager.ModelIdentifier
+        try await T.with { manager in
+            ID.defaultModelForConversation = T.chat
+            #expect(ID.defaultModelForConversation == T.chat && ID.availableDefaultModel == T.chat)
+            ID.defaultModelForConversation = T.off
+            #expect(ID.availableDefaultModel == T.off, "turned off in the list, still the one chosen")
+
+            for accounts in [[], [T.account(models: [])], [T.account(provider: "another")]] {
+                manager.subscriptionAccounts = { accounts }
+                manager.checkDefaultModels()
+                #expect(ID.defaultModelForConversation == T.off && ID.availableDefaultModel == "", "kept, and not used meanwhile")
+            }
+            manager.subscriptionAccounts = { [T.account()] }
+            #expect(ID.availableDefaultModel == T.off)
+
+            // The provider offers it no longer.
+            manager.subscriptionAccounts = { [T.account(models: [.init(identifier: "gpt-7", name: "", capabilities: [], contextLength: nil)])] }
+            manager.checkDefaultModels()
+            #expect(ID.defaultModelForConversation == "")
+        }
+    }
+
+    @Test @MainActor
+    func `removing an account takes back the choice of its model and no other`() async throws {
+        typealias ID = ModelManager.ModelIdentifier
+        try await T.with { manager in
+            ID.defaultModelForConversation = T.chat
+            manager.clearDefaultModel(ofSubscriptionAccount: UUID().uuidString)
+            #expect(ID.defaultModelForConversation == T.chat)
+            manager.subscriptionAccounts = { [] }
+            manager.clearDefaultModel(ofSubscriptionAccount: T.accountID.lowercased())
+            #expect(ID.defaultModelForConversation == "")
+            ID.defaultModelForConversation = PrivateCloudComputeCenter.modelIdentifier
+            manager.clearDefaultModel(ofSubscriptionAccount: T.accountID)
+            #expect(ID.defaultModelForConversation == PrivateCloudComputeCenter.modelIdentifier)
+        }
+    }
+
+    // MARK: Shortcuts
+
+    @Test @MainActor
+    func `Shortcuts lists it and runs it when it is chosen, and never takes it on its own`() async throws {
+        typealias ID = ModelManager.ModelIdentifier
+        try await T.with { manager in
+            ID.defaultModelForConversation = ""
+            var snapshot = ShortcutsModelCatalog.Snapshot.live()
+            let entity = try #require(ShortcutsModelCatalog.availableModels(from: snapshot, source: .cloud).first { $0.id == T.chat })
+            #expect(entity.displayName == "gpt-6.1-sol@ChatGPT" && entity.matches("GPT-6.1 Sol"))
+            #expect(!ShortcutsModelCatalog.isModelAvailable(T.off, in: snapshot) && !ShortcutsModelCatalog.availableModels(from: snapshot, source: .local).contains { $0.id == T.chat })
+            #expect(try ShortcutsModelCatalog.resolveModelIdentifier(explicit: entity, in: snapshot) == T.chat)
+
+            (snapshot.cloudModels, snapshot.localModels, snapshot.appleIntelligenceEnabled, snapshot.privateCloudComputeEnabled) = ([], [], false, false)
+            #expect(throws: ShortcutError.self) { try ShortcutsModelCatalog.resolveModelIdentifier(explicit: nil, in: snapshot) }
+            ID.defaultModelForConversation = T.off
+            snapshot = .live()
+            #expect(try ShortcutsModelCatalog.resolveModelIdentifier(explicit: nil, in: snapshot) == T.off)
+            _ = manager
+        }
+    }
+}
