@@ -168,6 +168,8 @@ enum ShortcutsModelCatalog {
         var privateCloudComputeEnabled: Bool
         var isPrivateCloudComputeAvailable: Bool
         var modelNameResolver: (ModelManager.ModelIdentifier) -> String
+        /// Models of a subscription people can choose. Never the one taken when nobody chose.
+        var subscriptionModels: [CloudModel] = []
 
         var activeOnDeviceAppleIntelligenceID: ModelManager.ModelIdentifier? {
             guard appleIntelligenceEnabled, isOnDeviceAppleIntelligenceAvailable, let id = onDeviceAppleIntelligenceIdentifier, !id.isEmpty else { return nil }
@@ -183,10 +185,11 @@ enum ShortcutsModelCatalog {
             } else {
                 (nil, nil)
             }
+            let defaultModel = ModelManager.ModelIdentifier.defaultModelForConversation
             return Snapshot(
                 localModels: manager.localModels.value,
                 cloudModels: manager.cloudModels.value,
-                defaultModelForConversation: ModelManager.ModelIdentifier.defaultModelForConversation,
+                defaultModelForConversation: defaultModel,
                 appleIntelligenceEnabled: manager.appleIntelligenceEnabled,
                 isOnDeviceAppleIntelligenceAvailable: PrivateCloudComputeCenter.shared.isOnDeviceModelAvailable,
                 onDeviceAppleIntelligenceIdentifier: onDevice.0,
@@ -194,6 +197,8 @@ enum ShortcutsModelCatalog {
                 privateCloudComputeEnabled: manager.privateCloudComputeEnabled,
                 isPrivateCloudComputeAvailable: PrivateCloudComputeCenter.shared.isAvailable,
                 modelNameResolver: { manager.modelName(identifier: $0) },
+                // The default one also while it is off: another model in its place would be a choice nobody made.
+                subscriptionModels: manager.subscriptionModels(keeping: defaultModel),
             )
         }
     }
@@ -219,7 +224,7 @@ enum ShortcutsModelCatalog {
             }
         }
         if source == .all || source == .cloud {
-            for model in snapshot.cloudModels where !model.id.isEmpty && !model.model_identifier.isEmpty && entities[model.id] == nil {
+            for model in snapshot.cloudModels + snapshot.subscriptionModels where !model.id.isEmpty && !model.model_identifier.isEmpty && entities[model.id] == nil {
                 let name = snapshot.modelNameResolver(model.id)
                 insert(model.id, name: name, source: .cloud, keywords: [model.model_identifier, model.id, name, model.endpoint, model.name])
             }

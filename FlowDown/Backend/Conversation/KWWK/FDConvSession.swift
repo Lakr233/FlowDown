@@ -2732,6 +2732,7 @@ final class FDConvSession: @unchecked Sendable {
         let registry = await KWWKModelRegistry.registry(cloudModels: cloudModels, tools: bridge.definitions, client: httpClient, manager: manager)
         var options = KWWKModelFactory.agentOptions(
             model: model, capabilities: capabilities, registry: registry, systemPrompt: output.systemPrompt, messages: output.messages, tools: [],
+            keepsSealedReasoning: SubscriptionModels.isSubscriptionModel(modelID),
         )
         bridge.install(into: &options)
         installTrim(
@@ -3128,7 +3129,7 @@ final class FDConvSession: @unchecked Sendable {
         for block in reply.content {
             switch block {
             case let .thinking(thinking):
-                content.append(.thinking(PIThinkingContent(thinking: thinking.thinking, thinkingSignature: thinking.thinkingSignature, redacted: thinking.redacted)))
+                content.append(.thinking(Self.stored(thinking, modelID: turn.modelID)))
             case let .text(text):
                 content.append(.text(PITextContent(text: ConversationSession.resolveReferences(in: text.text, with: links), textSignature: text.textSignature)))
             case let .toolCall(call):
@@ -3347,6 +3348,13 @@ final class FDConvSession: @unchecked Sendable {
         }
     }
 
+    /// A reply's thinking as the file keeps it. The sealed reasoning of a subscription's model stays out: it is large, only
+    /// the provider can read it, and a later turn does not send it (`KWWKRequestPasses.isSealedReasoning`).
+    private static func stored(_ thinking: KWWKAI.ThinkingContent, modelID: ModelManager.ModelIdentifier) -> PIThinkingContent {
+        let isLeftOut = SubscriptionModels.isSubscriptionModel(modelID) && KWWKRequestPasses.isSealedReasoning(thinking)
+        return PIThinkingContent(thinking: thinking.thinking, thinkingSignature: isLeftOut ? nil : thinking.thinkingSignature, redacted: thinking.redacted)
+    }
+
     private static func interrupted(
         _ reply: KWWKAI.AssistantMessage, modelID: ModelManager.ModelIdentifier,
         thinkingDuration: TimeInterval, imageBlocks: [PIContentBlock] = [],
@@ -3355,7 +3363,7 @@ final class FDConvSession: @unchecked Sendable {
         for block in reply.content {
             switch block {
             case let .thinking(thinking) where !thinking.thinking.isEmpty:
-                content.append(.thinking(PIThinkingContent(thinking: thinking.thinking, thinkingSignature: thinking.thinkingSignature, redacted: thinking.redacted)))
+                content.append(.thinking(stored(thinking, modelID: modelID)))
             case let .text(text) where !text.text.isEmpty:
                 content.append(.text(PITextContent(text: text.text, textSignature: text.textSignature)))
             default:

@@ -72,6 +72,11 @@ class ModelManager: NSObject {
     var unpackedPackageProbe: ((URL) -> Void)?
     var localInferenceQueue: LocalInferenceQueue = .shared
     var onDeviceModelPredicate: ((ModelIdentifier) -> Bool)?
+    /// The accounts of subscriptions, whose models `cloudModel(identifier:)` knows and `cloudModels` never holds.
+    var subscriptionAccounts: () -> [ManagedModelFile] = { [] }
+    var subscriptionTokens: (any SubscriptionTokenProviding)?
+    /// Why no request can go out with an account on this device, by its id.
+    var subscriptionStatus: (_ accountID: String) -> SubscriptionError? = { _ in nil }
     var dateProvider: () -> Date = { Date() }
 
     @TypedStorage(key: "Model.Inference.Prompt.Default", defaultValue: PromptType.complete) var defaultPrompt: PromptType
@@ -194,6 +199,7 @@ class ModelManager: NSObject {
     var availableDefaultModel: ModelIdentifier {
         let id = defaultModelForConversation
         guard isFileModel(id) else { return id }
+        if SubscriptionModels.isSubscriptionModel(id) { return cloudModel(identifier: id) == nil ? "" : id }
         let key = id.lowercased()
         let isAvailable = cloudModels.value.contains { $0.id.lowercased() == key } || localModels.value.contains { $0.id.lowercased() == key }
         return isAvailable ? id : ""
@@ -206,6 +212,12 @@ class ModelManager: NSObject {
 
     func clearDefaultModel(ifDeleted identifier: ModelIdentifier) {
         guard !identifier.isEmpty, defaultModelForConversation.lowercased() == identifier.lowercased() else { return }
+        defaultModelForConversation = ""
+    }
+
+    /// For an account someone removed. One that is only not here yet keeps the choice (`waitsForSubscriptionModel`).
+    func clearDefaultModel(ofSubscriptionAccount accountID: String) {
+        guard SubscriptionModelID(defaultModelForConversation)?.accountID.lowercased() == accountID.lowercased() else { return }
         defaultModelForConversation = ""
     }
 
@@ -273,7 +285,7 @@ class ModelManager: NSObject {
         try? FileManager.default.removeItem(at: dir)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let encoder = PropertyListEncoder()
-        for model in cloudModels.value {
+        for model in cloudModels.value where !SubscriptionModels.isSubscriptionModel(model.id) {
             let hydrated = hydratedCloudModel(model)
             guard let data = try? encoder.encode(hydrated) else {
                 assertionFailure()

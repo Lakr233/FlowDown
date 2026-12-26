@@ -241,7 +241,8 @@ extension ModelManager {
         if let model = cloudModel(identifier: identifier) {
             try ensureCloudModelSecretAvailable(for: model.id)
             let endpoint = Self.resolveEndpointComponents(from: model.endpoint)
-            let deps = Self.remoteChatClientDependencies
+            var deps = Self.remoteChatClientDependencies
+            if let client = subscriptionRequestClient(forModel: model.id) { deps.eventSourceFactory = SubscriptionEventSourceFactory(client: client) }
             return switch model.response_format {
             case .chatCompletions: RemoteCompletionsChatClient(model: model.model_identifier, baseURL: endpoint.baseURL, path: endpoint.path, apiKey: model.token, additionalHeaders: model.headers, additionalBodyField: additionalBodyField, dependencies: deps)
             case .responses: RemoteResponsesChatClient(model: model.model_identifier, baseURL: endpoint.baseURL, path: endpoint.path, apiKey: model.token, additionalHeaders: model.headers, additionalBodyField: additionalBodyField, dependencies: deps)
@@ -285,7 +286,11 @@ extension ModelManager {
     func infer(with modelID: ModelIdentifier, maxCompletionTokens: Int? = nil, input: [ChatRequestBody.Message], tools: [ChatRequestBody.Tool]? = nil, toolChoice: ChatRequestBody.ToolChoice? = nil) async throws -> ChatResponse {
         let (client, body) = try makeRequest(modelID: modelID, maxCompletionTokens: maxCompletionTokens, input: input, tools: tools, toolChoice: toolChoice)
         let response = try await withOnDeviceQueue(for: modelID) { try await client.chat(body: body) }
-        if let error = client.collectedErrors, !error.isEmpty { Logger.model.errorFile("model \(modelID) inference collected errors: \(error.count) characters") }
+        if let error = client.collectedErrors, !error.isEmpty {
+            Logger.model.errorFile("model \(modelID) inference collected errors: \(error.count) characters")
+            // The only error a subscription's request collects is the one that ended it, whatever text came before.
+            if SubscriptionModels.isSubscriptionModel(modelID) { throw NSError.localized(error) }
+        }
         return response
     }
 
@@ -344,6 +349,7 @@ extension ModelManager {
         throttleForUI: Bool = true,
     ) async throws -> StreamingInferenceHandle {
         let (client, body) = try makeRequest(modelID: modelID, maxCompletionTokens: maxCompletionTokens, input: input, tools: tools, toolChoice: toolChoice)
+        let failsOnCollectedErrors = failsOnCollectedErrors || SubscriptionModels.isSubscriptionModel(modelID)
         let onDeviceQueue = runsOnDevice(modelID) ? localInferenceQueue : nil
         let (stream, cont) = AsyncThrowingStream.makeStream(of: ChatResponseChunk.self, bufferingPolicy: .unbounded)
         let emitters: (reasoning: BalancedEmitter, text: BalancedEmitter)? = throttleForUI

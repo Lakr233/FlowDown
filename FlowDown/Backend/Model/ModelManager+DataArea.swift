@@ -412,6 +412,7 @@ extension ModelManager {
 
     /// Keeps the user's default model until its deletion marker was seen.
     func shouldDeferDefaultModelReset(for identifier: ModelIdentifier) -> Bool {
+        if SubscriptionModels.isSubscriptionModel(identifier) { return waitsForSubscriptionModel(identifier) }
         let area = dataAreaForCloudModels
         cloudDataArea.syncAreaIfNeeded(area)
         return cloudDataArea.shouldDeferDefaultModelReset(
@@ -441,6 +442,7 @@ extension ModelManager {
 
     /// Live Keychain status check for `identifier`. NEVER caches a missing secret.
     func cloudModelSecretStatus(for identifier: CloudModelIdentifier) -> SmallFileSecretStatus {
+        if SubscriptionModels.isSubscriptionModel(identifier) { return subscriptionProblem(forModel: identifier) == nil ? .available : .missingOnDevice }
         let area = dataAreaForCloudModels
         cloudDataArea.syncAreaIfNeeded(area)
         let lookup = cloudDataArea.file(for: identifier, areaRootPath: area?.rootURL.standardizedFileURL.path)
@@ -542,6 +544,7 @@ extension ModelManager {
     /// Plain localized status shown when a model's expected API key is missing on this device or blocked by an
     /// unconfirmed external endpoint origin change (nil when available or keyless).
     func missingSecretMessage(forCloudModel identifier: CloudModelIdentifier) -> String? {
+        if SubscriptionModels.isSubscriptionModel(identifier) { return subscriptionProblem(forModel: identifier)?.errorDescription }
         if let mismatch = endpointOriginMismatch(for: identifier) {
             return Self.originMismatchMessage(for: mismatch.address)
         }
@@ -558,6 +561,7 @@ extension ModelManager {
     /// Live Keychain guard invoked immediately before sending any request for `identifier`.
     /// Refuses sending with empty credentials when a secret is expected or when the endpoint origin changed externally.
     func ensureCloudModelSecretAvailable(for identifier: ModelIdentifier) throws {
+        if let problem = subscriptionProblem(forModel: identifier) { throw problem }
         if let mismatch = endpointOriginMismatch(for: identifier) {
             throw CloudModelSecretError.endpointOriginChanged(
                 expectedOrigin: mismatch.expectedOrigin,
@@ -578,7 +582,7 @@ extension ModelManager {
     /// Encodes a cloud model for explicit user export (`.fdmodel` XML plist), hydrating `token` and `headers` live
     /// from Keychain so exported files preserve user credentials.
     func exportCloudModelData(identifier: CloudModelIdentifier) throws -> Data {
-        guard let model = cloudModel(identifier: identifier) else {
+        guard let model = cloudModel(identifier: identifier), !SubscriptionModels.isSubscriptionModel(model.id) else {
             throw NSError.localized(String(localized: "Model not found."), domain: "ModelExport")
         }
         let encoder = PropertyListEncoder()
@@ -641,6 +645,14 @@ extension ModelManager {
         return legacyDB.cloudModel(with: identifier)
     }
 
+    /// A subscription's model has no file of its own: what is known of it is in its account's file, which only the account
+    /// store writes.
+    private func refusesWriting(_ identifier: CloudModelIdentifier) -> Bool {
+        guard SubscriptionModels.isSubscriptionModel(identifier) else { return false }
+        Logger.model.errorFile("[SmallFiles] refusing to write \(identifier) as a cloud model: it belongs to a subscription")
+        return true
+    }
+
     func saveCloudModelInDataArea(
         _ model: CloudModel,
         secretPolicy: SmallFileSecretSavePolicy = .updateFromModel,
@@ -648,6 +660,7 @@ extension ModelManager {
         waitsForKey: Bool = false,
     ) {
         model.repairEmptyObjectIdIfNeeded()
+        guard !refusesWriting(model.objectId) else { return }
         let area = dataAreaForCloudModels
         guard area?.access.isReadOnly != true else { return }
         if area == nil, FDConvSession.rootState() != .opening {
@@ -860,6 +873,7 @@ extension ModelManager {
         updatesSecrets: Bool = false,
         block: @escaping (inout CloudModel) -> Void,
     ) {
+        guard !refusesWriting(identifier) else { return }
         let area = dataAreaForCloudModels
         guard area?.access.isReadOnly != true else { return }
         if area == nil, FDConvSession.rootState() != .opening {
@@ -959,6 +973,7 @@ extension ModelManager {
     }
 
     func removeCloudModelInDataArea(identifier: CloudModelIdentifier) {
+        guard !refusesWriting(identifier) else { return }
         let area = dataAreaForCloudModels
         guard area?.access.isReadOnly != true else { return }
         if area == nil, FDConvSession.rootState() != .opening {
