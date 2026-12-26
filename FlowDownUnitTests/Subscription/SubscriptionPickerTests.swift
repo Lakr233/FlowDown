@@ -471,4 +471,17 @@ struct SubscriptionPickerTests {
             #expect(WelcomeExperience.hasExistingModel)
         }
     }
+
+    @Test @MainActor
+    func `tap-to-dismiss keyboard ignores text inputs and controls inside token sign-in pages`() throws {
+        let page = SubscriptionSignInController(provider: .kimiCode)
+        page.loadViewIfNeeded()
+        let field = try #require(page.tokenTextField)
+        #expect(!DismissKeyboardTapDelegate.shouldDismiss(forTouchIn: field))
+        #expect(!DismissKeyboardTapDelegate.shouldDismiss(forTouchIn: field.superview))
+        #expect(!DismissKeyboardTapDelegate.shouldDismiss(forTouchIn: page.actionBar.primaryButton))
+        let plain = UIView()
+        page.view.addSubview(plain)
+        #expect(DismissKeyboardTapDelegate.shouldDismiss(forTouchIn: plain))
+    }
 }

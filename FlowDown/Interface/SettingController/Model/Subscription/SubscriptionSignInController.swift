@@ -247,10 +247,13 @@ private final class SubscriptionTokenInputRow: UIView {
             $0.spacing = 10
         }
 
-        let fieldContainer = UIView().with {
+        let fieldContainer = UIControl().with {
             $0.backgroundColor = .secondarySystemFill
             $0.layer.cornerRadius = 10
             $0.layer.cornerCurve = .continuous
+            $0.addAction(UIAction { [weak textField] _ in
+                textField?.becomeFirstResponder()
+            }, for: .touchUpInside)
         }
         fieldContainer.addSubview(textField)
         textField.snp.makeConstraints { make in
