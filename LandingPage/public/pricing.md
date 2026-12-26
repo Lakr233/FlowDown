@@ -6,7 +6,7 @@ App Store: https://apps.apple.com/us/app/flowdown-open-fast-ai/id6740553198
 ## Summary
 
 FlowDown AI is distributed through the App Store for iPhone, iPad, and Mac.
-The US storefront pricing timeline steps down toward a zero-dollar base app in June 2026.
+It is free on the App Store now. Before that, the US storefront price stepped down as listed below.
 Regional App Store pricing is the final purchase source.
 
 ## US storefront timeline

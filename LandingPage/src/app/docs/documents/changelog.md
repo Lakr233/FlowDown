@@ -2,6 +2,25 @@
 
 This log tracks FlowDown version history and key changes.
 
+## 6.0.3
+
+The Mac app is available on [GitHub](https://github.com/Lakr233/FlowDown/releases/tag/6.0.3). On the App Store, version 6 for iPhone, iPad, and Mac is waiting for review.
+
+- Your data moves to a new format. The first launch asks you to continue, then moves your conversations, models, MCP servers, and templates. Your earlier data is not changed and stays on your device until you delete it.
+- 6.0 does not sync with earlier versions. Update all your devices around the same time.
+- iCloud Sync now goes through iCloud Drive. If two devices change the same conversation, both sets of changes are merged.
+- API keys are kept in the Keychain and are no longer part of the synced files.
+- Export Database and Import Database are gone. Export Conversation File saves a single conversation, and you can open it again in FlowDown.
+- Retry and Redo (Edit) no longer discard the messages that came after. You can reopen the earlier version with everything below it.
+- If FlowDown quits while a reply is being written, the part you already received is kept.
+- Files the model writes appear below its answer.
+- Local models can be downloaded from ModelScope as well as Hugging Face, and an interrupted download can continue where it stopped.
+- Added menu bar shortcuts and more drag and drop on the Mac.
+- More equations are drawn, for example those with `\pmod`, `\leqslant`, or `\overrightarrow`.
+- The whole app is now in Traditional Chinese, too.
+
+See [Update from FlowDown 5](/docs/documents/settings/data_backup#update-from-flowdown-5) before you update.
+
 ## 5.0.2
 
 - Retired the complimentary cloud model presets previously provided via OpenRouter and Pollinations AI. To use cloud models, bring your own API from any OpenAI-compatible provider; on-device MLX models and Apple Intelligence are unaffected.

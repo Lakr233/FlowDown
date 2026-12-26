@@ -104,6 +104,43 @@ const docSlugs = () =>
     slug: toSlug(path.relative(docsRoot, filePath)),
   }));
 
+interface MarkdownNode {
+  type: string;
+  url?: string;
+  children?: MarkdownNode[];
+}
+
+// Turns a link from one doc to another, such as `../x/y.md#anchor`, into its site path.
+// It runs on the parsed Markdown, so images and code blocks are left alone.
+export const remarkDocLinks = (slug: string[]) => () => {
+  const docPaths = new Set(docSlugs().map((doc) => doc.slug.join("/")));
+
+  const toSitePath = (url: string) => {
+    if (/^([a-z][a-z\d+.-]*:|\/|#)/i.test(url)) {
+      return url;
+    }
+
+    const suffixStart = url.search(/[?#]/);
+    const target = suffixStart < 0 ? url : url.slice(0, suffixStart);
+    const suffix = suffixStart < 0 ? "" : url.slice(suffixStart);
+    const docPath = path.posix
+      .join("/", ...slug.slice(0, -1), target)
+      .slice(1)
+      .replace(markdownExtension, "");
+
+    return docPaths.has(docPath) ? `/docs/documents/${docPath}${suffix}` : url;
+  };
+
+  const visit = (node: MarkdownNode) => {
+    if ((node.type === "link" || node.type === "definition") && node.url) {
+      node.url = toSitePath(node.url);
+    }
+    node.children?.forEach(visit);
+  };
+
+  return visit;
+};
+
 export const getAllDocs = (): DocEntry[] =>
   docSlugs().map(({ filePath, slug }) => {
     const content = fs.readFileSync(filePath, "utf8");

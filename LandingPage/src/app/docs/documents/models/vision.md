@@ -6,17 +6,17 @@ FlowDown supports visual understanding through local MLX or cloud vision models.
 
 ## Quick Start
 
-1. Click the **＋** beside the composer, or drag/paste files into the input box.
-2. On iOS/iPadOS, choose **Take Photo**, **Photo Library**, or **Files**; on macOS, pick any system-supported file.
+1. Click the **＋** in the composer, or drag/paste files into the input box.
+2. On iOS/iPadOS, choose **Camera**, **Photo**, or **File**; on macOS, choose **Photo** or **File**.
 3. Send your question/instruction and wait for the analysis result.
 
-Thumbnails appear above the composer; tap or hover to preview, rename, or remove attachments.
+Thumbnails appear above the composer; tap one to preview it, or remove it.
 
 ![Add image from composer](../../../res/screenshots/imgs/mobile-chat-context-menu-functions.png)
 
 ## Configuration Checklist
 
-- **Enable Vision capability**: Turn on Vision under **Settings → Model** (local) or on the cloud model edit page. Forcing Vision on unsupported models will fail.
+- **Enable Vision capability**: Turn on **Visual** on the edit page of the model under **Settings → Model**. Forcing it on unsupported models will fail.
 
 ![Model capability configuration](../../../res/screenshots/imgs/ai-model-capability-configuration.png)
 
@@ -34,11 +34,11 @@ Images are always EXIF-stripped and compressed.
 - Be explicit: “Summarize this whiteboard,” “Compare these two screenshots,” or “Convert the table to CSV.”
 - Reference filenames, e.g., “In invoice.png, what is the payment due date?”
 - If results look off, ask the model to re-check attachments or add more context and resend.
-- Delete attachments from the message menu if you don’t want them kept.
+- Delete the message if you don’t want its images kept. Pictures and files of deleted messages are removed from your storage, too.
 
 ### Local MLX Regression Checks
 
-With a multi-image vision checkpoint such as Qwen3.5, enable **Vision** to
+With a multi-image vision checkpoint such as Qwen3.5, enable **Visual** to
 exercise the local model directly:
 
 1. Run the model verification, then start a new conversation and send a text-only message.

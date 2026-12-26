@@ -1,17 +1,18 @@
 # General & Appearance Settings
 
-Tailor FlowDown’s look and editor behavior to fit your workspace. Use the settings below to keep the UI consistent across devices and reduce mistakes when sending messages.
+Tailor FlowDown’s look and editor behavior to fit your workspace. Use the settings below under **Settings → General**. They apply to this device only and are not synced.
 
 ## Appearance & Theme
 
-- Switch among **Light / Dark / System** themes and adjust font size for markdown and chat content.
+- Switch among **Light / Dark / System** themes, and adjust the font size and content width of conversations.
 - Keep system font sizing in mind on iOS/iPadOS/macOS—accessibility settings will cascade.
 
 ## Editor & Sending Preferences
 
-- **Send confirmation** prevents accidental sends (Command/Ctrl + Enter).
-- **Paste as File** converts large pastes to attachments to avoid prompt bloat.
+- **Confirmation on Send** requires Command + Enter to send, which prevents accidental sends. On touch devices, tap the send button.
+- **Paste as File** attaches pasted text longer than 512 characters as a file to avoid prompt bloat.
 
-## Quick theme switcher (modal example)
+## Chat
 
-- Another entry point to theme and font tweaks.
+- **Chat Template** manages your [chat templates](/docs/documents/configuration/chat_templates).
+- **Show Thinking and Tool Calls** shows the model's thinking and each tool call as text in the chat while it replies.

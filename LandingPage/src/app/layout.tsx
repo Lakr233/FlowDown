@@ -174,7 +174,7 @@ const structuredData = [
         name: "Is FlowDown AI free?",
         acceptedAnswer: {
           "@type": "Answer",
-          text: "FlowDown AI has a scheduled pricing step-down. The base app reaches a zero-dollar US storefront price on June 10, 2026. Regional App Store pricing remains the final purchase source.",
+          text: "FlowDown AI is free on the App Store now. Regional App Store pricing remains the final purchase source.",
         },
       },
       {

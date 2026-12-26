@@ -1,6 +1,6 @@
 # Pricing Timeline
 
-US storefront pricing steps down as scheduled below; the App Store display is final.
+FlowDown is free on the App Store now. Before that, the US storefront price stepped down as listed below; the App Store display is final.
 
 | Period  | Date Range               | Price  |
 | ------- | ------------------------ | ------ |

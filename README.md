@@ -15,7 +15,7 @@ FlowDown is a native AI chat client for Apple platforms, designed for speed, pri
 
 **About Pricing Update**
 
-FlowDown is scheduled to become free this year. With growing community support and feature maturity, maintenance costs have decreased, allowing us to operate more efficiently. Before this transition, prices will be reduced in phases. All core chat features will remain free, with subscription fees applying only to future personalization options.
+FlowDown is free on the App Store now. With growing community support and feature maturity, maintenance costs have decreased, allowing us to operate more efficiently. All core chat features will remain free, with subscription fees applying only to future personalization options.
 
 **Keep In Touch**
 
@@ -29,7 +29,7 @@ Join our community on [Discord](https://discord.gg/UHKMRyJcgc) for feedback and 
 
 - **Privacy First**:
   - **Nothing Collected**: FlowDown developers do not collect, store, or transmit any of your personal information or usage data. No telemetry, no crash reports.
-  - **Zero Data Retention**: All content and configurations you create remain entirely on your device or your private iCloud.
+  - **Zero Data Retention**: All content and configurations you create remain on your device, and in your own iCloud if you turn on iCloud Sync. API keys are stored in the system Keychain and sync only if you use iCloud Keychain. Messages go only to the model services and tools you choose.
   - **Verifiable Source**: The source code is open and available for audit. You can verify exactly what the app is doing.
 - **Native Performance**:
   - **Built From Scratch**: Built entirely with Swift and UIKit. We open-sourced our chat interface as [LanguageModelChatUI](https://github.com/Lakr233/LanguageModelChatUI) for everyone.
@@ -44,7 +44,7 @@ Join our community on [Discord](https://discord.gg/UHKMRyJcgc) for feedback and 
   - **File Attachments**: Add files and documents to your conversations.
   - **Reusable Templates**: Save and quickly reuse your favorite prompts.
 - **System Integration**:
-  - **iCloud Sync**: Seamlessly syncs your conversations, settings, and custom models across all your Apple devices.
+  - **iCloud Sync**: Optional. Syncs your conversations, model and MCP server settings, and chat templates across your iPhone, iPad, and Mac.
   - **Default Translation App**: Set FlowDown as your default translation app for seamless translation workflows.
   - **Shortcuts**: Deep integration with system Shortcuts for automating your workflows.
   - **Live Activity**: Follow a streaming reply on the Lock Screen and in the Dynamic Island.
