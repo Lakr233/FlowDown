@@ -23,6 +23,7 @@ export default function PrivacyPage() {
             "Content and configurations stay on the user's device unless the user turns on iCloud Sync or sends content to a model service or tool.",
             "iCloud Sync is off by default. When it is on, conversations with their images and files, model and MCP server settings, and chat templates are stored in the user's own iCloud.",
             "API keys are entered by the user and stored in the system Keychain. If the user has iCloud Keychain, Apple syncs them to the user's other devices, whether or not iCloud Sync is on.",
+            "In FlowDown 5 and earlier, API keys are saved with the model on the user's device and, if iCloud sync is on, in the user's own iCloud.",
             "MCP server headers are configured by the user inside FlowDown.",
             "Logs can be exported by the user for support after sensitive data is removed.",
           ],
