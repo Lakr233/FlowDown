@@ -6,7 +6,7 @@ final class SubscriptionSignInController: SettingPageController, UITextFieldDele
     private var signingIn: Task<Void, Never>?
     private var appliedActionBarInset: CGFloat = 0
 
-    private(set) var selectedRegion: KimiCodeRegion = .defaultRegion
+    private(set) var selectedRegion: SubscriptionRegion = .defaultRegion
     private(set) weak var regionRow: ConfigurableInfoView?
     private(set) weak var consoleRow: ConfigurableActionView?
     private(set) var tokenTextField: UITextField?
@@ -46,28 +46,27 @@ final class SubscriptionSignInController: SettingPageController, UITextFieldDele
                 make.width.height.equalTo(40)
             }
         })
-        if provider.isTokenSignIn {
-            if provider == .kimiCode {
-                regionRow = addInfoRow(
-                    icon: "globe",
-                    title: "Region",
-                    description: "\(selectedRegion.hostLabel)",
-                    value: selectedRegion.localizedTitle,
-                    menu: { [weak self] _ in
-                        guard let self else { return [] }
-                        return KimiCodeRegion.allCases.map { region in
-                            UIAction(
-                                title: region.localizedTitle,
-                                subtitle: region.hostLabel,
-                                state: region == self.selectedRegion ? .on : .off,
-                            ) { [weak self] _ in
-                                self?.selectRegion(region)
-                            }
+        if provider.supportsRegionSelection {
+            regionRow = addInfoRow(
+                icon: "globe",
+                title: "Region",
+                description: "\(provider.regionHostLabel(for: selectedRegion))",
+                value: selectedRegion.localizedTitle,
+                menu: { [weak self] _ in
+                    guard let self else { return [] }
+                    return SubscriptionRegion.allCases.map { region in
+                        UIAction(
+                            title: region.localizedTitle,
+                            subtitle: self.provider.regionHostLabel(for: region),
+                            state: region == self.selectedRegion ? .on : .off,
+                        ) { [weak self] _ in
+                            self?.selectRegion(region)
                         }
-                    },
-                )
-            }
-
+                    }
+                },
+            )
+        }
+        if provider.isTokenSignIn {
             let inputRow = SubscriptionTokenInputRow()
             inputRow.textField.delegate = self
             inputRow.textField.addTarget(self, action: #selector(tokenTextDidChange), for: .editingChanged)
@@ -88,15 +87,15 @@ final class SubscriptionSignInController: SettingPageController, UITextFieldDele
         }
     }
 
-    func selectRegion(_ region: KimiCodeRegion) {
+    func selectRegion(_ region: SubscriptionRegion) {
         selectedRegion = region
         regionRow?.configure(value: region.localizedTitle)
-        regionRow?.configure(description: "\(region.hostLabel)")
+        regionRow?.configure(description: "\(provider.regionHostLabel(for: region))")
         consoleRow?.configure(description: "\(provider.consoleHostDisplay(region: region))")
     }
 
     var consoleURL: URL {
-        provider.consoleURL(region: provider == .kimiCode ? selectedRegion : nil)
+        provider.consoleURL(region: provider.supportsRegionSelection ? selectedRegion : nil)
     }
 
     private func configureButton() {
@@ -162,9 +161,15 @@ final class SubscriptionSignInController: SettingPageController, UITextFieldDele
     private func signInWithBrowser() {
         guard signingIn == nil else { return }
         actionBar.primaryButton.configuration?.showsActivityIndicator = true
+        let region: SubscriptionRegion? = provider.supportsRegionSelection ? selectedRegion : nil
         signingIn = Task { [weak self, provider] in
             guard let self else { return }
-            let result = await SubscriptionAccountSource.shared.signIn(to: provider, isAccountPageNext: true, from: self)
+            let result = await SubscriptionAccountSource.shared.signIn(
+                to: provider,
+                region: region,
+                isAccountPageNext: true,
+                from: self,
+            )
             signingIn = nil
             actionBar.primaryButton.configuration?.showsActivityIndicator = false
             guard let result, let navigationController else { return }
@@ -180,7 +185,7 @@ final class SubscriptionSignInController: SettingPageController, UITextFieldDele
         view.endEditing(true)
         tokenTextField?.isEnabled = false
         actionBar.primaryButton.configuration?.showsActivityIndicator = true
-        let region: KimiCodeRegion? = provider == .kimiCode ? selectedRegion : nil
+        let region: SubscriptionRegion? = provider.supportsRegionSelection ? selectedRegion : nil
         signingIn = Task { [weak self, provider] in
             guard let self else { return }
             defer {

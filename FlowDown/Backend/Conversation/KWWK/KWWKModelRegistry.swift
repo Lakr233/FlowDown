@@ -28,6 +28,9 @@ enum KWWKModelRegistry {
     static func model(for identifier: ModelManager.ModelIdentifier, manager: ModelManager = .shared) -> KWWKAI.Model? {
         switch route(for: identifier, manager: manager) {
         case .cloud:
+            if let native = manager.kwwkNativeSubscriptionProvider(forModel: identifier) {
+                return native.model
+            }
             return manager.cloudModel(identifier: identifier).map { KWWKModelFactory.model(.init($0)) }
         case let .chatService(scope):
             return ChatServiceBridgeProvider.model(
@@ -49,12 +52,15 @@ enum KWWKModelRegistry {
         let registry = APIRegistry()
         for cloud in cloudModels {
             let configuration = KWWKModelFactory.Configuration(cloud)
+            let native = manager.kwwkNativeSubscriptionProvider(forModel: cloud.id, sessionID: sessionID, sendingThrough: client)
             let provider: any APIProvider
             if let missingMessage = manager.missingSecretMessage(forCloudModel: cloud.id) {
                 provider = KWWKFailingProvider(
-                    api: configuration.api, message: missingMessage,
+                    api: native?.model.api ?? configuration.api, message: missingMessage,
                     code: manager.subscriptionProblem(forModel: cloud.id).flatMap(SubscriptionRequestFailure.code(of:)),
                 )
+            } else if let native {
+                provider = native.provider
             } else {
                 do {
                     provider = try KWWKModelFactory.provider(

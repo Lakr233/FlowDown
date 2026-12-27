@@ -69,8 +69,10 @@ enum SubscriptionRequestFailure {
             openRouterError(status: status ?? details.httpCode, details: details)
         case .kimiCode:
             kimiCodeError(status: status ?? details.httpCode, details: details)
-        case .openCodeGo:
-            openCodeGoError(status: status ?? details.httpCode, details: details)
+        case .openCodeGo, .openCodeZen:
+            openCodeError(status: status ?? details.httpCode, details: details, provider: provider)
+        default:
+            genericProviderError(status: status ?? details.httpCode, details: details, provider: provider)
         }
     }
 
@@ -148,25 +150,41 @@ enum SubscriptionRequestFailure {
         return fallbackError(status: status, details: details, provider: .kimiCode)
     }
 
-    private static func openCodeGoError(status: Int?, details: Details) -> SubscriptionError {
+    private static func openCodeError(status: Int?, details: Details, provider: SubscriptionProvider) -> SubscriptionError {
         switch status {
         case 401:
-            return .signInExpired(.openCodeGo)
+            return .signInExpired(provider)
         case 402, 429:
-            return .usageLimitReached(.openCodeGo)
+            return .usageLimitReached(provider)
         case 403:
             let isEntitlement = details.type?.caseInsensitiveCompare("EntitlementError") == .orderedSame
                 || details.code?.caseInsensitiveCompare("EntitlementError") == .orderedSame
                 || details.message?.localizedCaseInsensitiveContains("entitlementerror") == true
                 || details.message?.localizedCaseInsensitiveContains("subscription required") == true
-            if isEntitlement { return .subscriptionUnavailable(.openCodeGo) }
+            if isEntitlement { return .subscriptionUnavailable(provider) }
             return .requestRefused(details.message ?? "HTTP 403")
         case 503:
-            return .temporarilyUnavailable(.openCodeGo)
+            return .temporarilyUnavailable(provider)
         default:
             break
         }
-        return fallbackError(status: status, details: details, provider: .openCodeGo)
+        return fallbackError(status: status, details: details, provider: provider)
+    }
+
+    private static func genericProviderError(status: Int?, details: Details, provider: SubscriptionProvider) -> SubscriptionError {
+        switch status {
+        case 401:
+            return .signInExpired(provider)
+        case 402:
+            return .usageLimitReached(provider)
+        case 429:
+            return .usageLimitReached(provider)
+        case 502, 503, 504:
+            return .temporarilyUnavailable(provider)
+        default:
+            break
+        }
+        return fallbackError(status: status, details: details, provider: provider)
     }
 
     private static func fallbackError(status: Int?, details: Details, provider: SubscriptionProvider) -> SubscriptionError {

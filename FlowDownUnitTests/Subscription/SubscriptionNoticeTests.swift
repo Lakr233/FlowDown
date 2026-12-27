@@ -191,18 +191,23 @@ struct SubscriptionNoticeTests {
                 defaults.removePersistentDomain(forName: suite)
             }
             try await T.with(accounts: []) { manager in
-                let server = KimiCodeSubscriptionTests.FakeKimiServer()
+                let server = OpenCodeGoSubscriptionTests.FakeOpenCodeServer()
+                server.update {
+                    $0.modelsPayload = ["data": [
+                        ["id": "gpt-6-luna", "name": "GPT-6 Luna", "type": "chat", "recommended_api": "responses", "go": ["featured": true]],
+                    ]]
+                }
                 let credentials = SubscriptionCredentialMemoryStore()
-                let sessions = SubscriptionSessions(store: credentials, kimiCodeClient: server.client)
+                let sessions = SubscriptionSessions(store: credentials, openCodeGoClient: server.client)
                 let signIn = SubscriptionSignIn(sessions: sessions, presenter: ChatGPTTestBrowser { _ in }, notifications: NotificationCenter())
                 let source = SubscriptionAccountSource(sessions: sessions, signIn: signIn, defaults: defaults)
                 source.connect(to: manager)
                 SubscriptionAccountSource.shared = source
                 _ = try await device.launch()
 
-                let connected = try await source.connectToken(to: .kimiCode, token: "sk-kimi-1", region: .global)
-                let modelID = SubscriptionModelID(accountID: connected.accountID, modelIdentifier: "k3.2-flash").id
-                let code = try #require(Failure.code(of: SubscriptionError.signInExpired(.kimiCode)))
+                let connected = try await source.connectToken(to: .openCodeGo, token: "oc_sk_1")
+                let modelID = SubscriptionModelID(accountID: connected.accountID, modelIdentifier: "gpt-6-luna").id
+                let code = try #require(Failure.code(of: SubscriptionError.signInExpired(.openCodeGo)))
 
                 try await withAsyncWindow { _, controller in
                     // Notice dated after last sign-in: opens secure "Update Token" UIAlertController directly.
@@ -219,7 +224,7 @@ struct SubscriptionNoticeTests {
 
                     // After updating token, a notice from before the update shows "Signed In" instead of alerting.
                     let beforeUpdate = Date().addingTimeInterval(-10)
-                    _ = try await source.connectToken(to: .kimiCode, token: "sk-kimi-2", region: .global, accountID: connected.accountID)
+                    _ = try await source.connectToken(to: .openCodeGo, token: "oc_sk_2", accountID: connected.accountID)
                     let staleNotice = try #require(SubscriptionNotice(code: code, modelID: modelID, date: beforeUpdate))
                     staleNotice.act(from: controller)
                     #expect(told == [String(localized: "Signed In")])

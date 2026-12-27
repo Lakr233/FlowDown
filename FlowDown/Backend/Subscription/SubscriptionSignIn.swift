@@ -1,11 +1,12 @@
 import Foundation
+import KWWKAI
 import enum MCP.PKCE
 import os
 import Storage
 import UIKit
 
-/// Signs somebody in to a browser-OAuth subscription provider (ChatGPT or OpenRouter): the browser page, loopback
-/// callback, token exchange, identity inspection, and initial models.
+/// Signs somebody in to a browser-OAuth or device-code subscription provider: the browser page, loopback callback,
+/// polling/device-code verification, token exchange, identity inspection, and initial models.
 final class SubscriptionSignIn: @unchecked Sendable {
     static let shared = SubscriptionSignIn(sessions: .shared, presenter: SubscriptionWebPresenter())
 
@@ -26,6 +27,13 @@ final class SubscriptionSignIn: @unchecked Sendable {
         let models: Result<[ManagedModelFile.Model], any Error>
     }
 
+    typealias KWWKLoginHandler = @Sendable (
+        _ storeID: String,
+        _ callbacks: OAuthLogin.Callbacks,
+        _ kimiIdentity: KimiDeviceIdentity?,
+        _ client: any HTTPClient,
+    ) async throws -> OAuthCredentials
+
     static let callbackPath = "/auth/callback"
     static let openRouterCallbackPath = "/callback"
     /// Never opens this app: the browser window closes on its own as soon as it is sent there.
@@ -35,18 +43,23 @@ final class SubscriptionSignIn: @unchecked Sendable {
     private let presenter: any SubscriptionSignInPresenting
     private let timeLimit: Duration
     private let notifications: NotificationCenter
+    private let kwwkLogin: KWWKLoginHandler
     private let current = OSAllocatedUnfairLock<Task<Outcome, any Error>?>(initialState: nil)
     /// For tests, which take the socket away.
     var didStartListening: (@Sendable (LoopbackCallbackListener) -> Void)?
 
     init(
-        sessions: SubscriptionSessions, presenter: any SubscriptionSignInPresenting,
-        timeLimit: Duration = .seconds(15 * 60), notifications: NotificationCenter = .default,
+        sessions: SubscriptionSessions,
+        presenter: any SubscriptionSignInPresenting,
+        timeLimit: Duration = .seconds(15 * 60),
+        notifications: NotificationCenter = .default,
+        kwwkLogin: KWWKLoginHandler? = nil,
     ) {
         self.sessions = sessions
         self.presenter = presenter
         self.timeLimit = timeLimit
         self.notifications = notifications
+        self.kwwkLogin = kwwkLogin ?? Self.defaultKWWKLogin
     }
 
     /// Throws a `SubscriptionError`, or the network's own error. Cancelling the task closes the browser page. One attempt
@@ -55,13 +68,18 @@ final class SubscriptionSignIn: @unchecked Sendable {
         try await signIn(to: .chatGPT, purpose)
     }
 
-    func signIn(to provider: SubscriptionProvider, _ purpose: Purpose) async throws -> Outcome {
+    func signIn(
+        to provider: SubscriptionProvider,
+        region: SubscriptionRegion? = nil,
+        onDeviceCode: (@Sendable (OAuthLogin.DeviceCode) async -> Void)? = nil,
+        _ purpose: Purpose,
+    ) async throws -> Outcome {
         let attempt: Task<Outcome, any Error> = current.withLock { current in
             let previous = current
             previous?.cancel()
             let attempt = Task { [self] in
                 _ = await previous?.result
-                return try await perform(provider: provider, purpose: purpose)
+                return try await perform(provider: provider, region: region, onDeviceCode: onDeviceCode, purpose: purpose)
             }
             current = attempt
             return attempt
@@ -72,7 +90,12 @@ final class SubscriptionSignIn: @unchecked Sendable {
     /// Closes the page of a sign-in that is under way. Nothing is kept of it.
     func cancel() { current.withLock { $0 }?.cancel() }
 
-    private func perform(provider: SubscriptionProvider, purpose: Purpose) async throws -> Outcome {
+    private func perform(
+        provider: SubscriptionProvider,
+        region: SubscriptionRegion?,
+        onDeviceCode: (@Sendable (OAuthLogin.DeviceCode) async -> Void)?,
+        purpose: Purpose,
+    ) async throws -> Outcome {
         do {
             switch provider {
             case .chatGPT:
@@ -92,8 +115,25 @@ final class SubscriptionSignIn: @unchecked Sendable {
                 }
                 // OpenRouter has 400+ models: start with 0 enabled in `.fdmm` and load the full catalog on demand.
                 return Outcome(accountID: accountID, account: account, models: .success([]))
-            case .kimiCode, .openCodeGo:
+            case .openCodeGo, .openCodeZen, .fireworksNexus:
                 throw SubscriptionError.signInUnavailable
+            default:
+                let (accountID, account, storeID, credentials) = try await withTimeLimit(timeLimit, orThrow: SubscriptionError.signInTimedOut) { [self] in
+                    try await signInAndKeepKWWK(provider: provider, region: region, onDeviceCode: onDeviceCode, purpose: purpose)
+                }
+                if provider == .githubCopilot {
+                    await KWWKSubscriptionCatalog.enableCopilotModelsIfNeeded(credentials: credentials, client: sessions.kwwkHTTPClient)
+                }
+                do {
+                    let catalog = try await sessions.modelList(for: accountID, provider: provider, account: account)
+                    let initial = provider.usesOnDemandCatalog
+                        ? KWWKSubscriptionCatalog.initialEnabledModels(for: provider, storeID: storeID, catalog: catalog)
+                        : catalog
+                    return Outcome(accountID: accountID, account: account, models: .success(initial))
+                } catch {
+                    Logger.network.errorFile("[Subscription] no model list after signing in to \(provider.rawValue): \(error.logCode)")
+                    return Outcome(accountID: accountID, account: account, models: .failure(error))
+                }
             }
         } catch {
             let shown = Self.shown(error, provider: provider)
@@ -101,6 +141,103 @@ final class SubscriptionSignIn: @unchecked Sendable {
             Logger.network.infoFile("[Subscription] sign-in ended: \(shown.logCode)\(detail)")
             throw shown
         }
+    }
+
+    private func signInAndKeepKWWK(
+        provider: SubscriptionProvider,
+        region: SubscriptionRegion?,
+        onDeviceCode: (@Sendable (OAuthLogin.DeviceCode) async -> Void)?,
+        purpose: Purpose,
+    ) async throws -> (String, ManagedModelFile.Account, String, OAuthCredentials) {
+        let hostID = try sessions.hostIDForSignIn()
+        var existingRegion: SubscriptionRegion?
+        var known: ManagedModelFile.Account?
+        if case let .again(_, account) = purpose {
+            known = account
+            existingRegion = account.region.flatMap(SubscriptionRegion.init(rawValue:))
+        }
+        let resolvedRegion: SubscriptionRegion? = provider.supportsRegionSelection
+            ? (region ?? existingRegion ?? .defaultRegion)
+            : nil
+        guard let storeID = KWWKSubscriptionCatalog.storeID(for: provider, region: resolvedRegion) else {
+            throw SubscriptionError.signInUnavailable
+        }
+
+        let activeLoopback = OSAllocatedUnfairLock<KWWKLoopbackListener?>(initialState: nil)
+        let activeKiro = OSAllocatedUnfairLock<KWWKKiroLoopbackListener?>(initialState: nil)
+
+        let browser = KWWKBrowserPresenter(
+            presenter: presenter,
+            callbackScheme: Self.callbackScheme,
+            notifications: notifications,
+            onForeground: {
+                if let listener = activeLoopback.withLock({ $0 }) {
+                    await listener.rebindAfterForeground()
+                }
+                if let kiro = activeKiro.withLock({ $0 }) {
+                    await kiro.rebindAfterForeground()
+                }
+            },
+        )
+        let callbacks = OAuthLogin.Callbacks(
+            onDeviceCode: onDeviceCode,
+            browser: browser,
+            loopback: { host, port, path in
+                let listener = KWWKLoopbackListener(host: host, port: port, path: path)
+                activeLoopback.withLock { $0 = listener }
+                return listener
+            },
+        )
+        let kimiIdentity = provider == .kimiCode ? KWWKSubscriptionCatalog.kimiDeviceIdentity(hostID: hostID) : nil
+
+        let credentials: OAuthCredentials = if provider == .kiro, kwwkLoginIsDefault {
+            try await withBackgroundTime { [client = sessions.kwwkHTTPClient] in
+                let kiroListener = KWWKKiroLoopbackListener()
+                activeKiro.withLock { $0 = kiroListener }
+                return try await OAuthLogin.loginKiro(callbacks: callbacks, client: client, listener: kiroListener)
+            }
+        } else {
+            try await withBackgroundTime { [kwwkLogin, client = sessions.kwwkHTTPClient] in
+                try await kwwkLogin(storeID, callbacks, kimiIdentity, client)
+            }
+        }
+
+        var account = await KWWKSubscriptionCatalog.accountIdentity(
+            provider: provider,
+            storeID: storeID,
+            region: resolvedRegion,
+            credentials: credentials,
+            client: sessions.kwwkHTTPClient,
+        )
+        if let known, account.email.isEmpty {
+            account.email = known.email
+        }
+
+        try Task.checkCancellation()
+        let accountID = switch purpose {
+        case let .newAccount(chooseID): try await chooseID(account)
+        case let .again(accountID, _): accountID
+        }
+        try Task.checkCancellation()
+        try sessions.adopt(
+            SubscriptionCredential(kwwk: credentials, provider: provider, storeID: storeID, subject: account.subject),
+            for: accountID,
+        )
+        return (accountID, account, storeID, credentials)
+    }
+
+    /// True when `kwwkLogin` is the production `defaultKWWKLogin` (so Kiro injects `KWWKKiroLoopbackListener`).
+    private var kwwkLoginIsDefault: Bool {
+        ObjectIdentifier(kwwkLogin as AnyObject) == ObjectIdentifier(Self.defaultKWWKLogin as AnyObject)
+    }
+
+    private static let defaultKWWKLogin: KWWKLoginHandler = { storeID, callbacks, kimiIdentity, client in
+        try await OAuthSubscriptions.login(
+            providerId: storeID,
+            callbacks: callbacks,
+            kimiIdentity: kimiIdentity,
+            client: client,
+        )
     }
 
     private func signInAndKeepChatGPT(_ purpose: Purpose) async throws -> (String, ManagedModelFile.Account) {
@@ -309,6 +446,18 @@ final class SubscriptionSignIn: @unchecked Sendable {
         case is CancellationError, LoopbackCallbackListener.Failure.stopped: SubscriptionError.cancelled
         case is LoopbackCallbackListener.Failure: SubscriptionError.signInUnavailable
         case let error as URLError where error.code == .cancelled: SubscriptionError.cancelled
+        case let error as OAuthLoginError:
+            switch error {
+            case .cancelled: SubscriptionError.cancelled
+            case .timedOut: SubscriptionError.signInTimedOut
+            case let .denied(reason): SubscriptionError.signInFailed(reason)
+            }
+        case let error as OAuthError:
+            switch error {
+            case .transport: SubscriptionError.temporarilyUnavailable(provider)
+            case let .invalidResponse(detail), let .refreshFailed(detail): SubscriptionError.signInFailed(detail)
+            default: SubscriptionError.signInFailed(error.localizedDescription)
+            }
         case let refusal as ChatGPTOAuthClient.Refusal:
             refusal.isTemporary ? SubscriptionError.temporarilyUnavailable(provider) : SubscriptionError.signInFailed(refusal.reason)
         default: error

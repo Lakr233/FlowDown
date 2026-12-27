@@ -71,16 +71,18 @@ enum SubscriptionError: Error, LocalizedError, Equatable {
                 String(localized: "Usage limit reached") + "\n" + String(localized: "Review your plan or this app's limit in \(provider.title) settings.")
             case .kimiCode:
                 String(localized: "Usage limit reached") + "\n" + String(localized: "Review your usage or add quota in the Kimi Code Console.")
-            case .openCodeGo:
+            case .openCodeGo, .openCodeZen:
                 String(localized: "Usage limit reached") + "\n" + String(localized: "Review your subscription usage in the OpenCode Console.")
             case .openRouter:
                 String(localized: "Balance or limit reached") + "\n" + String(localized: "Review your OpenRouter balance or this token's limit.")
+            default:
+                String(localized: "Usage limit reached") + "\n" + String(localized: "Review your usage in \(provider.title) settings.")
             }
         case let .balanceOrLimitReached(provider):
             if provider == .openRouter {
                 String(localized: "Balance or limit reached") + "\n" + String(localized: "Review your OpenRouter balance or this token's limit.")
             } else {
-                String(localized: "Usage limit reached") + "\n" + String(localized: "Review your plan or this app's limit in \(provider.title) settings.")
+                String(localized: "Usage limit reached") + "\n" + String(localized: "Review your usage in \(provider.title) settings.")
             }
         case let .subscriptionUnavailable(provider):
             String(localized: "\(provider.title) subscription unavailable") + "\n" + String(localized: "Make sure this workspace has an active \(provider.title) subscription.")

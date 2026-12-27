@@ -85,7 +85,10 @@ final class SubscriptionAccountController: SettingPageController {
                 if enabledModels.isEmpty {
                     addFooter("No models enabled yet. Tap Choose Models below to select models.")
                 }
-                addActionRow(icon: "checklist", title: "Choose Models", description: "Browse and enable models from OpenRouter.") { controller in
+                let browseDescription: String.LocalizationValue = provider == .openRouter
+                    ? "Browse and enable models from OpenRouter."
+                    : "Browse and enable models from \(provider.title)."
+                addActionRow(icon: "checklist", title: "Choose Models", description: browseDescription) { controller in
                     controller.navigationController?.pushViewController(SubscriptionModelPickerController(accountID: account.id), animated: true)
                 }
             }

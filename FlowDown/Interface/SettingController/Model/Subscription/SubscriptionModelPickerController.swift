@@ -124,7 +124,7 @@ final class SubscriptionModelPickerController: UIViewController {
             }
             .store(in: &cancellables)
 
-        if let cached = SubscriptionAccountSource.shared.cachedOpenRouterCatalog(for: accountID) {
+        if let cached = SubscriptionAccountSource.shared.cachedCatalog(for: accountID) {
             applyLoadedCatalog(cached)
         } else {
             loadCatalog(forceRefresh: false)
@@ -147,8 +147,8 @@ final class SubscriptionModelPickerController: UIViewController {
         }
         loadTask = Task { [weak self, accountID] in
             do {
-                let loaded = try await SubscriptionAccountSource.shared.fetchOpenRouterCatalog(
-                    accountID: accountID,
+                let loaded = try await SubscriptionAccountSource.shared.fetchCatalog(
+                    for: accountID,
                     forceRefresh: forceRefresh,
                 )
                 guard !Task.isCancelled, let self else { return }
@@ -201,7 +201,7 @@ final class SubscriptionModelPickerController: UIViewController {
         } else {
             enabledIDs.remove(model.identifier)
         }
-        SubscriptionAccountSource.shared.setOpenRouterModel(model, isOn: isOn, accountID: accountID)
+        SubscriptionAccountSource.shared.setCatalogModel(model, isOn: isOn, accountID: accountID)
     }
 
     private func syncEnabledIDs(from account: SubscriptionAccountInfo?) {

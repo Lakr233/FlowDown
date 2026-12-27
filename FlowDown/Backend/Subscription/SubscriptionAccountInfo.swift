@@ -21,7 +21,7 @@ struct SubscriptionAccountInfo: Identifiable, Hashable {
     let id: String
     let provider: SubscriptionProvider
     let email: String
-    let region: KimiCodeRegion?
+    let region: SubscriptionRegion?
     let keyHash: String?
     var state: State
     var models: [Model]
@@ -44,7 +44,7 @@ extension SubscriptionAccountInfo {
         id = file.objectId
         self.provider = provider
         email = file.account.email
-        region = file.account.region.flatMap(KimiCodeRegion.init(rawValue:))
+        region = file.account.region.flatMap(SubscriptionRegion.init(rawValue:))
         keyHash = file.account.keyHash
         self.state = switch state {
         case .signedIn: .signedIn
@@ -68,10 +68,10 @@ extension SubscriptionAccountInfo {
         }
     }
 
-    /// Account email/label, or the Kimi Code region when no account email exists.
+    /// Account email/label, or the region label for regional providers when no account email exists.
     var identityLabel: String {
         if let nonEmpty = email.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty { return nonEmpty }
-        if provider == .kimiCode, let region { return region.localizedTitle }
+        if provider.supportsRegionSelection, let region { return region.localizedTitle }
         return ""
     }
 
@@ -90,6 +90,12 @@ extension SubscriptionAccountInfo {
             }
         case .openCodeGo:
             String(localized: "Using OpenCode Go")
+        default:
+            if provider.supportsRegionSelection, let region {
+                String(localized: "Using \(provider.title) (\(region.localizedTitle))")
+            } else {
+                String(localized: "Using \(provider.title)")
+            }
         }
     }
 
@@ -102,6 +108,8 @@ extension SubscriptionAccountInfo {
             String(localized: "Using OpenRouter")
         case .openCodeGo:
             String(localized: "Using OpenCode Go")
+        default:
+            String(localized: "Using \(provider.title)")
         }
     }
 
@@ -115,7 +123,7 @@ extension SubscriptionAccountInfo {
 
     func matches(_ searchKey: String) -> Bool {
         guard !searchKey.isEmpty else { return true }
-        let regionTerms = region.map { [$0.localizedTitle, $0.hostLabel] } ?? []
+        let regionTerms = region.map { [$0.localizedTitle, provider.regionHostLabel(for: $0)] } ?? []
         return ([provider.title, email] + regionTerms + models.map(\.name))
             .contains { $0.localizedCaseInsensitiveContains(searchKey) }
     }

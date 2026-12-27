@@ -32,7 +32,35 @@ extension SubscriptionProvider {
         case .openRouter: .openRouter
         case .kimiCode: .kimiCode
         case .openCodeGo: .openCodeGo
+        case .openCodeZen: .tokenPlan(provider: self, icon: .providerOpencode, serviceName: "OpenCode", consoleName: "OpenCode Console")
+        case .fireworksNexus: .tokenPlan(provider: self, icon: Self.symbol("flame"), serviceName: "Fireworks", consoleName: "Fireworks Nexus")
+        case .claude: .oauthPlan(provider: self, icon: Self.symbol("sparkles"), serviceName: "Anthropic", extraPoint: nil)
+        case .githubCopilot: .deviceCodePlan(provider: self, icon: Self.symbol("chevron.left.forwardslash.chevron.right"), serviceName: "GitHub")
+        case .cursor: .oauthPlan(provider: self, icon: Self.symbol("cursorarrow.rays"), serviceName: "Cursor", extraPoint: nil)
+        case .devin: .oauthPlan(provider: self, icon: Self.symbol("terminal"), serviceName: "Devin", extraPoint: nil)
+        case .kiro: .oauthPlan(provider: self, icon: Self.symbol("bolt.horizontal"), serviceName: "Kiro", extraPoint: nil)
+        case .qoder: .oauthPlan(provider: self, icon: Self.symbol("cpu"), serviceName: "Qoder", extraPoint: nil)
+        case .workBuddy: .oauthPlan(provider: self, icon: Self.symbol("briefcase"), serviceName: "WorkBuddy", extraPoint: nil)
+        case .trae: .oauthPlan(provider: self, icon: Self.symbol("hammer"), serviceName: "Trae", extraPoint: nil)
+        case .raccoon: .oauthPlan(provider: self, icon: Self.symbol("pawprint"), serviceName: "Raccoon", extraPoint: nil)
+        case .xai: .deviceCodePlan(provider: self, icon: Self.symbol("wand.and.stars"), serviceName: "xAI")
+        case .googleAIUltra:
+            .oauthPlan(
+                provider: self,
+                icon: Self.symbol("globe"),
+                serviceName: "Google",
+                extraPoint: .init(
+                    icon: "info.circle",
+                    title: "Google Unpaid Services Terms",
+                    description: "Requests on the Google AI Ultra plan follow Google's Unpaid Services terms: Google may log and review prompts and responses.",
+                ),
+            )
+        case .zai: .oauthPlan(provider: self, icon: Self.symbol("square.grid.2x2"), serviceName: "Z.AI", extraPoint: nil)
         }
+    }
+
+    private static func symbol(_ name: String) -> UIImage {
+        UIImage(systemName: name)?.withRenderingMode(.alwaysTemplate) ?? UIImage(systemName: "person.crop.circle")!
     }
 }
 
@@ -75,17 +103,17 @@ private extension SubscriptionProviderPage {
     static let kimiCode = SubscriptionProviderPage(
         icon: .providerKimi,
         signInTitle: "Use Your Kimi Code Plan",
-        signInSummary: "Connect your Kimi Code membership with an authorization token from the Kimi Code Console.",
+        signInSummary: "Chat with the models included in your \(SubscriptionProvider.kimiCode.title) subscription.",
         signInPoints: [
-            .init(icon: "lock", title: "Create a Token in Kimi Code Console", description: "Generate an authorization token in your Kimi Code Console and paste it above."),
+            .init(icon: "lock", title: "Sign In on Kimi's Page", description: "FlowDown never sees your password."),
             .init(icon: "paperplane", title: "Messages Go to Kimi", description: "Your messages, and any pictures and files you attach, are sent to Kimi."),
-            .init(icon: "key", title: "Token Stays on This Device", description: "If iCloud Sync is on, your account and model choices appear on your other devices, where you enter the token again."),
+            .init(icon: "key", title: "Sign-In Stays on This Device", description: "If iCloud Sync is on, your account name and model choices appear on your other devices, where you sign in again."),
         ],
-        signInButton: .plain("Continue"),
+        signInButton: .plain("Continue with \(SubscriptionProvider.kimiCode.title)"),
         manageUsageDescription: "View your quota or manage authorization tokens in the Kimi Code Console.",
         modelsFooter: "Models you turn off don't appear in the model menu.",
         signOutRowDescription: "Sign out on this device. The account and its models are kept.",
-        signOutConfirmMessage: "You'll need to enter your authorization token again to use these models on this device.",
+        signOutConfirmMessage: "You'll need to sign in again to use these models on this device.",
     )
 
     static let openCodeGo = SubscriptionProviderPage(
@@ -103,4 +131,77 @@ private extension SubscriptionProviderPage {
         signOutRowDescription: "Sign out on this device. The account and its models are kept.",
         signOutConfirmMessage: "You'll need to enter your authorization token again to use these models on this device.",
     )
+
+    static func oauthPlan(
+        provider: SubscriptionProvider,
+        icon: UIImage,
+        serviceName: String,
+        extraPoint: Point?,
+    ) -> SubscriptionProviderPage {
+        let title = provider.title
+        var points: [Point] = [
+            .init(icon: "lock", title: "Sign In on \(serviceName)'s Page", description: "FlowDown never sees your password."),
+            .init(icon: "paperplane", title: "Messages Go to \(serviceName)", description: "Your messages, and any pictures and files you attach, are sent to \(serviceName)."),
+            .init(icon: "key", title: "Sign-In Stays on This Device", description: "If iCloud Sync is on, your account name and model choices appear on your other devices, where you sign in again."),
+        ]
+        if let extraPoint { points.append(extraPoint) }
+        return SubscriptionProviderPage(
+            icon: icon,
+            signInTitle: "Use Your \(title) Plan",
+            signInSummary: "Chat with the models included in your \(title) subscription.",
+            signInPoints: points,
+            signInButton: .plain("Continue with \(title)"),
+            manageUsageDescription: "View your usage or manage your subscription in \(title) settings.",
+            modelsFooter: "Models you turn off don't appear in the model menu.",
+            signOutRowDescription: "Sign out on this device. The account and its models are kept.",
+            signOutConfirmMessage: "You'll need to sign in again to use these models on this device.",
+        )
+    }
+
+    static func deviceCodePlan(
+        provider: SubscriptionProvider,
+        icon: UIImage,
+        serviceName: String,
+    ) -> SubscriptionProviderPage {
+        let title = provider.title
+        return SubscriptionProviderPage(
+            icon: icon,
+            signInTitle: "Use Your \(title) Plan",
+            signInSummary: "Chat with the models included in your \(title) subscription.",
+            signInPoints: [
+                .init(icon: "lock", title: "Sign In on \(serviceName)'s Page", description: "FlowDown never sees your password."),
+                .init(icon: "paperplane", title: "Messages Go to \(serviceName)", description: "Your messages, and any pictures and files you attach, are sent to \(serviceName)."),
+                .init(icon: "key", title: "Sign-In Stays on This Device", description: "If iCloud Sync is on, your account name and model choices appear on your other devices, where you sign in again."),
+            ],
+            signInButton: .plain("Continue with \(title)"),
+            manageUsageDescription: "View your usage or manage your subscription in \(title) settings.",
+            modelsFooter: "Models you turn off don't appear in the model menu.",
+            signOutRowDescription: "Sign out on this device. The account and its models are kept.",
+            signOutConfirmMessage: "You'll need to sign in again to use these models on this device.",
+        )
+    }
+
+    static func tokenPlan(
+        provider: SubscriptionProvider,
+        icon: UIImage,
+        serviceName: String,
+        consoleName: String,
+    ) -> SubscriptionProviderPage {
+        let title = provider.title
+        return SubscriptionProviderPage(
+            icon: icon,
+            signInTitle: "Use Your \(title) Plan",
+            signInSummary: "Connect your \(title) subscription with an authorization token from \(consoleName).",
+            signInPoints: [
+                .init(icon: "lock", title: "Create a Token in \(consoleName)", description: "Generate an authorization token in \(consoleName) and paste it above."),
+                .init(icon: "paperplane", title: "Messages Go to \(serviceName)", description: "Your messages, and any pictures and files you attach, are sent to \(serviceName)."),
+                .init(icon: "key", title: "Token Stays on This Device", description: "If iCloud Sync is on, your account and model choices appear on your other devices, where you enter the token again."),
+            ],
+            signInButton: .plain("Continue"),
+            manageUsageDescription: "View your usage or manage authorization tokens in \(consoleName).",
+            modelsFooter: "Models you turn off don't appear in the model menu.",
+            signOutRowDescription: "Sign out on this device. The account and its models are kept.",
+            signOutConfirmMessage: "You'll need to enter your authorization token again to use these models on this device.",
+        )
+    }
 }

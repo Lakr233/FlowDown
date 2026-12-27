@@ -240,6 +240,9 @@ extension ModelManager {
         }
         if let model = cloudModel(identifier: identifier) {
             try ensureCloudModelSecretAvailable(for: model.id)
+            if let native = kwwkNativeSubscriptionProvider(forModel: model.id, sessionID: UUID().uuidString.lowercased()) {
+                return KWWKChatServiceAdapter(model: native.model, provider: native.provider)
+            }
             let endpoint = Self.resolveEndpointComponents(from: model.endpoint)
             var deps = Self.remoteChatClientDependencies
             if let client = subscriptionRequestClient(forModel: model.id, sessionID: UUID().uuidString.lowercased()) {

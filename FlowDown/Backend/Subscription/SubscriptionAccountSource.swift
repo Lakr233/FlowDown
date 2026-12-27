@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import KWWKAI
 import os
 import Storage
 
@@ -25,8 +26,9 @@ final class SubscriptionAccountSource {
     private let defaults: UserDefaults
     /// The provider still has to confirm them, by lowercased account id. For the person they are done.
     private var signOuts: [String: Task<Bool, Never>] = [:]
-    /// In-memory OpenRouter model catalogs, keyed by lowercased account id. Never written to `.fdmm`.
-    private var openRouterCatalogCache: [String: [ManagedModelFile.Model]] = [:]
+    /// In-memory catalogs for on-demand catalog providers (OpenRouter, Cursor, Devin, OpenCode Zen, Fireworks Nexus).
+    /// Keyed by lowercased account id. Never written to `.fdmm`.
+    private var catalogCache: [String: [ManagedModelFile.Model]] = [:]
     private var cancellables: Set<AnyCancellable> = []
 
     init(sessions: SubscriptionSessions, signIn: SubscriptionSignIn, defaults: UserDefaults = .standard) {
@@ -52,10 +54,15 @@ final class SubscriptionAccountSource {
 
     // MARK: Signing in
 
-    /// Opens the provider's sign-in window (ChatGPT or OpenRouter). `accountID` is nil to add an account; somebody
-    /// whose account is there already gets that one. Throws `SubscriptionError.cancelled` when the person closed the
-    /// window or left the page.
-    func signIn(to provider: SubscriptionProvider, accountID: SubscriptionAccountInfo.ID? = nil) async throws -> SignedIn {
+    /// Opens the provider's sign-in window (browser OAuth or device-code verification). `accountID` is nil to add an
+    /// account; somebody whose account is there already gets that one. Throws `SubscriptionError.cancelled` when the
+    /// person closed the window or left the page.
+    func signIn(
+        to provider: SubscriptionProvider,
+        region: SubscriptionRegion? = nil,
+        accountID: SubscriptionAccountInfo.ID? = nil,
+        onDeviceCode: (@Sendable (OAuthLogin.DeviceCode) async -> Void)? = nil,
+    ) async throws -> SignedIn {
         let added = OSAllocatedUnfairLock<String?>(initialState: nil)
         let purpose: SubscriptionSignIn.Purpose = if let file = accountID.flatMap(files.account(id:)) {
             .again(accountID: file.objectId, account: file.account)
@@ -72,7 +79,7 @@ final class SubscriptionAccountSource {
         }
 
         let outcome: SubscriptionSignIn.Outcome
-        do { outcome = try await signIn.signIn(to: provider, purpose) } catch {
+        do { outcome = try await signIn.signIn(to: provider, region: region, onDeviceCode: onDeviceCode, purpose) } catch {
             // An account nobody is signed in to anywhere.
             if let id = added.withLock({ $0 }) { files.remove(id: id) }
             throw error is CancellationError ? SubscriptionError.cancelled : error
@@ -86,40 +93,51 @@ final class SubscriptionAccountSource {
             // Another device may have an older client, or the person another address/key by now.
             file.account.clientID = outcome.account.clientID
             if !outcome.account.email.isEmpty { file.account.email = outcome.account.email }
+            if let resolvedRegion = outcome.account.region { file.account.region = resolvedRegion }
             if provider == .openRouter {
                 file.account.subject = outcome.account.subject
                 file.account.keyHash = outcome.account.keyHash
             } else if case let .success(models) = outcome.models {
-                file.models = ChatGPTModelList.merging(models, into: file.models)
+                if provider.usesOnDemandCatalog {
+                    if file.models.isEmpty { file.models = models }
+                } else {
+                    file.models = ChatGPTModelList.merging(models, into: file.models)
+                }
             }
         }
         signOuts[id.lowercased()] = nil
-        if provider == .openRouter { openRouterCatalogCache[id.lowercased()] = nil }
+        if provider.usesOnDemandCatalog { catalogCache[id.lowercased()] = nil }
         update()
         chooseDefaultModel(of: id)
         return SignedIn(accountID: id, isFirst: noteSignIn(to: id, of: provider))
     }
 
-    /// Connects or updates a pasted-token provider (Kimi Code or OpenCode Go) after verifying the token with the
-    /// provider. Nothing is saved to `.fdmm` or Keychain if verification fails.
+    /// Connects or updates a pasted-token provider (OpenCode Go, OpenCode Zen, Fireworks Nexus, or legacy Kimi Code)
+    /// after verifying the token with the provider. Nothing is saved to `.fdmm` or Keychain if verification fails.
     func connectToken(
         to provider: SubscriptionProvider,
         token: String,
-        region: KimiCodeRegion? = nil,
+        region: SubscriptionRegion? = nil,
         accountID: SubscriptionAccountInfo.ID? = nil,
     ) async throws -> SignedIn {
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw SubscriptionError.signInFailed("empty token") }
 
         let verified: (account: ManagedModelFile.Account, models: [ManagedModelFile.Model])
+        let storeID: String?
         switch provider {
         case .kimiCode:
-            let existingRegion = accountID.flatMap { files.account(id: $0)?.account.region.flatMap(KimiCodeRegion.init(rawValue:)) }
+            let existingRegion = accountID.flatMap { files.account(id: $0)?.account.region.flatMap(SubscriptionRegion.init(rawValue:)) }
             let resolvedRegion = region ?? existingRegion ?? .defaultRegion
             verified = try await sessions.kimiCodeClient.verify(token: trimmed, region: resolvedRegion)
+            storeID = nil
         case .openCodeGo:
             verified = try await sessions.openCodeGoClient.verify(token: trimmed)
-        case .chatGPT, .openRouter:
+            storeID = nil
+        case .openCodeZen, .fireworksNexus:
+            verified = try await KWWKSubscriptionCatalog.verifyToken(for: provider, token: trimmed, client: sessions.kwwkHTTPClient)
+            storeID = KWWKSubscriptionCatalog.storeID(for: provider, region: nil)
+        default:
             throw SubscriptionError.signInUnavailable
         }
 
@@ -142,7 +160,7 @@ final class SubscriptionAccountSource {
         }
 
         do {
-            try sessions.adopt(.permanentToken(trimmed, provider: provider, subject: verified.account.subject), for: id)
+            try sessions.adopt(.permanentToken(trimmed, provider: provider, subject: verified.account.subject, storeID: storeID), for: id)
         } catch {
             if let addedID { files.remove(id: addedID) }
             throw error
@@ -157,9 +175,14 @@ final class SubscriptionAccountSource {
             if !verified.account.email.isEmpty { file.account.email = verified.account.email }
             file.account.region = verified.account.region
             file.account.keyHash = verified.account.keyHash
-            file.models = ChatGPTModelList.merging(verified.models, into: file.models)
+            if provider.usesOnDemandCatalog {
+                if file.models.isEmpty { file.models = verified.models }
+            } else {
+                file.models = ChatGPTModelList.merging(verified.models, into: file.models)
+            }
         }
         signOuts[id.lowercased()] = nil
+        if provider.usesOnDemandCatalog { catalogCache[id.lowercased()] = nil }
         update()
         chooseDefaultModel(of: id)
         return SignedIn(accountID: id, isFirst: noteSignIn(to: id, of: provider))
@@ -190,34 +213,38 @@ final class SubscriptionAccountSource {
         return last > date
     }
 
-    // MARK: OpenRouter Catalog
+    // MARK: On-Demand Model Catalogs
 
-    /// Returns the in-memory cached OpenRouter catalog for `accountID` with current `.fdmm` selection applied.
+    /// Returns the in-memory cached catalog for `accountID` with current `.fdmm` selection applied.
+    func cachedCatalog(for accountID: SubscriptionAccountInfo.ID) -> [ManagedModelFile.Model]? {
+        guard let cached = catalogCache[accountID.lowercased()] else { return nil }
+        return applyingCatalogSelection(cached, for: accountID)
+    }
+
     func cachedOpenRouterCatalog(for accountID: SubscriptionAccountInfo.ID) -> [ManagedModelFile.Model]? {
-        guard let cached = openRouterCatalogCache[accountID.lowercased()] else { return nil }
-        return applyingOpenRouterSelection(cached, for: accountID)
+        cachedCatalog(for: accountID)
     }
 
-    /// Loads OpenRouter's full model catalog into memory without writing disabled models to `.fdmm`.
-    func fetchOpenRouterCatalog(accountID: SubscriptionAccountInfo.ID, forceRefresh: Bool = false) async throws -> [ManagedModelFile.Model] {
-        let key = accountID.lowercased()
-        if !forceRefresh, let cached = openRouterCatalogCache[key] {
-            return applyingOpenRouterSelection(cached, for: accountID)
-        }
-        let account = files.account(id: accountID)?.account
-        let catalog = try await sessions.modelList(for: accountID, provider: .openRouter, account: account)
-        openRouterCatalogCache[key] = catalog
-        return applyingOpenRouterSelection(catalog, for: accountID)
-    }
-
-    /// Alias of `fetchOpenRouterCatalog(accountID:forceRefresh:)` for on-demand catalog pages.
+    /// Loads an on-demand catalog provider's full model list into memory without writing disabled models to `.fdmm`.
     func fetchCatalog(for accountID: SubscriptionAccountInfo.ID, forceRefresh: Bool = false) async throws -> [ManagedModelFile.Model] {
-        try await fetchOpenRouterCatalog(accountID: accountID, forceRefresh: forceRefresh)
+        let key = accountID.lowercased()
+        if !forceRefresh, let cached = catalogCache[key] {
+            return applyingCatalogSelection(cached, for: accountID)
+        }
+        let file = files.account(id: accountID)
+        let provider = file.flatMap { SubscriptionProvider(rawValue: $0.provider) } ?? .openRouter
+        let catalog = try await sessions.modelList(for: accountID, provider: provider, account: file?.account)
+        catalogCache[key] = catalog
+        return applyingCatalogSelection(catalog, for: accountID)
     }
 
-    /// Enables or disables a single OpenRouter model. Only enabled models are persisted in `.fdmm`; enabling the first
-    /// model when FlowDown has no default model chooses it as the default.
-    func setOpenRouterModel(_ model: ManagedModelFile.Model, isOn: Bool, accountID: SubscriptionAccountInfo.ID) {
+    func fetchOpenRouterCatalog(accountID: SubscriptionAccountInfo.ID, forceRefresh: Bool = false) async throws -> [ManagedModelFile.Model] {
+        try await fetchCatalog(for: accountID, forceRefresh: forceRefresh)
+    }
+
+    /// Enables or disables a single on-demand catalog model. Only enabled models are persisted in `.fdmm`; enabling the
+    /// first model when FlowDown has no default model chooses it as the default.
+    func setCatalogModel(_ model: ManagedModelFile.Model, isOn: Bool, accountID: SubscriptionAccountInfo.ID) {
         files.edit(id: accountID) { file in
             if isOn {
                 var enabled = model
@@ -241,7 +268,11 @@ final class SubscriptionAccountSource {
         if isOn { chooseDefaultModel(of: accountID) }
     }
 
-    private func applyingOpenRouterSelection(_ catalog: [ManagedModelFile.Model], for accountID: SubscriptionAccountInfo.ID) -> [ManagedModelFile.Model] {
+    func setOpenRouterModel(_ model: ManagedModelFile.Model, isOn: Bool, accountID: SubscriptionAccountInfo.ID) {
+        setCatalogModel(model, isOn: isOn, accountID: accountID)
+    }
+
+    private func applyingCatalogSelection(_ catalog: [ManagedModelFile.Model], for accountID: SubscriptionAccountInfo.ID) -> [ManagedModelFile.Model] {
         let enabled = Set((files.account(id: accountID)?.models ?? []).filter(\.isEnabled).map(\.identifier))
         return catalog.map { model in
             var copy = model
@@ -253,7 +284,7 @@ final class SubscriptionAccountSource {
     // MARK: Changing
 
     /// The provider's list as it is now, with the switches as they were. Nothing is asked for an account without a sign-in,
-    /// and OpenRouter loads its catalog on demand instead of writing 400+ models into `.fdmm`.
+    /// and on-demand catalog providers load their catalog when browsing instead of writing hundreds of models into `.fdmm`.
     func refreshModels(of accountID: SubscriptionAccountInfo.ID) async throws {
         guard sessions.state(for: accountID) == .signedIn,
               let file = files.account(id: accountID),
@@ -286,7 +317,7 @@ final class SubscriptionAccountSource {
     /// Signed out here in any case, and shown so at once. False when the provider did not confirm it.
     func signOut(accountID: SubscriptionAccountInfo.ID) async -> Bool {
         let key = accountID.lowercased()
-        openRouterCatalogCache[key] = nil
+        catalogCache[key] = nil
         if let running = signOuts[key] { return await running.value }
         let signOut = Task { [sessions] in await sessions.signOut(accountID) }
         signOuts[key] = signOut
@@ -329,7 +360,7 @@ final class SubscriptionAccountSource {
         SubscriptionAccountStore.eraseCredentials = { [weak self, sessions, signIn] in
             signIn.cancel()
             sessions.removeEverything()
-            Task { @MainActor in self?.openRouterCatalogCache.removeAll() }
+            Task { @MainActor in self?.catalogCache.removeAll() }
         }
 
         let end: (String) -> Void = { [weak self, weak models] accountID in

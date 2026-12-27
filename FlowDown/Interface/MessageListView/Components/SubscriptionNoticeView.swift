@@ -61,8 +61,9 @@ struct SubscriptionNotice: Hashable {
             switch provider {
             case .chatGPT: String(localized: "Review your plan or this app's limit in \(provider.title) settings.")
             case .kimiCode: String(localized: "Review your usage or add quota in the Kimi Code Console.")
-            case .openCodeGo: String(localized: "Review your subscription usage in the OpenCode Console.")
+            case .openCodeGo, .openCodeZen: String(localized: "Review your subscription usage in the OpenCode Console.")
             case .openRouter: String(localized: "Review your OpenRouter balance or this token's limit.")
+            default: String(localized: "Review your usage in \(provider.title) settings.")
             }
         case .balanceOrLimit:
             String(localized: "Review your OpenRouter balance or this token's limit.")
