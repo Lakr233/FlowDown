@@ -113,6 +113,7 @@
             switch kind {
             case .conversations: string("Conversations")
             case .cloudModels: string("Cloud Models")
+            case .subscriptionModels: string("Subscription Models")
             case .localModels: string("Local Models")
             }
         }

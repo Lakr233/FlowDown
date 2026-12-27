@@ -118,7 +118,7 @@ extension ModelManager {
         }
     }
 
-    /// `presenter` shows what a subscription's group opens: its usage page or its sign-in window.
+    /// `presenter` shows what a signed-out subscription's group opens: its sign-in window or token sheet.
     @MainActor
     func buildModelSelectionMenu(
         currentSelection: ModelIdentifier? = nil,
@@ -191,16 +191,9 @@ extension ModelManager {
                 return [UIMenu(title: groupTitle, options: [.displayInline], children: [action])]
             }
             let models = subscriptionModels(of: account).map { makeAction($0.name, id: $0.id) }
-            let manageUsage = UIAction(title: String(localized: "Manage Usage")) { [weak presenter] _ in
-                if let presenter { SubscriptionAccountSource.manageUsage(of: account, from: presenter) }
-            }
             let sectionTitle = disambiguated(account.pickerUsingTitle, label: label)
-            // The plan in use and its usage page stay next to the models, also inside the submenu.
-            let sections = [
-                UIMenu(title: sectionTitle, options: [.displayInline], children: models),
-                UIMenu(options: [.displayInline], children: [manageUsage]),
-            ]
-            return models.count < 4 ? sections : [UIMenu(options: [.displayInline], children: [UIMenu(title: groupTitle, children: sections)])]
+            let section = UIMenu(title: sectionTitle, options: [.displayInline], children: models)
+            return models.count < 4 ? [section] : [UIMenu(options: [.displayInline], children: [UIMenu(title: groupTitle, children: [section])])]
         }
 
         let localGroups = Dictionary(grouping: localEntries) { $0.group }

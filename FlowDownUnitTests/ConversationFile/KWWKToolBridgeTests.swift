@@ -236,14 +236,13 @@ struct KWWKToolBridgeTests {
     // MARK: Definitions
 
     /// One kwwk tool per FlowDown tool, named by its function name, with today's definition (the `reason` parameter
-    /// included); the first request's tools and messages are today's, the allow-list apart, for the built-in tools and
-    /// with a tool defined as an MCP tool is (which makes every tool strict, as today).
+    /// included); built-in tools stay `strict: false` even when an MCP tool (`strict: true`) is enabled alongside them.
     @Test @MainActor
     func `definitions: one kwwk tool per FlowDown tool, and the request's tools are today's`() async throws {
         let builtIn = ModelToolsManager.shared.tools.map { $0 as any ModelTool }
         #expect(builtIn.count >= 10)
         for modelTools in [builtIn, builtIn + [StrictTool()]] {
-            let strict = modelTools.count > builtIn.count
+            let hasStrictTool = modelTools.count > builtIn.count
             let bridge = Self.bridge(modelTools)
             let definitions = try #require(bridge.definitions)
             #expect(bridge.tools.map(\.name) == modelTools.map { $0.functionName })
@@ -267,12 +266,23 @@ struct KWWKToolBridgeTests {
             let today = try TodayWire.request(
                 TodayWire.body([.system(content: .text("You are FlowDown.")), .user(content: .text("Go."))], capabilities: [.tool], tools: definitions), Self.configuration([]),
             )
-            let comparison = KWWKWireComparison.compare(today: today.body, kwwk: sent, deepSeek: false)
-            #expect(comparison.differences.isEmpty, "strict \(strict): \(comparison.differences)")
-            let kwwkTools = KWWKWireComparison.canonical(KWWKBridgeTests.object(sent)["tools"])
-            let todayTools = KWWKWireComparison.canonical(KWWKBridgeTests.object(today.body)["tools"])
-            #expect(kwwkTools == todayTools, "kwwk \(kwwkTools)\ntoday \(todayTools)")
-            #expect(KWWKBridgeTests.strictFlags(sent) == Array(repeating: Optional(strict), count: modelTools.count))
+            let expectedStrict = Array(repeating: Optional(false), count: builtIn.count) + (hasStrictTool ? [Optional(true)] : [])
+            #expect(KWWKBridgeTests.strictFlags(sent) == expectedStrict)
+            if hasStrictTool {
+                let strippedSent = KWWKBridgeTests.strippingToolStrict(sent)
+                let strippedToday = KWWKBridgeTests.strippingToolStrict(today.body)
+                let comparison = KWWKWireComparison.compare(today: strippedToday, kwwk: strippedSent, deepSeek: false)
+                #expect(comparison.differences.isEmpty, "mixed strict: \(comparison.differences)")
+                let kwwkTools = KWWKWireComparison.canonical(KWWKBridgeTests.object(strippedSent)["tools"])
+                let todayTools = KWWKWireComparison.canonical(KWWKBridgeTests.object(strippedToday)["tools"])
+                #expect(kwwkTools == todayTools, "kwwk \(kwwkTools)\ntoday \(todayTools)")
+            } else {
+                let comparison = KWWKWireComparison.compare(today: today.body, kwwk: sent, deepSeek: false)
+                #expect(comparison.differences.isEmpty, "built-in: \(comparison.differences)")
+                let kwwkTools = KWWKWireComparison.canonical(KWWKBridgeTests.object(sent)["tools"])
+                let todayTools = KWWKWireComparison.canonical(KWWKBridgeTests.object(today.body)["tools"])
+                #expect(kwwkTools == todayTools, "kwwk \(kwwkTools)\ntoday \(todayTools)")
+            }
             #expect(run.bodies.count == 1, "\(run.bodies.count) requests")
             #expect(run.summary?.reachedMaxTurns == false)
         }

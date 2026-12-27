@@ -127,8 +127,8 @@ enum KWWKModelFactory {
     /// kwwk's `URLSessionHTTPClient.shared`, whose pool reuses connections left idle.
     static let httpClient: any HTTPClient = KWWKPerRequestHTTPClient()
 
-    /// The provider for one model and one tool set. `tools` are the request's definitions: those FlowDown sends strict
-    /// (MCP tools) make every tool strict, as `RequestSanitizer` does.
+    /// The provider for one model and one tool set. `tools` are the request's definitions: only those FlowDown marks strict
+    /// (MCP tools) are sent with `"strict": true`; built-in tools keep `"strict": false`.
     static func provider(_ configuration: Configuration, tools: [ChatRequestBody.Tool]?, client: any HTTPClient = KWWKModelFactory.httpClient) throws -> any APIProvider {
         // The error today's client throws for the same endpoint.
         guard let url = requestURL(endpoint: configuration.endpoint) else {
@@ -256,8 +256,9 @@ struct KWWKRequestRewrite: Sendable {
         if responses { Self.writingResponsesAsToday(&root) }
         // kwwk sends `"tools": []` when no tools are on but the history has calls; today sends no `tools` then.
         if let tools = root["tools"] as? [Any], tools.isEmpty { root.removeValue(forKey: "tools") }
-        if var tools = root["tools"] as? [[String: Any]], tools.contains(where: { strictToolNames.contains(Self.name(of: $0) ?? "") }) {
-            for index in tools.indices {
+        if !strictToolNames.isEmpty, var tools = root["tools"] as? [[String: Any]] {
+            var changed = false
+            for index in tools.indices where strictToolNames.contains(Self.name(of: tools[index]) ?? "") {
                 if var function = tools[index]["function"] as? [String: Any] {
                     function["strict"] = true
                     tools[index]["function"] = function
@@ -265,8 +266,9 @@ struct KWWKRequestRewrite: Sendable {
                     // The Responses API's flat tool.
                     tools[index]["strict"] = true
                 }
+                changed = true
             }
-            root["tools"] = tools
+            if changed { root["tools"] = tools }
         }
         if let bodyFields, let fields = (try? JSONSerialization.jsonObject(with: bodyFields)) as? [String: Any] {
             root.merge(fields) { _, new in new }

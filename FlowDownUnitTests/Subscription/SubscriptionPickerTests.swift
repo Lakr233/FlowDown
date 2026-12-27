@@ -36,7 +36,7 @@ struct SubscriptionPickerTests {
         outline(ModelManager.shared.buildModelSelectionMenu(currentSelection: selection, requiresCapabilities: capabilities) { _ in }).filter { $0.contains(plan) || $0.contains(signIn) }
     }
 
-    private static let plan = String(localized: "Using \("ChatGPT") Plan"), usage = "[\(String(localized: "Manage Usage"))]", signIn = String(localized: "Sign In on This Device")
+    private static let plan = String(localized: "Using \("ChatGPT") Plan"), manageUsageTitle = String(localized: "Manage Usage"), signIn = String(localized: "Sign In on This Device")
 
     @Test(.timeLimit(.minutes(1)))
     func `the picker lists the models that are on, under the plan they use`() async throws {
@@ -47,7 +47,8 @@ struct SubscriptionPickerTests {
             func model(_ name: String) -> String { Source.model(id, name) }
             let elements = ModelManager.shared.buildModelSelectionMenu(currentSelection: model("two")) { _ in }
             let place = try #require(elements.firstIndex { $0.title == Self.plan })
-            #expect(Self.outline(Array(elements[place ... place + 1])) == ["\(Self.plan)[ONE, TWO ✓, TEXT]", Self.usage])
+            #expect(Self.outline([elements[place]]) == ["\(Self.plan)[ONE, TWO ✓, TEXT]"])
+            #expect(Self.outline(elements).allSatisfy { !$0.contains(Self.manageUsageTitle) })
             #expect(Self.picker(needs: [.visual]) == ["\(Self.plan)[ONE, TWO]"])
 
             desk.source.setModel(model("one"), isOn: false, accountID: id)
@@ -64,7 +65,9 @@ struct SubscriptionPickerTests {
         try await Self.with("many") { desk in
             desk.server.update { $0.models = Self.list(["one", "two", "three", "four"]) }
             try await desk.signIn()
-            #expect(Self.picker() == ["[ChatGPT[\(Self.plan)[ONE, TWO, THREE, FOUR], \(Self.usage)]]"])
+            let elements = ModelManager.shared.buildModelSelectionMenu { _ in }
+            #expect(Self.picker() == ["[ChatGPT[\(Self.plan)[ONE, TWO, THREE, FOUR]]]"])
+            #expect(Self.outline(elements).allSatisfy { !$0.contains(Self.manageUsageTitle) })
         }
     }
 
@@ -132,31 +135,54 @@ struct SubscriptionPickerTests {
                 account: .init(subject: "global:k1", email: "", clientID: "", region: KimiCodeRegion.global.rawValue),
                 models: [.init(identifier: "k3.2-flash", name: "K3.2 Flash", capabilities: [.visual, .tool], contextLength: 1_000_000, isEnabled: true)],
             )
+            let kimiChina = ManagedModelFile(
+                objectId: UUID().uuidString,
+                provider: SubscriptionProvider.kimiCode.rawValue,
+                account: .init(subject: "china:k2", email: "", clientID: "", region: KimiCodeRegion.china.rawValue),
+                models: (1 ... 4).map {
+                    .init(identifier: "k-cn-\($0)", name: "Kimi \($0)", capabilities: [.tool], contextLength: 200_000, isEnabled: true)
+                },
+            )
             let ocGo = ManagedModelFile(
                 objectId: UUID().uuidString,
                 provider: SubscriptionProvider.openCodeGo.rawValue,
                 account: .init(subject: "wrk_1", email: "Studio", clientID: ""),
                 models: [.init(identifier: "gpt-6-luna", name: "GPT-6 Luna", capabilities: [.visual, .tool], contextLength: 1_000_000, isEnabled: true)],
             )
-            for file in [orPersonal, orWork, kimiGlobal, ocGo] {
+            let ocGoLarge = ManagedModelFile(
+                objectId: UUID().uuidString,
+                provider: SubscriptionProvider.openCodeGo.rawValue,
+                account: .init(subject: "wrk_2", email: "Team", clientID: ""),
+                models: (1 ... 4).map {
+                    .init(identifier: "oc-m-\($0)", name: "OC \($0)", capabilities: [.tool], contextLength: 200_000, isEnabled: true)
+                },
+            )
+            for file in [orPersonal, orWork, kimiGlobal, kimiChina, ocGo, ocGoLarge] {
                 desk.files.save(file)
                 try desk.sessions.adopt(.permanentToken("tok-\(file.objectId)", provider: SubscriptionProvider(rawValue: file.provider)!, subject: file.account.subject), for: file.objectId)
             }
-            await desk.expectSoon("all accounts loaded") { desk.source.accounts.value.count == 5 }
+            await desk.expectSoon("all accounts loaded") { desk.source.accounts.value.count == 7 }
 
             let outlined = Self.outline(ModelManager.shared.buildModelSelectionMenu { _ in })
             let usingChatGPT = String(localized: "Using \("ChatGPT") Plan")
             let usingORPersonal = String(localized: "\(String(localized: "Using OpenRouter")) (\("personal"))")
             let usingORWork = String(localized: "\(String(localized: "Using OpenRouter")) (\("work"))")
             let orWorkGroup = String(localized: "\("OpenRouter") (\("work"))")
-            let usingKimi = String(localized: "Using \("Kimi Code") Plan")
-            let usingOpenCode = String(localized: "Using OpenCode Go")
+            let usingKimiGlobal = String(localized: "\(String(localized: "Using \("Kimi Code") Plan")) (\(String(localized: "Global")))")
+            let usingKimiChina = String(localized: "\(String(localized: "Using \("Kimi Code") Plan")) (\(String(localized: "China Mainland")))")
+            let kimiChinaGroup = String(localized: "\("Kimi Code") (\(String(localized: "China Mainland")))")
+            let usingOpenCodeStudio = String(localized: "\(String(localized: "Using OpenCode Go")) (\("Studio"))")
+            let usingOpenCodeTeam = String(localized: "\(String(localized: "Using OpenCode Go")) (\("Team"))")
+            let openCodeTeamGroup = String(localized: "\("OpenCode Go") (\("Team"))")
 
             #expect(outlined.contains("\(usingChatGPT)[GPT-6.2 Sol]"))
             #expect(outlined.contains("\(usingORPersonal)[OR One, OR Two]"))
-            #expect(outlined.contains("[\(orWorkGroup)[\(usingORWork)[Work 1, Work 2, Work 3, Work 4], \(Self.usage)]]"))
-            #expect(outlined.contains("\(usingKimi)[K3.2 Flash]"))
-            #expect(outlined.contains("\(usingOpenCode)[GPT-6 Luna]"))
+            #expect(outlined.contains("[\(orWorkGroup)[\(usingORWork)[Work 1, Work 2, Work 3, Work 4]]]"))
+            #expect(outlined.contains("\(usingKimiGlobal)[K3.2 Flash]"))
+            #expect(outlined.contains("[\(kimiChinaGroup)[\(usingKimiChina)[Kimi 1, Kimi 2, Kimi 3, Kimi 4]]]"))
+            #expect(outlined.contains("\(usingOpenCodeStudio)[GPT-6 Luna]"))
+            #expect(outlined.contains("[\(openCodeTeamGroup)[\(usingOpenCodeTeam)[OC 1, OC 2, OC 3, OC 4]]]"))
+            #expect(outlined.allSatisfy { !$0.contains(Self.manageUsageTitle) })
             #expect(outlined.allSatisfy { !$0.contains("·") && !$0.contains("•") })
 
             // Verify multi-account disambiguation in CloudModel.modelFullName as well.
@@ -165,13 +191,16 @@ struct SubscriptionPickerTests {
             #expect(ModelManager.shared.cloudModel(identifier: personalModelID)?.modelFullName == "v/m1@OpenRouter (personal)")
             #expect(ModelManager.shared.cloudModel(identifier: workModelID)?.modelFullName == "v/w1@OpenRouter (work)")
 
-            // Signed-out token providers show "Enter Token on This Device".
+            // Signed-out token providers show "Enter Token on This Device" and never "Manage Usage".
             _ = await desk.source.signOut(accountID: kimiGlobal.objectId)
             _ = await desk.source.signOut(accountID: ocGo.objectId)
             let enterToken = String(localized: "Enter Token on This Device")
+            let kimiGlobalGroup = String(localized: "\("Kimi Code") (\(String(localized: "Global")))")
+            let ocStudioGroup = String(localized: "\("OpenCode Go") (\("Studio"))")
             let signedOutOutline = Self.outline(ModelManager.shared.buildModelSelectionMenu { _ in })
-            #expect(signedOutOutline.contains("Kimi Code[\(enterToken)]"))
-            #expect(signedOutOutline.contains("OpenCode Go[\(enterToken)]"))
+            #expect(signedOutOutline.contains("\(kimiGlobalGroup)[\(enterToken)]"))
+            #expect(signedOutOutline.contains("\(ocStudioGroup)[\(enterToken)]"))
+            #expect(signedOutOutline.allSatisfy { !$0.contains(Self.manageUsageTitle) })
             #expect(chatID.isEmpty == false)
         }
     }

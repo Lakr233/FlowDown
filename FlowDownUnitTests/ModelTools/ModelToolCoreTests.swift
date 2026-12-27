@@ -1,6 +1,7 @@
 @testable import ChatClientKit
 import Combine
 import CoreLocation
+import EventKit
 @testable import FlowDown
 import Foundation
 import Testing
@@ -93,6 +94,86 @@ struct ModelToolExecutionTests {
 
         let passthrough = ModelToolReason.split("not json")
         #expect(passthrough.arguments == "not json" && passthrough.reason == nil)
+    }
+
+    @Test
+    func `built-in tools strip optional nulls in ModelToolSet resolve and parse strict-mode null payloads cleanly`() async throws {
+        let allTools = ModelToolsManager.shared.tools
+        let toolSet = ModelToolSet(tools: allTools.map { $0 as any ModelTool })
+
+        // query_calendar_events: every optional parameter arrives as null under strict schemas.
+        let queryCalRaw = #"{"reason":"Check schedule","start_date":null,"end_date":null,"calendar_name":null,"query":null,"include_all_day":null}"#
+        let queryCalCall = try #require(toolSet.resolve(ToolRequest(name: "query_calendar_events", args: queryCalRaw)))
+        #expect(queryCalCall.reason == "Check schedule" && queryCalCall.arguments.object?.isEmpty == true)
+        let parsedQueryCal = try MTQueryCalendarTool.parse(queryCalCall.arguments)
+        #expect(parsedQueryCal.calendarName == nil && parsedQueryCal.query == nil && parsedQueryCal.includeAllDay == true)
+        #expect(await MTQueryCalendarTool().approvalSummary(for: queryCalCall.arguments) != nil)
+        // Direct raw ModelToolArguments with NSNulls also parses cleanly without relying on resolve stripping.
+        #expect(try MTQueryCalendarTool.parse(ModelToolArguments(json: queryCalRaw)).includeAllDay == true)
+
+        // add_calendar_event
+        let addCalRaw = #"{"reason":"Add meeting","title":"Standup","start_date":"2026-12-28","end_date":null,"all_day":null,"calendar_name":null,"location":null,"notes":null,"url":null,"alert_minutes":null}"#
+        let addCalCall = try #require(toolSet.resolve(ToolRequest(name: "add_calendar_event", args: addCalRaw)))
+        #expect(Set(addCalCall.arguments.object?.keys.map { $0 } ?? []) == ["title", "start_date"])
+        let parsedAddCal = try MTAddCalendarTool.parse(addCalCall.arguments)
+        #expect(parsedAddCal.title == "Standup" && parsedAddCal.allDay == true && parsedAddCal.alertMinutes == nil)
+        #expect(try MTAddCalendarTool.parse(ModelToolArguments(json: addCalRaw)).title == "Standup")
+        #expect(await MTAddCalendarTool().approvalSummary(for: addCalCall.arguments)?.contains("null") == false)
+
+        // update_calendar_event (with optional enum `span: null`)
+        let updateCalRaw = #"{"reason":"Rename","event_id":"ev-1","title":"New Title","start_date":null,"end_date":null,"all_day":null,"calendar_name":null,"location":null,"notes":null,"url":null,"alert_minutes":null,"span":null}"#
+        let updateCalCall = try #require(toolSet.resolve(ToolRequest(name: "update_calendar_event", args: updateCalRaw)))
+        #expect(Set(updateCalCall.arguments.object?.keys.map { $0 } ?? []) == ["event_id", "title"])
+        let parsedUpdateCal = try MTUpdateCalendarTool.parse(updateCalCall.arguments)
+        #expect(parsedUpdateCal.eventId == "ev-1" && parsedUpdateCal.changes.title == "New Title" && parsedUpdateCal.changes.span == .thisEvent)
+        #expect(try MTUpdateCalendarTool.parse(ModelToolArguments(json: updateCalRaw)) == parsedUpdateCal)
+
+        // delete_calendar_event (with optional enum `span: null`)
+        let deleteCalRaw = #"{"reason":"Remove","event_id":"ev-1","span":null}"#
+        let deleteCalCall = try #require(toolSet.resolve(ToolRequest(name: "delete_calendar_event", args: deleteCalRaw)))
+        #expect(Set(deleteCalCall.arguments.object?.keys.map { $0 } ?? []) == ["event_id"])
+        #expect(try MTDeleteCalendarTool.parse(deleteCalCall.arguments) == MTDeleteCalendarTool.Request(eventId: "ev-1", span: .thisEvent))
+        #expect(try MTDeleteCalendarTool.parse(ModelToolArguments(json: deleteCalRaw)).span == .thisEvent)
+
+        // add_reminder (with optional enum `priority: null`)
+        let addRemRaw = #"{"reason":"Remember milk","title":"Buy milk","notes":null,"due_date":null,"alert_date":null,"priority":null,"list_name":null}"#
+        let addRemCall = try #require(toolSet.resolve(ToolRequest(name: "add_reminder", args: addRemRaw)))
+        #expect(Set(addRemCall.arguments.object?.keys.map { $0 } ?? []) == ["title"])
+        let parsedAddRem = try MTAddReminderTool.parse(addRemCall.arguments)
+        #expect(parsedAddRem.title == "Buy milk" && parsedAddRem.priority == 0 && parsedAddRem.notes == nil)
+        #expect(try MTAddReminderTool.parse(ModelToolArguments(json: addRemRaw)) == parsedAddRem)
+        #expect(await MTAddReminderTool().approvalSummary(for: addRemCall.arguments)?.contains("null") == false)
+
+        // update_reminder (with optional enum `priority: null`, optional bool `completed: null`)
+        let updateRemRaw = #"{"reason":"Check off","reminder_id":"rem-1","title":null,"notes":null,"due_date":null,"alert_date":null,"priority":null,"list_name":null,"completed":true}"#
+        let updateRemCall = try #require(toolSet.resolve(ToolRequest(name: "update_reminder", args: updateRemRaw)))
+        #expect(Set(updateRemCall.arguments.object?.keys.map { $0 } ?? []) == ["reminder_id", "completed"])
+        let parsedUpdateRem = try MTUpdateReminderTool.parse(updateRemCall.arguments)
+        #expect(parsedUpdateRem.reminderId == "rem-1" && parsedUpdateRem.changes.completed == true && parsedUpdateRem.changes.priority == .unchanged)
+        #expect(try MTUpdateReminderTool.parse(ModelToolArguments(json: updateRemRaw)) == parsedUpdateRem)
+
+        // query_reminders (with optional enum `status: null` and all optional dates null)
+        let queryRemRaw = #"{"reason":"List tasks","status":null,"list_name":null,"query":null,"due_start_date":null,"due_end_date":null,"alert_start_date":null,"alert_end_date":null,"completed_start_date":null,"completed_end_date":null}"#
+        let queryRemCall = try #require(toolSet.resolve(ToolRequest(name: "query_reminders", args: queryRemRaw)))
+        #expect(queryRemCall.arguments.object?.isEmpty == true)
+        #expect(ToolArgumentLabel.rows(of: queryRemCall.arguments.json, order: queryRemCall.argumentOrder, title: queryRemCall.tool.interfaceName).isEmpty)
+
+        // scrape_web_page
+        let webRaw = #"{"reason":"Read docs","url":"https://example.com","offset":null,"max_length":null}"#
+        let webCall = try #require(toolSet.resolve(ToolRequest(name: "scrape_web_page", args: webRaw)))
+        #expect(Set(webCall.arguments.object?.keys.map { $0 } ?? []) == ["url"])
+        let parsedWeb = try MTWebScraperTool.parse(webCall.arguments)
+        #expect(parsedWeb.url.absoluteString == "https://example.com" && parsedWeb.offset == 0 && parsedWeb.maxLength == MTWebScraperTool.defaultMaxLength)
+        #expect(try MTWebScraperTool.parse(ModelToolArguments(json: webRaw)) == parsedWeb)
+
+        // flowdown_script
+        let scriptRaw = #"{"reason":"Count chats","script":"return 42;","timeout":null}"#
+        let scriptCall = try #require(toolSet.resolve(ToolRequest(name: "flowdown_script", args: scriptRaw)))
+        #expect(Set(scriptCall.arguments.object?.keys.map { $0 } ?? []) == ["script"])
+        let parsedScript = try MTFlowDownScriptTool.parse(scriptCall.arguments)
+        #expect(parsedScript.script == "return 42;" && parsedScript.timeout == MTFlowDownScriptTool.defaultTimeout)
+        #expect(try MTFlowDownScriptTool.parse(ModelToolArguments(json: scriptRaw)) == parsedScript)
+        #expect(await MTFlowDownScriptTool().approvalSummary(for: scriptCall.arguments)?.contains("null") == false)
     }
 
     @Test

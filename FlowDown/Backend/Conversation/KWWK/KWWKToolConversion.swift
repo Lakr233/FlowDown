@@ -43,8 +43,8 @@ enum KWWKToolConversion {
         }
     }
 
-    /// The tools FlowDown sends with `strict: true` (MCP tools, `MCPTool.definition`). Today `RequestSanitizer` then makes
-    /// every tool of the request strict.
+    /// The tools FlowDown sends with `strict: true` (MCP tools, `MCPTool.definition`). Only these tools are marked strict
+    /// by `KWWKRequestRewrite`; built-in tools keep `strict: false`.
     static func strictToolNames(in definitions: [ChatRequestBody.Tool]) -> Set<String> {
         Set(definitions.compactMap { definition in
             switch definition {

@@ -12,6 +12,7 @@ public struct FilesRequest: Codable, Equatable, Sendable, Identifiable {
     public enum Action: String, Codable, Sendable {
         case editConversation, renameConversation, deleteConversation, importConversation
         case editModel, renameModel, deleteModel, importModel
+        case editSubscriptionModel, deleteSubscriptionModel, importSubscriptionModel
 
         public var isModel: Bool {
             switch self {
@@ -20,10 +21,20 @@ public struct FilesRequest: Codable, Equatable, Sendable, Identifiable {
             }
         }
 
-        public var isDelete: Bool { self == .deleteConversation || self == .deleteModel }
+        public var isSubscriptionModel: Bool {
+            switch self {
+            case .editSubscriptionModel, .deleteSubscriptionModel, .importSubscriptionModel: true
+            default: false
+            }
+        }
+
+        public var isDelete: Bool {
+            self == .deleteConversation || self == .deleteModel || self == .deleteSubscriptionModel
+        }
+
         public var hasPayload: Bool {
             switch self {
-            case .editConversation, .importConversation, .editModel, .importModel: true
+            case .editConversation, .importConversation, .editModel, .importModel, .editSubscriptionModel, .importSubscriptionModel: true
             default: false
             }
         }
@@ -68,7 +79,14 @@ public struct FilesRequest: Codable, Equatable, Sendable, Identifiable {
 
     /// What names the item, so that later requests for it wait for this one.
     public var itemKeys: Set<String> {
-        var keys: Set<String> = [(action.isModel ? "model:" : "conversation:") + path.lowercased()]
+        let prefix = if action.isModel {
+            "model:"
+        } else if action.isSubscriptionModel {
+            "smodel:"
+        } else {
+            "conversation:"
+        }
+        var keys: Set<String> = [prefix + path.lowercased()]
         if let conversationId { keys.insert("id:" + conversationId.lowercased()) }
         return keys
     }
@@ -130,7 +148,10 @@ public struct FilesRequestStore: Sendable {
     }
 
     public func payloadURL(of request: FilesRequest) -> URL {
-        url(of: request).appendingPathComponent(Self.payloadName(of: request), isDirectory: !request.action.isModel)
+        url(of: request).appendingPathComponent(
+            Self.payloadName(of: request),
+            isDirectory: !request.action.isModel && !request.action.isSubscriptionModel,
+        )
     }
 
     /// Replaces what the request says, in one step.
@@ -180,6 +201,8 @@ public struct FilesRequestStore: Sendable {
 
     private static func folderName(of request: FilesRequest) -> String { "\(request.order)-\(request.id)" }
     private static func payloadName(of request: FilesRequest) -> String {
-        request.action.isModel ? "model.\(SmallFileKind.model.fileExtension)" : "conversation.\(ConversationFileFormat.packageExtension)"
+        if request.action.isModel { return "model.\(SmallFileKind.model.fileExtension)" }
+        if request.action.isSubscriptionModel { return "subscription.\(SmallFileKind.managedModel.fileExtension)" }
+        return "conversation.\(ConversationFileFormat.packageExtension)"
     }
 }

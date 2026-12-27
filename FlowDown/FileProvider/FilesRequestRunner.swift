@@ -240,7 +240,7 @@ final class FilesRequestRunner: @unchecked Sendable {
                             continue
                         }
                         Logger.app.errorFile("[FilesRequests] \(request.action.rawValue) dropped: \(error.logCode)")
-                        await onQueue { FilesCopyKeeper.shared.refresh(request.path, isModel: request.action.isModel, done: request.id) }
+                        await onQueue { FilesCopyKeeper.shared.refresh(request.path, kind: Self.refreshKind(of: request.action), done: request.id) }
                         try? target.requests.remove(request)
                         changed = true
                         continue
@@ -283,8 +283,20 @@ final class FilesRequestRunner: @unchecked Sendable {
     }
 
     private func hasCome(_ request: FilesRequest, in area: any DataArea) -> Bool {
-        let folder = request.action.isModel ? area.modelsURL : area.conversationsURL
+        let folder = if request.action.isModel {
+            area.modelsURL
+        } else if request.action.isSubscriptionModel {
+            area.managedModelsURL
+        } else {
+            area.conversationsURL
+        }
         return DataAreaItems.status(of: folder.appendingPathComponent(request.path)) != .missing
+    }
+
+    private static func refreshKind(of action: FilesRequest.Action) -> FilesCopyKeeper.RefreshKind {
+        if action.isModel { return .cloudModel }
+        if action.isSubscriptionModel { return .subscriptionModel }
+        return .conversation
     }
 
     private func isStillCurrent(_ area: any DataArea) async -> Bool {
@@ -361,10 +373,13 @@ final class FilesRequestRunner: @unchecked Sendable {
             return .missing
         case let .superseded(reason):
             if request.action.isModel { await SmallFilesCoordinator.shared.reloadNow(kinds: [.model]) }
+            if request.action.isSubscriptionModel { await SmallFilesCoordinator.shared.reloadNow(kinds: [.managedModel]) }
             return .superseded(reason)
         case let .done(path, conversationId):
             if request.action.isModel {
                 await SmallFilesCoordinator.shared.reloadNow(kinds: [.model])
+            } else if request.action.isSubscriptionModel {
+                await SmallFilesCoordinator.shared.reloadNow(kinds: [.managedModel])
             } else if let conversationId {
                 await show(conversationId, at: path ?? request.path, in: target)
             }
@@ -512,7 +527,9 @@ final class FilesRequestRunner: @unchecked Sendable {
             guard case let .done(path?, conversationId) = result else { return }
             for var next in target.requests.all()
                 where next.areaId == request.areaId && next.id != request.id && next.order > request.order
-                && next.action.isModel == request.action.isModel && next.path == request.path && next.conversationId == request.conversationId
+                && next.action.isModel == request.action.isModel
+                && next.action.isSubscriptionModel == request.action.isSubscriptionModel
+                && next.path == request.path && next.conversationId == request.conversationId
             {
                 next.path = path
                 next.conversationId = conversationId
@@ -522,8 +539,9 @@ final class FilesRequestRunner: @unchecked Sendable {
         }
         try passOn()
         let paths = [request.path] + [newPath].compactMap(\.self)
+        let kind = Self.refreshKind(of: request.action)
         await onQueue {
-            for path in paths { FilesCopyKeeper.shared.refresh(path, isModel: request.action.isModel, done: request.id) }
+            for path in paths { FilesCopyKeeper.shared.refresh(path, kind: kind, done: request.id) }
         }
         // Files does not have it at the old place from here on.
         try passOn()

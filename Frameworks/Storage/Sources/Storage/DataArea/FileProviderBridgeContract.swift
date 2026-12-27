@@ -14,6 +14,7 @@ public enum FileProviderBridgeContract {
     /// Virtual root folder identifiers exposed by `FlowDownFileProvider` in the Files app.
     public static let conversationsContainerIdentifier = "__fd_conversations__"
     public static let cloudModelsContainerIdentifier = "__fd_cloud_models__"
+    public static let subscriptionModelsContainerIdentifier = "__fd_subscription_models__"
     public static let localModelsContainerIdentifier = "__fd_local_models__"
     /// Before the path of a folder of conversations, in its identifier.
     public static let conversationFolderPrefix = "convdir:"

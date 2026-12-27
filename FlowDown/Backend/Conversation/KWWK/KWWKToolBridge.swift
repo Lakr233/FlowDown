@@ -9,7 +9,8 @@ import Storage
 /// uses it until the kwwk path is switched on.
 ///
 /// - Definitions: the set's own (with today's `reason` parameter) through `KWWKToolConversion`. Pass `definitions` to
-///   `KWWKModelFactory.provider`, which makes every tool strict when an MCP tool is on, as today.
+///   `KWWKModelFactory.provider`, which marks only declared strict tools (MCP tools) strict while keeping built-in tools
+///   at `strict: false`.
 /// - A call kwwk runs: `beforeToolCall` asks for approval as today (`ModelToolAuthorization.needsApproval`, the same
 ///   card); `execute` strips `reason`, runs the tool with the session's context and maps its output.
 /// - A call kwwk answers on its own: kwwk checks what today never checks (the name matched exactly, the arguments a

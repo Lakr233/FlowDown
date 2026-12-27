@@ -666,5 +666,49 @@
                 #expect(!FileManager.default.fileExists(atPath: f.inCopy(item.path).path))
             }
         }
+
+        @Test
+        func `subscription models mirror into the copy and credential-tainted or damaged files are refused`() async throws {
+            try await with("copy-subscription-models") { f in
+                try FileManager.default.createDirectory(at: f.area.managedModelsURL, withIntermediateDirectories: true)
+                let clean = ManagedModelFile(
+                    objectId: "sub-clean",
+                    provider: "chatgpt",
+                    account: .init(subject: "sub-1", email: "user@example.com", clientID: "cid"),
+                    models: [.init(identifier: "gpt-test", name: "GPT Test", capabilities: [.tool], contextLength: 128_000)],
+                    creation: Date(timeIntervalSince1970: 1_766_000_000),
+                )
+                try clean.encode().write(to: f.area.managedModelsURL.appendingPathComponent("sub-clean.fdmm"))
+
+                var taintedPlist = try #require(
+                    PropertyListSerialization.propertyList(from: clean.encode(), format: nil) as? [String: Any],
+                )
+                taintedPlist["objectId"] = "sub-tainted"
+                taintedPlist["access_token"] = "canary-fdmm-token"
+                try PropertyListSerialization.data(fromPropertyList: taintedPlist, format: .xml, options: 0)
+                    .write(to: f.area.managedModelsURL.appendingPathComponent("sub-tainted.fdmm"))
+                try Data("canary-fdmm-broken <<<".utf8)
+                    .write(to: f.area.managedModelsURL.appendingPathComponent("sub-damaged.fdmm"))
+
+                f.open()
+                await f.makeWhole()
+
+                for case let url as URL in FileManager.default.enumerator(at: f.group, includingPropertiesForKeys: nil)! where !url.hasDirectoryPath {
+                    #expect(try Data(contentsOf: url).range(of: Data("canary-fdmm".utf8)) == nil, "\(url.lastPathComponent)")
+                }
+                let copiedURL = FilesCopy.managedModelsURL(root: f.copy).appendingPathComponent("sub-clean.fdmm")
+                #expect(try ManagedModelFile.decode(from: Data(contentsOf: copiedURL)) == clean)
+                let refused = try #require(FilesCopyState.read(root: f.copy)).refusedSubscriptionModels
+                #expect(refused["sub-tainted.fdmm"]?.reason == .keepsKey)
+                #expect(refused["sub-damaged.fdmm"]?.reason == .damaged)
+
+                // Deleting via tombstone removes it from the copy.
+                try FileManager.default.createDirectory(at: f.area.deletedURL, withIntermediateDirectories: true)
+                try Data().write(to: SmallFileKind.managedModel.markerURL(in: f.area, id: "sub-clean"))
+                f.keeper.changed(subscriptionModels: true)
+                await f.keeper.drainForTesting()
+                #expect(!FileManager.default.fileExists(atPath: copiedURL.path))
+            }
+        }
     }
 #endif

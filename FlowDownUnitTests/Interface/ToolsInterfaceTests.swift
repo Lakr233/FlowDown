@@ -102,8 +102,11 @@ struct ToolArgumentLabelTests {
         let calCall = try #require(ModelToolSet(tools: [MTQueryCalendarTool()]).resolve(ToolRequest(name: "query_calendar_events", args: #"{"reason":"Check","include_all_day":true,"end_date":"2026-11-12","start_date":"2026-11-10"}"#)))
         #expect(calCall.argumentOrder == ["start_date", "end_date", "calendar_name", "query", "include_all_day", "reason"] && calCall.reason == "Check")
 
-        let rows = ToolArgumentLabel.rows(of: #"{"b_extra":"2","a_extra":"1","end_date":"E","start_date":"S","empty":""}"#, order: ["start_date", "end_date"], title: "Query Calendar")
+        let rows = ToolArgumentLabel.rows(of: #"{"b_extra":"2","a_extra":"1","end_date":"E","start_date":"S","empty":"","null_opt":null}"#, order: ["start_date", "end_date"], title: "Query Calendar")
         #expect(rows.map(\.label) == [String(localized: "Start Date"), String(localized: "End Date"), "A extra", "B extra"] && rows.map(\.value) == ["S", "E", "1", "2"])
+        #expect(ToolArgumentLabel.rows(of: #"{"start_date":null,"end_date":null,"query":null}"#, order: MTQueryCalendarTool().argumentOrder, title: "Query Calendar").isEmpty)
+        let traceDetail = ToolCallDetail(arguments: #"{"reason":"Check schedule","start_date":"2026-12-27","end_date":null,"calendar_name":null,"query":null,"include_all_day":null}"#, result: "Done", title: "Query Calendar")
+        #expect(traceDetail.sections.map(\.key) == ["reason", "start_date", nil] && traceDetail.sections.allSatisfy { $0.value != "null" })
         #expect(ToolArgumentLabel.rows(of: "", order: [], title: "T").isEmpty && ToolArgumentLabel.rows(of: "{}", order: [], title: "T").isEmpty)
         #expect(ToolArgumentLabel.rows(of: "oops", order: [], title: "T") == [.init(label: nil, value: "oops")] && ToolArgumentLabel.rows(of: #"{"reason":"T","q":"x"}"#, order: [], title: "T").map(\.value) == ["x"])
 

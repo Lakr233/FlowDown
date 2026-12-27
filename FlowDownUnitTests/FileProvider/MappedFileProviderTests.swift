@@ -214,7 +214,7 @@
         // MARK: - 1. Root Listing, Localization, Collision Avoidance & Virtual Root Protection
 
         @Test
-        func `root listing shows existing shared files plus three protected virtual roots`() throws {
+        func `root listing shows existing shared files plus four protected virtual roots`() throws {
             let f = try Fixture()
             defer { f.cleanup() }
 
@@ -232,6 +232,7 @@
             #expect(names.contains("user-note.txt"))
             #expect(names.contains("Conversations"))
             #expect(names.contains("Cloud Models"))
+            #expect(names.contains("Subscription Models"))
             #expect(names.contains("Local Models"))
             #expect(!names.contains(".fp-mirror"))
 
@@ -265,12 +266,14 @@
             let zhHans = f.store.virtualRootDisplayNames()
             #expect(zhHans[.conversations] == "对话")
             #expect(zhHans[.cloudModels] == "云端模型")
+            #expect(zhHans[.subscriptionModels] == "订阅模型")
             #expect(zhHans[.localModels] == "本地模型")
 
             f.languageBox.withLock { $0 = "zh-Hant" }
             let zhHant = f.store.virtualRootDisplayNames()
             #expect(zhHant[.conversations] == "對話")
             #expect(zhHant[.cloudModels] == "雲端模型")
+            #expect(zhHant[.subscriptionModels] == "訂閱模型")
             #expect(zhHant[.localModels] == "本機模型")
 
             // Disambiguation when a user already has a local folder named "Conversations"
@@ -1060,17 +1063,17 @@
         // MARK: - 12. The App's Language
 
         @Test(arguments: [
-            ("en", "Conversations", "Cloud Models", "Local Models", "FlowDown"),
-            ("zh-Hans", "对话", "云端模型", "本地模型", "浮望"),
-            ("zh-Hant", "對話", "雲端模型", "本機模型", "浮望"),
-            ("ja", "会話", "クラウドモデル", "ローカルモデル", "FlowDown"),
-            ("ko", "대화들", "클라우드 모델", "로컬 모델", "FlowDown"),
-            ("de", "Unterhaltungen", "Cloud-Modelle", "Lokale Modelle", "FlowDown"),
-            ("fr", "Conversations", "Modèles cloud", "Modèles locaux", "FlowDown"),
-            ("es", "Conversaciones", "Modelos en la nube", "Modelos locales", "FlowDown"),
+            ("en", "Conversations", "Cloud Models", "Subscription Models", "Local Models", "FlowDown"),
+            ("zh-Hans", "对话", "云端模型", "订阅模型", "本地模型", "浮望"),
+            ("zh-Hant", "對話", "雲端模型", "訂閱模型", "本機模型", "浮望"),
+            ("ja", "会話", "クラウドモデル", "サブスクリプションモデル", "ローカルモデル", "FlowDown"),
+            ("ko", "대화들", "클라우드 모델", "구독 모델", "로컬 모델", "FlowDown"),
+            ("de", "Unterhaltungen", "Cloud-Modelle", "Abo-Modelle", "Lokale Modelle", "FlowDown"),
+            ("fr", "Conversations", "Modèles cloud", "Modèles d’abonnement", "Modèles locaux", "FlowDown"),
+            ("es", "Conversaciones", "Modelos en la nube", "Modelos de suscripción", "Modelos locales", "FlowDown"),
         ])
         func `names and sentences are in the language FlowDown published`(
-            language: String, conversations: String, cloudModels: String, localModels: String, product: String,
+            language: String, conversations: String, cloudModels: String, subscriptionModels: String, localModels: String, product: String,
         ) throws {
             let f = try Fixture()
             defer { f.cleanup() }
@@ -1078,7 +1081,12 @@
             try f.writeActiveArea(kind: "local", language: language)
 
             #expect(f.store.text().localization == language)
-            #expect(f.store.virtualRootDisplayNames() == [.conversations: conversations, .cloudModels: cloudModels, .localModels: localModels])
+            #expect(f.store.virtualRootDisplayNames() == [
+                .conversations: conversations,
+                .cloudModels: cloudModels,
+                .subscriptionModels: subscriptionModels,
+                .localModels: localModels,
+            ])
             #expect(try f.store.entry(for: .rootContainer).name == product)
             let root = FileProviderItem.make(entry: try f.store.entry(for: .rootContainer), rootName: f.store.text().productName)
             #expect(root.filename == product)
@@ -1142,11 +1150,11 @@
             let root = FileProviderEnumerator(scope: .container(.rootContainer), store: f.store, snapshotStore: snapshots)
             try f.writeActiveArea(kind: "local", language: "zh-Hans")
             let anchor = try #require(Self.anchor(of: root))
-            #expect(Set(Self.items(of: root).items.map(\.filename)).isSuperset(of: ["对话", "云端模型", "本地模型"]))
+            #expect(Set(Self.items(of: root).items.map(\.filename)).isSuperset(of: ["对话", "云端模型", "订阅模型", "本地模型"]))
 
             try f.writeActiveArea(kind: "local", language: "en")
             let changes = Self.changes(of: root, from: anchor)
-            #expect(Set(changes.updated.map(\.filename)) == ["Conversations", "Cloud Models", "Local Models"])
+            #expect(Set(changes.updated.map(\.filename)) == ["Conversations", "Cloud Models", "Subscription Models", "Local Models"])
             #expect(changes.deleted.isEmpty && changes.error == nil)
             #expect(f.store.text().productName == "FlowDown")
         }
@@ -1264,6 +1272,7 @@
 
             let folders = [
                 MappedRootKind.conversations.itemIdentifier, MappedRootKind.cloudModels.itemIdentifier,
+                MappedRootKind.subscriptionModels.itemIdentifier,
                 NSFileProviderItemIdentifier("convdir:2025-12"), NSFileProviderItemIdentifier("convdir:2025-12/2025-12-22"),
             ]
             for folder in folders {
@@ -1278,7 +1287,7 @@
                 #expect(Self.changes(of: enumerator, from: Data("old".utf8)).error == error)
                 #expect(Self.anchor(of: enumerator) == nil)
             }
-            for item in ["convdir:2025-12", "convpkg:2025-12/2025-12-22/a.fdconv", "cmodel:m1.fdmodel"].map({ NSFileProviderItemIdentifier($0) }) {
+            for item in ["convdir:2025-12", "convpkg:2025-12/2025-12-22/a.fdconv", "cmodel:m1.fdmodel", "smodel:s1.fdmm"].map({ NSFileProviderItemIdentifier($0) }) {
                 #expect(throws: expected) { try f.store.entry(for: item) }
                 let document = FileProviderEnumerator(scope: .document(item), store: f.store, snapshotStore: MappedFilesSnapshotStore())
                 #expect(Self.items(of: document).error == error)
@@ -1286,13 +1295,13 @@
 
             // The folders themselves stay, without a made-up count.
             let root = try f.store.children(of: .rootContainer)
-            for kind in [MappedRootKind.conversations, .cloudModels] {
+            for kind in [MappedRootKind.conversations, .cloudModels, .subscriptionModels] {
                 let listed = try #require(root.first { $0.identifier == kind.rawValue })
                 #expect(listed.childCount == nil)
                 #expect(try f.store.entry(for: kind.itemIdentifier).childCount == nil)
             }
             #expect(try f.store.children(of: MappedRootKind.localModels.itemIdentifier).isEmpty)
-            #expect(f.store.workingSet().unlisted == [.virtualRoot(.conversations), .virtualRoot(.cloudModels)])
+            #expect(f.store.workingSet().unlisted == [.virtualRoot(.conversations), .virtualRoot(.cloudModels), .virtualRoot(.subscriptionModels)])
         }
 
         @Test(arguments: [true, false])
@@ -1412,7 +1421,11 @@
             try f.publishCopy(isComplete: false)
             let away = Self.changes(of: enumerator, from: start)
             #expect(away.error == nil && away.deleted.isEmpty)
-            #expect(Set(away.updated.map(\.itemIdentifier.rawValue)) == [MappedRootKind.conversations.rawValue, MappedRootKind.cloudModels.rawValue])
+            #expect(Set(away.updated.map(\.itemIdentifier.rawValue)) == [
+                MappedRootKind.conversations.rawValue,
+                MappedRootKind.cloudModels.rawValue,
+                MappedRootKind.subscriptionModels.rawValue,
+            ])
             let awayAnchor = try #require(away.anchor)
             // Nothing new the next time: no loop.
             let again = Self.changes(of: enumerator, from: awayAnchor)

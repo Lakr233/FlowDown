@@ -4,8 +4,8 @@ import Foundation
 /// The copy of the iCloud data area that the app keeps in the App Group for the Files extension, which cannot read iCloud
 /// itself. It is disposable: whatever is missing or damaged here means "copy again", never "the person removed it".
 ///
-/// `Conversations/` and `Models/` have the shape of a data area. An item that is not downloaded is an empty placeholder
-/// (`.<name>.icloud`), as iCloud's own.
+/// `Conversations/`, `Models/`, and `ManagedModels/` have the shape of a data area. An item that is not downloaded is an
+/// empty placeholder (`.<name>.icloud`), as iCloud's own.
 public enum FilesCopy {
     public static let stateFileName = "copy.json"
     public static let catalogFileName = "catalog.json"
@@ -22,6 +22,7 @@ public enum FilesCopy {
     public static func catalogURL(root: URL) -> URL { root.appendingPathComponent(catalogFileName, isDirectory: false) }
     public static func conversationsURL(root: URL) -> URL { root.appendingPathComponent(DataAreaLayout.conversations, isDirectory: true) }
     public static func modelsURL(root: URL) -> URL { root.appendingPathComponent(DataAreaLayout.models, isDirectory: true) }
+    public static func managedModelsURL(root: URL) -> URL { root.appendingPathComponent(DataAreaLayout.managedModels, isDirectory: true) }
     static func wantedURL(root: URL) -> URL { root.appendingPathComponent("wanted.txt", isDirectory: false) }
     public static func stagingURL(root: URL) -> URL { root.appendingPathComponent(stagingName, isDirectory: true) }
 
@@ -145,12 +146,28 @@ public struct FilesCopyState: Codable, Equatable, Sendable {
     public var isComplete: Bool
     /// By file name.
     public var refusedModels: [String: RefusedModel] = [:]
+    /// By file name (`.fdmm`).
+    public var refusedSubscriptionModels: [String: RefusedModel] = [:]
     /// By path under `Conversations/`.
     public var unreadableConversations: [String: UnreadableConversation] = [:]
+
+    enum CodingKeys: String, CodingKey {
+        case version, areaId, isComplete, refusedModels, refusedSubscriptionModels, unreadableConversations
+    }
 
     public init(areaId: String, isComplete: Bool) {
         self.areaId = areaId
         self.isComplete = isComplete
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decode(Int.self, forKey: .version)
+        areaId = try c.decode(String.self, forKey: .areaId)
+        isComplete = try c.decode(Bool.self, forKey: .isComplete)
+        refusedModels = try c.decodeIfPresent([String: RefusedModel].self, forKey: .refusedModels) ?? [:]
+        refusedSubscriptionModels = try c.decodeIfPresent([String: RefusedModel].self, forKey: .refusedSubscriptionModels) ?? [:]
+        unreadableConversations = try c.decodeIfPresent([String: UnreadableConversation].self, forKey: .unreadableConversations) ?? [:]
     }
 
     public static func read(root: URL) -> FilesCopyState? {
@@ -195,10 +212,25 @@ public struct FilesCopyCatalog: Codable, Equatable, Sendable {
     public var areaId: String
     /// By path under `Conversations/`.
     public var conversations: [String: Item] = [:]
-    /// By file name.
+    /// By file name (`.fdmodel`).
     public var models: [String: Item] = [:]
+    /// By file name (`.fdmm`).
+    public var subscriptionModels: [String: Item] = [:]
+
+    enum CodingKeys: String, CodingKey {
+        case version, areaId, conversations, models, subscriptionModels
+    }
 
     public init(areaId: String) { self.areaId = areaId }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decode(Int.self, forKey: .version)
+        areaId = try c.decode(String.self, forKey: .areaId)
+        conversations = try c.decodeIfPresent([String: Item].self, forKey: .conversations) ?? [:]
+        models = try c.decodeIfPresent([String: Item].self, forKey: .models) ?? [:]
+        subscriptionModels = try c.decodeIfPresent([String: Item].self, forKey: .subscriptionModels) ?? [:]
+    }
 
     public static func read(root: URL, areaId: String) -> FilesCopyCatalog? {
         guard let data = try? Data(contentsOf: FilesCopy.catalogURL(root: root)),

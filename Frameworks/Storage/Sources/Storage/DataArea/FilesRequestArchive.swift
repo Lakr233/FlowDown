@@ -30,6 +30,10 @@ public enum FilesRequestArchive {
             return try DataAreaQueue.smallFiles(.model).run("carry out a change from Files") {
                 try changeModel(request, payload: payload, in: area, secretStore: secretStore, mayWrite)
             }
+        case .editSubscriptionModel, .importSubscriptionModel, .deleteSubscriptionModel:
+            return try DataAreaQueue.smallFiles(.managedModel).run("carry out a subscription model change from Files") {
+                try changeSubscriptionModel(request, payload: payload, in: area, mayWrite)
+            }
         case .deleteConversation: throw FilesChangeError.invalidDocument("a conversation is deleted by the app")
         }
     }
@@ -38,11 +42,12 @@ public enum FilesRequestArchive {
     /// extension checks before it writes one down.
     public static func isHopeless(_ request: FilesRequest, payload: URL) -> Bool {
         if request.action.isModel, SmallFileKind.model.parseFileName(request.path) == nil { return true }
+        if request.action.isSubscriptionModel, SmallFileKind.managedModel.parseFileName(request.path) == nil { return true }
         do {
             switch request.action {
             case .renameConversation, .renameModel:
                 return request.name == nil
-            case .deleteConversation, .deleteModel:
+            case .deleteConversation, .deleteModel, .deleteSubscriptionModel:
                 return false
             case .editConversation, .importConversation:
                 let isImport = request.action == .importConversation
@@ -55,6 +60,9 @@ public enum FilesRequestArchive {
             case .editModel, .importModel:
                 let data = try Data(contentsOf: payload)
                 return CloudModelSecretSanitizer.hasPlaintextSecrets(in: data) || (try? FilesModelPayload(data: data)) == nil
+            case .editSubscriptionModel, .importSubscriptionModel:
+                let data = try Data(contentsOf: payload)
+                return (try? FilesManagedModelFile.edited(data)) == nil
             }
         } catch {
             // One that cannot be read now may be readable later.
@@ -275,5 +283,85 @@ public enum FilesRequestArchive {
         } else {
             try DataAreaFiles.writeSmallFile(data, to: SmallFileKind.model.fileURL(in: area, id: id))
         }
+    }
+
+    // MARK: Subscription Models
+
+    private static func changeSubscriptionModel(
+        _ request: FilesRequest, payload: URL, in area: any DataArea, _ mayWrite: () throws -> Void,
+    ) throws -> Outcome {
+        guard let id = SmallFileKind.managedModel.parseFileName(request.path) else {
+            throw FilesChangeError.invalidDocument("not a subscription model's file name")
+        }
+        let url = SmallFileKind.managedModel.fileURL(in: area, id: id)
+        let isDeleted = SmallFileStore.hasDeletionMarker(id: id, kind: .managedModel, in: area)
+
+        if request.action == .importSubscriptionModel, isDeleted {
+            let newId = request.entryId
+            let newURL = SmallFileKind.managedModel.fileURL(in: area, id: newId)
+            if SmallFileStore.hasDeletionMarker(id: newId, kind: .managedModel, in: area) {
+                return .superseded("the subscription model was deleted again")
+            }
+            if area.status(of: newURL) == .notDownloaded { return .waiting(newURL) }
+            let path = SmallFileKind.managedModel.fileName(for: newId)
+            if let here = try existingSubscriptionModel(at: newURL) {
+                guard FilesManagedModelFile.isKnownProvider(here.provider) else {
+                    throw FilesChangeError.invalidDocument("unknown subscription provider")
+                }
+                if here.effectiveModifiedMs >= request.createdMs {
+                    return .done(path: path, conversationId: nil)
+                }
+            }
+            let edited = try FilesManagedModelFile.edited(Data(contentsOf: payload))
+            let updated = FilesManagedModelFile.updating(edited, objectId: newId, modifiedMs: request.createdMs)
+            try mayWrite()
+            try writeSubscriptionModel(updated, in: area)
+            return .done(path: path, conversationId: nil)
+        }
+        if request.action == .deleteSubscriptionModel {
+            if !isDeleted {
+                switch area.status(of: url) {
+                case .notDownloaded: return .waiting(url)
+                case .missing: return .missing
+                case .downloaded: break
+                }
+                do {
+                    if let modified = try existingSubscriptionModel(at: url)?.effectiveModifiedMs, modified > request.createdMs {
+                        return .superseded("the subscription model was changed after it was deleted in Files")
+                    }
+                } catch FilesChangeError.modelDamaged {}
+            }
+            try mayWrite()
+            try SmallFileStore.delete(id: id, kind: .managedModel, in: area)
+            return .done(path: nil, conversationId: nil)
+        }
+        if isDeleted { return .superseded("the subscription model was deleted") }
+        if area.status(of: url) == .notDownloaded { return .waiting(url) }
+
+        if let existing = try existingSubscriptionModel(at: url) {
+            guard FilesManagedModelFile.isKnownProvider(existing.provider) else {
+                throw FilesChangeError.invalidDocument("unknown subscription provider")
+            }
+            guard existing.effectiveModifiedMs < request.createdMs || request.createdMs == .max else {
+                return .superseded("the subscription model here is as new, or newer")
+            }
+        }
+        let edited = try FilesManagedModelFile.edited(Data(contentsOf: payload))
+        let updated = FilesManagedModelFile.updating(edited, objectId: id, modifiedMs: request.createdMs)
+        try mayWrite()
+        try writeSubscriptionModel(updated, in: area)
+        return .done(path: nil, conversationId: nil)
+    }
+
+    private static func existingSubscriptionModel(at url: URL) throws -> ManagedModelFile? {
+        guard let data = try DataAreaFiles.readIfPresent(url) else { return nil }
+        guard let file = try? ManagedModelFile.decode(from: data) else { throw FilesChangeError.modelDamaged }
+        return file
+    }
+
+    private static func writeSubscriptionModel(_ file: ManagedModelFile, in area: any DataArea) throws {
+        let data = try file.encode()
+        guard !FilesManagedModelFile.hasCredentialKeys(in: data) else { throw FilesChangeError.plaintextSecrets }
+        try SmallFileStore.save(file, in: area)
     }
 }

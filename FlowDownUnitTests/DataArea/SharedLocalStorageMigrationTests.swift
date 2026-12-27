@@ -68,6 +68,7 @@ struct SharedLocalStorageMigrationTests {
                 .workingSet,
                 NSFileProviderItemIdentifier("__fd_conversations__"),
                 NSFileProviderItemIdentifier("__fd_cloud_models__"),
+                NSFileProviderItemIdentifier("__fd_subscription_models__"),
                 NSFileProviderItemIdentifier("__fd_local_models__"),
             ])
         #endif
@@ -757,8 +758,11 @@ struct SharedLocalStorageMigrationTests {
                 ModelManager.shared.cloudModels.value.contains { $0.id == externalId && $0.name == "Added From Files" }
             }
             #expect(reloaded, "Darwin notification must reload cloud models incrementally")
-            #expect(spyScanner.triggeredKinds.contains([.model]))
-            #expect(spyScanner.triggeredKinds.allSatisfy { $0 == [.model] }, "only .model should reload, not MCP/templates")
+            #expect(spyScanner.triggeredKinds.contains([.model, .managedModel]))
+            #expect(
+                spyScanner.triggeredKinds.allSatisfy { $0 == [.model, .managedModel] },
+                "only .model and .managedModel should reload, not MCP/templates",
+            )
 
             await SmallFilesCoordinator.shared.deactivate()
         }

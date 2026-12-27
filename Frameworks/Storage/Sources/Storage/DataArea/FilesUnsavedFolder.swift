@@ -14,6 +14,9 @@ public enum FilesUnsavedFolder {
         if [url.lastPathComponent, name].contains(where: isModel) {
             guard let data = try FilesModelFile.withoutKey(Data(contentsOf: url)) else { return }
             try data.write(to: kept, options: .atomic)
+        } else if [url.lastPathComponent, name].contains(where: isSubscriptionModel) {
+            guard let data = try FilesManagedModelFile.withoutCredentials(Data(contentsOf: url)) else { return }
+            try data.write(to: kept, options: .atomic)
         } else {
             try manager.copyItem(at: url, to: kept)
         }
@@ -23,5 +26,9 @@ public enum FilesUnsavedFolder {
 
     private static func isModel(_ name: String) -> Bool {
         (name as NSString).pathExtension.lowercased() == SmallFileKind.model.fileExtension
+    }
+
+    private static func isSubscriptionModel(_ name: String) -> Bool {
+        (name as NSString).pathExtension.lowercased() == SmallFileKind.managedModel.fileExtension
     }
 }
