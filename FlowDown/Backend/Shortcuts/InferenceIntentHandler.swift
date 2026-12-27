@@ -40,6 +40,7 @@ enum InferenceIntentHandler {
     struct Dependencies {
         var resolveModelIdentifier: @MainActor (ShortcutsEntities.ModelEntity?) throws -> ModelManager.ModelIdentifier = { try ShortcutsModelCatalog.resolveModelIdentifier(explicit: $0) }
         var modelCapabilities: @MainActor (ModelManager.ModelIdentifier) -> Set<ModelCapabilities> = { ModelManager.shared.modelCapabilities(identifier: $0) }
+        var modelContextLength: @MainActor (ModelManager.ModelIdentifier) -> Int = { ModelManager.shared.modelContextLength(identifier: $0) }
         var preparePrompt: @MainActor () -> String = { InferenceIntentHandler.preparePrompt() }
         var streamingInfer: (ModelManager.ModelIdentifier, [ChatRequestBody.Message], [ChatRequestBody.Tool]?, ChatRequestBody.ToolChoice?) async throws -> AsyncThrowingStream<ChatResponseChunk, Error> = {
             // Bypass UI throttling and fail fast on dropped connections to fit Shortcuts' ~30s limit.
@@ -226,6 +227,23 @@ enum InferenceIntentHandler {
             content = ""
             reasoning = ""
             toolRequests = []
+
+            let contextLimit = await MainActor.run { dependencies.modelContextLength(modelIdentifier) }
+            if KWWKContextPolicy.enforcesHardLimit(for: contextLimit) {
+                let messagesSnapshot = requestMessages
+                let toolsSnapshot = toolDefinitions ?? []
+                let preservesReasoning = modelCapabilities.contains(.preservedThinking)
+                let estimated = await Task.detached(priority: .userInitiated) {
+                    ModelManager.shared.calculateEstimateTokensUsingCommonEncoder(
+                        input: messagesSnapshot,
+                        tools: toolsSnapshot,
+                        includingReasoning: preservesReasoning,
+                    )
+                }.value
+                if estimated > contextLimit {
+                    throw KWWKContextPolicy.overflowError
+                }
+            }
 
             do {
                 let stream = try await dependencies.streamingInfer(modelIdentifier, requestMessages, toolDefinitions, nil)

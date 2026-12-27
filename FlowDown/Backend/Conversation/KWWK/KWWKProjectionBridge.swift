@@ -35,14 +35,20 @@ struct KWWKProjectionBridge {
     struct Output {
         var systemPrompt: String
         /// The parts `systemPrompt` joins, each as it is stored (untrimmed), in its order: today's request messages hold
-        /// them as separate system messages, and today's size estimate counts them so (`KWWKContextTrim`).
+        /// them as separate system messages, and today's size estimate counts them so (`KWWKContextPolicy`).
         var systemParts: [String] = []
         var messages: [KWWKAI.Message]
+        /// Strictly 1:1 aligned with `messages`: the `.fdconv` entry ID each emitted message originated from, or `nil`
+        /// for compaction summary messages.
+        var entryIDs: [String?] = []
+        /// The last same-model assistant message strictly after the latest compaction that reported positive prompt
+        /// token usage (`input + cacheRead + cacheWrite > 0`), indexed into `messages`.
+        var lastPostCompactionUsage: (messageIndex: Int, usage: PIUsage)?
         /// What the projection holds that kwwk's messages cannot carry, also logged. Empty for what FlowDown writes, except
         /// in the cases `Loss` names.
         var losses: [String]
-        /// The non-system messages before the last user record's (its attachments, then its text): the earlier turns a
-        /// context cut may leave out, as today's `historyCount` counts the rows before the message being sent.
+        /// The non-system messages before the last user record's (its attachments, then its text): the earlier turns
+        /// before the current user turn (`KWWKPromptCache.turnUserMessages`).
         var historyCount = 0
     }
 
@@ -81,6 +87,8 @@ struct KWWKProjectionBridge {
     var attachmentData: (String) -> Data?
     /// For calls stored without a group: `ConversationSession.normalizeStoredToolRequest`.
     var normalizeLegacyCall: (ToolRequest) async -> ToolRequest = { await ConversationSession.normalizeStoredToolRequest($0) }
+    /// Optional FlowDown model identifier used to match same-model post-compaction assistant usage.
+    var modelID: ModelManager.ModelIdentifier?
 
     /// Whether `flowdown_script` is enabled in this request's tool set.
     var hasScriptTool: Bool {
@@ -106,7 +114,16 @@ struct KWWKProjectionBridge {
         }
         let turnStart = run.lastUserStart ?? run.output.count
         let historyCount = run.output[..<turnStart].count { if case .system = $0 { false } else { true } }
-        return Output(systemPrompt: run.systemPrompt(), systemParts: run.systemParts(), messages: run.output, losses: run.losses, historyCount: historyCount)
+        assert(run.output.count == run.outputEntryIDs.count)
+        return Output(
+            systemPrompt: run.systemPrompt(),
+            systemParts: run.systemParts(),
+            messages: run.output,
+            entryIDs: run.outputEntryIDs,
+            lastPostCompactionUsage: run.lastPostCompactionUsage,
+            losses: run.losses,
+            historyCount: historyCount,
+        )
     }
 }
 
@@ -115,10 +132,13 @@ struct KWWKProjectionBridge {
 private extension KWWKProjectionBridge {
     final class Run {
         let bridge: KWWKProjectionBridge
-        /// The projection's messages in order; nil stands for an entry with no message (it ends a "next record" look-up
-        /// as a row would).
-        let items: [ConversationJSON?]
+        /// The projection's messages in order alongside their owning entry ID; nil message stands for an entry with no
+        /// message (it ends a "next record" look-up as a row would).
+        let items: [(entryID: String, message: ConversationJSON?)]
+        let postCompactionEntryIds: Set<String>
         var output: [KWWKAI.Message] = []
+        var outputEntryIDs: [String?] = []
+        var lastPostCompactionUsage: (messageIndex: Int, usage: PIUsage)?
         var losses: [String] = []
         var leadingPrompts: [String] = []
         var laterPrompts: [String] = []
@@ -126,35 +146,61 @@ private extension KWWKProjectionBridge {
         /// Holder messages by group, as indexes into `items`.
         var holders: [String: [Int]] = [:]
         var replayedGroups: Set<String> = []
-        /// Where the messages of the last user record (not a holder) start in `output`.
+        /// Where the messages of the last user record (not a holder, not a compaction summary) start in `output`.
         var lastUserStart: Int?
 
         init(bridge: KWWKProjectionBridge, projection: ConversationTree.Projection) {
             self.bridge = bridge
-            var items: [ConversationJSON?] = []
+            postCompactionEntryIds = projection.postCompactionEntryIds
+            var items: [(entryID: String, message: ConversationJSON?)] = []
             for projected in projection.entries {
-                if projected.messages.isEmpty { items.append(nil) }
+                if projected.messages.isEmpty { items.append((projected.entry.id, nil)) }
                 for message in projected.messages {
-                    items.append(message)
+                    items.append((projected.entry.id, message))
                 }
             }
             self.items = items
             for (index, item) in items.enumerated() {
-                guard let message = item, message.role == "user", message.isAttachmentHolder, let group = message.toolCallGroup else { continue }
+                guard let message = item.message, message.role == "user", message.isAttachmentHolder, let group = message.toolCallGroup else { continue }
                 holders[group, default: []].append(index)
             }
         }
 
+        func append(_ message: KWWKAI.Message, entryID: String?) {
+            output.append(message)
+            outputEntryIDs.append(entryID)
+        }
+
+        func append(contentsOf messages: [KWWKAI.Message], entryID: String?) {
+            output.append(contentsOf: messages)
+            outputEntryIDs.append(contentsOf: repeatElement(entryID, count: messages.count))
+        }
+
+        func recordPostCompactionUsageIfEligible(messageIndex: Int, entryID: String, message: ConversationJSON) {
+            guard postCompactionEntryIds.contains(entryID) else { return }
+            if let modelID = bridge.modelID, message.fd["modelId"]?.stringValue != modelID {
+                return
+            }
+            guard let usageJSON = message["usage"],
+                  let usage = try? ConversationJSONCoding.decode(PIUsage.self, from: usageJSON)
+            else { return }
+            let promptTokens = usage.input + usage.cacheRead + usage.cacheWrite
+            guard promptTokens > 0 else { return }
+            lastPostCompactionUsage = (messageIndex: messageIndex, usage: usage)
+        }
+
         func convert() async {
             for (index, item) in items.enumerated() {
-                guard let message = item else { continue }
+                guard let message = item.message else { continue }
                 switch message.role {
                 case "system":
-                    system(message)
+                    system(message, entryID: item.entryID)
+                case "compactionSummary":
+                    compactionSummary(message)
                 case "user":
-                    await user(message)
+                    await user(message, entryID: item.entryID)
                 case "assistant":
-                    await assistant(message, at: index)
+                    await assistant(message, at: index, entryID: item.entryID)
                 case "toolResult":
                     // Sent with its call.
                     continue
@@ -164,9 +210,9 @@ private extension KWWKProjectionBridge {
             }
         }
 
-        // MARK: System
+        // MARK: System & Compaction Summary
 
-        func system(_ message: ConversationJSON) {
+        func system(_ message: ConversationJSON, entryID: String) {
             let text = KWWKProjectionBridge.text(of: message)
             if output.contains(where: { $0.role != .system }) { laterPrompts.append(text) } else { leadingPrompts.append(text) }
             for (key, value) in message["sections"]?.objectValue ?? [:] {
@@ -175,7 +221,19 @@ private extension KWWKProjectionBridge {
             let added = (message["toolsAdded"]?.arrayValue ?? []).compactMap(KWWKToolConversion.tool(fromRecord:))
             let removed = (message["toolsRemoved"]?.arrayValue ?? []).compactMap { $0.stringValue ?? $0["name"]?.stringValue }
             guard !added.isEmpty || !removed.isEmpty else { return }
-            output.append(.system(KWWKAI.SystemMessage(toolsAdded: added, toolsRemoved: removed, timestamp: message.timestamp)))
+            append(.system(KWWKAI.SystemMessage(toolsAdded: added, toolsRemoved: removed, timestamp: message.timestamp)), entryID: entryID)
+        }
+
+        func compactionSummary(_ message: ConversationJSON) {
+            guard let raw = message["summary"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty
+            else { return }
+            let wrapped = raw.hasPrefix("<previous-session-summary>")
+                ? raw
+                : "<previous-session-summary>\n\(raw)\n</previous-session-summary>"
+            // Intentionally does NOT update `lastUserStart` so compaction summaries stay in `historyCount` and
+            // remain excluded from `KWWKPromptCache.turnUserMessages`.
+            append(.user(KWWKAI.UserMessage(text: wrapped, timestamp: message.timestamp, source: .compaction)), entryID: nil)
         }
 
         func systemPrompt() -> String {
@@ -192,18 +250,18 @@ private extension KWWKProjectionBridge {
 
         // MARK: User
 
-        func user(_ message: ConversationJSON) async {
+        func user(_ message: ConversationJSON, entryID: String) async {
             let isHolder = message.isAttachmentHolder
             if isHolder, let group = message.toolCallGroup, replayedGroups.contains(group) { return }
             if !isHolder { lastUserStart = output.count }
             for rendered in await renderedAttachments(of: message) {
                 if case let .user(content, _) = rendered {
-                    output.append(.user(KWWKAI.UserMessage(content: KWWKProjectionBridge.userBlocks(content), timestamp: message.timestamp)))
+                    append(.user(KWWKAI.UserMessage(content: KWWKProjectionBridge.userBlocks(content), timestamp: message.timestamp)), entryID: entryID)
                 }
             }
             let document = KWWKProjectionBridge.documentText(of: message)
             guard !document.isEmpty else { return }
-            output.append(.user(KWWKAI.UserMessage(text: userText(message, document: document, isHolder: isHolder), timestamp: message.timestamp)))
+            append(.user(KWWKAI.UserMessage(text: userText(message, document: document, isHolder: isHolder), timestamp: message.timestamp)), entryID: entryID)
         }
 
         func userText(_ message: ConversationJSON, document: String, isHolder: Bool) -> String {
@@ -216,16 +274,16 @@ private extension KWWKProjectionBridge {
 
         // MARK: Assistant
 
-        func assistant(_ message: ConversationJSON, at index: Int) async {
+        func assistant(_ message: ConversationJSON, at index: Int, entryID: String) async {
             let calls = (message["content"]?.arrayValue ?? []).filter { $0["type"]?.stringValue == "toolCall" }
             let answers = self.results(answering: index)
             if !calls.isEmpty, let group = message.toolCallGroup {
                 replayedGroups.insert(group)
-                await groupReplay(message, at: index, calls: calls, results: answers, holders: holders[group] ?? [])
+                await groupReplay(message, at: index, entryID: entryID, calls: calls, results: answers, holders: holders[group] ?? [])
                 return
             }
             if !calls.isEmpty {
-                await legacyReplay(message, calls: calls, results: answers)
+                await legacyReplay(message, entryID: entryID, calls: calls, results: answers)
                 return
             }
             let reasoning = KWWKProjectionBridge.thinking(of: message).nilIfEmpty
@@ -235,47 +293,62 @@ private extension KWWKProjectionBridge {
                 let text = KWWKProjectionBridge.text(of: message)
                 if !text.isEmpty { content.append(.text(KWWKAI.TextContent(text: text))) }
                 if !content.isEmpty || message["errorMessage"]?.stringValue?.nilIfEmpty != nil {
-                    output.append(.assistant(stamped(content, from: message)))
+                    let messageIndex = output.count
+                    append(.assistant(stamped(content, from: message)), entryID: entryID)
+                    recordPostCompactionUsageIfEligible(messageIndex: messageIndex, entryID: entryID, message: message)
                 }
-                output += await generatedImageCarriers(of: message)
+                append(contentsOf: await generatedImageCarriers(of: message), entryID: entryID)
                 return
             }
             let document = KWWKProjectionBridge.assistantDocument(of: message)
             let carriers = await generatedImageCarriers(of: message)
             if message.fd["placeholder"] != nil, replaysStoredCall(after: index) {
-                if let reasoning { output.append(.assistant(stamped([KWWKProjectionBridge.thinkingBlock(reasoning)], from: message))) }
-                output += carriers
+                if let reasoning {
+                    let messageIndex = output.count
+                    append(.assistant(stamped([KWWKProjectionBridge.thinkingBlock(reasoning)], from: message)), entryID: entryID)
+                    recordPostCompactionUsageIfEligible(messageIndex: messageIndex, entryID: entryID, message: message)
+                }
+                append(contentsOf: carriers, entryID: entryID)
                 return
             }
             var content: [KWWKAI.AssistantBlock] = reasoning.map { [KWWKProjectionBridge.thinkingBlock($0)] } ?? []
             if !document.isEmpty { content.append(.text(KWWKAI.TextContent(text: document))) }
             if !content.isEmpty {
-                output.append(.assistant(stamped(content, from: message)))
+                let messageIndex = output.count
+                append(.assistant(stamped(content, from: message)), entryID: entryID)
+                recordPostCompactionUsageIfEligible(messageIndex: messageIndex, entryID: entryID, message: message)
             }
-            output += carriers
+            append(contentsOf: carriers, entryID: entryID)
         }
 
         /// What the live turn sent: one assistant with every call, the results in call order, and the files the calls
         /// returned inside the results, followed by any transient generated-image carriers from the assistant reply.
-        func groupReplay(_ message: ConversationJSON, at index: Int, calls: [ConversationJSON], results: [String: (index: Int, message: ConversationJSON)], holders: [Int]) async {
+        func groupReplay(
+            _ message: ConversationJSON,
+            at index: Int,
+            entryID: String,
+            calls: [ConversationJSON],
+            results: [String: (index: Int, entryID: String, message: ConversationJSON)],
+            holders: [Int],
+        ) async {
             var toolCalls: [KWWKAI.ToolCall] = []
-            var replies: [(id: String, index: Int, result: KWWKAI.ToolResultMessage)] = []
+            var replies: [(id: String, index: Int, entryID: String, result: KWWKAI.ToolResultMessage)] = []
             for call in calls {
                 guard let request = KWWKProjectionBridge.request(of: call) else { continue }
                 toolCalls.append(toolCall(request, extraFields: call.fd["extraFields"]))
                 if let result = results[request.id] {
-                    replies.append((request.id, result.index, await toolResult(result.message, callId: request.id, toolName: request.name)))
+                    replies.append((request.id, result.index, result.entryID, await toolResult(result.message, callId: request.id, toolName: request.name)))
                 }
             }
             for holder in holders where holder > index {
-                guard let message = items[holder] else { continue }
+                guard let holderMessage = items[holder].message else { continue }
                 // The holder follows the result of the call that returned its files; an out-of-place one goes with the last.
                 guard let target = replies.lastIndex(where: { $0.index < holder }) ?? replies.indices.last else {
-                    losses.append("\(Loss.toolResultAttachment): the files of holder \(message["fd"]?["toolCallGroup"]?.stringValue ?? "?") have no result to go in")
+                    losses.append("\(Loss.toolResultAttachment): the files of holder \(holderMessage["fd"]?["toolCallGroup"]?.stringValue ?? "?") have no result to go in")
                     continue
                 }
                 let files = await KWWKProjectionBridge.toolResultFiles(
-                    KWWKProjectionBridge.editorAttachments(of: message, data: bridge.attachmentData, withTextFiles: false), capabilities: bridge.capabilities,
+                    KWWKProjectionBridge.editorAttachments(of: holderMessage, data: bridge.attachmentData, withTextFiles: false), capabilities: bridge.capabilities,
                 )
                 replies[target].result.content = KWWKProjectionBridge.addingFiles(files, to: replies[target].result.content)
             }
@@ -285,32 +358,45 @@ private extension KWWKProjectionBridge {
             if let reasoning = KWWKProjectionBridge.thinking(of: message).nilIfEmpty { content.append(KWWKProjectionBridge.thinkingBlock(reasoning)) }
             if !isPlaceholder, document.nilIfEmpty != nil { content.append(.text(KWWKAI.TextContent(text: document))) }
             content += toolCalls.map(KWWKAI.AssistantBlock.toolCall)
-            output.append(.assistant(stamped(content, from: message)))
-            output += replies.map { .toolResult($0.result) }
-            output += await generatedImageCarriers(of: message)
+            let messageIndex = output.count
+            append(.assistant(stamped(content, from: message)), entryID: entryID)
+            recordPostCompactionUsageIfEligible(messageIndex: messageIndex, entryID: entryID, message: message)
+            for reply in replies {
+                append(.toolResult(reply.result), entryID: reply.entryID)
+            }
+            append(contentsOf: await generatedImageCarriers(of: message), entryID: entryID)
         }
 
         /// Calls stored without a group: each one alone, normalized against the current tools, then its result.
-        func legacyReplay(_ message: ConversationJSON, calls: [ConversationJSON], results: [String: (index: Int, message: ConversationJSON)]) async {
+        func legacyReplay(
+            _ message: ConversationJSON,
+            entryID: String,
+            calls: [ConversationJSON],
+            results: [String: (index: Int, entryID: String, message: ConversationJSON)],
+        ) async {
             for call in calls {
                 guard let stored = KWWKProjectionBridge.request(of: call) else { continue }
                 let request = await bridge.normalizeLegacyCall(stored)
-                output.append(.assistant(stamped([.toolCall(toolCall(request, extraFields: nil))], from: message)))
+                let messageIndex = output.count
+                append(.assistant(stamped([.toolCall(toolCall(request, extraFields: nil))], from: message)), entryID: entryID)
+                recordPostCompactionUsageIfEligible(messageIndex: messageIndex, entryID: entryID, message: message)
                 if let result = results[stored.id] {
-                    output.append(.toolResult(await toolResult(result.message, callId: request.id, toolName: request.name)))
+                    append(.toolResult(await toolResult(result.message, callId: request.id, toolName: request.name)), entryID: result.entryID)
                 }
             }
-            output += await generatedImageCarriers(of: message)
+            append(contentsOf: await generatedImageCarriers(of: message), entryID: entryID)
         }
 
         /// The tool results that answer the assistant at `index`: those after it and before the next assistant, as the
         /// projection pairs them (the first one for an id).
-        func results(answering index: Int) -> [String: (index: Int, message: ConversationJSON)] {
-            var results: [String: (index: Int, message: ConversationJSON)] = [:]
+        func results(answering index: Int) -> [String: (index: Int, entryID: String, message: ConversationJSON)] {
+            var results: [String: (index: Int, entryID: String, message: ConversationJSON)] = [:]
             for position in items.indices where position > index {
-                guard let message = items[position] else { continue }
+                guard let message = items[position].message else { continue }
                 if message.role == "assistant" { break }
-                if message.role == "toolResult", let id = message["toolCallId"]?.stringValue, results[id] == nil { results[id] = (position, message) }
+                if message.role == "toolResult", let id = message["toolCallId"]?.stringValue, results[id] == nil {
+                    results[id] = (position, items[position].entryID, message)
+                }
             }
             return results
         }
@@ -318,7 +404,7 @@ private extension KWWKProjectionBridge {
         /// The next record replays a stored call (`replaysStoredToolCall` of the next row): an assistant with calls (the
         /// synthesized `<row>.call`), or a tool result whose call is in an earlier record.
         func replaysStoredCall(after index: Int) -> Bool {
-            guard items.indices.contains(index + 1), let next = items[index + 1] else { return false }
+            guard items.indices.contains(index + 1), let next = items[index + 1].message else { return false }
             switch next.role {
             case "assistant": return (next["content"]?.arrayValue ?? []).contains { $0["type"]?.stringValue == "toolCall" }
             case "toolResult": return !(next["toolCallId"]?.stringValue ?? "").isEmpty

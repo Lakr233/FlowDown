@@ -604,4 +604,67 @@ struct ConversationTreeTests {
         #expect(edited.displayItems().map(\.entry.id) == ["u1", "x", "r"])
         #expect(edited.projection().hollowAssistantIds.isEmpty)
     }
+
+    @Test
+    func `flowdown compaction projects like native compaction, tracks postCompactionEntryIds, suppresses older compactions, validates firstKeptEntryId, and can be erased`() throws {
+        let sys1 = PISystemMessage(content: .text("system snapshot 1"), sections: ["s": .string("1")], timestamp: 50)
+        let sys2 = PISystemMessage(content: .text("system snapshot 2"), sections: ["s": .string("2")], toolsAdded: [.object(["name": .string("t")])], timestamp: 80)
+        let c1Payload = ConversationCompaction(summary: "first summary", firstKeptEntryId: "u2", tokensBefore: 5000, tokensAfter: 900, systemMessage: sys1)
+        let c2Payload = ConversationCompaction(summary: "second summary", firstKeptEntryId: "u2", tokensBefore: 9000, tokensAfter: 1500, systemMessage: sys2)
+
+        let entries = [
+            Self.entry("s0", parent: nil, ms: 1, .message(.system(PISystemMessage(content: .text("old sys"), timestamp: 1)))),
+            M.message("u1", parent: "s0", ms: 2, text: "old q"),
+            Self.assistant("a1", parent: "u1", ms: 3, text: "old a"),
+            M.message("u2", parent: "a1", ms: 4, text: "kept q"),
+            Self.entry("s1", parent: "u2", ms: 5, .message(.system(PISystemMessage(content: .text("drop sys"), timestamp: 5)))),
+            Self.assistant("a2", parent: "s1", ms: 6, text: "kept a"),
+            Self.custom("c1", parent: "a2", ms: 7, type: ConversationFileFormat.CustomType.compaction, data: try ConversationJSONCoding.encode(c1Payload)),
+            M.message("u3", parent: "c1", ms: 8, text: "mid q"),
+            Self.assistant("a3", parent: "u3", ms: 9, text: "mid a"),
+            Self.custom("c2", parent: "a3", ms: 10, type: ConversationFileFormat.CustomType.compaction, data: try ConversationJSONCoding.encode(c2Payload)),
+            M.message("u4", parent: "c2", ms: 11, text: "new q"),
+            Self.assistant("a4", parent: "u4", ms: 12, text: "new a"),
+        ]
+        let file = try M.file(entries)
+        let tree = try Self.tree(entries)
+        let projection = tree.projection()
+        #expect(Self.roles(projection.messages) == ["system", "compactionSummary", "user", "assistant", "user", "assistant", "user", "assistant"])
+        #expect(projection.messages[0]["content"] == .string("system snapshot 2"))
+        #expect(projection.messages[1]["summary"] == .string("second summary"))
+        #expect(projection.postCompactionEntryIds == Set(["u4", "a4"]))
+        #expect(!projection.postCompactionEntryIds.contains("a2") && !projection.postCompactionEntryIds.contains("a3"))
+        #expect(tree.displayItems().map(\.entry.id) == ["s0", "u1", "a1", "u2", "s1", "a2", "c1", "u3", "a3", "c2", "u4", "a4"])
+
+        // Erasing c2 falls back cleanly to c1.
+        let erasedC2 = ConversationTree(data: ConversationErasure.erase(ids: ["c2"], rev: 20, in: file))
+        let fallback = erasedC2.projection()
+        #expect(fallback.messages[0]["content"] == .string("system snapshot 1"))
+        #expect(fallback.messages[1]["summary"] == .string("first summary"))
+        #expect(fallback.postCompactionEntryIds == Set(["u3", "a3", "c2", "u4", "a4"]))
+
+        // Invalid flowdown.compaction targeting a toolResult is rejected by writer and recorded in invalidCompactionIds.
+        let toolFile = try M.file([
+            M.message("u1", parent: nil, ms: 1, text: "q"),
+            Self.assistant("a1", parent: "u1", ms: 2, text: "call", calls: ["k1"]),
+            Self.result("r1", parent: "a1", ms: 3, call: "k1"),
+            Self.assistant("a2", parent: "r1", ms: 4, text: "ans"),
+        ])
+        let bad = Self.custom(
+            "cBad",
+            parent: "a2",
+            ms: 5,
+            type: ConversationFileFormat.CustomType.compaction,
+            data: try ConversationJSONCoding.encode(ConversationCompaction(summary: "bad", firstKeptEntryId: "r1", tokensBefore: 100, systemMessage: sys1)),
+        )
+        #expect(throws: ConversationTree.CompactionProblem.firstKeptIsToolResult("r1")) {
+            try ConversationFileWriter.appending(bad, to: toolFile)
+        }
+        var rawBad = toolFile
+        rawBad.append(try ConversationLine(encoding: bad).raw)
+        rawBad.append(0x0A)
+        let badTree = ConversationTree(data: rawBad)
+        #expect(badTree.projection().invalidCompactionIds == ["cBad"])
+        #expect(badTree.projection().messages == ConversationTree(data: toolFile).projection().messages)
+    }
 }

@@ -88788,7 +88788,7 @@
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "« Outils » et « Fonctionnalités avancées » sont désactivés, le modèle ne peut donc pas lire le fichier complet. Les pièces jointes texte intégrées sont limitées à 200 lignes ou 65\u00a0535 caractères. Seuls le début et la fin seront envoyés, et le fichier complet sera enregistré dans le dossier de cette conversation."
+            "value" : "« Outils » et « Fonctionnalités avancées » sont désactivés, le modèle ne peut donc pas lire le fichier complet. Les pièces jointes texte intégrées sont limitées à 200 lignes ou 65 535 caractères. Seuls le début et la fin seront envoyés, et le fichier complet sera enregistré dans le dossier de cette conversation."
           }
         },
         "ja" : {
@@ -88840,7 +88840,7 @@
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "L’option « Outils » est désactivée, le modèle ne peut donc pas lire le fichier complet. Les pièces jointes texte intégrées sont limitées à 200 lignes ou 65\u00a0535 caractères. Seuls le début et la fin seront envoyés, et le fichier complet sera enregistré dans le dossier de cette conversation."
+            "value" : "L’option « Outils » est désactivée, le modèle ne peut donc pas lire le fichier complet. Les pièces jointes texte intégrées sont limitées à 200 lignes ou 65 535 caractères. Seuls le début et la fin seront envoyés, et le fichier complet sera enregistré dans le dossier de cette conversation."
           }
         },
         "ja" : {
@@ -88892,7 +88892,7 @@
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "L’option « Fonctionnalités avancées » est désactivée, le modèle ne peut donc pas lire le fichier complet. Les pièces jointes texte intégrées sont limitées à 200 lignes ou 65\u00a0535 caractères. Seuls le début et la fin seront envoyés, et le fichier complet sera enregistré dans le dossier de cette conversation."
+            "value" : "L’option « Fonctionnalités avancées » est désactivée, le modèle ne peut donc pas lire le fichier complet. Les pièces jointes texte intégrées sont limitées à 200 lignes ou 65 535 caractères. Seuls le début et la fin seront envoyés, et le fichier complet sera enregistré dans le dossier de cette conversation."
           }
         },
         "ja" : {
@@ -88944,7 +88944,7 @@
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Le modèle sélectionné ne prend pas en charge les outils et ne peut donc pas lire le fichier complet. Les pièces jointes texte intégrées sont limitées à 200 lignes ou 65\u00a0535 caractères. Seuls le début et la fin seront envoyés, et le fichier complet sera enregistré dans le dossier de cette conversation."
+            "value" : "Le modèle sélectionné ne prend pas en charge les outils et ne peut donc pas lire le fichier complet. Les pièces jointes texte intégrées sont limitées à 200 lignes ou 65 535 caractères. Seuls le début et la fin seront envoyés, et le fichier complet sera enregistré dans le dossier de cette conversation."
           }
         },
         "ja" : {
@@ -89177,6 +89177,162 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "僅傳送首尾"
+          }
+        }
+      }
+    },
+    "The conversation exceeds the model's context length limit. Start a new conversation or switch to a model with a larger context window." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The conversation exceeds the model's context length limit. Start a new conversation or switch to a model with a larger context window."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die Unterhaltung überschreitet das Kontextlimit des Modells. Starte eine neue Unterhaltung oder wechsle zu einem Modell mit größerem Kontextfenster."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La conversación supera el límite de contexto del modelo. Inicia una nueva conversación o cambia a un modelo con una ventana de contexto más grande."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La conversation dépasse la limite de contexte du modèle. Démarrez une nouvelle conversation ou passez à un modèle disposant d’une fenêtre de contexte plus grande."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "会話がモデルのコンテキスト長の上限を超えています。新しい会話を開始するか、より大きなコンテキストウィンドウを持つモデルに切り替えてください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "대화가 모델의 컨텍스트 길이 제한을 초과했습니다. 새 대화를 시작하거나 더 큰 컨텍스트 창을 지원하는 모델로 전환하세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "当前上下文已超出模型长度上限。请新建对话，或切换至支持更长上下文的模型。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "目前上下文已超出模型長度上限。請新建對話，或切換至支援更長上下文的模型。"
+          }
+        }
+      }
+    },
+    "Compacting context…" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Compacting context…"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kontext wird komprimiert…"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Compactando contexto…"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Compression du contexte…"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "コンテキストを圧縮しています…"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "컨텍스트 압축 중…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在压缩上下文…"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在壓縮上下文…"
+          }
+        }
+      }
+    },
+    "Context automatically compacted." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Context automatically compacted."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kontext wurde automatisch komprimiert."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Contexto compactado automáticamente."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Contexte automatiquement compressé."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "コンテキストを自動的に圧縮しました。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "컨텍스트가 자동으로 압축되었습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "上下文已自动压缩。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "上下文已自動壓縮。"
           }
         }
       }

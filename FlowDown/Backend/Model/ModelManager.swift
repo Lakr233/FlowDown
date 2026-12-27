@@ -241,8 +241,24 @@ class ModelManager: NSObject {
     }
 
     func modelContextLength(identifier: ModelIdentifier) -> Int {
-        if identifier == appleIntelligenceID { return 8192 }
+        if identifier == appleIntelligenceID { return 4096 }
         if identifier == PrivateCloudComputeCenter.modelIdentifier { return PrivateCloudComputeIdentity.contextLength }
+        if SubscriptionModels.isSubscriptionModel(identifier) {
+            if let route = kwwkNativeSubscriptionRoute(forModel: identifier) {
+                let scope = KWWKModelFactory.providerScope(for: identifier)
+                let nativeWindow = KWWKSubscriptionCatalog.kwwkModel(
+                    identifier: route.modelIdentifier,
+                    provider: route.provider,
+                    region: route.region,
+                    providerScope: scope,
+                ).contextWindow
+                if nativeWindow > 0 { return nativeWindow }
+            }
+            if let managedLength = SubscriptionModels.managedModel(for: identifier, in: subscriptionAccounts())?.contextLength, managedLength > 0 {
+                return managedLength
+            }
+            return cloudModel(identifier: identifier)?.context.rawValue ?? 8192
+        }
         return cloudModel(identifier: identifier)?.context.rawValue ?? localModel(identifier: identifier)?.context.rawValue ?? 8192
     }
 

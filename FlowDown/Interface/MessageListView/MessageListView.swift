@@ -39,6 +39,7 @@ final class MessageListView: UIView, UIScrollViewDelegate {
                 pendingThoughtFlush?.cancel()
                 pendingThoughtFlush = nil
                 inlineStepsUpstream.reset()
+                wasExecuting = false
             }
             let sessionID = session.id
             Publishers.CombineLatest(
@@ -118,6 +119,8 @@ final class MessageListView: UIView, UIScrollViewDelegate {
     private var pendingThoughtFlush: DispatchWorkItem?
     /// The session's `loadState` as last received (read and written on `updateQueue` only).
     private var latestLoadState: ConversationSession.LoadState = .loaded
+    /// Tracks execution transitions on `updateQueue` so finishing a turn scrolls newly revealed written-file cards into view.
+    private var wasExecuting = false
 
     /// Why the conversation's rows are not shown yet, as a row of its own (Ato 6170): nothing while it opens (never a
     /// reply's "Thinking…" row), a line while it downloads or opens slowly. A file that cannot be opened shows its reason
@@ -281,16 +284,19 @@ final class MessageListView: UIView, UIScrollViewDelegate {
         loadState: ConversationSession.LoadState = .loaded,
     ) {
         assert(!Thread.isMainThread)
+        let didFinishExecuting = wasExecuting && !isExecuting
+        wasExecuting = isExecuting
+        let effectiveScrolling = scrolling || didFinishExecuting
         latestLoadState = loadState
         var entries = entries(from: messages, isExecuting: isExecuting, showsSteps: showsSteps)
         if showsSteps {
-            let shown = inlineStepsUpstream.receive(.init(entries: entries, scrolling: scrolling, isLoading: isLoading), now: CACurrentMediaTime())
+            let shown = inlineStepsUpstream.receive(.init(entries: entries, scrolling: effectiveScrolling, isLoading: isLoading), now: CACurrentMediaTime())
             entries = shown.entries
             if let wait = shown.wait { scheduleThoughtFlush(after: wait) }
         } else {
             inlineStepsUpstream.clear()
         }
-        present(entries, scrolling: scrolling, isLoading: isLoading)
+        present(entries, scrolling: effectiveScrolling, isLoading: isLoading)
     }
 
     private func present(_ entries: [Entry], scrolling: Bool, isLoading: String?) {
@@ -299,7 +305,9 @@ final class MessageListView: UIView, UIScrollViewDelegate {
         for case let .aiContent(_, message, _) in entries where !message.content.isEmpty {
             _ = markdownPackageCache.package(for: message, theme: theme)
         }
-        if let isLoading, !Self.endsInRunningSummary(entries) { entries.append(.activityReporting(isLoading)) }
+        if Self.shouldShowActivityReporting(isLoading: isLoading, entries: entries), let isLoading {
+            entries.append(.activityReporting(isLoading))
+        }
         if let notice = Self.loadNotice(for: latestLoadState) { entries.append(notice) }
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -317,6 +325,7 @@ final class MessageListView: UIView, UIScrollViewDelegate {
                 if scrollToPendingFocus(animated: true) {
                     pendingFocusMessageID = nil
                 } else if scrolling && isAutoScrollingToBottom {
+                    listView.layoutIfNeeded()
                     listView.scroll(to: listView.maximumContentOffset)
                 }
             }
@@ -327,6 +336,13 @@ final class MessageListView: UIView, UIScrollViewDelegate {
     static func endsInRunningSummary(_ entries: [Entry]) -> Bool {
         let last = entries.last { if case .toolAttachments = $0 { false } else { true } }
         return if case let .activity(summary)? = last { summary.isRunning } else { false }
+    }
+
+    /// Explicit non-empty activity text (such as `"Compacting context…"`) always shows even after a running summary,
+    /// while a blank loading indicator is suppressed when the running summary already reports progress.
+    static func shouldShowActivityReporting(isLoading: String?, entries: [Entry]) -> Bool {
+        guard let isLoading else { return false }
+        return !isLoading.isEmpty || !endsInRunningSummary(entries)
     }
 
     private func scheduleThoughtFlush(after wait: TimeInterval) {

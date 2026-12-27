@@ -619,7 +619,7 @@ class ConversationManager: NSObject {
     private static func isMoreRecent(_ lhs: Conversation, _ rhs: Conversation) -> Bool { lhs.creation != rhs.creation ? lhs.creation > rhs.creation : lhs.id < rhs.id }
 
     static func latestNonSystemMessagePreview(in messages: [Message], maxLength: Int = 140) -> String? {
-        for message in messages.reversed() where message.role != .system && !message.role.isSupplementKind && message.role != .toolHint {
+        for message in messages.reversed() where message.role != .system && message.role != .compaction && !message.role.isSupplementKind && message.role != .toolHint {
             if let collapsed = collapsedSingleLinePreview(from: message.document, maxLength: maxLength) { return collapsed }
         }
         return nil

@@ -34,18 +34,19 @@ struct WrittenFileCardTests {
     // MARK: Place
 
     @Test
-    func `the cards show below the answer of their turn, through every step of it, and pictures a tool read stay above`() async throws {
+    func `written file cards defer until the turn finishes while tool images stay above and completed turns stay visible`() async throws {
         try await withTemporarySession { session in
             session.addUser("A page.")
             let picture = session.addTool("flowdown_script")
             session.addAttachments([Item(type: .image, name: "photo", previewImage: Data([1]), imageRepresentation: Data([1]))], to: picture)
             let first = session.addTool("flowdown_script")
             session.addAttachments([Self.file("page.html"), Self.file("page.css")], to: first)
-            #expect(Self.kinds(session.listEntries(isExecuting: true)) == ["user A page.", "activity", "files photo", "files page.html,page.css"])
-            #expect(MessageListView.endsInRunningSummary(session.listEntries(isExecuting: true)), "one line says what it is at, not one below the cards too")
+            // While executing, written document cards stay deferred; tool images stay right below the activity block.
+            #expect(Self.kinds(session.listEntries(isExecuting: true)) == ["user A page.", "activity", "files photo"])
+            #expect(MessageListView.endsInRunningSummary(session.listEntries(isExecuting: true)), "tool images follow the running summary, not an extra blank loader")
 
             session.addAssistant("One more.")
-            #expect(Self.kinds(session.listEntries(isExecuting: true)) == ["user A page.", "activity", "files photo", "reply One more.", "files page.html,page.css"])
+            #expect(Self.kinds(session.listEntries(isExecuting: true)) == ["user A page.", "activity", "files photo", "reply One more."])
             #expect(!MessageListView.endsInRunningSummary(session.listEntries(isExecuting: true)))
             let ids = session.listEntries(isExecuting: true).map(\.id)
             #expect(Set(ids).count == ids.count)
@@ -53,16 +54,31 @@ struct WrittenFileCardTests {
             let second = session.addTool("flowdown_script")
             session.addAttachments([Self.file("notes.md")], to: second)
             session.addAssistant("Done.")
+            // Still executing: written document cards remain hidden until execution ends.
+            #expect(Self.kinds(session.listEntries(isExecuting: true)) == ["user A page.", "activity", "files photo", "reply One more.", "activity", "reply Done."])
+
+            // Turn finished (`isExecuting: false`): written document cards appear once below the final reply.
             let whole = ["user A page.", "activity", "files photo", "reply One more.", "activity", "reply Done.", "files page.html,page.css", "files notes.md"]
             #expect(Self.kinds(session.listEntries()) == whole, "\(Self.kinds(session.listEntries()))")
 
-            // The next turn starts below them, and a hint a turn ends with stays last.
+            // Turn 2 starts executing: Turn 1's completed written-file cards remain visible, while Turn 2's card stays hidden.
             session.addUser("Another.")
             session.addAttachments([Self.file("b.md")], to: session.addTool("flowdown_script"))
             session.addAssistant("Half")
+            #expect(Self.kinds(session.listEntries(isExecuting: true)) == whole + ["user Another.", "activity", "reply Half"])
+
+            // Turn 2 stops with a hint (`isExecuting: false`): Turn 2's written file appears before the trailing turn hint.
             session.appendNewMessage(role: .hint).update(\.document, to: "Stopped.")
-            let entries = Self.kinds(session.listEntries())
-            #expect(entries == whole + ["user Another.", "activity", "reply Half", "files b.md", "hint Stopped."], "\(entries)")
+            let stoppedEntries = Self.kinds(session.listEntries())
+            #expect(stoppedEntries == whole + ["user Another.", "activity", "reply Half", "files b.md", "hint Stopped."], "\(stoppedEntries)")
+
+            // Turn 3 ends with an error (`isExecuting: false`): Turn 3's written file still appears once the turn finishes.
+            session.addUser("Third.")
+            session.addAttachments([Self.file("c.md")], to: session.addTool("flowdown_script"))
+            session.addAssistant(ReplyErrorDocument.document(for: "Network failed."))
+            #expect(Self.kinds(session.listEntries(isExecuting: true)) == stoppedEntries + ["user Third.", "activity", "error"])
+            let erroredEntries = Self.kinds(session.listEntries())
+            #expect(erroredEntries == stoppedEntries + ["user Third.", "activity", "error", "files c.md"], "\(erroredEntries)")
         }
     }
 

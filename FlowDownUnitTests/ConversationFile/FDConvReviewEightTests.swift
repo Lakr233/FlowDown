@@ -264,35 +264,32 @@ struct FDConvReviewEightTests {
 
     // MARK: L6
 
-    /// The estimate with the context in system messages (Apple Intelligence, Private Cloud Compute) counts the request
-    /// today sends those models: each user message without the context it was written with, the last one's in a system
-    /// message of its own. With the context in the user message, the messages as they are.
+    /// `KWWKContextPolicy.estimateTokens` with `.systemMessages` (Apple Intelligence, Private Cloud Compute) counts
+    /// the request sent to those models: each user message without the context it was written with, and the last one's
+    /// context in a system message of its own. With `.finalUserMessage`, messages are counted as they are.
     @Test
-    func `the context cut estimates the request as today shapes it for each placement`() {
+    func `context token estimation matches the shaped request for each placement`() async throws {
         let context = ConversationSystemPromptBuilder.contextSectionOpening + "\n" + String(repeating: "Current time is late afternoon. ", count: 30)
             + "\n" + ConversationSystemPromptBuilder.contextSectionClosing + "\n\n"
         let blocks = String(context.dropFirst(ConversationSystemPromptBuilder.contextSectionOpening.count + 1).prefix { $0 != "\n" })
         let messages = [KWWKAI.Message.user(KWWKAI.UserMessage(text: context + "Earlier question.")), .user(KWWKAI.UserMessage(text: context + "Question."))]
         let parts = ["You are a helpful assistant."]
-        func trim(_ placement: ConversationSystemPromptBuilder.ContextPlacement) -> KWWKContextTrim {
-            KWWKContextTrim(contextLength: 4096, preservesThinking: false, historyCount: 1, systemParts: parts, tools: [], placement: placement, reusing: nil) { _ in }
+        let result = try await ConvTest.runOffMain {
+            let systemEstimate = KWWKContextPolicy.estimateTokens(messages: messages, systemParts: parts, tools: [], placement: .systemMessages, preservesThinking: false)
+            let userEstimate = KWWKContextPolicy.estimateTokens(messages: messages, systemParts: parts, tools: [], placement: .finalUserMessage, preservesThinking: false)
+            let todaySystem: [ChatRequestBody.Message] = [
+                .system(content: .text(parts[0])), .system(content: .text(blocks)), .user(content: .text("Earlier question.")), .user(content: .text("Question.")),
+            ]
+            let todayUser: [ChatRequestBody.Message] = [
+                .system(content: .text(parts[0])), .user(content: .text(context + "Earlier question.")), .user(content: .text(context + "Question.")),
+            ]
+            let expectedSystem = ModelManager.shared.calculateEstimateTokensUsingCommonEncoder(input: todaySystem, tools: [], includingReasoning: false)
+            let expectedUser = ModelManager.shared.calculateEstimateTokensUsingCommonEncoder(input: todayUser, tools: [], includingReasoning: false)
+            return (systemEstimate, expectedSystem, userEstimate, expectedUser)
         }
-        func estimate(_ request: [ChatRequestBody.Message]) -> Int {
-            ModelManager.shared.calculateEstimateTokensUsingCommonEncoder(input: request, tools: [], includingReasoning: false)
-        }
-        let system = trim(.systemMessages)
-        let todaySystem: [ChatRequestBody.Message] = [
-            .system(content: .text(parts[0])), .system(content: .text(blocks)), .user(content: .text("Earlier question.")), .user(content: .text("Question.")),
-        ]
-        #expect(system.estimate(messages, note: nil) == estimate(todaySystem))
-        #expect(system.cost(messages[0]) == trim(.finalUserMessage).cost(.user(KWWKAI.UserMessage(text: "Earlier question."))))
-        #expect(system.movedContextCost(messages) > 0 && trim(.finalUserMessage).movedContextCost(messages) == 0)
-
-        let user = trim(.finalUserMessage)
-        let todayUser: [ChatRequestBody.Message] = [
-            .system(content: .text(parts[0])), .user(content: .text(context + "Earlier question.")), .user(content: .text(context + "Question.")),
-        ]
-        #expect(user.estimate(messages, note: nil) == estimate(todayUser))
+        #expect(result.0 == result.1)
+        #expect(result.2 == result.3)
+        #expect(result.0 < result.2, "deduplicating context across user turns reduces system-placement tokens")
     }
 
     /// A first open that fails removes the package folder it made, and the month and day folders made for it when

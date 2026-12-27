@@ -119,8 +119,12 @@ extension MessageListView {
             }
         }
         /// Above the hints a turn ends with, such as the one a stop leaves.
-        func endTurn() {
+        func endTurn(flushingWrittenFiles: Bool) {
             endSummary()
+            guard flushingWrittenFiles else {
+                writtenFiles.removeAll()
+                return
+            }
             var end = entries.count
             while end > 0, case let .hint(id, _) = entries[end - 1], id.hasPrefix("message.") { end -= 1 }
             entries.insert(contentsOf: writtenFiles.map { .toolAttachments($0, .init(items: $1)) }, at: end)
@@ -141,11 +145,13 @@ extension MessageListView {
         for message in messages {
             switch message.role {
             case .user:
-                endTurn()
                 if !session.isAttachmentHolder(message) {
+                    endTurn(flushingWrittenFiles: true)
                     endTurnVersions()
                     noteVersions(of: message)
                     hasUserMessage = true
+                } else {
+                    endSummary()
                 }
                 let items = attachmentItems(for: message.objectId)
                 if !items.isEmpty || !message.document.isEmpty {
@@ -183,6 +189,10 @@ extension MessageListView {
                 endSummary()
                 checkAddDateHint(message.creation)
                 entries.append(.hint("message.\(message.objectId)", message.document))
+            case .compaction:
+                endSummary()
+                checkAddDateHint(message.creation)
+                entries.append(.hint("compaction.\(message.objectId)", message.document))
             case .toolHint:
                 fold(.tool(message.objectId, status: message.toolStatus), of: message)
                 newestCall = message
@@ -204,7 +214,7 @@ extension MessageListView {
             summary?.reasons[call.objectId] = reason
         }
         summary?.isRunning = isExecuting
-        endTurn()
+        endTurn(flushingWrittenFiles: !isExecuting)
         if !isExecuting { endTurnVersions() }
         return entries
     }

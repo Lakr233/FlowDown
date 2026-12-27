@@ -364,7 +364,7 @@ final class FDSeedScriptedServer: @unchecked Sendable {
             _ = send(error)
             return nil
         }
-        let promptTokens = max(1, Self.pythonJSONLength(body["messages"] ?? [Any]()) / 4)
+        let promptTokens = max(1, Self.pythonJSONLength(Self.strippingBinaryPayloads(body["messages"] ?? [Any]())) / 4)
         let completionTokens = max(1, completionText.unicodeScalars.count / 3)
         var usage: [String: Any] = [
             "prompt_tokens": promptTokens, "completion_tokens": completionTokens, "total_tokens": promptTokens + completionTokens,
@@ -398,6 +398,36 @@ final class FDSeedScriptedServer: @unchecked Sendable {
             "choices": [["index": 0, "message": message, "logprobs": NSNull(), "finish_reason": plan.finish]],
             "usage": ["prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2],
         ]
+    }
+
+    /// Replaces base64 media payloads before estimating `prompt_tokens`, matching real providers that bill
+    /// images/audio per visual/audio token rather than raw base64 byte length.
+    private static func strippingBinaryPayloads(_ value: Any) -> Any {
+        if let array = value as? [Any] {
+            return array.map(strippingBinaryPayloads)
+        }
+        guard var dict = value as? [String: Any] else { return value }
+        if dict["type"] as? String == "image_url",
+           var imageURL = dict["image_url"] as? [String: Any],
+           let url = imageURL["url"] as? String,
+           url.hasPrefix("data:")
+        {
+            imageURL["url"] = "<image>"
+            dict["image_url"] = imageURL
+            return dict
+        }
+        if dict["type"] as? String == "input_audio",
+           var audio = dict["input_audio"] as? [String: Any],
+           audio["data"] is String
+        {
+            audio["data"] = "<audio>"
+            dict["input_audio"] = audio
+            return dict
+        }
+        for (key, item) in dict {
+            dict[key] = strippingBinaryPayloads(item)
+        }
+        return dict
     }
 
     /// `len(json.dumps(value, ensure_ascii=False))` in Python: code points of the JSON text with `", "` and `": "`.
@@ -503,6 +533,14 @@ final class FDSeedScriptedServer: @unchecked Sendable {
         if systemText.contains("summarization assistant") {
             let summary = "## Summary\n\n- The user asked for a word-count tutorial in Python \u{1F4CA}\n- The assistant explained `collections.Counter` with a code sample and a comparison table\n- Follow-up: a short English explanation of write-ahead logging\n\n**Open items:** none."
             return (Plan().say(summary), "compress")
+        }
+        if systemText.contains("durable working-state summary")
+            || systemText.contains("evicted prefix")
+            || allUser.contains("<conversation_records_jsonl>")
+        {
+            let attempt = nextAttempt("compact")
+            let summary = "## Goal\nContinue the conversation (compaction \(attempt)).\n\n## Progress\n### Done\n- Earlier turns completed.\n\n## Next Steps\nAnswer the latest user turn."
+            return (Plan().say(summary), "compact attempt=\(attempt)")
         }
 
         var markerIndex: Int?

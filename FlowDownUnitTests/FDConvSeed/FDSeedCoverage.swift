@@ -44,7 +44,7 @@ enum FDSeedCoverage {
         "attach:image-jpeg", "attach:image-png-alpha", "attach:image-downscaled", "attach:audio",
         "attach:text-file", "attach:pdf-text", "attach:web-text", "attach:pasted-text", "attach:tool-image", "attach:generated-image",
         "vision:on", "vision:off", "audio:on", "audio:off", "hint:visual-unsupported",
-        "hint:context-trimmed", "hint:cache-reset", "meta:prompt_timestamp", "meta:model_id", "meta:tool_request", "meta:attachment_holder",
+        "hint:cache-reset", "meta:prompt_timestamp", "meta:model_id", "meta:tool_request", "meta:attachment_holder",
         "conv:template", "conv:compressed", "conv:welcome-guide", "conv:duplicated", "conv:favorite", "conv:auto-renamed", "conv:shortcut",
         "legacy:websearch-tool", "legacy:websearch-preaction", "legacy:websearch-failed", "legacy:toolhint-request-only",
         "legacy:holder-no-group", "error:legacy",

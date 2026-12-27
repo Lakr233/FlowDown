@@ -31,7 +31,11 @@ enum KWWKModelRegistry {
             if let native = manager.kwwkNativeSubscriptionProvider(forModel: identifier) {
                 return native.model
             }
-            return manager.cloudModel(identifier: identifier).map { KWWKModelFactory.model(.init($0)) }
+            return manager.cloudModel(identifier: identifier).map { cloud in
+                var configuration = KWWKModelFactory.Configuration(cloud)
+                configuration.contextWindow = manager.modelContextLength(identifier: identifier)
+                return KWWKModelFactory.model(configuration)
+            }
         case let .chatService(scope):
             return ChatServiceBridgeProvider.model(
                 identifier: identifier, scope: scope, capabilities: manager.modelCapabilities(identifier: identifier),

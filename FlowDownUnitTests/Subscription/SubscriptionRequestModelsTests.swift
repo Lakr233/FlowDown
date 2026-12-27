@@ -80,10 +80,11 @@ struct SubscriptionRequestModelsTests {
     func `the model manager knows it by its id`() async throws {
         try await T.with { manager in
             #expect(manager.cloudModel(identifier: T.chat)?.id == T.chat && manager.cloudModel(identifier: T.off)?.id == T.off)
-            #expect(manager.modelCapabilities(identifier: T.chat) == [.visual, .tool, .developerRole] && manager.modelContextLength(identifier: T.chat) == 200_000)
+            #expect(manager.modelCapabilities(identifier: T.chat) == [.visual, .tool, .developerRole] && manager.modelContextLength(identifier: T.chat) == 400_000)
             #expect(manager.modelName(identifier: T.chat) == "gpt-6.1-sol@ChatGPT" && manager.responseFormat(for: T.chat) == .responses)
             #expect(manager.subscriptionModels().map(\.id) == [T.chat])
-            #expect(KWWKModelRegistry.route(for: T.chat) == .cloud(T.chat) && KWWKModelRegistry.model(for: T.chat)?.provider == "fd.\(T.chat)")
+            let kwwkModel = try #require(KWWKModelRegistry.model(for: T.chat))
+            #expect(KWWKModelRegistry.route(for: T.chat) == .cloud(T.chat) && kwwkModel.provider == "fd.\(T.chat)" && kwwkModel.contextWindow == 400_000)
             #expect(manager.cloudModelSecretStatus(for: T.chat) == .available && !manager.isMissingSecret(forCloudModel: T.chat))
             try manager.ensureCloudModelSecretAvailable(for: T.chat)
         }

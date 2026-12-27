@@ -129,8 +129,7 @@ final class FDSeedPipeline {
 
         hintItems[String(localized: "User cancelled the operation.")] = "hint:cancelled"
         hintItems[ConversationSession.visualInputUnsupportedHintText] = "hint:visual-unsupported"
-        hintItems[String(localized: "Some messages have been removed to fit the model context length.")] = "hint:context-trimmed"
-        for reason in [PromptCacheResetReason.modelChanged, .toolsChanged, .contextTrimmed, .earlierMessagesChanged, .systemPromptChanged, .other] {
+        for reason in [PromptCacheResetReason.modelChanged, .toolsChanged, .earlierMessagesChanged, .systemPromptChanged, .other] {
             hintItems[reason.hintText] = "hint:cache-reset"
         }
     }
@@ -476,8 +475,6 @@ final class FDSeedPipeline {
 
     private func promptCacheTrim() async throws {
         var session = await makeConversation("prompt-cache-trim", model: models.small)
-        let trimmed = String(localized: "Some messages have been removed to fit the model context length.")
-        let reset = PromptCacheResetReason.contextTrimmed.hintText
         var turn = 0
         func next() async throws {
             turn += 1
@@ -485,13 +482,12 @@ final class FDSeedPipeline {
         }
         try await next()
         try await next()
-        // With no request sent in this session yet, a new cut shows the trim hint; in the same session it is a cache reset.
-        for _ in 0 ..< 4 where !hints(session).contains(trimmed) {
+        for _ in 0 ..< 4 where !session.messages.contains(where: { $0.role == .compaction }) {
             session = await relaunch(session, model: models.small)
             try await next()
         }
-        for _ in 0 ..< 3 where !hints(session).contains(reset) { try await next() }
-        note(session.id, "4k context model; the session was reopened before the turn that first overflowed, as after a relaunch.")
+        try await next()
+        note(session.id, "4k context model; the session was reopened before auto-compaction triggered at 80% of the context window.")
     }
 
     private func promptCacheReset() async throws {
@@ -680,6 +676,8 @@ final class FDSeedPipeline {
             }
 
             for row in session.messages {
+                // 5.x SQLite never stored `.compaction` rows; `flowdown.compaction` is native to 6.0.5 `.fdconv` files.
+                if row.role == .compaction { continue }
                 let msgCopy = cloneMessage(row)
                 var meta = row.metadata.flatMap { try? JSONSerialization.jsonObject(with: $0, options: [.fragmentsAllowed]) as? [String: Any] } ?? [:]
                 if meta["previous_versions"] != nil, meta["version_created_at"] == nil {

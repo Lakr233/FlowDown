@@ -327,4 +327,34 @@ struct ConversationMergeTests {
         }
         FDConv.report("fdconv randomized merge: 60 seeds, \(totalMerges) merges")
     }
+
+    @Test
+    func `flowdown compaction survives dual-device merge byte for byte and erases deterministically`() throws {
+        let sys = PISystemMessage(content: .text("sys"), timestamp: 10)
+        let payload = ConversationCompaction(summary: "summary", firstKeptEntryId: "u2", tokensBefore: 4000, tokensAfter: 700, systemMessage: sys)
+        let compaction = ConversationEntry(
+            id: "c1",
+            parentId: "u2",
+            timestamp: Self.ts(4),
+            body: .custom(customType: ConversationFileFormat.CustomType.compaction, data: try ConversationJSONCoding.encode(payload)),
+        )
+        let base = [
+            Self.message("u1", parent: nil, ms: 1, text: "q1"),
+            Self.message("a1", parent: "u1", ms: 2, text: "r1", role: "assistant"),
+            Self.message("u2", parent: "a1", ms: 3, text: "q2"),
+        ]
+        let deviceA = try Self.file(base + [compaction, Self.message("a2", parent: "c1", ms: 5, text: "r2", role: "assistant")])
+        let deviceB = try Self.file(base + [Self.message("a2b", parent: "u2", ms: 6, text: "r2b", role: "assistant")])
+        let merged = try Self.expectAlgebra([deviceA, deviceB])
+        #expect(FDConv.entry(merged, id: "c1") == FDConv.entry(deviceA, id: "c1"))
+        #expect(ConversationTree(data: merged).path(to: "a2").map(\.id) == ["u1", "a1", "u2", "c1", "a2"])
+
+        let erasedA = ConversationErasure.erase(ids: ["c1"], rev: 99, in: deviceA)
+        let erasedC1 = try #require(FDConv.entry(erasedA, id: "c1"))
+        #expect(erasedC1["customType"] == .string("flowdown.compaction"))
+        #expect(erasedC1["data"] == nil)
+        #expect(erasedC1["fd"]?["erased"] == .bool(true))
+        let erasedMerged = try Self.expectAlgebra([erasedA, deviceA, deviceB])
+        #expect(FDConv.entry(erasedMerged, id: "c1") == erasedC1)
+    }
 }

@@ -218,13 +218,61 @@ enum SubscriptionRequestFailure {
 
     /// kwwk's error for `error`: its text is what the person reads, and nothing is asked again. The code stays beside it, so
     /// a reply that met a notice-worthy limit or expiry can be told from the others in every language.
-    static func failure(_ error: SubscriptionError, status: Int? = nil, code: String? = nil, requestID: String? = nil) -> ProviderFailure {
-        ProviderFailure(message: error.errorDescription ?? "", httpStatus: status, providerCode: Self.code(of: error) ?? code, requestId: requestID, shouldRetry: false)
+    static func failure(
+        _ error: SubscriptionError,
+        status: Int? = nil,
+        code: String? = nil,
+        requestID: String? = nil,
+        upstreamMessage: String? = nil,
+    ) -> ProviderFailure {
+        ProviderFailure(
+            message: error.errorDescription ?? "",
+            httpStatus: status,
+            providerCode: Self.code(of: error) ?? code,
+            requestId: requestID,
+            shouldRetry: false,
+            upstreamMessage: upstreamMessage,
+        )
     }
 
     static func failure(status: Int, body: Data, requestID: String?, provider: SubscriptionProvider) -> ProviderFailure {
         let details = Details((try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:])
-        return failure(error(status: status, details: details, provider: provider), status: status, code: details.code, requestID: requestID)
+        let rawFailure = ProviderFailure(
+            message: details.message ?? "",
+            httpStatus: status,
+            providerCode: details.code,
+            requestId: requestID,
+            shouldRetry: false,
+            upstreamMessage: details.message,
+        )
+        let isOverflow = KWWKContextPolicy.isRemoteContextOverflow(failure: rawFailure, message: details.message)
+        if isOverflow {
+            let candidate = ProviderFailure(
+                message: details.message ?? KWWKContextPolicy.overflowErrorMessage,
+                httpStatus: status == 401 ? 400 : status,
+                providerCode: details.code ?? KWWKContextPolicy.overflowProviderCode,
+                requestId: requestID,
+                shouldRetry: false,
+                upstreamMessage: details.message,
+            )
+            if candidate.category == .contextOverflow { return candidate }
+            return ProviderFailure(
+                message: details.message ?? KWWKContextPolicy.overflowErrorMessage,
+                httpStatus: 400,
+                providerCode: KWWKContextPolicy.overflowProviderCode,
+                requestId: requestID,
+                shouldRetry: false,
+                upstreamMessage: details.message,
+            )
+        }
+        let mapped = error(status: status, details: details, provider: provider)
+        let resolvedCode = Self.code(of: mapped) ?? details.code
+        return failure(
+            mapped,
+            status: status,
+            code: resolvedCode,
+            requestID: requestID,
+        )
     }
 
     // MARK: Events

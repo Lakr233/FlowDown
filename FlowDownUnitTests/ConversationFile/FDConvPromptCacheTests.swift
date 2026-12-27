@@ -21,11 +21,10 @@ struct FDConvPromptCacheTests {
 
     static let modelChanged = "Inference cache reset: the model changed."
     static let toolsChanged = "Inference cache reset: the available tools changed."
-    static let contextTrimmed = "Inference cache reset: earlier messages were left out to fit the context length."
     static let earlierMessagesChanged = "Inference cache reset: earlier messages changed."
     static let systemPromptChanged = "Inference cache reset: the system prompt changed."
     static let other = "Inference cache reset."
-    static let trimmed = "Some messages have been removed to fit the model context length."
+    static let compacted = KWWKContextPolicy.compactedHintText
 
     // MARK: Helpers
 
@@ -33,6 +32,19 @@ struct FDConvPromptCacheTests {
 
     @MainActor
     static func hints(_ h: Harness) -> [String] { h.session.messages.filter { $0.role == .hint }.map(\.document) }
+
+    @MainActor
+    static func compactions(_ h: Harness) -> [String] { h.session.messages.filter { $0.role == .compaction }.map(\.document) }
+
+    static func isCompactionRequest(_ body: Data) -> Bool {
+        String(decoding: body, as: UTF8.self).contains("<conversation_records_jsonl>")
+    }
+
+    @MainActor
+    static func liveBodies(_ h: Harness) -> [Data] { h.script.bodies.filter { !isCompactionRequest($0) } }
+
+    @MainActor
+    static func compactionBodies(_ h: Harness) -> [Data] { h.script.bodies.filter(isCompactionRequest) }
 
     /// The hints so far, the same in the file (a `flowdown.hint` record each), the last one after the user message `text`
     /// and before its reply.
@@ -101,7 +113,14 @@ struct FDConvPromptCacheTests {
 
     static func localService(_ replies: [String]) -> ChatServiceSpy {
         let queue = ModelTest.Locked(replies)
-        return ChatServiceSpy(streamHandler: { _ in
+        return ChatServiceSpy(streamHandler: { body in
+            let isCompaction = body.messages.contains { message in
+                if case let .user(.text(text), _) = message { return text.contains("<conversation_records_jsonl>") }
+                return false
+            }
+            if isCompaction {
+                return AnyAsyncSequence(makeResponseStream([.text("Summary of earlier turns.")]))
+            }
             let text = queue.withLock { $0.isEmpty ? "OK" : $0.removeFirst() }
             return AnyAsyncSequence(makeResponseStream([.text(text)]))
         })
@@ -112,9 +131,8 @@ struct FDConvPromptCacheTests {
         return system?["content"] as? String ?? ""
     }
 
-    static func note(_ body: Data) -> String? {
-        let system = systemText(body)
-        return system.range(of: ContextCut.notePrefix).map { String(system[$0.lowerBound...]) }
+    static func compactionRecap(_ body: Data) -> String? {
+        userTexts(body).first { $0.contains("<previous-session-summary>") }
     }
 
     // MARK: One Hint per Reason
@@ -298,39 +316,58 @@ struct FDConvPromptCacheTests {
         }
     }
 
-    // MARK: Trimming
+    // MARK: Auto-Compaction
 
     @Test @MainActor
-    func `a cloud request after a reopen that cuts shows the trim hint, and a cut against an earlier request only the reset hint`() async throws {
-        let script = Script([
-            .stream(Script.text(Self.long("Answer A"))), .stream(Script.text(Self.long("Answer B"))), .stream(Script.text("Short answer C.")),
-            .stream(Script.text("Short answer D.")), .stream(Script.text(Self.long("Answer E"))), .stream(Script.text("Short answer F.")),
-        ])
+    func `a cloud conversation auto-compacts at 80% across reopen without redundant cache-reset hints, and later turns reuse the compacted prefix`() async throws {
+        let script = Script(
+            [
+                .stream(Script.text(Self.long("Answer A", words: 550))), .stream(Script.text(Self.long("Answer B", words: 550))), .stream(Script.text("Short answer C.")),
+                .stream(Script.text("Short answer D.")), .stream(Script.text(Self.long("Answer E", words: 1_150))), .stream(Script.text("Short answer F.")),
+            ],
+            compactionHandler: { body in
+                if body.contains("Topic C") || body.contains("Topic E") {
+                    return .stream(Script.text("Summary 2: covered Topic A through Topic E."))
+                }
+                return .stream(Script.text("Summary 1: covered Topic A and Topic B."))
+            },
+        )
         try await S.run(capabilities: [], context: .short_4k, script: script) { h in
-            try await Self.send(h, Self.long("Topic A"))
-            try await Self.send(h, Self.long("Topic B"))
+            try await Self.send(h, Self.long("Topic A", words: 550))
+            try await Self.send(h, Self.long("Topic B", words: 550))
+            #expect(Self.compactions(h).isEmpty, "turns A and B stay below 80% of 4k")
             await h.reopen()
 
-            // Nothing was sent since the reopen, so there is nothing to compare with: the trim hint says what happened.
-            try await Self.send(h, Self.long("Topic C"))
-            Self.expectHints(h, [Self.trimmed], lastAfter: Self.long("Topic C"))
-            let note = try #require(Self.note(h.script.bodies[2]))
-            #expect(note.contains("user: Topic A") && note.contains("assistant: Answer A"))
+            // Crossing 80% after reopen triggers auto-compaction once, writes one `.compaction` row, and suppresses cache-reset hints.
+            try await Self.send(h, Self.long("Topic C", words: 1_100))
+            #expect(Self.compactions(h) == [Self.compacted], "\(h.rows)")
+            #expect(Self.hints(h).isEmpty, "\(h.rows)")
+            let liveAfterC = Self.liveBodies(h)
+            try #require(liveAfterC.count == 3)
+            let recap1 = try #require(Self.compactionRecap(liveAfterC[2]))
+            #expect(recap1.contains("Summary 1: covered Topic A and Topic B."))
             try await Self.send(h, "Short question D.")
-            try await Self.send(h, Self.long("Topic E"))
-            #expect(Self.hints(h) == [Self.trimmed])
-            #expect(try WireJSON.continues(h.script.bodies[2], into: h.script.bodies[3]))
-            #expect(try WireJSON.continues(h.script.bodies[3], into: h.script.bodies[4]))
+            try await Self.send(h, Self.long("Topic E", words: 1_150))
+            let liveAfterE = Self.liveBodies(h)
+            try #require(liveAfterE.count == 5)
+            #expect(Self.compactions(h) == [Self.compacted])
+            #expect(Self.hints(h).isEmpty)
+            #expect(try WireJSON.continues(liveAfterE[2], into: liveAfterE[3]))
+            #expect(try WireJSON.continues(liveAfterE[3], into: liveAfterE[4]))
 
-            // The next cut is compared with the last request, so it shows the reset hint and not both.
+            // Crossing 80% again triggers a second compaction without adding a prompt-cache reset hint.
             try await Self.send(h, "Short question F.")
-            Self.expectHints(h, [Self.trimmed, Self.contextTrimmed], lastAfter: "Short question F.")
-            #expect(try #require(Self.note(h.script.bodies[5])) != note)
+            let liveAfterF = Self.liveBodies(h)
+            try #require(liveAfterF.count == 6)
+            #expect(Self.compactions(h) == [Self.compacted, Self.compacted], "\(h.rows)")
+            #expect(Self.hints(h).isEmpty, "\(h.rows)")
+            let recap2 = try #require(Self.compactionRecap(liveAfterF[5]))
+            #expect(recap2 != recap1 && recap2.contains("Summary 2: covered Topic A through Topic E."))
         }
     }
 
     @Test @MainActor
-    func `trimming for a local model shows the trim hint once per cut`() async throws {
+    func `auto-compaction for a local model compacts once and reuses the compacted prefix`() async throws {
         let service = Self.localService([Self.long("Answer A", words: 2000), Self.long("Answer B", words: 2000), "Short answer C.", "Short answer D."])
         try await Self.withLocalModels(["unit-test-local-model"], service: service) {
             try await S.run(script: Script([])) { h in
@@ -338,87 +375,105 @@ struct FDConvPromptCacheTests {
                 try #require(ModelManager.shared.modelContextLength(identifier: local) == ModelContextLength.short_8k.rawValue)
                 try await Self.send(h, Self.long("Topic A", words: 2000), model: local)
                 try await Self.send(h, Self.long("Topic B", words: 2000), model: local)
-                #expect(Self.hints(h).isEmpty)
+                #expect(Self.compactions(h).isEmpty && Self.hints(h).isEmpty)
                 try await Self.send(h, Self.long("Topic C", words: 2000), model: local)
-                Self.expectHints(h, [Self.trimmed], lastAfter: Self.long("Topic C", words: 2000))
+                #expect(Self.compactions(h) == [Self.compacted] && Self.hints(h).isEmpty, "\(h.rows)")
                 try await Self.send(h, "Short question D.", model: local)
-                #expect(Self.hints(h) == [Self.trimmed])
-                try #require(service.receivedBodies.count == 4)
-                let cut = service.receivedBodies[2].messages.map { "\($0)" }
-                let reused = service.receivedBodies[3].messages.map { "\($0)" }
-                #expect(reused.starts(with: cut) && cut.contains { $0.contains("The following messages were summarized") }, "the next request keeps the cut and its note")
+                #expect(Self.compactions(h) == [Self.compacted] && Self.hints(h).isEmpty)
+                let live = service.receivedBodies.filter { body in
+                    !body.messages.contains { message in
+                        if case let .user(.text(text), _) = message { return text.contains("<conversation_records_jsonl>") }
+                        return false
+                    }
+                }
+                try #require(live.count == 4)
+                let compacted = live[2].messages.map { "\($0)" }
+                let reused = live[3].messages.map { "\($0)" }
+                #expect(reused.starts(with: compacted) && compacted.contains { $0.contains("<previous-session-summary>") }, "the next request keeps the compacted prefix")
             }
         }
     }
 
-    // MARK: Over the Context With Nothing to Leave Out
+    // MARK: Context Overflow Direct Error
 
-    /// Today's `trimmedRequest`: the first request of a turn that does not fit with nothing left to cut is not sent; the
-    /// turn ends with today's error (asked once, never again), as an error record the next request sends as today does.
+    /// A first turn over 100% of the context limit is never sent (zero compaction calls, zero deleted messages) and
+    /// ends directly with the localized overflow error.
     @Test @MainActor
-    func `a first request over the context with nothing to leave out is not sent and fails with today's error`() async throws {
-        try await S.run(capabilities: [], context: .short_4k, script: Script([])) { h in
+    func `a first request over the context limit fails directly with the overflow error without sending`() async throws {
+        let script = Script([.stream(Script.text("Short answer."))], defaultCompactionReply: .stream(Script.text("Summary of oversized failed turn.")))
+        try await S.run(capabilities: [], context: .short_4k, script: script) { h in
             try await Self.send(h, Self.long("Far too long", words: 6000))
-            #expect(h.script.bodies.isEmpty, "nothing was sent")
-            let error = NSError(domain: String(localized: "Inference Service"), code: 1).localizedDescription
+            #expect(h.script.bodies.isEmpty, "nothing was sent, including zero compaction calls")
+            let error = KWWKContextPolicy.overflowErrorMessage
             let row = try #require(h.session.messages.last)
             #expect(row.role == .assistant && ReplyErrorDocument.description(in: row.document) == error, "\(h.rows)")
             #expect(h.records.count == 2 && h.records.last?.hasPrefix("assistant error ") == true, "\(h.records)")
             #expect(S.replies(h.store.tree).last?.errorMessage == error)
-            #expect(Self.hints(h).isEmpty)
+            #expect(Self.hints(h).isEmpty && Self.compactions(h).isEmpty)
             await h.reopen()
             #expect(ReplyErrorDocument.description(in: h.session.messages.last?.document ?? "") == error, "\(h.rows)")
 
-            // The next message goes out with the long one left out, as today: the trim hint, as nothing was sent before.
+            // A subsequent short message auto-compacts the oversized failed earlier turn cleanly instead of silently dropping it.
             try await Self.send(h, "Short.")
-            #expect(h.script.bodies.count == 1)
-            Self.expectHints(h, [Self.trimmed], lastAfter: "Short.")
-            #expect(!Self.userTexts(h.script.bodies[0]).contains { $0.contains("Far too long") })
+            #expect(Self.compactions(h) == [Self.compacted] && Self.hints(h).isEmpty, "\(h.rows)")
+            let live = Self.liveBodies(h)
+            try #require(live.count == 1)
+            #expect(Self.compactionRecap(live[0])?.contains("Summary of oversized failed turn.") == true)
+            #expect(!Self.userTexts(live[0]).contains { $0.contains("Far too long") })
         }
     }
 
-    /// A tool result over the context in the first turn: the request after the call goes out whole, as today (nothing
-    /// earlier can be left out).
+    /// A tool result over 100% of the context limit fails directly with the overflow error (no bypass for `followsToolCalls`).
     @Test @MainActor
-    func `a tool result over the context in the first turn is sent whole`() async throws {
-        let script = Script([.stream(Script.calls([Call("call_report", "huge_report")])), .stream(Script.text("Done."))])
+    func `a tool result over the context limit fails directly with the overflow error`() async throws {
+        let script = Script([.stream(Script.calls([Call("call_report", "huge_report")])), .stream(Script.text("Should never send."))])
         try await S.run(tools: [PromptCacheTools.hugeReport], capabilities: [.tool], context: .short_4k, script: script) { h in
             try await Self.send(h, "Fetch the huge report.", tools: true)
-            #expect(h.script.bodies.count == 2, "\(h.rows)")
-            #expect(KWWKToolBridgeTests.toolTexts(h.script.bodies[1])["call_report"]?.hasPrefix("Full report.") == true)
-            #expect(h.rows.last == "assistant Done." && Self.hints(h).isEmpty, "\(h.rows)")
+            #expect(h.script.bodies.count == 1, "oversized tool follow-up must never be sent: \(h.rows)")
+            let row = try #require(h.session.messages.last { $0.role == .assistant })
+            #expect(ReplyErrorDocument.description(in: row.document) == KWWKContextPolicy.overflowErrorMessage, "\(h.rows)")
+            #expect(Self.hints(h).isEmpty && Self.compactions(h).isEmpty, "\(h.rows)")
         }
     }
 
-    /// Review item 1 of commit 7, across tool rounds: the request after a call's long result leaves out only the earlier
-    /// turn (never the call or its result), the next round of the same turn keeps that cut, and so does the next turn;
-    /// one hint for the cut, and every request is valid.
+    /// Auto-compaction during tool rounds (Node 2): crossing 80% after a tool result compacts earlier turns while
+    /// keeping the active turn's tool call and result verbatim, keeps that compacted prefix across the next round and
+    /// next turn, writes one compaction row, and produces valid wire requests throughout.
     @Test @MainActor
-    func `trimming during tool rounds leaves out only earlier turns and keeps the cut across the rounds`() async throws {
-        let script = Script([
-            .stream(Script.text(Self.long("Answer A"))),
-            .stream(Script.calls([Call("call_report", "report")])),
-            .stream(Script.calls([Call("call_lookup", "lookup", #"{"query":"tea"}"#)])),
-            .stream(Script.text("Done.")),
-            .stream(Script.text("You are welcome.")),
-        ])
-        try await S.run(tools: [PromptCacheTools.report, PromptCacheTools.lookup], capabilities: [.tool], context: .short_4k, script: script) { h in
-            try await Self.send(h, Self.long("Topic A"), tools: true)
+    func `auto-compaction during tool rounds compacts earlier turns and keeps the compacted prefix across rounds`() async throws {
+        let mediumReport = PromptCacheTools.StubTool("report") { _ in
+            .init(text: "Full report.\n" + String(repeating: "word ", count: 650))
+        }
+        let script = Script(
+            [
+                .stream(Script.text(Self.long("Answer A", words: 1350))),
+                .stream(Script.calls([Call("call_report", "report")])),
+                .stream(Script.calls([Call("call_lookup", "lookup", #"{"query":"tea"}"#)])),
+                .stream(Script.text("Done.")),
+                .stream(Script.text("You are welcome.")),
+            ],
+            defaultCompactionReply: .stream(Script.text("Summary of Topic A.")),
+        )
+        try await S.run(tools: [mediumReport, PromptCacheTools.lookup], capabilities: [.tool], context: .short_4k, script: script) { h in
+            try await Self.send(h, Self.long("Topic A", words: 1350), tools: true)
             try await Self.send(h, "Look up the full report.", tools: true)
-            let bodies = h.script.bodies
-            try #require(bodies.count == 4, "\(h.rows)")
-            #expect(Self.note(bodies[1]) == nil, "the first request of the turn fits")
-            let afterReport = String(decoding: bodies[2], as: UTF8.self)
-            #expect(!afterReport.contains("Topic A\\nword") && !afterReport.contains("Answer A\\nword"), "the earlier turn is left out")
-            #expect(afterReport.contains("Look up the full report.") && KWWKToolBridgeTests.toolTexts(bodies[2])["call_report"]?.hasPrefix("Full report.") == true)
-            #expect(try WireJSON.continues(bodies[2], into: bodies[3]), "the next round keeps the cut")
-            #expect(Self.note(bodies[3]) == Self.note(bodies[2]))
-            #expect(Self.hints(h) == [Self.contextTrimmed], "\(h.rows)")
+            let live = Self.liveBodies(h)
+            try #require(live.count == 4, "\(h.rows)")
+            #expect(Self.compactionBodies(h).count >= 1)
+            #expect(S.entries(h.store.tree) { $0.isFlowDownCompaction }.count == 1)
+            #expect(Self.compactionRecap(live[1]) == nil, "the first request of the turn fits below 80%")
+            let afterReport = String(decoding: live[2], as: UTF8.self)
+            #expect(!afterReport.contains("Topic A\\nword") && !afterReport.contains("Answer A\\nword"), "the earlier turn is compacted away")
+            #expect(Self.compactionRecap(live[2])?.contains("Summary of Topic A.") == true)
+            #expect(afterReport.contains("Look up the full report.") && KWWKToolBridgeTests.toolTexts(live[2])["call_report"]?.hasPrefix("Full report.") == true)
+            #expect(try WireJSON.continues(live[2], into: live[3]), "the next round keeps the compacted prefix")
+            #expect(Self.compactionRecap(live[3]) == Self.compactionRecap(live[2]))
+            #expect(Self.compactions(h) == [Self.compacted] && Self.hints(h).isEmpty, "\(h.rows)")
 
             try await Self.send(h, "Thanks.", tools: true)
-            #expect(Self.hints(h) == [Self.contextTrimmed], "\(h.rows)")
-            #expect(try WireJSON.continues(bodies[3], into: #require(h.script.bodies.last)), "the next turn keeps the cut")
-            for body in h.script.bodies { #expect(FDConvReviewTests.wireProblems(body).isEmpty, "\(FDConvReviewTests.wireProblems(body))") }
+            #expect(Self.compactions(h) == [Self.compacted] && Self.hints(h).isEmpty, "\(h.rows)")
+            #expect(try WireJSON.continues(live[3], into: #require(Self.liveBodies(h).last)), "the next turn keeps the compacted prefix")
+            for body in Self.liveBodies(h) { #expect(FDConvReviewTests.wireProblems(body).isEmpty, "\(FDConvReviewTests.wireProblems(body))") }
             #expect(h.rows.last == "assistant You are welcome.", "\(h.rows)")
         }
     }

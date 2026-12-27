@@ -816,7 +816,7 @@ public final class FDConvStore {
                 frontier.append((child.id, laterTurn))
             }
             guard !ids.contains(entry.id), Self.shows(entry), !ConversationTree.isSideEntry(entry) else { continue }
-            guard !laterTurn, Self.isToolStep(entry) || Self.isHint(entry) else { return nil }
+            guard !laterTurn, Self.isToolStep(entry) || Self.isHint(entry) || Self.isFlowDownCompaction(entry) else { return nil }
             rest.insert(entry.id)
         }
         return rest
@@ -2275,6 +2275,12 @@ public final class FDConvStore {
     static func isHint(_ entry: ConversationEntry) -> Bool {
         if case let .custom(customType, _) = entry.body { return customType == ConversationFileFormat.CustomType.hint }
         return false
+    }
+
+    /// A FlowDown compaction marker (`flowdown.compaction`): unlike native pi `compaction`, it can be erased cleanly on
+    /// an orphaned retry branch.
+    static func isFlowDownCompaction(_ entry: ConversationEntry) -> Bool {
+        entry.isFlowDownCompaction
     }
 
     /// A system record a turn wrote for itself (mapping v6): no text, only the sections or the tools that changed before

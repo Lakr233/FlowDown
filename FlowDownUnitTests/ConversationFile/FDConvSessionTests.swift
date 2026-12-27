@@ -157,6 +157,8 @@ struct FDConvSessionTests {
             return "system"
         case let .custom(customType, data) where customType == ConversationFileFormat.CustomType.hint:
             return "hint \(data?["text"]?.stringValue ?? "")"
+        case let .custom(customType, _) where customType == ConversationFileFormat.CustomType.compaction:
+            return "compaction"
         default:
             return "other"
         }
@@ -200,11 +202,24 @@ struct FDConvSessionTests {
 
         private let lock = NSLock()
         private var replies: [Reply]
+        private var compactionReplies: [Reply]
+        private let defaultCompactionReply: Reply?
+        private let compactionHandler: (@Sendable (String) -> Reply?)?
         private var log: [Data] = []
         private var released = false
         private var waiter: CheckedContinuation<Void, Never>?
 
-        init(_ replies: [Reply]) { self.replies = replies }
+        init(
+            _ replies: [Reply],
+            compactionReplies: [Reply] = [],
+            defaultCompactionReply: Reply? = nil,
+            compactionHandler: (@Sendable (String) -> Reply?)? = nil,
+        ) {
+            self.replies = replies
+            self.compactionReplies = compactionReplies
+            self.defaultCompactionReply = defaultCompactionReply
+            self.compactionHandler = compactionHandler
+        }
 
         var bodies: [Data] { lock.withLock { log } }
 
@@ -229,8 +244,15 @@ struct FDConvSessionTests {
         }
 
         func stream(url: URL, method _: String, headers _: [String: String], body: Data?, cancellation _: CancellationHandle?) async throws -> (HTTPURLResponse, AsyncThrowingStream<Data, Swift.Error>) {
+            let bodyText = body.map { String(decoding: $0, as: UTF8.self) } ?? ""
+            let isCompaction = bodyText.contains("<conversation_records_jsonl>")
             let reply: Reply = lock.withLock {
                 log.append(body ?? Data())
+                if isCompaction {
+                    if let handled = compactionHandler?(bodyText) { return handled }
+                    if !compactionReplies.isEmpty { return compactionReplies.removeFirst() }
+                    if let defaultCompactionReply { return defaultCompactionReply }
+                }
                 return replies.isEmpty ? .stream(Self.text("Done.")) : replies.removeFirst()
             }
             switch reply {
