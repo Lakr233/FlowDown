@@ -15,9 +15,23 @@ public enum FilesManagedModelFile {
     /// The subscription providers known to this version of FlowDown.
     public static let knownProviders: Set<String> = [
         "chatgpt",
-        "openrouter",
+        "anthropic",
+        "github-copilot",
+        "cursor",
+        "devin",
+        "kiro",
+        "qoder",
+        "workbuddy",
+        "trae",
+        "raccoon",
         "kimi-code",
+        "xai",
+        "google-ai-ultra",
+        "zai",
+        "openrouter",
         "opencode-go",
+        "opencode",
+        "fireworks-nexus",
     ]
 
     private static let extraCredentialCollapsedKeys: Set<String> = [
@@ -40,9 +54,23 @@ public enum FilesManagedModelFile {
     public static func providerDisplayName(for provider: String) -> String {
         switch provider {
         case "chatgpt": "ChatGPT"
-        case "openrouter": "OpenRouter"
+        case "anthropic": "Claude"
+        case "github-copilot": "GitHub Copilot"
+        case "cursor": "Cursor"
+        case "devin": "Devin"
+        case "kiro": "Kiro"
+        case "qoder": "Qoder"
+        case "workbuddy": "WorkBuddy"
+        case "trae": "Trae"
+        case "raccoon": "Raccoon"
         case "kimi-code": "Kimi Code"
+        case "xai": "xAI Grok"
+        case "google-ai-ultra": "Google AI Ultra"
+        case "zai": "Z.AI Coding Plan"
+        case "openrouter": "OpenRouter"
         case "opencode-go": "OpenCode Go"
+        case "opencode": "OpenCode Zen"
+        case "fireworks-nexus": "Fireworks Nexus"
         default: provider.trimmingCharacters(in: .whitespacesAndNewlines)
         }
     }

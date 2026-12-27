@@ -2,57 +2,7 @@ import Foundation
 import Storage
 import UIKit
 
-/// Regional API host for Kimi Code membership tokens. Never uses Moonshot open-platform hosts.
-enum KimiCodeRegion: String, CaseIterable, Sendable {
-    case global
-    case china
-
-    var apiBaseURL: URL {
-        switch self {
-        case .global: URL(string: "https://api.kimi.ai/coding/v1")!
-        case .china: URL(string: "https://api.kimi.com/coding/v1")!
-        }
-    }
-
-    var responsesURL: URL { apiBaseURL.appending(path: "responses") }
-    var modelsURL: URL { apiBaseURL.appending(path: "models") }
-
-    var consoleURL: URL {
-        switch self {
-        case .global: URL(string: "https://www.kimi.ai/code/console")!
-        case .china: URL(string: "https://www.kimi.com/code/console")!
-        }
-    }
-
-    var localizedTitle: String {
-        switch self {
-        case .global: String(localized: "Global")
-        case .china: String(localized: "China Mainland")
-        }
-    }
-
-    var hostLabel: String {
-        switch self {
-        case .global: "kimi.ai"
-        case .china: "kimi.com"
-        }
-    }
-
-    var consoleHostDisplay: String {
-        switch self {
-        case .global: "kimi.ai/code/console"
-        case .china: "kimi.com/code/console"
-        }
-    }
-
-    static var defaultRegion: KimiCodeRegion { defaultRegion(for: .current) }
-
-    static func defaultRegion(for locale: Locale) -> KimiCodeRegion {
-        locale.region?.identifier.uppercased() == "CN" ? .china : .global
-    }
-}
-
-/// Kimi Code token verification and model catalog using FlowDown's own `User-Agent`.
+/// Kimi Code legacy token verification and model catalog (kept for backward compatibility with pre-OAuth tokens).
 struct KimiCodeSubscriptionClient: Sendable {
     struct Endpoints: Sendable {
         var globalBase: URL = KimiCodeRegion.global.apiBaseURL

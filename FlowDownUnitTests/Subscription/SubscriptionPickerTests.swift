@@ -191,14 +191,15 @@ struct SubscriptionPickerTests {
             #expect(ModelManager.shared.cloudModel(identifier: personalModelID)?.modelFullName == "v/m1@OpenRouter (personal)")
             #expect(ModelManager.shared.cloudModel(identifier: workModelID)?.modelFullName == "v/w1@OpenRouter (work)")
 
-            // Signed-out token providers show "Enter Token on This Device" and never "Manage Usage".
+            // Signed-out providers show OAuth "Sign In on This Device" or token "Enter Token on This Device" and never "Manage Usage".
             _ = await desk.source.signOut(accountID: kimiGlobal.objectId)
             _ = await desk.source.signOut(accountID: ocGo.objectId)
             let enterToken = String(localized: "Enter Token on This Device")
+            let signInHere = String(localized: "Sign In on This Device")
             let kimiGlobalGroup = String(localized: "\("Kimi Code") (\(String(localized: "Global")))")
             let ocStudioGroup = String(localized: "\("OpenCode Go") (\("Studio"))")
             let signedOutOutline = Self.outline(ModelManager.shared.buildModelSelectionMenu { _ in })
-            #expect(signedOutOutline.contains("\(kimiGlobalGroup)[\(enterToken)]"))
+            #expect(signedOutOutline.contains("\(kimiGlobalGroup)[\(signInHere)]"))
             #expect(signedOutOutline.contains("\(ocStudioGroup)[\(enterToken)]"))
             #expect(signedOutOutline.allSatisfy { !$0.contains(Self.manageUsageTitle) })
             #expect(chatID.isEmpty == false)
@@ -303,21 +304,13 @@ struct SubscriptionPickerTests {
         #expect(openRouter.actionBar.primaryButton.isEnabled)
         #expect(openRouter.actionBar.primaryButton.configuration?.title == String(localized: "Continue with OpenRouter"))
 
-        // Kimi Code (Form B + region picker + secure token input + disabled Continue when empty)
+        // Kimi Code (OAuth device flow + region picker, no token input)
         let kimi = SubscriptionSignInController(provider: .kimiCode)
         kimi.loadViewIfNeeded()
-        #expect(kimi.regionRow != nil && kimi.consoleRow != nil)
-        #expect(kimi.selectedRegion == KimiCodeRegion.defaultRegion)
-        let kimiField = try #require(kimi.tokenTextField)
-        #expect(kimiField.isSecureTextEntry && kimiField.accessibilityLabel == String(localized: "Authorization Token"))
-        #expect(!kimi.actionBar.primaryButton.isEnabled)
-        #expect(kimi.actionBar.primaryButton.configuration?.title == String(localized: "Continue"))
-        kimiField.text = "   "
-        kimiField.sendActions(for: .editingChanged)
-        #expect(!kimi.actionBar.primaryButton.isEnabled)
-        kimiField.text = "sk-kimi-test-1"
-        kimiField.sendActions(for: .editingChanged)
+        #expect(kimi.regionRow != nil && kimi.consoleRow == nil && kimi.tokenTextField == nil)
+        #expect(kimi.selectedRegion == SubscriptionRegion.defaultRegion)
         #expect(kimi.actionBar.primaryButton.isEnabled)
+        #expect(kimi.actionBar.primaryButton.configuration?.title == String(localized: "Continue with \(SubscriptionProvider.kimiCode.title)"))
         kimi.selectRegion(.china)
         #expect(kimi.consoleURL.absoluteString == "https://www.kimi.com/code/console")
         #expect(kimi.regionRow?.value == String(localized: "China Mainland"))
@@ -424,7 +417,7 @@ struct SubscriptionPickerTests {
                 }
 
                 // 2. Kimi Code account page: China Mainland header + status, NO auto-update promise,
-                //    keeps region visible and shows "Enter Token on This Device" when signed out.
+                //    keeps region visible and shows "Sign In on This Device" when signed out (OAuth flow).
                 try await withAsyncWindow(root: UINavigationController(rootViewController: SubscriptionAccountController(accountID: kimiFile.objectId))) { _, root in
                     let page = try #require((root as? UINavigationController)?.topViewController)
                     page.loadViewIfNeeded()
@@ -434,9 +427,9 @@ struct SubscriptionPickerTests {
                     #expect(pageTexts().contains(String(localized: "Models you turn off don't appear in the model menu.")))
                     #expect(!pageTexts().contains { $0.contains("updates automatically") })
                     _ = await source.signOut(accountID: kimiFile.objectId)
-                    try await ConvTest.waitUntil(timeout: .seconds(10)) { pageTexts().contains(String(localized: "Enter Token on This Device")) }
+                    try await ConvTest.waitUntil(timeout: .seconds(10)) { pageTexts().contains(String(localized: "Sign In on This Device")) }
                     #expect(pageTexts().contains(String(localized: "China Mainland")))
-                    #expect(!pageTexts().contains(String(localized: "Sign In on This Device")))
+                    #expect(!pageTexts().contains(String(localized: "Enter Token on This Device")))
                 }
 
                 // 3. OpenCode Go account page: "Using OpenCode Go", OpenCode auto-update footer, "Enter Token on This Device" when signed out.
@@ -511,7 +504,7 @@ struct SubscriptionPickerTests {
 
     @Test @MainActor
     func `tap-to-dismiss keyboard ignores text inputs and controls inside token sign-in pages`() throws {
-        let page = SubscriptionSignInController(provider: .kimiCode)
+        let page = SubscriptionSignInController(provider: .openCodeGo)
         page.loadViewIfNeeded()
         let field = try #require(page.tokenTextField)
         #expect(!DismissKeyboardTapDelegate.shouldDismiss(forTouchIn: field))
@@ -521,8 +514,8 @@ struct SubscriptionPickerTests {
         page.view.addSubview(plain)
         #expect(DismissKeyboardTapDelegate.shouldDismiss(forTouchIn: plain))
 
-        // Token sign-in pages (Kimi Code & OpenCode Go) place the input section ABOVE the 3 explanation rows.
-        for provider in [SubscriptionProvider.kimiCode, .openCodeGo] {
+        // Token sign-in pages place the input section ABOVE the 3 explanation rows.
+        for provider in [SubscriptionProvider.openCodeGo, .openCodeZen, .fireworksNexus] {
             let signIn = SubscriptionSignInController(provider: provider)
             signIn.loadViewIfNeeded()
             let ordered = Self.texts(signIn.view)

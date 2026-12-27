@@ -46,7 +46,7 @@ extension SubscriptionProvider {
             #if DEBUG
                 if let server = DebugSubscriptionServer.kimiCodeURL { return server.appending(path: "coding/v1/responses").absoluteString }
             #endif
-            let region = account?.region.flatMap(KimiCodeRegion.init(rawValue:)) ?? .defaultRegion
+            let region = account?.region.flatMap(SubscriptionRegion.init(rawValue:)) ?? .defaultRegion
             return region.responsesURL.absoluteString
         case .openCodeGo:
             let format = responseFormat(for: model)
@@ -59,6 +59,15 @@ extension SubscriptionProvider {
             return format == .responses
                 ? OpenCodeGoSubscriptionClient.Endpoints.defaultResponses
                 : OpenCodeGoSubscriptionClient.Endpoints.defaultChatCompletions
+        default:
+            let region = account?.region.flatMap(SubscriptionRegion.init(rawValue:))
+            let resolved = KWWKSubscriptionCatalog.kwwkModel(
+                identifier: model?.identifier ?? "",
+                provider: self,
+                region: region,
+                providerScope: rawValue,
+            )
+            return resolved.baseURL.nilIfEmpty ?? usageURL(for: account).absoluteString
         }
     }
 }
@@ -140,8 +149,9 @@ enum SubscriptionModels {
             let duplicate = sameProvider.filter { $0.account.email.trimmingCharacters(in: .whitespacesAndNewlines) == email }.count > 1
             return duplicate ? "\(email) #\(account.objectId.prefix(4))" : email
         }
-        if account.provider == SubscriptionProvider.kimiCode.rawValue,
-           let region = account.account.region.flatMap(KimiCodeRegion.init(rawValue:))
+        if let provider = SubscriptionProvider(rawValue: account.provider),
+           provider.supportsRegionSelection,
+           let region = account.account.region.flatMap(SubscriptionRegion.init(rawValue:))
         {
             let label = region.localizedTitle
             let duplicate = sameProvider.filter {
@@ -159,7 +169,7 @@ enum SubscriptionModels {
             let duplicate = sameProvider.filter { $0.email.trimmingCharacters(in: .whitespacesAndNewlines) == email }.count > 1
             return duplicate ? "\(email) #\(account.id.prefix(4))" : email
         }
-        if account.provider == .kimiCode, let region = account.region {
+        if account.provider.supportsRegionSelection, let region = account.region {
             let label = region.localizedTitle
             let duplicate = sameProvider.filter {
                 $0.region == account.region && $0.email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -245,12 +255,58 @@ extension ModelManager {
         return (!usesOnDemandCatalog && account.models.isEmpty) || account.models.contains { $0.identifier.lowercased() == name }
     }
 
-    /// What the requests of this model go through, nil for a model that is not of a subscription.
+    /// True when `identifier` routes through `KWWKSubscriptionAPIProvider` (native kwwk protocol) rather than FlowDown's
+    /// OpenAI-wire `SubscriptionRequestClient`. Legacy pre-OAuth Kimi Code accounts without `kwwkCredentials` stay on
+    /// `SubscriptionRequestClient` for full backward compatibility.
+    func kwwkNativeSubscriptionRoute(
+        forModel identifier: ModelIdentifier,
+    ) -> (account: ManagedModelFile, provider: SubscriptionProvider, modelIdentifier: String, region: SubscriptionRegion?)? {
+        let accounts = subscriptionAccounts()
+        guard SubscriptionModels.isSubscriptionModel(identifier),
+              let parsed = SubscriptionModelID(identifier),
+              let account = SubscriptionModels.account(of: identifier, in: accounts),
+              let provider = SubscriptionProvider(rawValue: account.provider),
+              provider.isKWWKNative
+        else { return nil }
+        if provider == .kimiCode, subscriptionTokens?.hasKWWKCredentials(for: account.objectId) != true {
+            return nil
+        }
+        let region = account.account.region.flatMap(SubscriptionRegion.init(rawValue:))
+        return (account, provider, parsed.modelIdentifier, region)
+    }
+
+    func kwwkNativeSubscriptionProvider(
+        forModel identifier: ModelIdentifier,
+        sessionID: String? = nil,
+        sendingThrough client: any HTTPClient = SubscriptionRequestClient.httpClient,
+    ) -> (model: KWWKAI.Model, provider: KWWKSubscriptionAPIProvider)? {
+        guard let route = kwwkNativeSubscriptionRoute(forModel: identifier) else { return nil }
+        let scope = KWWKModelFactory.providerScope(for: identifier)
+        let model = KWWKSubscriptionCatalog.kwwkModel(
+            identifier: route.modelIdentifier,
+            provider: route.provider,
+            region: route.region,
+            providerScope: scope,
+        )
+        let apiProvider = KWWKSubscriptionAPIProvider(
+            api: model.api,
+            accountID: route.account.objectId,
+            provider: route.provider,
+            region: route.region,
+            sessionID: sessionID,
+            tokens: subscriptionTokens,
+            httpClient: client,
+        )
+        return (model, apiProvider)
+    }
+
+    /// What the requests of this model go through, nil for a model that is not of a subscription (or routes via kwwk native).
     func subscriptionRequestClient(
         forModel identifier: ModelIdentifier,
         sessionID: String? = nil,
         sendingThrough client: any HTTPClient = SubscriptionRequestClient.httpClient,
     ) -> SubscriptionRequestClient? {
+        if kwwkNativeSubscriptionRoute(forModel: identifier) != nil { return nil }
         let accounts = subscriptionAccounts()
         guard SubscriptionModels.isSubscriptionModel(identifier),
               let account = SubscriptionModels.account(of: identifier, in: accounts),

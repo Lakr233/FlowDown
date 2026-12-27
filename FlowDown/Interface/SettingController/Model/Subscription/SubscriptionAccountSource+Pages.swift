@@ -1,3 +1,4 @@
+import KWWKAI
 import UIKit
 
 /// The same on every page: only a failure says something, closing the window does not.
@@ -5,10 +6,21 @@ extension SubscriptionAccountSource {
     /// Nil when it was closed or failed. `isAccountPageNext` leaves the word on whose plan is used to that page.
     @discardableResult
     func signIn(
-        to provider: SubscriptionProvider, accountID: SubscriptionAccountInfo.ID? = nil, isAccountPageNext: Bool = false, from controller: UIViewController,
+        to provider: SubscriptionProvider,
+        region: SubscriptionRegion? = nil,
+        accountID: SubscriptionAccountInfo.ID? = nil,
+        isAccountPageNext: Bool = false,
+        from controller: UIViewController,
     ) async -> SignedIn? {
+        let onDeviceCode: (@Sendable (OAuthLogin.DeviceCode) async -> Void)? = if provider.isDeviceCodeSignIn {
+            { [weak controller] deviceCode in
+                await Self.handleDeviceCode(deviceCode, provider: provider, on: controller)
+            }
+        } else {
+            nil
+        }
         do {
-            let result = try await signIn(to: provider, accountID: accountID)
+            let result = try await signIn(to: provider, region: region, accountID: accountID, onDeviceCode: onDeviceCode)
             if isAccountPageNext { return result }
             if result.isFirst, provider.announcesPlanOnFirstSignIn {
                 Self.announcePlan(of: provider, on: controller)
@@ -25,6 +37,29 @@ extension SubscriptionAccountSource {
     }
 
     @MainActor
+    private static func handleDeviceCode(
+        _ deviceCode: OAuthLogin.DeviceCode,
+        provider: SubscriptionProvider,
+        on controller: UIViewController?,
+    ) async {
+        UIPasteboard.general.string = deviceCode.code
+        guard !deviceCode.pageHoldsCode, let controller else { return }
+        await withCheckedContinuation { continuation in
+            let alert = UIAlertController(
+                title: String(localized: "Enter Code on \(provider.title)"),
+                message: String(localized: "Code \(deviceCode.code) has been copied to your clipboard. Paste it on the next page to finish signing in."),
+                preferredStyle: .alert,
+            )
+            alert.addAction(UIAlertAction(title: String(localized: "Continue"), style: .default) { _ in
+                continuation.resume()
+            })
+            if !controller.presentOnTop(alert, animated: true) {
+                continuation.resume()
+            }
+        }
+    }
+
+    @MainActor
     @discardableResult
     func updateToken(for account: SubscriptionAccountInfo, from controller: UIViewController) async -> Bool {
         await updateToken(accountID: account.id, provider: account.provider, region: account.region, from: controller)
@@ -35,7 +70,7 @@ extension SubscriptionAccountSource {
     func updateToken(
         accountID: SubscriptionAccountInfo.ID,
         provider: SubscriptionProvider,
-        region: KimiCodeRegion?,
+        region: SubscriptionRegion?,
         from controller: UIViewController,
     ) async -> Bool {
         guard provider.isTokenSignIn else { return false }
