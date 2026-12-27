@@ -14,6 +14,9 @@ struct ModelToolSet: @unchecked Sendable {
         let tool: any ModelTool
         let definition: ChatRequestBody.Tool
         let carriesReason: Bool
+        /// For built-in `ConfigurableModelTool` tools, the parameters declared `required`, so `resolve` drops `NSNull`
+        /// entries sent for optional parameters under strict schemas (matching `MCPTool.callArguments`).
+        let builtInRequiredKeys: Set<String>?
     }
 
     private let entries: [Entry]
@@ -22,7 +25,8 @@ struct ModelToolSet: @unchecked Sendable {
     init(tools: [any ModelTool]) {
         entries = tools.map { tool in
             let added = ModelToolReason.adding(to: tool.definition)
-            return Entry(tool: tool, definition: added ?? tool.definition, carriesReason: added != nil)
+            let requiredKeys = (tool as? any ConfigurableModelTool).map { Set($0.parameters.filter(\.required).map(\.name)) }
+            return Entry(tool: tool, definition: added ?? tool.definition, carriesReason: added != nil, builtInRequiredKeys: requiredKeys)
         }
     }
 
@@ -34,10 +38,19 @@ struct ModelToolSet: @unchecked Sendable {
     func resolve(_ request: ToolRequest) -> Call? {
         guard let entry = entry(named: request.name) else { return nil }
         let split = entry.carriesReason ? ModelToolReason.split(request.args) : (arguments: request.args, reason: nil)
+        let arguments = entry.builtInRequiredKeys.map { Self.strippingOptionalNulls(from: split.arguments, requiredKeys: $0) } ?? split.arguments
         return Call(
-            tool: entry.tool, arguments: .init(json: split.arguments), reason: split.reason,
+            tool: entry.tool, arguments: .init(json: arguments), reason: split.reason,
             argumentOrder: ModelToolArgumentOrder.order(schema: entry.tool.argumentOrder, arguments: request.args),
         )
+    }
+
+    private static func strippingOptionalNulls(from json: String, requiredKeys: Set<String>) -> String {
+        guard let object = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] else { return json }
+        let filtered = object.filter { !($0.value is NSNull) || requiredKeys.contains($0.key) }
+        guard filtered.count != object.count else { return json }
+        return (try? JSONSerialization.data(withJSONObject: filtered, options: [.sortedKeys]))
+            .flatMap { String(data: $0, encoding: .utf8) } ?? json
     }
     private func entry(named name: String) -> Entry? {
         entries.first { $0.tool.functionName == name } ?? entries.first { $0.tool.functionName.lowercased() == name.lowercased() }

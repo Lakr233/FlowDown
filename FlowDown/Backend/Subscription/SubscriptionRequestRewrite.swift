@@ -30,7 +30,9 @@ enum SubscriptionRequestRewrite {
         let instructions = prompts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: "\n\n")
         if instructions.isEmpty { body.removeValue(forKey: "instructions") } else { body["instructions"] = instructions }
 
-        let functions = (root["tools"] as? [[String: Any]] ?? []).filter { $0["type"] as? String == "function" }
+        let functions = (root["tools"] as? [[String: Any]] ?? [])
+            .filter { $0["type"] as? String == "function" }
+            .map(strictNormalizedFunction)
         guard !functions.isEmpty else {
             for field in ["tools", "tool_choice", "parallel_tool_calls"] { body.removeValue(forKey: field) }
             return body
@@ -38,6 +40,336 @@ enum SubscriptionRequestRewrite {
         body["tools"] = [["type": "namespace", "name": namespace, "description": namespaceDescription, "tools": functions] as [String: Any]]
         if let choice = root["tool_choice"] as? [String: Any] { body["tool_choice"] = toolChoice(choice, among: functions) }
         return body
+    }
+
+    // MARK: Strict Tool Schemas
+
+    private static let allowedSchemaTypes: Set<String> = [
+        "string", "number", "integer", "boolean", "object", "array", "null",
+    ]
+
+    private static let strippedSchemaKeywords: Set<String> = [
+        "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+        "minLength", "maxLength", "pattern", "format",
+        "default", "const",
+        "minItems", "maxItems", "uniqueItems",
+        "minProperties", "maxProperties", "propertyNames", "patternProperties",
+        "unevaluatedProperties", "unevaluatedItems",
+        "contains", "minContains", "maxContains",
+        "examples", "$schema", "$id", "readOnly", "writeOnly", "deprecated",
+    ]
+
+    private static let unsupportedStrictKeywords: Set<String> = [
+        "not", "oneOf", "if", "then", "else",
+        "dependentSchemas", "dependentRequired", "dependencies", "prefixItems",
+    ]
+
+    private static let structuralKeywords: Set<String> = [
+        "type", "properties", "required", "additionalProperties", "items", "enum", "anyOf", "$ref",
+    ]
+
+    private static let nullSchema: [String: Any] = ["type": "null"]
+
+    /// Normalizes a function tool's `parameters` into OpenAI's strict JSON Schema subset and sets `"strict": true`.
+    /// If a third-party schema cannot be losslessly made strict, preserves the original parameters with `"strict": false`.
+    private static func strictNormalizedFunction(_ function: [String: Any]) -> [String: Any] {
+        var result = function
+        guard let parameters = strictParameters(from: function["parameters"]) else {
+            result["strict"] = false
+            return result
+        }
+        result["parameters"] = parameters
+        result["strict"] = true
+        return result
+    }
+
+    private static func strictParameters(from value: Any?) -> [String: Any]? {
+        if value == nil || value is NSNull {
+            return ["type": "object", "properties": [String: Any](), "required": [String](), "additionalProperties": false]
+        }
+        guard let schema = value as? [String: Any] else { return nil }
+        return normalizeSchemaNode(schema, isRoot: true)
+    }
+
+    private static func normalizeSchemaNode(_ raw: [String: Any], isRoot: Bool) -> [String: Any]? {
+        for key in unsupportedStrictKeywords where raw[key] != nil { return nil }
+
+        var schema = raw
+        for key in strippedSchemaKeywords { schema.removeValue(forKey: key) }
+
+        if let allOfValue = schema.removeValue(forKey: "allOf") {
+            guard !isRoot,
+                  let branches = allOfValue as? [[String: Any]], branches.count == 1,
+                  structuralKeywords.allSatisfy({ schema[$0] == nil })
+            else { return nil }
+            var merged = branches[0]
+            if merged["$ref"] == nil {
+                if merged["description"] == nil, let description = schema["description"] { merged["description"] = description }
+                if merged["title"] == nil, let title = schema["title"] { merged["title"] = title }
+            }
+            return normalizeSchemaNode(merged, isRoot: false)
+        }
+
+        for defsKey in ["$defs", "definitions"] where schema[defsKey] != nil {
+            guard let defs = schema[defsKey] as? [String: Any] else { return nil }
+            var normalizedDefs: [String: Any] = [:]
+            for (name, defValue) in defs {
+                guard let defSchema = defValue as? [String: Any],
+                      let normalizedDef = normalizeSchemaNode(defSchema, isRoot: false)
+                else { return nil }
+                normalizedDefs[name] = normalizedDef
+            }
+            schema[defsKey] = normalizedDefs
+        }
+
+        if schema["$ref"] != nil {
+            guard !isRoot,
+                  let ref = schema["$ref"] as? String, !ref.isEmpty,
+                  structuralKeywords.subtracting(["$ref"]).allSatisfy({ schema[$0] == nil })
+            else { return nil }
+            return ["$ref": ref]
+        }
+
+        if schema["anyOf"] != nil {
+            guard !isRoot,
+                  structuralKeywords.subtracting(["anyOf"]).allSatisfy({ schema[$0] == nil }),
+                  let branches = schema["anyOf"] as? [[String: Any]], !branches.isEmpty
+            else { return nil }
+            var normalizedBranches: [[String: Any]] = []
+            var sawNull = false
+            for branch in branches {
+                guard let normalizedBranch = normalizeSchemaNode(branch, isRoot: false) else { return nil }
+                let expanded: [[String: Any]] = if normalizedBranch.count == 1, let nested = normalizedBranch["anyOf"] as? [[String: Any]] {
+                    nested
+                } else {
+                    [normalizedBranch]
+                }
+                for item in expanded {
+                    let isPureNull = item.count == 1 && item["type"] as? String == "null"
+                    if isPureNull {
+                        if sawNull { continue }
+                        sawNull = true
+                    }
+                    normalizedBranches.append(item)
+                }
+            }
+            schema["anyOf"] = normalizedBranches
+            return schema
+        }
+
+        guard let types = resolvedTypes(for: &schema, isRoot: isRoot) else { return nil }
+        if isRoot { guard types == ["object"] else { return nil } }
+
+        if schema["enum"] != nil {
+            guard let enumValues = schema["enum"] as? [Any], !enumValues.isEmpty,
+                  !types.contains("object"), !types.contains("array")
+            else { return nil }
+            let enumHasNull = enumValues.contains { $0 is NSNull }
+            let typeHasNull = types.contains("null")
+            if enumHasNull || typeHasNull {
+                guard !isRoot else { return nil }
+                return nullableEnumSchema(from: schema, enumValues: enumValues, types: types)
+            }
+            guard enumValues.allSatisfy({ matchesSchemaTypes($0, types: types) }) else { return nil }
+        }
+
+        if types.contains("object") {
+            switch schema["additionalProperties"] {
+            case nil:
+                schema["additionalProperties"] = false
+            case let number as NSNumber where number.isBool:
+                schema["additionalProperties"] = false
+            case let dict as [String: Any] where dict.isEmpty:
+                schema["additionalProperties"] = false
+            default:
+                return nil
+            }
+            if schema["properties"] == nil {
+                schema["properties"] = [String: Any]()
+                schema["required"] = [String]()
+            } else {
+                guard let rawProperties = schema["properties"] as? [String: Any] else { return nil }
+                let originalRequired: Set<String>
+                if let rawRequired = schema["required"] {
+                    guard let array = rawRequired as? [Any] else { return nil }
+                    let strings = array.compactMap { $0 as? String }
+                    guard strings.count == array.count else { return nil }
+                    originalRequired = Set(strings)
+                } else {
+                    originalRequired = []
+                }
+                var normalizedProperties: [String: Any] = [:]
+                for (key, rawPropValue) in rawProperties {
+                    guard let rawProp = rawPropValue as? [String: Any] else { return nil }
+                    let rawDescription = rawProp["description"]
+                    let rawTitle = rawProp["title"]
+                    guard let normalizedProp = normalizeSchemaNode(rawProp, isRoot: false) else { return nil }
+                    if originalRequired.contains(key) {
+                        normalizedProperties[key] = normalizedProp
+                    } else {
+                        guard let nullableProp = makeNullable(normalizedProp, fallbackDescription: rawDescription, fallbackTitle: rawTitle) else {
+                            return nil
+                        }
+                        normalizedProperties[key] = nullableProp
+                    }
+                }
+                schema["properties"] = normalizedProperties
+                schema["required"] = normalizedProperties.keys.sorted()
+            }
+        } else {
+            schema.removeValue(forKey: "required")
+            schema.removeValue(forKey: "additionalProperties")
+        }
+
+        if types.contains("array") {
+            guard let rawItems = schema["items"] as? [String: Any],
+                  let normalizedItems = normalizeSchemaNode(rawItems, isRoot: false)
+            else { return nil }
+            schema["items"] = normalizedItems
+        }
+
+        return schema
+    }
+
+    private static func resolvedTypes(for schema: inout [String: Any], isRoot: Bool) -> [String]? {
+        if let single = schema["type"] as? String {
+            guard allowedSchemaTypes.contains(single) else { return nil }
+            return [single]
+        }
+        if let array = schema["type"] as? [Any] {
+            guard !array.isEmpty else { return nil }
+            var unique: [String] = []
+            for item in array {
+                guard let name = item as? String, allowedSchemaTypes.contains(name) else { return nil }
+                if !unique.contains(name) { unique.append(name) }
+            }
+            schema["type"] = unique.count == 1 ? unique[0] : unique
+            return unique
+        }
+        guard schema["type"] == nil else { return nil }
+        if isRoot || schema["properties"] != nil {
+            schema["type"] = "object"
+            return ["object"]
+        }
+        if schema["items"] != nil {
+            schema["type"] = "array"
+            return ["array"]
+        }
+        if let enumValues = schema["enum"] as? [Any], let inferred = inferredEnumTypes(from: enumValues) {
+            schema["type"] = inferred.count == 1 ? inferred[0] : inferred
+            return inferred
+        }
+        return nil
+    }
+
+    private static func inferredEnumTypes(from values: [Any]) -> [String]? {
+        guard !values.isEmpty else { return nil }
+        var types: [String] = []
+        var sawNull = false
+        for value in values {
+            if value is NSNull {
+                sawNull = true
+                continue
+            }
+            let kind: String
+            if value is String {
+                kind = "string"
+            } else if let number = value as? NSNumber {
+                kind = number.isBool ? "boolean" : (number.isInteger ? "integer" : "number")
+            } else {
+                return nil
+            }
+            if !types.contains(kind) { types.append(kind) }
+        }
+        if types == ["integer", "number"] || types == ["number", "integer"] { types = ["number"] }
+        guard types.count <= 1 else { return nil }
+        if sawNull { types.append("null") }
+        return types.isEmpty ? nil : types
+    }
+
+    private static func matchesSchemaTypes(_ value: Any, types: [String]) -> Bool {
+        if value is NSNull { return types.contains("null") }
+        if value is String { return types.contains("string") }
+        if let number = value as? NSNumber {
+            if number.isBool { return types.contains("boolean") }
+            if number.isInteger { return types.contains("integer") || types.contains("number") }
+            return types.contains("number")
+        }
+        return false
+    }
+
+    private static func nullableEnumSchema(from schema: [String: Any], enumValues: [Any], types: [String]) -> [String: Any]? {
+        var inner = schema
+        let description = inner.removeValue(forKey: "description")
+        let title = inner.removeValue(forKey: "title")
+        var wrapper: [String: Any] = [:]
+        if let description { wrapper["description"] = description }
+        if let title { wrapper["title"] = title }
+
+        let nonNullValues = enumValues.filter { !($0 is NSNull) }
+        if nonNullValues.isEmpty {
+            wrapper["type"] = "null"
+            return wrapper
+        }
+        let nonNullTypes = types.filter { $0 != "null" }
+        guard !nonNullTypes.isEmpty, nonNullValues.allSatisfy({ matchesSchemaTypes($0, types: nonNullTypes) }) else { return nil }
+        inner["enum"] = nonNullValues
+        inner["type"] = nonNullTypes.count == 1 ? nonNullTypes[0] : nonNullTypes
+        wrapper["anyOf"] = [inner, nullSchema]
+        return wrapper
+    }
+
+    private static func makeNullable(_ schema: [String: Any], fallbackDescription: Any?, fallbackTitle: Any?) -> [String: Any]? {
+        if let enumValues = schema["enum"] as? [Any] {
+            let types: [String] = if let single = schema["type"] as? String {
+                [single]
+            } else if let array = schema["type"] as? [String] {
+                array
+            } else {
+                []
+            }
+            var enriched = schema
+            if enriched["description"] == nil, let fallbackDescription { enriched["description"] = fallbackDescription }
+            if enriched["title"] == nil, let fallbackTitle { enriched["title"] = fallbackTitle }
+            return nullableEnumSchema(from: enriched, enumValues: enumValues, types: types)
+        }
+        if schemaAllowsNull(schema) { return schema }
+        if schema["$ref"] != nil {
+            var wrapper: [String: Any] = ["anyOf": [schema, nullSchema]]
+            if let description = fallbackDescription as? String { wrapper["description"] = description }
+            if let title = fallbackTitle as? String { wrapper["title"] = title }
+            return wrapper
+        }
+        var updated = schema
+        if let anyOf = updated["anyOf"] as? [[String: Any]] {
+            updated["anyOf"] = anyOf + [nullSchema]
+            return updated
+        }
+        if let single = updated["type"] as? String {
+            updated["type"] = [single, "null"]
+            return updated
+        }
+        if let array = updated["type"] as? [String] {
+            updated["type"] = array + ["null"]
+            return updated
+        }
+        var inner = updated
+        let description = inner.removeValue(forKey: "description") ?? fallbackDescription
+        let title = inner.removeValue(forKey: "title") ?? fallbackTitle
+        var wrapper: [String: Any] = ["anyOf": [inner, nullSchema]]
+        if let description { wrapper["description"] = description }
+        if let title { wrapper["title"] = title }
+        return wrapper
+    }
+
+    private static func schemaAllowsNull(_ schema: [String: Any]) -> Bool {
+        if let enumValues = schema["enum"] as? [Any] {
+            guard enumValues.contains(where: { $0 is NSNull }) else { return false }
+        }
+        if schema["type"] as? String == "null" { return true }
+        if let types = schema["type"] as? [String], types.contains("null") { return true }
+        if let anyOf = schema["anyOf"] as? [[String: Any]], anyOf.contains(where: schemaAllowsNull) { return true }
+        return false
     }
 
     // MARK: Input

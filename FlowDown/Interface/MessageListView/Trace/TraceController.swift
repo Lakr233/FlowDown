@@ -17,7 +17,7 @@ struct ToolCallDetail: Equatable {
         let decoded = arguments.isEmpty
             ? [:] : (try? JSONSerialization.jsonObject(with: Data(arguments.utf8), options: [.fragmentsAllowed])) as? [String: Any]
         var sections = decoded.map { dict in
-            dict.filter { !($0.key == ModelToolReason.key && ($0.value as? String) == title) }
+            dict.filter { !($0.value is NSNull) && !($0.key == ModelToolReason.key && ($0.value as? String) == title) }
                 .map { Section(key: $0.key, name: Self.label(for: $0.key), value: Self.text(of: $0.value)) }
                 .sorted(by: Self.precedes)
         } ?? [Section(name: nil, value: arguments)]

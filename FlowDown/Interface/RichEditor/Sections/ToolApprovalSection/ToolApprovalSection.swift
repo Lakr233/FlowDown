@@ -305,7 +305,7 @@ enum ToolArgumentLabel {
         }
         let position = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
         return decoded
-            .filter { !($0.key == "reason" && ($0.value as? String) == title) }
+            .filter { !($0.value is NSNull) && !($0.key == "reason" && ($0.value as? String) == title) }
             .sorted { (position[$0.key] ?? .max, $0.key) < (position[$1.key] ?? .max, $1.key) }
             .map { Row(label: text(for: $0.key, bundle: bundle), value: value($0.value, bundle: bundle)) }
             .filter { !$0.value.isEmpty }

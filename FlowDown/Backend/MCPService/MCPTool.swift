@@ -73,6 +73,17 @@ final class MCPTool: ModelTool, @unchecked Sendable {
 
     private func normalizeStrictJSONSchema(_ schema: [String: AnyCodingValue]) -> [String: AnyCodingValue] {
         var schema = schema
+        if case let .array(enumValues)? = schema["enum"] {
+            let enumHasNull = enumValues.contains { if case .null = $0 { true } else { false } }
+            let typeHasNull: Bool = switch schema["type"] {
+            case .some(.string("null")): true
+            case let .some(.array(types)): types.contains(.string("null"))
+            default: false
+            }
+            if enumHasNull || typeHasNull, case let .object(normalized) = allowNullInSchema(.object(schema)) {
+                return normalized
+            }
+        }
         switch schema["additionalProperties"] {
         case .none, .some(.bool(true)):
             if isObjectSchema(schema) { schema["additionalProperties"] = .bool(false) }
@@ -86,8 +97,9 @@ final class MCPTool: ModelTool, @unchecked Sendable {
                 (key, normalizeStrictValue(originalRequired.contains(key) ? value : allowNullInSchema(value)))
             }))
             schema["required"] = .array(properties.keys.sorted().map(AnyCodingValue.string))
-        } else if schema["required"] == nil {
-            schema["required"] = .array([])
+        } else if isObjectSchema(schema) {
+            schema["properties"] = .object([:])
+            if schema["required"] == nil { schema["required"] = .array([]) }
         }
         if let items = schema["items"] { schema["items"] = normalizeStrictValue(items) }
         for key in ["anyOf", "oneOf", "allOf"] {
@@ -123,26 +135,67 @@ final class MCPTool: ModelTool, @unchecked Sendable {
     }
 
     private func allowNullInSchema(_ schema: AnyCodingValue) -> AnyCodingValue {
-        guard !schemaAllowsNull(schema) else { return schema }
-        if case var .object(dict) = schema {
-            if case let .string(typeString)? = dict["type"] {
-                dict["type"] = .array([.string(typeString), .string("null")])
-                return .object(dict)
-            }
-            if case let .array(typeArray)? = dict["type"] {
-                dict["type"] = .array(typeArray + [.string("null")])
-                return .object(dict)
-            }
-            if case let .array(anyOfArray)? = dict["anyOf"] {
-                dict["anyOf"] = .array(anyOfArray + [Self.nullSchema])
-                return .object(dict)
-            }
+        guard case var .object(dict) = schema else {
+            return .object(["anyOf": .array([schema, Self.nullSchema])])
         }
-        return .object(["anyOf": .array([schema, Self.nullSchema])])
+        if case let .array(enumValues)? = dict["enum"] {
+            let nonNullValues = enumValues.filter { if case .null = $0 { false } else { true } }
+            let description = dict.removeValue(forKey: "description")
+            let title = dict.removeValue(forKey: "title")
+            var wrapper: [String: AnyCodingValue] = [:]
+            if let description { wrapper["description"] = description }
+            if let title { wrapper["title"] = title }
+            if nonNullValues.isEmpty {
+                wrapper["type"] = .string("null")
+                return .object(wrapper)
+            }
+            dict["enum"] = .array(nonNullValues)
+            if case let .array(typeArray)? = dict["type"] {
+                let nonNullTypes = typeArray.filter { $0 != .string("null") }
+                if nonNullTypes.count == 1 {
+                    dict["type"] = nonNullTypes[0]
+                } else if !nonNullTypes.isEmpty {
+                    dict["type"] = .array(nonNullTypes)
+                }
+            }
+            wrapper["anyOf"] = .array([.object(dict), Self.nullSchema])
+            return .object(wrapper)
+        }
+        guard !schemaAllowsNull(.object(dict)) else { return .object(dict) }
+        if dict["$ref"] != nil {
+            let description = dict.removeValue(forKey: "description")
+            let title = dict.removeValue(forKey: "title")
+            var wrapper: [String: AnyCodingValue] = ["anyOf": .array([.object(dict), Self.nullSchema])]
+            if let description { wrapper["description"] = description }
+            if let title { wrapper["title"] = title }
+            return .object(wrapper)
+        }
+        if case let .string(typeString)? = dict["type"] {
+            dict["type"] = .array([.string(typeString), .string("null")])
+            return .object(dict)
+        }
+        if case let .array(typeArray)? = dict["type"] {
+            dict["type"] = .array(typeArray + [.string("null")])
+            return .object(dict)
+        }
+        if case let .array(anyOfArray)? = dict["anyOf"] {
+            dict["anyOf"] = .array(anyOfArray + [Self.nullSchema])
+            return .object(dict)
+        }
+        let description = dict.removeValue(forKey: "description")
+        let title = dict.removeValue(forKey: "title")
+        var wrapper: [String: AnyCodingValue] = ["anyOf": .array([.object(dict), Self.nullSchema])]
+        if let description { wrapper["description"] = description }
+        if let title { wrapper["title"] = title }
+        return .object(wrapper)
     }
 
     private func schemaAllowsNull(_ schema: AnyCodingValue) -> Bool {
         guard case let .object(dict) = schema else { return false }
+        if case let .array(enumValues)? = dict["enum"] {
+            let enumHasNull = enumValues.contains { if case .null = $0 { true } else { false } }
+            guard enumHasNull else { return false }
+        }
         if case let .string(typeString)? = dict["type"] { return typeString == "null" }
         if case let .array(typeArray)? = dict["type"] { return typeArray.contains(.string("null")) }
         if case let .array(anyOfArray)? = dict["anyOf"] { return anyOfArray.contains(where: schemaAllowsNull) }

@@ -371,30 +371,61 @@ struct KWWKBridgeTests {
         }
     }
 
-    /// PM decision 2: an MCP tool (`strict: true`) in the request makes every tool strict, as `RequestSanitizer` does today;
-    /// chat completions through the provider's body decorator, the Responses API through the wrapped HTTP client.
+    /// Removes only the `strict` key from every tool definition in a request body so wire-comparison tests can verify
+    /// every other field against legacy `TodayWire` (whose `RequestSanitizer` still promotes every tool to `strict: true`).
+    static func strippingToolStrict(_ data: Data) -> Data {
+        guard var root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              var tools = root["tools"] as? [[String: Any]]
+        else { return data }
+        for index in tools.indices {
+            if var function = tools[index]["function"] as? [String: Any] {
+                function.removeValue(forKey: "strict")
+                tools[index]["function"] = function
+            } else {
+                tools[index].removeValue(forKey: "strict")
+            }
+        }
+        root["tools"] = tools
+        return (try? JSONSerialization.data(withJSONObject: root, options: [.sortedKeys, .withoutEscapingSlashes])) ?? data
+    }
+
+    /// Only tools declared strict (MCP tools, `strict: true`) are sent with `"strict": true`; built-in tools stay
+    /// `"strict": false` even when an MCP tool is enabled alongside them, on chat completions and the Responses API.
     @Test @MainActor
-    func `MCP tools: one strict tool makes every tool strict, as today, on chat completions and the Responses API`() async throws {
+    func `MCP tools: only declared strict tools are sent strict while built-in tools stay strict false on chat completions and the Responses API`() async throws {
         let builtIn = try #require(KWWKParity.flowDownTools())
         let (factory, _) = LegacyScenarios.toolGroup()
-        for (tools, strict) in [(builtIn, false), (builtIn + [Self.mcpTool], true)] {
-            let pairs = try await KWWKParity.pairs("mcp-strict-\(strict)", factory.snapshot, model: "gpt-4.1", tools: tools, configurations: [Configuration.all[0]], models: FDConv.models)
-            KWWKParity.expectNoOtherDifferences("mcp-strict-\(strict)", pairs)
-            for pair in pairs {
-                #expect(Self.strictFlags(pair.kwwk.body) == Array(repeating: Optional(strict), count: tools.count))
-                #expect(Self.strictFlags(pair.today.body) == Self.strictFlags(pair.kwwk.body))
-            }
+        let builtInPairs = try await KWWKParity.pairs("mcp-strict-false", factory.snapshot, model: "gpt-4.1", tools: builtIn, configurations: [Configuration.all[0]], models: FDConv.models)
+        KWWKParity.expectNoOtherDifferences("mcp-strict-false", builtInPairs)
+        for pair in builtInPairs {
+            #expect(Self.strictFlags(pair.kwwk.body) == Array(repeating: Optional(false), count: builtIn.count))
+            #expect(Self.strictFlags(pair.today.body) == Self.strictFlags(pair.kwwk.body))
+        }
+
+        let mixed = builtIn + [Self.mcpTool]
+        let expectedMixed = Array(repeating: Optional(false), count: builtIn.count) + [Optional(true)]
+        let mixedPairs = try await KWWKParity.pairs("mcp-strict-mixed", factory.snapshot, model: "gpt-4.1", tools: mixed, configurations: [Configuration.all[0]], models: FDConv.models)
+        for pair in mixedPairs {
+            #expect(pair.output.losses.isEmpty)
+            #expect(Self.strictFlags(pair.kwwk.body) == expectedMixed)
+            // Legacy ChatClientKit `RequestSanitizer` still promoted every tool to strict; everything else stays identical.
+            let comparison = KWWKWireComparison.compare(
+                today: Self.strippingToolStrict(pair.today.body),
+                kwwk: Self.strippingToolStrict(pair.kwwk.body),
+                deepSeek: false,
+                developerRole: pair.configuration.capabilities.contains(.developerRole),
+            )
+            #expect(comparison.differences.isEmpty, "mixed strict: \(comparison.differences)")
         }
 
         let configuration = KWWKModelFactory.Configuration(
             identifier: "gpt-4.1", endpoint: "http://127.0.0.1:8080/v1/responses", token: KWWKParity.token, headers: ["X-Title": "FlowDown"],
             bodyFields: #"{"service_tier":"flex","temperature":0.2}"#, responseFormat: .responses,
         )
-        let tools = builtIn + [Self.mcpTool]
-        let context = KWWKAI.Context(systemPrompt: "You are FlowDown.", messages: [.user(KWWKAI.UserMessage(text: "Hi"))], tools: KWWKToolConversion.tools(from: tools))
-        let captured = try await KWWKSend.capture(configuration, context: context, tools: tools)
+        let context = KWWKAI.Context(systemPrompt: "You are FlowDown.", messages: [.user(KWWKAI.UserMessage(text: "Hi"))], tools: KWWKToolConversion.tools(from: mixed))
+        let captured = try await KWWKSend.capture(configuration, context: context, tools: mixed)
         #expect(captured.url.absoluteString == "http://127.0.0.1:8080/v1/responses")
-        #expect(Self.strictFlags(captured.body) == Array(repeating: Optional(true), count: tools.count))
+        #expect(Self.strictFlags(captured.body) == expectedMixed)
         let body = Self.object(captured.body)
         #expect(body["service_tier"] as? String == "flex" && body["temperature"] as? Double == 0.2)
         #expect(captured.headers["X-Title"] == "FlowDown")
@@ -404,7 +435,7 @@ struct KWWKBridgeTests {
             context: KWWKAI.Context(systemPrompt: "You are FlowDown.", messages: [.user(KWWKAI.UserMessage(text: "Hi"))], tools: KWWKToolConversion.tools(from: builtIn)),
             tools: builtIn,
         )
-        #expect(!Self.strictFlags(plain.body).contains(true))
+        #expect(Self.strictFlags(plain.body) == Array(repeating: Optional(false), count: builtIn.count))
     }
 
     /// A model's body fields are merged into the body as today (`modelBodyFields`): today's client then re-serializes

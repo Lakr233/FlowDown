@@ -80,7 +80,7 @@ struct MCPToolStrictSchemaTests {
         let filter = try object(in: nested, path: ["properties", "filter"])
         let query = try object(in: filter, path: ["properties", "q"])
         #expect(nested["additionalProperties"] == strictFalse && filter["additionalProperties"] == strictFalse && filter["required"] == ["q"])
-        #expect(!query.keys.contains("additionalProperties"))
+        #expect(!query.keys.contains("additionalProperties") && !query.keys.contains("required"))
 
         let rootOpen = try await strictParameters(for: ["type": "object", "properties": ["name": ["type": "string"]], "required": ["name"], "additionalProperties": true])
         #expect(rootOpen["additionalProperties"] == strictFalse)
@@ -98,6 +98,58 @@ struct MCPToolStrictSchemaTests {
             "required": ["query", "cursor"],
         ])
         #expect(tool.callArguments(from: #"{"query":"swift","limit":null,"cursor":null}"#) == ["query": .string("swift"), "cursor": .null])
+    }
+
+    @Test
+    func strictSchemaNormalization_wrapsOptionalEnumsAndRefsInAnyOfWithoutNullEnumTrap() async throws {
+        let params = try await strictParameters(for: [
+            "type": "object",
+            "properties": [
+                "mode": ["type": "string", "enum": ["fast", "deep"], "description": "Required mode"],
+                "sort": ["type": "string", "enum": ["asc", "desc"], "description": "Sort direction"],
+                "broken_enum": ["type": ["string", "null"], "enum": ["a", "b"], "description": "Broken nullable enum"],
+                "filter": ["$ref": "#/$defs/Filter", "description": "Optional filter"],
+            ],
+            "required": ["mode", "broken_enum"],
+            "$defs": [
+                "Filter": ["type": "object", "properties": ["tag": ["type": "string"]]],
+            ],
+        ])
+        #expect(params["required"] == .array([.string("broken_enum"), .string("filter"), .string("mode"), .string("sort")]))
+
+        // Required enum stays direct without null.
+        let mode = try object(in: params, path: ["properties", "mode"])
+        #expect(mode["type"] == .string("string") && mode["enum"] == .array([.string("fast"), .string("deep")]) && mode["anyOf"] == nil)
+
+        // Optional enum wraps in anyOf with description hoisted and no forbidden sibling keywords.
+        let sort = try object(in: params, path: ["properties", "sort"])
+        #expect(sort["type"] == nil && sort["enum"] == nil && sort["required"] == nil && sort["description"] == .string("Sort direction"))
+        guard case let .array(sortBranches)? = sort["anyOf"], sortBranches.count == 2 else {
+            Issue.record("Expected 2 anyOf branches for optional enum sort: \(sort)")
+            return
+        }
+        #expect(sortBranches[0] == .object(["type": .string("string"), "enum": .array([.string("asc"), .string("desc")])]))
+        #expect(sortBranches[1] == .object(["type": .string("null")]))
+
+        // Pre-existing nullable enum with ["string", "null"] and non-null enum is also repaired into anyOf.
+        let broken = try object(in: params, path: ["properties", "broken_enum"])
+        #expect(broken["type"] == nil && broken["enum"] == nil && broken["description"] == .string("Broken nullable enum"))
+        guard case let .array(brokenBranches)? = broken["anyOf"], brokenBranches.count == 2 else {
+            Issue.record("Expected 2 anyOf branches for broken_enum: \(broken)")
+            return
+        }
+        #expect(brokenBranches[0] == .object(["type": .string("string"), "enum": .array([.string("a"), .string("b")])]))
+        #expect(brokenBranches[1] == .object(["type": .string("null")]))
+
+        // Optional $ref hoists description onto anyOf wrapper so $ref branch has no sibling keywords.
+        let filter = try object(in: params, path: ["properties", "filter"])
+        #expect(filter["$ref"] == nil && filter["description"] == .string("Optional filter"))
+        guard case let .array(filterBranches)? = filter["anyOf"], filterBranches.count == 2 else {
+            Issue.record("Expected 2 anyOf branches for optional $ref: \(filter)")
+            return
+        }
+        #expect(filterBranches[0] == .object(["$ref": .string("#/$defs/Filter")]))
+        #expect(filterBranches[1] == .object(["type": .string("null")]))
     }
 
     private func tool(for inputSchema: Value) async throws -> MCPTool {
