@@ -1,4 +1,5 @@
 import AlertController
+import Combine
 @testable import FlowDown
 import Foundation
 import Storage
@@ -79,6 +80,87 @@ struct WrittenFileCardTests {
             #expect(Self.kinds(session.listEntries(isExecuting: true)) == stoppedEntries + ["user Third.", "activity", "error"])
             let erroredEntries = Self.kinds(session.listEntries())
             #expect(erroredEntries == stoppedEntries + ["user Third.", "activity", "error", "files c.md"], "\(erroredEntries)")
+        }
+    }
+
+    @Test
+    func `sending Turn 2 keeps Turn 1 completed written file cards visible during the async pre-write executing window`() async throws {
+        // Part 1: Direct transient-window check right after `notePreExecutionMessages` + `isExecuting = true`
+        // before Turn 2's user message has been appended.
+        try await withTemporarySession { session in
+            session.addUser("Build summary.")
+            let firstTool = session.addTool("flowdown_script")
+            session.addAttachments([Self.file("summary.md")], to: firstTool)
+            session.addAssistant("Here is summary.md.")
+
+            let completedTurn1 = ["user Build summary.", "activity", "reply Here is summary.md.", "files summary.md"]
+            #expect(Self.kinds(session.listEntries(isExecuting: false)) == completedTurn1)
+
+            // Simulate Turn 2 send starting: `notePreExecutionMessages()` runs before `markSessionExecuting`.
+            // While `writeUserMessage` is still async-writing Turn 2's user message, `isExecuting` is true
+            // while `messages` still ends on Turn 1's completed reply.
+            session.notePreExecutionMessages()
+            let preWriteEntries = session.listEntries(isExecuting: true)
+            #expect(Self.kinds(preWriteEntries) == completedTurn1, "Turn 1 written-file card must not flash away before Turn 2 user message lands: \(Self.kinds(preWriteEntries))")
+            #expect(preWriteEntries.compactMap(\.aiReply).last?.isStreaming == false, "Turn 1 completed reply must not flip to isStreaming")
+
+            // Once Turn 2 writes its user message and creates a new written file, Turn 1's card stays visible
+            // while Turn 2's new written-file card remains deferred until Turn 2 completes.
+            session.addUser("Follow-up.")
+            let secondTool = session.addTool("flowdown_script")
+            session.addAttachments([Self.file("report.md")], to: secondTool)
+            session.addAssistant("Working on report.")
+            #expect(Self.kinds(session.listEntries(isExecuting: true)) == completedTurn1 + ["user Follow-up.", "activity", "reply Working on report."])
+
+            // Turn 2 finishes: `clearPreExecutionMessages()` + `isExecuting = false` reveals Turn 2's card.
+            session.clearPreExecutionMessages()
+            #expect(Self.kinds(session.listEntries(isExecuting: false)) == completedTurn1 + ["user Follow-up.", "activity", "reply Working on report.", "files report.md"])
+        }
+
+        // Part 2: End-to-end `FDConvSession` check observing every messages/execution update across Turn 2 send.
+        typealias W = FDConvWrittenFileTests
+        typealias Script = FDConvSessionTests.Script
+        let script = try Script([
+            .stream(W.running(W.adding("summary.md", "# Summary"))),
+            .stream(Script.text("Turn 1 done.")),
+            .held([Script.chunk(["role": "assistant", "content": "Turn 2 streaming"])], then: [Script.chunk([:], finish: "stop"), Script.done]),
+        ])
+        try await FDConvSessionTests.run(tools: [W.tool], script: script) { h in
+            try await h.sendAndWait("Write summary.", tools: true)
+            let listView = MessageListView()
+            listView.session = h.session
+
+            let beforeTurn2 = Self.kinds(listView.entries(from: h.session.messages, isExecuting: false))
+            #expect(beforeTurn2.contains("files summary.md"), "\(beforeTurn2)")
+
+            var observedKinds: [[String]] = []
+            let cancellable = h.session.messagesDidChange.sink { messages, _ in
+                let executing = ConversationSessionManager.shared.isSessionExecuting(h.session.id)
+                observedKinds.append(Self.kinds(listView.entries(from: messages, isExecuting: executing)))
+            }
+            let execCancellable = ConversationSessionManager.shared.executingSessionsPublisher
+                .map { $0.contains(h.session.id) }
+                .removeDuplicates()
+                .sink { executing in
+                    observedKinds.append(Self.kinds(listView.entries(from: h.session.messages, isExecuting: executing)))
+                }
+            defer {
+                cancellable.cancel()
+                execCancellable.cancel()
+            }
+
+            let finished = h.send("Second turn.", tools: true)
+            try await ConvTest.waitUntil(timeout: .seconds(30)) {
+                h.session.messages.contains { $0.role == .assistant && $0.document.contains("Turn 2 streaming") }
+            }
+            h.script.release()
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
+            try await h.settle()
+
+            #expect(!observedKinds.isEmpty)
+            for snapshot in observedKinds {
+                #expect(snapshot.contains("files summary.md"), "summary.md flashed hidden in snapshot: \(snapshot)")
+            }
         }
     }
 

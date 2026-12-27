@@ -16,8 +16,9 @@ enum KWWKContextPolicy {
 
     /// Auto-compaction trigger threshold: `min(80% of contextLimit, 400,000)`.
     /// Uses `Double` arithmetic so `.infinity` (`Int32.max`) never overflows and caps cleanly at `400,000`.
+    /// Returns `Int.max` when `contextLimit <= 0` so unknown/invalid limits never trigger spurious compaction.
     static func compactThreshold(for contextLimit: Int) -> Int {
-        guard contextLimit > 0 else { return 0 }
+        guard contextLimit > 0 else { return Int.max }
         let scaled = Double(contextLimit) * compactRatio
         if !scaled.isFinite || scaled >= Double(maxCompactThreshold) {
             return maxCompactThreshold
@@ -58,6 +59,12 @@ enum KWWKContextPolicy {
         )
     }
 
+    /// Reasoning level for compaction summary requests. Some wire formats encode `nil` as explicitly disabling
+    /// reasoning, which reasoning-mandatory models (e.g. Kimi Code, OpenRouter xAI Grok) reject with HTTP 400.
+    static func summaryReasoning(for model: KWWKAI.Model, mandatoryReasoning: Bool) -> ReasoningLevel? {
+        (model.reasoning || mandatoryReasoning) ? .medium : nil
+    }
+
     static var overflowErrorMessage: String {
         String(localized: "The conversation exceeds the model's context length limit. Start a new conversation or switch to a model with a larger context window.")
     }
@@ -83,6 +90,9 @@ enum KWWKContextPolicy {
     }
 
     static func isRemoteContextOverflow(failure: ProviderFailure?, message: String?) -> Bool {
+        if let failure, !failure.message.isEmpty, failure.message == SubscriptionError.payloadTooLarge(.kimiCode).errorDescription {
+            return false
+        }
         if let failure, failure.category == .contextOverflow { return true }
         if let status = failure?.httpStatus {
             if status == 429 || status >= 500 { return false }

@@ -85,7 +85,10 @@ extension ConversationSession {
                 backgroundTask = .invalid
             }
             currentTask = Task {
-                await MainActor.run { ConversationSessionManager.shared.markSessionExecuting(id) }
+                await MainActor.run {
+                    self.notePreExecutionMessages()
+                    ConversationSessionManager.shared.markSessionExecuting(id)
+                }
                 defer {
                     if backgroundTask != .invalid {
                         let taskID = backgroundTask

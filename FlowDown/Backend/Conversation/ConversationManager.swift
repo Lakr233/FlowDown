@@ -578,7 +578,7 @@ class ConversationManager: NSObject {
     }
 
     private static func latestMatchingMessageText(in messages: [Message], query trimmedQuery: String) -> String? {
-        if let docMatch = messages.last(where: { $0.role != .system && $0.document.range(of: trimmedQuery, options: [.caseInsensitive]) != nil }) {
+        if let docMatch = messages.last(where: { $0.role != .system && $0.role != .compaction && $0.document.range(of: trimmedQuery, options: [.caseInsensitive]) != nil }) {
             return docMatch.document
         }
         if let reasoningMatch = messages.last(where: { $0.role == .assistant && $0.reasoningContent.range(of: trimmedQuery, options: [.caseInsensitive]) != nil }) {
@@ -605,7 +605,7 @@ class ConversationManager: NSObject {
             let messages = messagesProvider(conversation.id)
             if conversation.title.range(of: trimmedQuery, options: [.caseInsensitive]) != nil {
                 titleResults.append(ConversationSearchResult(conversation: conversation, matchType: .title, matchedText: conversation.title, messagePreview: latestNonSystemMessagePreview(in: messages)))
-            } else if let match = messages.last(where: { $0.role != .system && $0.document.range(of: trimmedQuery, options: [.caseInsensitive]) != nil }) {
+            } else if let match = messages.last(where: { $0.role != .system && $0.role != .compaction && $0.document.range(of: trimmedQuery, options: [.caseInsensitive]) != nil }) {
                 messageResults.append(ConversationSearchResult(conversation: conversation, matchType: .message, matchedText: trimmedQuery, messagePreview: extractPreview(from: match.document, around: trimmedQuery)))
             }
         }

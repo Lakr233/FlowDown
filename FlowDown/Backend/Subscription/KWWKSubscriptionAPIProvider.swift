@@ -355,6 +355,19 @@ struct KWWKSubscriptionAPIProvider: APIProvider, APIProviderSessionLifecycle {
         let status = failure?.httpStatus
         let message = (failure?.message.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty)
             ?? (fallbackMessage?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty)
+        if provider == .kimiCode,
+           status == 413 || (status == 400 && (
+               message?.contains("2097152") == true
+                   || failure?.providerCode?.contains("2097152") == true
+           ))
+        {
+            return SubscriptionRequestFailure.failure(
+                .payloadTooLarge(.kimiCode),
+                status: status,
+                code: nil,
+                requestID: failure?.requestId,
+            )
+        }
         if failure?.category == .contextOverflow || KWWKContextPolicy.isRemoteContextOverflow(failure: failure, message: message) {
             let candidateCode = failure?.providerCode?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
             let candidate = ProviderFailure(

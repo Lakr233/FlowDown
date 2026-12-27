@@ -64,7 +64,9 @@ extension MessageListView {
     }
 
     func entries(from messages: [Message], isExecuting: Bool, showsSteps: Bool = false) -> [Entry] {
-        let streamingMessageID = isExecuting ? messages.last(where: { $0.role == .assistant })?.objectId : nil
+        let streamingMessageID = isExecuting
+            ? messages.last(where: { $0.role == .assistant && !session.isPreExecutionMessage($0.objectId) })?.objectId
+            : nil
         var entries: [Entry] = []
         var latestDay: Date?
         let dateFormatter = DateFormatter().with { $0.dateFormat = "yyyy-MM-dd HH:mm" }
@@ -77,6 +79,7 @@ extension MessageListView {
         }
 
         var summary: ActivitySummary?
+        var summaryStartMessageID: Message.ID?
         var newestCall: Message?
         var pendingToolAttachments: [(Message.ID, [Attachments.Item])] = []
         // The files the model wrote for the user in this turn: they show below its answer, not above it.
@@ -93,6 +96,7 @@ extension MessageListView {
                 var created = ActivitySummary(startingWith: message.objectId)
                 created.showsSteps = showsSteps
                 summary = created
+                summaryStartMessageID = message.objectId
             }
             summary?.steps.append(step)
             summary?.thinkingDuration += thinkingDuration
@@ -102,6 +106,7 @@ extension MessageListView {
                 if !finished.isRunning { finished.settleSearches() }
                 entries.append(.activity(finished))
                 summary = nil
+                summaryStartMessageID = nil
                 newestCall = nil
             }
             for (id, items) in pendingToolAttachments {
@@ -121,14 +126,14 @@ extension MessageListView {
         /// Above the hints a turn ends with, such as the one a stop leaves.
         func endTurn(flushingWrittenFiles: Bool) {
             endSummary()
-            guard flushingWrittenFiles else {
-                writtenFiles.removeAll()
-                return
-            }
+            let toFlush = flushingWrittenFiles
+                ? writtenFiles
+                : writtenFiles.filter { session.isPreExecutionMessage($0.0) }
+            writtenFiles.removeAll()
+            guard !toFlush.isEmpty else { return }
             var end = entries.count
             while end > 0, case let .hint(id, _) = entries[end - 1], id.hasPrefix("message.") { end -= 1 }
-            entries.insert(contentsOf: writtenFiles.map { .toolAttachments($0, .init(items: $1)) }, at: end)
-            writtenFiles.removeAll()
+            entries.insert(contentsOf: toFlush.map { .toolAttachments($0, .init(items: $1)) }, at: end)
         }
         // Where the turn ends, as below a reply.
         var turnVersions: (Message.ID, count: Int)?
@@ -213,7 +218,8 @@ extension MessageListView {
         if isExecuting, !showsSteps, let call = newestCall, summary?.reasons[call.objectId] == nil, let reason = decodeReason(for: call) {
             summary?.reasons[call.objectId] = reason
         }
-        summary?.isRunning = isExecuting
+        let summaryIsRunning = isExecuting && !(summaryStartMessageID.map(session.isPreExecutionMessage) ?? false)
+        summary?.isRunning = summaryIsRunning
         endTurn(flushingWrittenFiles: !isExecuting)
         if !isExecuting { endTurnVersions() }
         return entries

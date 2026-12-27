@@ -132,13 +132,15 @@ struct KWWKProjectionBridge {
 private extension KWWKProjectionBridge {
     final class Run {
         let bridge: KWWKProjectionBridge
-        /// The projection's messages in order alongside their owning entry ID; nil message stands for an entry with no
-        /// message (it ends a "next record" look-up as a row would).
-        let items: [(entryID: String, message: ConversationJSON?)]
+        /// The projection's messages in order alongside their owning entry; nil message stands for an entry with no
+        /// message (it ends a "next record" look-up as a row would, and still lets us observe `context_edit` entries).
+        let items: [(entry: ConversationEntry, message: ConversationJSON?)]
         let postCompactionEntryIds: Set<String>
+        let entryIdsAfterErasure: Set<String>
         var output: [KWWKAI.Message] = []
         var outputEntryIDs: [String?] = []
         var lastPostCompactionUsage: (messageIndex: Int, usage: PIUsage)?
+        var entryIDsAfterUsageAnchor: Set<String> = []
         var losses: [String] = []
         var leadingPrompts: [String] = []
         var laterPrompts: [String] = []
@@ -152,11 +154,12 @@ private extension KWWKProjectionBridge {
         init(bridge: KWWKProjectionBridge, projection: ConversationTree.Projection) {
             self.bridge = bridge
             postCompactionEntryIds = projection.postCompactionEntryIds
-            var items: [(entryID: String, message: ConversationJSON?)] = []
+            entryIdsAfterErasure = projection.entryIdsAfterErasure
+            var items: [(entry: ConversationEntry, message: ConversationJSON?)] = []
             for projected in projection.entries {
-                if projected.messages.isEmpty { items.append((projected.entry.id, nil)) }
+                if projected.messages.isEmpty { items.append((projected.entry, nil)) }
                 for message in projected.messages {
-                    items.append((projected.entry.id, message))
+                    items.append((projected.entry, message))
                 }
             }
             self.items = items
@@ -176,8 +179,13 @@ private extension KWWKProjectionBridge {
             outputEntryIDs.append(contentsOf: repeatElement(entryID, count: messages.count))
         }
 
+        func invalidateUsageAnchor() {
+            lastPostCompactionUsage = nil
+            entryIDsAfterUsageAnchor.removeAll()
+        }
+
         func recordPostCompactionUsageIfEligible(messageIndex: Int, entryID: String, message: ConversationJSON) {
-            guard postCompactionEntryIds.contains(entryID) else { return }
+            guard postCompactionEntryIds.contains(entryID), !entryIdsAfterErasure.contains(entryID) else { return }
             if let modelID = bridge.modelID, message.fd["modelId"]?.stringValue != modelID {
                 return
             }
@@ -187,25 +195,43 @@ private extension KWWKProjectionBridge {
             let promptTokens = usage.input + usage.cacheRead + usage.cacheWrite
             guard promptTokens > 0 else { return }
             lastPostCompactionUsage = (messageIndex: messageIndex, usage: usage)
+            entryIDsAfterUsageAnchor.removeAll()
         }
 
         func convert() async {
             for (index, item) in items.enumerated() {
+                let entryID = item.entry.id
+                if !item.entry.isErased, case let .contextEdit(targetId, _) = item.entry.body {
+                    if lastPostCompactionUsage != nil, !entryIDsAfterUsageAnchor.contains(targetId) {
+                        invalidateUsageAnchor()
+                    }
+                    continue
+                }
+                if lastPostCompactionUsage != nil {
+                    entryIDsAfterUsageAnchor.insert(entryID)
+                }
                 guard let message = item.message else { continue }
                 switch message.role {
                 case "system":
-                    system(message, entryID: item.entryID)
+                    system(message, entryID: entryID)
                 case "compactionSummary":
                     compactionSummary(message)
                 case "user":
-                    await user(message, entryID: item.entryID)
+                    await user(message, entryID: entryID)
                 case "assistant":
-                    await assistant(message, at: index, entryID: item.entryID)
+                    await assistant(message, at: index, entryID: entryID)
                 case "toolResult":
                     // Sent with its call.
                     continue
                 default:
                     losses.append("\(Loss.message): a \(message.role ?? "message without a role") record")
+                }
+            }
+            if lastPostCompactionUsage != nil, let currentTools = bridge.tools {
+                let declared = TranscriptTools.currentTools(in: output)
+                let expected = KWWKToolConversion.tools(from: currentTools)
+                if !TranscriptTools.changes(from: declared, to: expected).isEmpty {
+                    invalidateUsageAnchor()
                 }
             }
         }
@@ -214,12 +240,24 @@ private extension KWWKProjectionBridge {
 
         func system(_ message: ConversationJSON, entryID: String) {
             let text = KWWKProjectionBridge.text(of: message)
+            var changedSystemOrTools = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             if output.contains(where: { $0.role != .system }) { laterPrompts.append(text) } else { leadingPrompts.append(text) }
             for (key, value) in message["sections"]?.objectValue ?? [:] {
-                if let text = value.stringValue { sections[key] = text } else if value.isNull { sections.removeValue(forKey: key) }
+                if let text = value.stringValue {
+                    if sections[key] != text { changedSystemOrTools = true }
+                    sections[key] = text
+                } else if value.isNull {
+                    if sections.removeValue(forKey: key) != nil { changedSystemOrTools = true }
+                }
             }
             let added = (message["toolsAdded"]?.arrayValue ?? []).compactMap(KWWKToolConversion.tool(fromRecord:))
             let removed = (message["toolsRemoved"]?.arrayValue ?? []).compactMap { $0.stringValue ?? $0["name"]?.stringValue }
+            if !added.isEmpty || !removed.isEmpty {
+                changedSystemOrTools = true
+            }
+            if changedSystemOrTools {
+                invalidateUsageAnchor()
+            }
             guard !added.isEmpty || !removed.isEmpty else { return }
             append(.system(KWWKAI.SystemMessage(toolsAdded: added, toolsRemoved: removed, timestamp: message.timestamp)), entryID: entryID)
         }
@@ -395,7 +433,7 @@ private extension KWWKProjectionBridge {
                 guard let message = items[position].message else { continue }
                 if message.role == "assistant" { break }
                 if message.role == "toolResult", let id = message["toolCallId"]?.stringValue, results[id] == nil {
-                    results[id] = (position, items[position].entryID, message)
+                    results[id] = (position, items[position].entry.id, message)
                 }
             }
             return results

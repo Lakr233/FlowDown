@@ -108,6 +108,7 @@ final class ConversationSessionManager {
 
     func markSessionCompleted(_ sessionID: Conversation.ID) {
         executingSessionsPublisher.value.remove(sessionID)
+        sessions[sessionID]?.clearPreExecutionMessages()
         updateIdleTimer()
         Task { @MainActor in
             if executingSessionsPublisher.value.isEmpty { streamingSessionTextCount = 0 }
@@ -231,6 +232,22 @@ final class ConversationSession: Identifiable {
 
     private var lockedAttachments: [Message.ID: [Attachment]] = [:]
     private let attachmentsLock = NSLock()
+    /// Message IDs already present before the current execution started, so newly flipped `isExecuting = true`
+    /// never flashes completed turns' written-file cards away while the new turn's user message writes asynchronously.
+    private let preExecutionMessageIDs = OSAllocatedUnfairLock<Set<Message.ID>>(initialState: [])
+
+    func notePreExecutionMessages() {
+        let ids = Set(messages.map(\.objectId))
+        preExecutionMessageIDs.withLock { $0 = ids }
+    }
+
+    func clearPreExecutionMessages() {
+        preExecutionMessageIDs.withLock { $0.removeAll() }
+    }
+
+    func isPreExecutionMessage(_ id: Message.ID) -> Bool {
+        preExecutionMessageIDs.withLock { $0.contains(id) }
+    }
 
     /// Changes the attachments in place, under the lock: read whole and written back, a change made meanwhile is lost.
     private func changeAttachments(_ change: (inout [Message.ID: [Attachment]]) -> Void) {

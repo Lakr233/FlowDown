@@ -732,9 +732,530 @@ struct FDConvAutoCompactTests {
         }
     }
 
+    // MARK: 12. Pre-Merge Review Regression Suite (Items 1-4 & 8)
+
+    @Test
+    func `item 1: zero-eviction and non-shrinking compactions trip prefix breaker without persisting or looping`() async throws {
+        let baseMs: Int64 = 1_750_000_000_000
+        let ts = ConversationTimestamp.string(milliseconds: baseMs)
+        let model = KWWKModelFactory.model(.init(identifier: "m", endpoint: KWWKParity.endpoint, contextWindow: 4_096))
+
+        // 1a. hasEvictedHistory rejects first-message keep and repeated compaction keeping the prior compaction's firstKeptEntryId.
+        let sys = PISystemMessage(content: .text("System."), timestamp: baseMs)
+        let c1Payload = try ConversationJSONCoding.encode(
+            ConversationCompaction(summary: "Recap 1", firstKeptEntryId: "u2", tokensBefore: 3_500, tokensAfter: 800, systemMessage: sys),
+        )
+        let entries: [ConversationEntry] = [
+            ConversationEntry(id: "s0", parentId: nil, timestamp: ts, body: .message(.system(sys))),
+            ConversationEntry(id: "u1", parentId: "s0", timestamp: ts, body: .message(.user(PIUserMessage(content: .text("Old"), timestamp: baseMs)))),
+            ConversationEntry(id: "a1", parentId: "u1", timestamp: ts, body: .message(.assistant(PIAssistantMessage(
+                content: [.text(PITextContent(text: "Old reply"))], api: "openai-completions", provider: "fd", model: "m", stopReason: "stop", timestamp: baseMs,
+            )))),
+            ConversationEntry(id: "u2", parentId: "a1", timestamp: ts, body: .message(.user(PIUserMessage(content: .text("Kept"), timestamp: baseMs)))),
+            ConversationEntry(id: "c1", parentId: "u2", timestamp: ts, body: .custom(customType: ConversationFileFormat.CustomType.compaction, data: c1Payload)),
+            ConversationEntry(id: "a2", parentId: "c1", timestamp: ts, body: .message(.assistant(PIAssistantMessage(
+                content: [.text(PITextContent(text: "Reply 2"))], api: "openai-completions", provider: "fd", model: "m", stopReason: "stop", timestamp: baseMs,
+            )))),
+            ConversationEntry(id: "u3", parentId: "a2", timestamp: ts, body: .message(.user(PIUserMessage(content: .text("Current"), timestamp: baseMs)))),
+        ]
+        let tree = try Self.tree(entries)
+        let path = tree.path(to: "u3")
+        let proj = tree.projection(leafId: "u3")
+        #expect(!KWWKContextCompactor.hasEvictedHistory(before: "u2", path: path, rawProjection: proj), "only c1 precedes u2 in active projection")
+        #expect(KWWKContextCompactor.hasEvictedHistory(before: "u3", path: path, rawProjection: proj), "u2 and a2 are evicted before u3")
+
+        let singleTurnTree = try Self.tree([
+            ConversationEntry(id: "s0", parentId: nil, timestamp: ts, body: .message(.system(sys))),
+            ConversationEntry(id: "u1", parentId: "s0", timestamp: ts, body: .message(.user(PIUserMessage(content: .text("Only"), timestamp: baseMs)))),
+        ])
+        #expect(!KWWKContextCompactor.hasEvictedHistory(before: "u1", path: singleTurnTree.path(to: "u1"), rawProjection: singleTurnTree.projection(leafId: "u1")))
+
+        // 1b. Non-shrinking compaction (estimatedAfter >= tokensBefore) under 100% does NOT persist and trips breaker.
+        let bridge = KWWKProjectionBridge(target: model, capabilities: [], attachmentData: { _ in nil })
+        let shortHistoryEntries: [ConversationEntry] = [
+            ConversationEntry(id: "s0", parentId: nil, timestamp: ts, body: .message(.system(sys))),
+            ConversationEntry(id: "u1", parentId: "s0", timestamp: ts, body: .message(.user(PIUserMessage(content: .text(P.long("Short q", words: 120)), timestamp: baseMs)))),
+            ConversationEntry(id: "a1", parentId: "u1", timestamp: ts, body: .message(.assistant(PIAssistantMessage(
+                content: [.text(PITextContent(text: P.long("Short a", words: 120)))], api: "openai-completions", provider: "fd", model: "m", stopReason: "stop", timestamp: baseMs,
+            )))),
+            ConversationEntry(id: "u2", parentId: "a1", timestamp: ts, body: .message(.user(PIUserMessage(content: .text(P.long("Big turn", words: 3_400)), timestamp: baseMs)))),
+        ]
+        let shortTree = try Self.tree(shortHistoryEntries)
+        let shortPath = shortTree.path(to: "u2")
+        let shortProj = shortTree.projection(leafId: "u2")
+        let shortOutput = await bridge.convert(shortProj)
+
+        let summaryCallCount = ModelTest.Locked(0)
+        let persistedCount = ModelTest.Locked(0)
+        let bloatedStream: StreamFn = { reqModel, _, _ in
+            summaryCallCount.withLock { $0 += 1 }
+            let (stream, continuation) = AssistantMessageStream.makeStream()
+            let reply = KWWKAI.AssistantMessage(
+                content: [.text(KWWKAI.TextContent(text: "## Goal\n" + P.long("Bloated summary larger than history", words: 500)))],
+                api: reqModel.api, provider: reqModel.provider, model: reqModel.id, stopReason: .stop, timestamp: 1,
+            )
+            continuation.push(.done(reason: .stop, message: reply))
+            continuation.end(reply)
+            return stream
+        }
+        let compactor = KWWKContextCompactor(
+            model: model,
+            modelID: "m",
+            contextLimit: 4_096,
+            capabilities: [],
+            placement: .finalUserMessage,
+            tools: [],
+            summaryReasoning: nil,
+            compactionStreamFn: bloatedStream,
+            initialOutput: shortOutput,
+            setCompactingActivity: { _ in },
+            currentProjection: {
+                KWWKContextCompactor.ProjectionSnapshot(output: shortOutput, path: shortPath, rawProjection: shortProj)
+            },
+            persistCompaction: { _ in
+                persistedCount.withLock { $0 += 1 }
+            },
+        )
+        let firstResult = try await compactor.prepareBeforeFirstRequest(initialOutput: shortOutput)
+        #expect(summaryCallCount.withLock { $0 } == 1)
+        #expect(persistedCount.withLock { $0 } == 0, "non-shrinking compaction must never persist")
+        #expect(firstResult.messages.count == shortOutput.messages.count)
+        // Re-running with identical prefix must hit failedPrefixDigests and NOT re-invoke summary generation.
+        _ = try await compactor.prepareBeforeFirstRequest(initialOutput: shortOutput)
+        #expect(summaryCallCount.withLock { $0 } == 1, "failedPrefixDigests must break re-compaction loop")
+
+        // 1c. Non-shrinking compaction over 100% does NOT persist and throws overflowError.
+        let overEntries: [ConversationEntry] = [
+            ConversationEntry(id: "s0", parentId: nil, timestamp: ts, body: .message(.system(sys))),
+            ConversationEntry(id: "u1", parentId: "s0", timestamp: ts, body: .message(.user(PIUserMessage(content: .text(P.long("Small hist", words: 250)), timestamp: baseMs)))),
+            ConversationEntry(id: "a1", parentId: "u1", timestamp: ts, body: .message(.assistant(PIAssistantMessage(
+                content: [.text(PITextContent(text: P.long("Small ans", words: 250)))], api: "openai-completions", provider: "fd", model: "m", stopReason: "stop", timestamp: baseMs,
+            )))),
+            ConversationEntry(id: "u2", parentId: "a1", timestamp: ts, body: .message(.user(PIUserMessage(content: .text(P.long("Huge turn", words: 3_700)), timestamp: baseMs)))),
+        ]
+        let overTree = try Self.tree(overEntries)
+        let overPath = overTree.path(to: "u2")
+        let overProj = overTree.projection(leafId: "u2")
+        let overOutput = await bridge.convert(overProj)
+        let overPersisted = ModelTest.Locked(0)
+        let overCompactor = KWWKContextCompactor(
+            model: model,
+            modelID: "m",
+            contextLimit: 4_096,
+            capabilities: [],
+            placement: .finalUserMessage,
+            tools: [],
+            summaryReasoning: nil,
+            compactionStreamFn: { reqModel, _, _ in
+                let (stream, continuation) = AssistantMessageStream.makeStream()
+                let reply = KWWKAI.AssistantMessage(
+                    content: [.text(KWWKAI.TextContent(text: "## Goal\n" + P.long("Even bigger summary", words: 900)))],
+                    api: reqModel.api, provider: reqModel.provider, model: reqModel.id, stopReason: .stop, timestamp: 1,
+                )
+                continuation.push(.done(reason: .stop, message: reply))
+                continuation.end(reply)
+                return stream
+            },
+            initialOutput: overOutput,
+            setCompactingActivity: { _ in },
+            currentProjection: {
+                KWWKContextCompactor.ProjectionSnapshot(output: overOutput, path: overPath, rawProjection: overProj)
+            },
+            persistCompaction: { _ in overPersisted.withLock { $0 += 1 } },
+        )
+        do {
+            _ = try await overCompactor.prepareBeforeFirstRequest(initialOutput: overOutput)
+            Issue.record("expected overflowError when non-shrinking compaction leaves tokensBefore > contextLimit")
+        } catch {
+            #expect(error.localizedDescription == KWWKContextPolicy.overflowErrorMessage)
+        }
+        #expect(overPersisted.withLock { $0 } == 0)
+    }
+
+    @Test
+    func `item 2: resolveFirstKeptEntryId never falls back to recordId and clamps to active irreducible turn in Node 1 and Node 2`() throws {
+        let baseMs: Int64 = 1_750_000_000_000
+        let ts = ConversationTimestamp.string(milliseconds: baseMs)
+
+        // Node 1 path: [u1, a1, u2] (u2 is current unanswered user turn).
+        let node1Path: [ConversationEntry] = [
+            ConversationEntry(id: "u1", parentId: nil, timestamp: ts, body: .message(.user(PIUserMessage(content: .text("q1"), timestamp: baseMs)))),
+            ConversationEntry(id: "a1", parentId: "u1", timestamp: ts, body: .message(.assistant(PIAssistantMessage(
+                content: [.text(PITextContent(text: "r1"))], api: "openai-completions", provider: "fd", model: "m", stopReason: "stop", timestamp: baseMs,
+            )))),
+            ConversationEntry(id: "u2", parentId: "a1", timestamp: ts, body: .message(.user(PIUserMessage(content: .text("q2"), timestamp: baseMs)))),
+        ]
+        let node1IDs: [String?] = ["u1", "a1", "u2"]
+        // nil or out-of-bounds index MUST clamp to u2, never nil/recordId.
+        #expect(KWWKContextCompactor.resolveFirstKeptEntryId(firstKeptMessageIndex: nil, nonSystemEntryIDs: node1IDs, path: node1Path, maxFirstKeptEntryId: "u2") == "u2")
+        #expect(KWWKContextCompactor.resolveFirstKeptEntryId(firstKeptMessageIndex: 99, nonSystemEntryIDs: node1IDs, path: node1Path, maxFirstKeptEntryId: "u2") == "u2")
+        // Without a valid maxFirstKeptEntryId, returns nil instead of fabricating a recordId.
+        #expect(KWWKContextCompactor.resolveFirstKeptEntryId(firstKeptMessageIndex: nil, nonSystemEntryIDs: node1IDs, path: node1Path, maxFirstKeptEntryId: nil) == nil)
+
+        // Node 2 path: [u1, a1, u2, a2(call1), tr1] (a2 is owning assistant of active tool group).
+        let node2Path: [ConversationEntry] = node1Path + [
+            ConversationEntry(id: "a2", parentId: "u2", timestamp: ts, body: .message(.assistant(PIAssistantMessage(
+                content: [.toolCall(PIToolCallContent(id: "call_1", name: "lookup", arguments: .object([:])))],
+                api: "openai-completions", provider: "fd", model: "m", stopReason: "toolUse", timestamp: baseMs,
+            )))),
+            ConversationEntry(id: "tr1", parentId: "a2", timestamp: ts, body: .message(.toolResult(PIToolResultMessage(
+                toolCallId: "call_1", toolName: "lookup", content: [.text(PITextContent(text: "res"))], isError: false, timestamp: baseMs,
+            )))),
+        ]
+        let node2IDs: [String?] = ["u1", "a1", "u2", "a2", "tr1"]
+        // nil, out-of-bounds, or pointing at tr1 MUST clamp to owning assistant a2.
+        #expect(KWWKContextCompactor.resolveFirstKeptEntryId(firstKeptMessageIndex: nil, nonSystemEntryIDs: node2IDs, path: node2Path, maxFirstKeptEntryId: "a2") == "a2")
+        #expect(KWWKContextCompactor.resolveFirstKeptEntryId(firstKeptMessageIndex: 4, nonSystemEntryIDs: node2IDs, path: node2Path, maxFirstKeptEntryId: "a2") == "a2")
+        #expect(KWWKContextCompactor.resolveFirstKeptEntryId(firstKeptMessageIndex: 2, nonSystemEntryIDs: node2IDs, path: node2Path, maxFirstKeptEntryId: "a2") == "u2")
+    }
+
+    @Test
+    func `item 3: summaryReasoning passes medium for reasoning or mandatory-reasoning models and Node 2 updates currentSystemPrompt`() async throws {
+        let nonReasoning = KWWKAI.Model(id: "gpt-4.1", name: "gpt-4.1", api: "openai-completions", provider: "fd", baseURL: "https://example.com", reasoning: false, contextWindow: 128_000)
+        let reasoningModel = KWWKAI.Model(id: "kimi-for-coding", name: "kimi", api: "anthropic-messages", provider: "fd", baseURL: "https://api.kimi.ai", reasoning: true, contextWindow: 262_144)
+
+        #expect(KWWKContextPolicy.summaryReasoning(for: nonReasoning, mandatoryReasoning: false) == ReasoningLevel?.none)
+        #expect(KWWKContextPolicy.summaryReasoning(for: reasoningModel, mandatoryReasoning: false) == ReasoningLevel.medium)
+        #expect(KWWKContextPolicy.summaryReasoning(for: nonReasoning, mandatoryReasoning: true) == ReasoningLevel.medium)
+        #expect(KWWKContextPolicy.summaryReasoning(for: reasoningModel, mandatoryReasoning: true) == ReasoningLevel.medium)
+
+        // Verify KWWKContextCompactor forwards summaryReasoning to compactionStreamFn and updates currentSystemPrompt on Node 2 compaction.
+        let baseMs: Int64 = 1_750_000_000_000
+        let ts = ConversationTimestamp.string(milliseconds: baseMs)
+        let model = KWWKModelFactory.model(.init(identifier: "m", endpoint: KWWKParity.endpoint, capabilities: [.developerRole], contextWindow: 4_096))
+        #expect(model.reasoning == true)
+        #expect(KWWKContextPolicy.summaryReasoning(for: model, mandatoryReasoning: false) == .medium)
+
+        let sys1 = PISystemMessage(content: .text("Initial system prompt."), timestamp: baseMs)
+        let preEntries: [ConversationEntry] = [
+            ConversationEntry(id: "s0", parentId: nil, timestamp: ts, body: .message(.system(sys1))),
+            ConversationEntry(id: "u1", parentId: "s0", timestamp: ts, body: .message(.user(PIUserMessage(content: .text(P.long("Old q", words: 1_400)), timestamp: baseMs)))),
+            ConversationEntry(id: "a1", parentId: "u1", timestamp: ts, body: .message(.assistant(PIAssistantMessage(
+                content: [.text(PITextContent(text: P.long("Old a", words: 1_400)))], api: model.api, provider: model.provider, model: model.id, stopReason: "stop", timestamp: baseMs,
+            )))),
+            ConversationEntry(id: "u2", parentId: "a1", timestamp: ts, body: .message(.user(PIUserMessage(content: .text("Run tool"), timestamp: baseMs)))),
+        ]
+        let postToolEntries = preEntries + [
+            ConversationEntry(id: "a2", parentId: "u2", timestamp: ts, body: .message(.assistant(PIAssistantMessage(
+                content: [.toolCall(PIToolCallContent(id: "call_1", name: "report", arguments: .object([:])))],
+                api: model.api, provider: model.provider, model: model.id, stopReason: "toolUse", timestamp: baseMs,
+            )))),
+            ConversationEntry(id: "tr1", parentId: "a2", timestamp: ts, body: .message(.toolResult(PIToolResultMessage(
+                toolCallId: "call_1", toolName: "report", content: [.text(PITextContent(text: P.long("Report", words: 700)))], isError: false, timestamp: baseMs,
+            )))),
+        ]
+        let bridge = KWWKProjectionBridge(target: model, capabilities: [.developerRole], attachmentData: { _ in nil })
+        let initialTree = try Self.tree(preEntries)
+        let initialOutput = await bridge.convert(initialTree)
+        let diskTree = try Self.tree(postToolEntries)
+        let diskProj = diskTree.projection(leafId: "tr1")
+        let diskOutput = await bridge.convert(diskProj)
+
+        let postCompactionOutput = KWWKProjectionBridge.Output(
+            systemPrompt: "Updated Node 2 system prompt.",
+            systemParts: ["Updated Node 2 system prompt."],
+            messages: [
+                .user(KWWKAI.UserMessage(text: "<previous-session-summary>\nCompact recap.\n</previous-session-summary>", timestamp: baseMs, source: .compaction)),
+                diskOutput.messages[diskOutput.messages.count - 2],
+                diskOutput.messages[diskOutput.messages.count - 1],
+            ],
+            entryIDs: [nil, "a2", "tr1"],
+            lastPostCompactionUsage: nil,
+            losses: [],
+            historyCount: 1,
+        )
+
+        let capturedReasoning = ModelTest.Locked<ReasoningLevel?>(nil)
+        let didPersist = ModelTest.Locked(false)
+        let compactor = KWWKContextCompactor(
+            model: model,
+            modelID: "m",
+            contextLimit: 4_096,
+            capabilities: [.developerRole],
+            placement: .finalUserMessage,
+            tools: [],
+            summaryReasoning: KWWKContextPolicy.summaryReasoning(for: model, mandatoryReasoning: false),
+            compactionStreamFn: { reqModel, _, options in
+                capturedReasoning.withLock { $0 = options?.reasoning }
+                let (stream, continuation) = AssistantMessageStream.makeStream()
+                let reply = KWWKAI.AssistantMessage(
+                    content: [.text(KWWKAI.TextContent(text: "## Goal\nCompact recap."))],
+                    api: reqModel.api, provider: reqModel.provider, model: reqModel.id, stopReason: .stop, timestamp: 1,
+                )
+                continuation.push(.done(reason: .stop, message: reply))
+                continuation.end(reply)
+                return stream
+            },
+            initialOutput: initialOutput,
+            setCompactingActivity: { _ in },
+            currentProjection: {
+                if didPersist.withLock({ $0 }) {
+                    return KWWKContextCompactor.ProjectionSnapshot(output: postCompactionOutput, path: diskTree.path(to: "tr1"), rawProjection: diskProj)
+                }
+                return KWWKContextCompactor.ProjectionSnapshot(output: diskOutput, path: diskTree.path(to: "tr1"), rawProjection: diskProj)
+            },
+            persistCompaction: { _ in didPersist.withLock { $0 = true } },
+        )
+        #expect(compactor.currentSystemPrompt == "Initial system prompt.")
+        _ = await compactor.transformContext(diskOutput.messages, cancellation: nil)
+        #expect(capturedReasoning.withLock { $0 } == .medium)
+        #expect(didPersist.withLock { $0 } == true)
+        #expect(compactor.currentSystemPrompt == "Updated Node 2 system prompt.")
+    }
+
+    @Test
+    func `item 4: lastPostCompactionUsage invalidates on post-anchor system change, context_edit, or erasure, and Node 2 scans from initialMessageCount`() async throws {
+        let baseMs: Int64 = 1_750_000_000_000
+        let ts = ConversationTimestamp.string(milliseconds: baseMs)
+        let modelA = "model-a"
+        let target = KWWKModelFactory.model(.init(identifier: "m", endpoint: KWWKParity.endpoint, contextWindow: 128_000))
+        let bridge = KWWKProjectionBridge(target: target, capabilities: [], attachmentData: { _ in nil }, modelID: modelA)
+
+        var usage = PIUsage()
+        usage.input = 3_500
+        usage.output = 200
+        usage.totalTokens = 3_700
+
+        let baseEntries: [ConversationEntry] = [
+            ConversationEntry(id: "s0", parentId: nil, timestamp: ts, body: .message(.system(PISystemMessage(
+                content: .text("Base prompt"), sections: ["runtimeInfo": .string("v1")], timestamp: baseMs,
+            )))),
+            ConversationEntry(id: "u1", parentId: "s0", timestamp: ts, body: .message(.user(PIUserMessage(content: .text("Q1"), timestamp: baseMs)))),
+            ConversationEntry(id: "a1", parentId: "u1", timestamp: ts, body: .message(.assistant(PIAssistantMessage(
+                content: [.text(PITextContent(text: "A1"))], api: "openai-completions", provider: "fd", model: "m",
+                usage: usage, stopReason: "stop", timestamp: baseMs, fd: MessageFD(modelId: modelA),
+            )))),
+            ConversationEntry(id: "u2", parentId: "a1", timestamp: ts, body: .message(.user(PIUserMessage(content: .text("Q2"), timestamp: baseMs)))),
+        ]
+
+        // Baseline: valid usage anchor at a1.
+        let baselineOut = await bridge.convert(try Self.tree(baseEntries))
+        #expect(baselineOut.lastPostCompactionUsage?.usage.input == 3_500)
+
+        // 4a. Post-anchor system change (sections/tools) invalidates lastPostCompactionUsage.
+        let withSystemChange = baseEntries + [
+            ConversationEntry(id: "s1", parentId: "u2", timestamp: ts, body: .message(.system(PISystemMessage(
+                content: .text(""),
+                sections: ["toolGuidance": .string("Use tools carefully.")],
+                toolsAdded: [.object(["name": .string("big_tool"), "description": .string("Big tool")])],
+                timestamp: baseMs + 1,
+            )))),
+        ]
+        let sysChangedOut = await bridge.convert(try Self.tree(withSystemChange))
+        #expect(sysChangedOut.lastPostCompactionUsage == nil, "post-anchor system/tools change must invalidate usage anchor")
+
+        // 4b. Post-anchor context_edit targeting a pre-anchor entry invalidates lastPostCompactionUsage.
+        let withPreAnchorEdit = baseEntries + [
+            ConversationEntry(id: "e1", parentId: "u2", timestamp: ts, body: .contextEdit(
+                targetId: "u1",
+                replacement: ConversationContextReplacement(content: .text("Q1 edited")),
+            )),
+        ]
+        let preEditOut = await bridge.convert(try Self.tree(withPreAnchorEdit))
+        #expect(preEditOut.lastPostCompactionUsage == nil, "context_edit targeting pre-anchor message must invalidate usage anchor")
+
+        // Post-anchor context_edit targeting a post-anchor entry (u2) preserves a1's usage anchor.
+        let withPostAnchorEdit = baseEntries + [
+            ConversationEntry(id: "e2", parentId: "u2", timestamp: ts, body: .contextEdit(
+                targetId: "u2",
+                replacement: ConversationContextReplacement(content: .text("Q2 edited")),
+            )),
+        ]
+        let postEditOut = await bridge.convert(try Self.tree(withPostAnchorEdit))
+        #expect(postEditOut.lastPostCompactionUsage?.usage.input == 3_500, "context_edit targeting post-anchor message keeps anchor valid")
+
+        // 4c. Pre-anchor erasure invalidates lastPostCompactionUsage; post-anchor erasure preserves it.
+        let baseData = try Self.treeData(baseEntries)
+        let erasedPreAnchor = ConversationTree(data: ConversationErasure.erase(ids: ["u1"], rev: 99, in: baseData))
+        let erasedPreOut = await bridge.convert(erasedPreAnchor)
+        #expect(erasedPreOut.lastPostCompactionUsage == nil, "pre-anchor erasure must invalidate usage anchor")
+
+        let erasedPostAnchor = ConversationTree(data: ConversationErasure.erase(ids: ["u2"], rev: 99, in: baseData))
+        let erasedPostOut = await bridge.convert(erasedPostAnchor)
+        #expect(erasedPostOut.lastPostCompactionUsage?.usage.input == 3_500, "post-anchor erasure keeps anchor valid")
+
+        // 4d. Node 2 liveUsageSearchStart uses initialMessageCount when compactedBase == nil, ignoring stale usage
+        // stamped on projected history entries (< initialMessageCount).
+        let staleHistoryAssistant = KWWKAI.Message.assistant(KWWKAI.AssistantMessage(
+            content: [.text(KWWKAI.TextContent(text: "Old short reply"))],
+            api: target.api, provider: target.provider, model: target.id,
+            usage: KWWKAI.Usage(input: 50_000, output: 100),
+            stopReason: .stop, timestamp: baseMs,
+        ))
+        let initialMessages: [KWWKAI.Message] = [
+            .user(KWWKAI.UserMessage(text: "Q1", timestamp: baseMs)),
+            staleHistoryAssistant,
+            .user(KWWKAI.UserMessage(text: "Q2", timestamp: baseMs + 1)),
+        ]
+        let initialOut = KWWKProjectionBridge.Output(
+            systemPrompt: "Sys", systemParts: ["Sys"], messages: initialMessages,
+            entryIDs: ["u1", "a1", "u2"], lastPostCompactionUsage: nil, losses: [], historyCount: 2,
+        )
+        let liveMessages = initialMessages + [
+            .assistant(KWWKAI.AssistantMessage(
+                content: [.toolCall(KWWKAI.ToolCall(id: "c1", name: "ping", arguments: .object([:])))],
+                api: target.api, provider: target.provider, model: target.id,
+                usage: KWWKAI.Usage(), stopReason: .toolUse, timestamp: baseMs + 2,
+            )),
+            .toolResult(KWWKAI.ToolResultMessage(
+                toolCallId: "c1", toolName: "ping", content: [.text(KWWKAI.TextContent(text: "pong"))], isError: false, timestamp: baseMs + 3,
+            )),
+        ]
+        let node2Compactor = KWWKContextCompactor(
+            model: target,
+            modelID: modelA,
+            contextLimit: 4_096,
+            capabilities: [],
+            placement: .finalUserMessage,
+            tools: [],
+            summaryReasoning: nil,
+            compactionStreamFn: { reqModel, _, _ in
+                Issue.record("Node 2 must not read pre-initialMessageCount usage and trigger compaction")
+                let (stream, continuation) = AssistantMessageStream.makeStream()
+                let empty = KWWKAI.AssistantMessage(content: [], api: reqModel.api, provider: reqModel.provider, model: reqModel.id, stopReason: .error, timestamp: 1)
+                continuation.end(empty)
+                return stream
+            },
+            initialOutput: initialOut,
+            setCompactingActivity: { _ in },
+            currentProjection: {
+                KWWKContextCompactor.ProjectionSnapshot(
+                    output: initialOut,
+                    path: [],
+                    rawProjection: ConversationTree(contents: ConversationFileContents(header: nil, lines: [])).projection(),
+                )
+            },
+            persistCompaction: { _ in Issue.record("must not persist compaction") },
+        )
+        _ = await node2Compactor.transformContext(liveMessages, cancellation: nil)
+        let reqState = node2Compactor.takeRequest()
+        #expect(!reqState.overflow && !reqState.cancelled && reqState.followsToolCalls)
+    }
+
+    @Test @MainActor
+    func `item 8: zero threshold returns Int max, Node 1 handles toolResult parent, search skips compaction rows, and zh-Hant uses 新增對話`() async throws {
+        // 8a. compactThreshold(for:) returns Int.max when contextLimit <= 0.
+        #expect(KWWKContextPolicy.compactThreshold(for: 0) == Int.max)
+        #expect(KWWKContextPolicy.compactThreshold(for: -1) == Int.max)
+        #expect(KWWKContextPolicy.compactThreshold(for: -4_096) == Int.max)
+
+        // 8b. Node 1 uses KWWKContextPolicy.followsToolCalls(rawMessages) when parent is a toolResult (e.g. retry).
+        let baseMs: Int64 = 1_750_000_000_000
+        let ts = ConversationTimestamp.string(milliseconds: baseMs)
+        let target = KWWKModelFactory.model(.init(identifier: "m", endpoint: KWWKParity.endpoint, contextWindow: 4_096))
+        let bridge = KWWKProjectionBridge(target: target, capabilities: [], attachmentData: { _ in nil })
+        let retryToolEntries: [ConversationEntry] = [
+            ConversationEntry(id: "u1", parentId: nil, timestamp: ts, body: .message(.user(PIUserMessage(content: .text(P.long("Old q", words: 1_400)), timestamp: baseMs)))),
+            ConversationEntry(id: "a1", parentId: "u1", timestamp: ts, body: .message(.assistant(PIAssistantMessage(
+                content: [.text(PITextContent(text: P.long("Old a", words: 1_400)))], api: target.api, provider: target.provider, model: target.id, stopReason: "stop", timestamp: baseMs,
+            )))),
+            ConversationEntry(id: "u2", parentId: "a1", timestamp: ts, body: .message(.user(PIUserMessage(content: .text("Call tool"), timestamp: baseMs)))),
+            ConversationEntry(id: "a2", parentId: "u2", timestamp: ts, body: .message(.assistant(PIAssistantMessage(
+                content: [.toolCall(PIToolCallContent(id: "call_r", name: "report", arguments: .object([:])))],
+                api: target.api, provider: target.provider, model: target.id, stopReason: "toolUse", timestamp: baseMs,
+            )))),
+            ConversationEntry(id: "tr1", parentId: "a2", timestamp: ts, body: .message(.toolResult(PIToolResultMessage(
+                toolCallId: "call_r", toolName: "report", content: [.text(PITextContent(text: P.long("Huge tool result", words: 4_500)))], isError: false, timestamp: baseMs,
+            )))),
+        ]
+        let retryTree = try Self.tree(retryToolEntries)
+        let retryOut = await bridge.convert(retryTree)
+        #expect(KWWKContextPolicy.followsToolCalls(retryOut.messages) == true)
+        let retryCompactor = KWWKContextCompactor(
+            model: target,
+            modelID: "m",
+            contextLimit: 4_096,
+            capabilities: [],
+            placement: .finalUserMessage,
+            tools: [],
+            summaryReasoning: nil,
+            compactionStreamFn: { reqModel, _, _ in
+                Issue.record("irreducible oversized toolResult must fast-fail in Node 1 without calling summary")
+                let (stream, continuation) = AssistantMessageStream.makeStream()
+                let empty = KWWKAI.AssistantMessage(content: [], api: reqModel.api, provider: reqModel.provider, model: reqModel.id, stopReason: .error, timestamp: 1)
+                continuation.end(empty)
+                return stream
+            },
+            initialOutput: retryOut,
+            setCompactingActivity: { _ in },
+            currentProjection: {
+                KWWKContextCompactor.ProjectionSnapshot(output: retryOut, path: retryTree.path(to: "tr1"), rawProjection: retryTree.projection(leafId: "tr1"))
+            },
+            persistCompaction: { _ in Issue.record("must not persist on irreducible toolResult fast-fail") },
+        )
+        do {
+            _ = try await retryCompactor.prepareBeforeFirstRequest(initialOutput: retryOut)
+            Issue.record("expected fast-fail overflowError when Node 1 starts on oversized toolResult")
+        } catch {
+            #expect(error.localizedDescription == KWWKContextPolicy.overflowErrorMessage)
+        }
+
+        // 8c. ConversationArchive localizes unopened compaction rows and ConversationManager search skips `.compaction` rows.
+        let conv = Conversation(deviceId: Storage.deviceId)
+        conv.update(\.title, to: "Normal Chat")
+        let userMsg = Message(deviceId: Storage.deviceId)
+        userMsg.update(\.conversationId, to: conv.id)
+        userMsg.update(\.role, to: .user)
+        userMsg.update(\.document, to: "Hello world")
+        let compMsg = Message(deviceId: Storage.deviceId)
+        compMsg.update(\.conversationId, to: conv.id)
+        compMsg.update(\.role, to: .compaction)
+        compMsg.update(\.document, to: KWWKContextPolicy.compactedHintText)
+        let searchResults = ConversationManager.buildSearchResults(
+            query: "automatically compacted",
+            conversations: [conv],
+            messagesProvider: { _ in [userMsg, compMsg] },
+        )
+        #expect(searchResults.isEmpty, "Cmd+K search must skip .compaction rows")
+        #expect(ConversationManager.latestNonSystemMessagePreview(in: [userMsg, compMsg]) == "Hello world")
+
+        let archiveScript = Script(
+            [
+                .stream(Script.text(P.long("Answer A", words: 1_400))),
+                .stream(Script.text("Answer B.")),
+            ],
+            defaultCompactionReply: .stream(Script.text("Summary A.")),
+        )
+        try await S.run(capabilities: [], context: .short_4k, script: archiveScript) { h in
+            try await h.sendAndWait(P.long("Topic A", words: 1_400))
+            try await h.sendAndWait(P.long("Topic B", words: 800))
+            #expect(P.compactions(h) == [KWWKContextPolicy.compactedHintText])
+
+            let convID = h.conversation.id
+            ConversationSessionManager.shared.invalidateSession(for: convID)
+            defer { AppLanguage.use(nil) }
+            AppLanguage.use("zh-Hans")
+            let expectedZhCompacted = KWWKContextPolicy.compactedHintText
+            #expect(expectedZhCompacted == "上下文已自动压缩。")
+
+            let archiveRows = await Task.detached { ConversationArchive.dataAreaRows(for: convID) }.value
+            let compactionRows = try #require(archiveRows?.messages.filter { $0.role == .compaction })
+            #expect(compactionRows.count == 1 && compactionRows[0].document == expectedZhCompacted, "unopened ConversationArchive must localize compaction rows")
+
+            let liveSearchZh = await Task.detached {
+                ConversationManager.shared.searchConversations(query: expectedZhCompacted)
+            }.value
+            #expect(!liveSearchZh.contains { $0.conversation.id == convID }, "searchConversations must skip .compaction rows")
+            let liveSearchEn = await Task.detached {
+                ConversationManager.shared.searchConversations(query: "Context automatically compacted")
+            }.value
+            #expect(!liveSearchEn.contains { $0.conversation.id == convID }, "searchConversations must not match default English compaction text")
+        }
+
+        // 8d. zh-Hant localization uses 請新增對話 (not 請新建對話).
+        if let zhHantPath = Bundle.main.path(forResource: "zh-Hant", ofType: "lproj"),
+           let zhHantBundle = Bundle(path: zhHantPath)
+        {
+            let key = "The conversation exceeds the model's context length limit. Start a new conversation or switch to a model with a larger context window."
+            let localized = zhHantBundle.localizedString(forKey: key, value: nil, table: nil)
+            #expect(localized.contains("請新增對話"), "zh-Hant overflow copy must use 請新增對話: \(localized)")
+            #expect(!localized.contains("請新建對話"), "zh-Hant overflow copy must not contain 請新建對話: \(localized)")
+        }
+    }
+
     // MARK: Helpers
 
-    private static func tree(_ entries: [ConversationEntry]) throws -> ConversationTree {
+    private static func treeData(_ entries: [ConversationEntry]) throws -> Data {
         let header = PISessionHeader(id: "conv-test", timestamp: ConversationTimestamp.string(milliseconds: 1_750_000_000_000))
         var data = try ConversationLine(encoding: header).raw
         data.append(UInt8(ascii: "\n"))
@@ -742,6 +1263,10 @@ struct FDConvAutoCompactTests {
             data.append(try ConversationLine(encoding: entry).raw)
             data.append(UInt8(ascii: "\n"))
         }
-        return try ConversationTree(data: data)
+        return data
+    }
+
+    private static func tree(_ entries: [ConversationEntry]) throws -> ConversationTree {
+        try ConversationTree(data: treeData(entries))
     }
 }

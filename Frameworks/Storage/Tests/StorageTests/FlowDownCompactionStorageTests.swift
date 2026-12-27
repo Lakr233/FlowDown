@@ -355,6 +355,36 @@ struct FlowDownCompactionStorageTests {
         let erasedProjection = erasedTree.projection()
         #expect(erasedProjection.messages.map { $0["role"]?.stringValue } == ["user", "assistant", "toolResult", "assistant", "user", "assistant"])
         #expect(erasedProjection.postCompactionEntryIds == Set(["u1", "a1", "r1", "a2", "u2", "cGood", "a3"]))
+        #expect(erasedProjection.entryIdsAfterErasure.contains("a3"))
+        #expect(!erasedProjection.entryIdsAfterErasure.contains("a2"))
+    }
+
+    @Test
+    func `corrupt compaction at index 0 after all prior entries are erased is never projected`() throws {
+        let sys = PISystemMessage(content: .text("corrupt sys"), timestamp: Self.baseMs + 10)
+        let baseEntries = [
+            Self.user("u1", parent: nil, ms: 1, text: "q1"),
+            Self.assistant("a1", parent: "u1", ms: 2, text: "calling", calls: ["call-1"]),
+            Self.toolResult("r1", parent: "a1", ms: 3, call: "call-1"),
+        ]
+        var handWritten = try Self.file(baseEntries)
+        let badCompaction = ConversationCompaction(summary: "should never project", firstKeptEntryId: "r1", tokensBefore: 500, systemMessage: sys)
+        let badEntry = try Self.flowDownCompaction("cBadAtZero", parent: "r1", ms: 4, compaction: badCompaction)
+        handWritten.append(try ConversationLine(encoding: badEntry).raw)
+        handWritten.append(0x0A)
+        let postUser = Self.user("u2", parent: "cBadAtZero", ms: 5, text: "after corrupt")
+        handWritten.append(try ConversationLine(encoding: postUser).raw)
+        handWritten.append(0x0A)
+
+        // Erase every entry before cBadAtZero (dropping a1's tool calls) so cBadAtZero lands at index 0 of contextEntries.
+        let erasedAllPrior = ConversationErasure.erase(ids: ["u1", "a1", "r1"], rev: 99, in: handWritten, dropToolCalls: ["a1"])
+        let tree = ConversationTree(data: erasedAllPrior)
+        let projection = tree.projection()
+        #expect(projection.invalidCompactionIds == ["cBadAtZero"])
+        #expect(projection.entries.first?.entry.id == "cBadAtZero")
+        #expect(projection.entries.first?.messages.isEmpty == true, "invalid compaction at index 0 must never be projected")
+        #expect(projection.messages.map { $0["role"]?.stringValue } == ["user"])
+        #expect(projection.entryIdsAfterErasure.contains("u2"))
     }
 
     // MARK: 3. Display Rows, rowRole Parity, supplementRows & versionRest

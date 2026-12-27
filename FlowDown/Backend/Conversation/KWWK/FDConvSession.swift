@@ -326,9 +326,6 @@ final class FDConvSession: @unchecked Sendable {
         var written: [String] = []
         /// The message it writes, kept until then (`ConversationManager.keepUntilWritten`).
         var unwrittenMessage: UUID?
-        /// True right after an auto-compaction persisted in this turn so the immediate next cloud request updates
-        /// `session.lastSentRequest` without emitting a duplicate cache-reset hint beside the compaction notice.
-        var suppressNextCacheResetHint = false
 
         init(modelID: ModelManager.ModelIdentifier) { self.modelID = modelID }
 
@@ -2724,6 +2721,7 @@ final class FDConvSession: @unchecked Sendable {
                     UIApplication.shared.endBackgroundTask(backgroundTask)
                     backgroundTask = .invalid
                 }
+                session.notePreExecutionMessages()
                 ConversationSessionManager.shared.markSessionExecuting(conversationId)
                 session.showActivity()
                 notify()
@@ -3099,8 +3097,8 @@ final class FDConvSession: @unchecked Sendable {
     ) -> KWWKContextCompactor {
         let manager = ModelManager.shared
         let contextLimit = manager.modelContextLength(identifier: modelID)
-        // Inherit the live agent's reasoning setting (`AgentInitialState(thinkingLevel: .off)` -> `nil`).
-        let summaryReasoning: ReasoningLevel? = nil
+        let mandatoryReasoning = manager.cloudModel(identifier: modelID)?.subscriptionMandatoryReasoning ?? false
+        let summaryReasoning = KWWKContextPolicy.summaryReasoning(for: model, mandatoryReasoning: mandatoryReasoning)
         let compactionStreamFn = KWWKModelFactory.streamFn(registry: registry)
         return KWWKContextCompactor(
             model: model,
@@ -3142,7 +3140,7 @@ final class FDConvSession: @unchecked Sendable {
                 try await store.appendWaitingForFile([record], keepingLastLineOnActiveBranch: false)
                 turn.parentId = record.id
                 turn.written.append(record.id)
-                turn.suppressNextCacheResetHint = true
+                self.session?.lastSentRequest = nil
                 let row = newRow(.compaction, id: record.id)
                 row.update(\.document, to: KWWKContextPolicy.compactedHintText)
                 tail.append(row)
@@ -3183,13 +3181,16 @@ final class FDConvSession: @unchecked Sendable {
             if request.overflow {
                 return Self.failedStream(for: model, failure: KWWKContextPolicy.overflowProviderFailure)
             }
+            var updatedContext = context
+            let activeSystemPrompt = compactor.currentSystemPrompt
+            updatedContext.systemPrompt = activeSystemPrompt.isEmpty ? nil : activeSystemPrompt
             let snapshot = cacheModel.map { key in
                 KWWKPromptCache.snapshot(
-                    context, turnUserMessages: turnUserMessages, model: key, tools: tools, preservesReasoning: preservesReasoning,
+                    updatedContext, turnUserMessages: turnUserMessages, model: key, tools: tools, preservesReasoning: preservesReasoning,
                 )
             }
             await noteRequest(snapshot, resendsLastMessage && !request.followsToolCalls)
-            return try await stream(model, context, streamOptions)
+            return try await stream(model, updatedContext, streamOptions)
         }
     }
 
@@ -3217,16 +3218,11 @@ final class FDConvSession: @unchecked Sendable {
         return stream
     }
 
-    /// Cloud prompt-cache reset hint before a request: suppressed once immediately after auto-compaction so the new
-    /// compacted prefix becomes the clean cache baseline without emitting a redundant reset hint.
+    /// Cloud prompt-cache reset hint before a request: auto-compaction clears `session.lastSentRequest = nil` on
+    /// persistence so the next cloud request starts a clean baseline without emitting a redundant reset hint.
     @MainActor
-    private func noteRequest(_ snapshot: PromptCacheSnapshot?, resendingTurn: Bool, turn: Turn) {
+    private func noteRequest(_ snapshot: PromptCacheSnapshot?, resendingTurn: Bool, turn _: Turn) {
         guard let session else { return }
-        if turn.suppressNextCacheResetHint {
-            turn.suppressNextCacheResetHint = false
-            if let snapshot { session.lastSentRequest = snapshot }
-            return
-        }
         var reset: PromptCacheResetReason?
         if let snapshot {
             reset = session.lastSentRequest.flatMap { snapshot.resetReason(since: $0, resendingTurn: resendingTurn) }

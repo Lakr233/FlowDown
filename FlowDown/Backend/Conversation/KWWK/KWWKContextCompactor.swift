@@ -40,6 +40,7 @@ final class KWWKContextCompactor: @unchecked Sendable {
     private var systemPrompt: String
     private var systemParts: [String]
     private var lastPostCompactionUsage: (messageIndex: Int, usage: PIUsage)?
+    private var initialMessageCount: Int
     private var failedPrefixDigests: Set<Data> = []
     private var compactedBase: (sourceCount: Int, replacementMessages: [KWWKAI.Message])?
     private var handledFirstTurn = false
@@ -47,6 +48,11 @@ final class KWWKContextCompactor: @unchecked Sendable {
     private var lastFollowsToolCalls = false
 
     private var preservesThinking: Bool { capabilities.contains(.preservedThinking) }
+
+    /// Thread-safe snapshot of the active system prompt (reflecting Node 1 and Node 2 compactions).
+    var currentSystemPrompt: String {
+        lock.withLock { systemPrompt }
+    }
 
     init(
         model: KWWKAI.Model,
@@ -73,6 +79,7 @@ final class KWWKContextCompactor: @unchecked Sendable {
         systemPrompt = initialOutput.systemPrompt
         systemParts = initialOutput.systemParts
         lastPostCompactionUsage = initialOutput.lastPostCompactionUsage
+        initialMessageCount = initialOutput.messages.count
         self.setCompactingActivity = setCompactingActivity
         self.currentProjection = currentProjection
         self.persistCompaction = persistCompaction
@@ -89,13 +96,14 @@ final class KWWKContextCompactor: @unchecked Sendable {
         let usageInfo = initialOutput.lastPostCompactionUsage
         let parts = initialOutput.systemParts
         let prompt = initialOutput.systemPrompt
+        let followsToolCalls = KWWKContextPolicy.followsToolCalls(rawMessages)
         let sent = await KWWKRequestPasses.replacingGeneratedImages(rawMessages, capabilities: capabilities)
 
         let metrics = await measureMetrics(
             rawMessages: rawMessages,
             sentMessages: sent,
             systemParts: parts,
-            followsToolCalls: false,
+            followsToolCalls: followsToolCalls,
             liveUsageSearchStart: nil,
             projectedUsage: usageInfo,
         )
@@ -117,6 +125,7 @@ final class KWWKContextCompactor: @unchecked Sendable {
                 entryIDs: entryIDs,
                 systemPrompt: prompt,
                 systemParts: parts,
+                followsToolCalls: followsToolCalls,
                 tokensBefore: metrics.effectiveTokens,
                 prefixDigest: metrics.prefixDigest,
                 parentCancellation: nil,
@@ -139,6 +148,7 @@ final class KWWKContextCompactor: @unchecked Sendable {
             systemPrompt = activeOutput.systemPrompt
             systemParts = activeOutput.systemParts
             lastPostCompactionUsage = compacted ? nil : activeOutput.lastPostCompactionUsage
+            initialMessageCount = activeOutput.messages.count
             handledFirstTurn = true
         }
         return activeOutput
@@ -151,20 +161,19 @@ final class KWWKContextCompactor: @unchecked Sendable {
     func transformContext(_ rawMessages: [KWWKAI.Message], cancellation: CancellationHandle?) async -> [KWWKAI.Message] {
         let followsToolCalls = KWWKContextPolicy.followsToolCalls(rawMessages)
         let shouldSkipRoundOne = lock.withLock { () -> Bool in
-            guard handledFirstTurn, !followsToolCalls else { return false }
+            guard handledFirstTurn else { return false }
             handledFirstTurn = false
-            return true
+            return rawMessages.count == initialMessageCount
         }
         if shouldSkipRoundOne {
             let sent = await KWWKRequestPasses.replacingGeneratedImages(rawMessages, capabilities: capabilities)
-            lock.withLock {
-                pendingRequest = RequestState(overflow: false, cancelled: false, followsToolCalls: false)
-                lastFollowsToolCalls = false
-            }
+            recordPending(overflow: false, cancelled: false, followsToolCalls: followsToolCalls)
             return sent
         }
 
-        let (base, parts, projectedUsage) = lock.withLock { (compactedBase, systemParts, lastPostCompactionUsage) }
+        let (base, parts, projectedUsage, initialCount) = lock.withLock {
+            (compactedBase, systemParts, lastPostCompactionUsage, initialMessageCount)
+        }
         let activeMessages: [KWWKAI.Message]
         let liveUsageSearchStart: Int
         if let base, rawMessages.count >= base.sourceCount {
@@ -172,7 +181,7 @@ final class KWWKContextCompactor: @unchecked Sendable {
             liveUsageSearchStart = base.replacementMessages.count
         } else {
             activeMessages = rawMessages
-            liveUsageSearchStart = 0
+            liveUsageSearchStart = initialCount
         }
         let sent = await KWWKRequestPasses.replacingGeneratedImages(activeMessages, capabilities: capabilities)
 
@@ -203,6 +212,7 @@ final class KWWKContextCompactor: @unchecked Sendable {
                     entryIDs: diskSnapshot.output.entryIDs,
                     systemPrompt: diskSnapshot.output.systemPrompt,
                     systemParts: diskSnapshot.output.systemParts,
+                    followsToolCalls: followsToolCalls,
                     tokensBefore: metrics.effectiveTokens,
                     prefixDigest: metrics.prefixDigest,
                     parentCancellation: cancellation,
@@ -257,6 +267,7 @@ final class KWWKContextCompactor: @unchecked Sendable {
         entryIDs: [String?],
         systemPrompt: String,
         systemParts: [String],
+        followsToolCalls: Bool,
         tokensBefore: Int,
         prefixDigest: Data,
         parentCancellation: CancellationHandle?,
@@ -334,22 +345,59 @@ final class KWWKContextCompactor: @unchecked Sendable {
             let snapshot = await currentProjection()
             let nowMs = ConversationTimestamp.milliseconds(of: Date())
             let recordId = FDConvStore.newId()
-            let firstKeptEntryId = Self.resolveFirstKeptEntryId(
+            let snapshotFollowsToolCalls = followsToolCalls || KWWKContextPolicy.followsToolCalls(snapshot.output.messages)
+            let maxFirstKeptEntryId = Self.irreducibleStartEntryId(
+                in: snapshot.output.messages,
+                entryIDs: snapshot.output.entryIDs,
+                followsToolCalls: snapshotFollowsToolCalls,
+            )
+            guard let firstKeptEntryId = Self.resolveFirstKeptEntryId(
                 firstKeptMessageIndex: compactionResult.firstKeptMessageIndex,
                 nonSystemEntryIDs: nonSystemEntryIDs,
                 path: snapshot.path,
-                fallbackRecordId: recordId,
-            )
+                maxFirstKeptEntryId: maxFirstKeptEntryId,
+            ) else {
+                Logger.model.errorFile("[KWWK] compaction could not resolve a valid ancestor firstKeptEntryId; tripping breaker")
+                markPrefixFailed(prefixDigest)
+                await setCompactingActivity(false)
+                if KWWKContextPolicy.enforcesHardLimit(for: contextLimit), tokensBefore > contextLimit {
+                    throw KWWKContextPolicy.overflowError
+                }
+                return .skipped
+            }
+
+            guard Self.hasEvictedHistory(
+                before: firstKeptEntryId,
+                path: snapshot.path,
+                rawProjection: snapshot.rawProjection,
+            ) else {
+                Logger.model.errorFile("[KWWK] compaction evicted zero history entries before \(firstKeptEntryId); tripping breaker")
+                markPrefixFailed(prefixDigest)
+                await setCompactingActivity(false)
+                if KWWKContextPolicy.enforcesHardLimit(for: contextLimit), tokensBefore > contextLimit {
+                    throw KWWKContextPolicy.overflowError
+                }
+                return .skipped
+            }
+
+            var snapshotNonSystemMessages: [KWWKAI.Message] = []
+            var snapshotNonSystemEntryIDs: [String?] = []
+            for (index, message) in snapshot.output.messages.enumerated() where !KWWKContextPolicy.isSystem(message) {
+                snapshotNonSystemMessages.append(message)
+                snapshotNonSystemEntryIDs.append(index < snapshot.output.entryIDs.count ? snapshot.output.entryIDs[index] : nil)
+            }
+            guard let firstKeptIndex = snapshotNonSystemEntryIDs.firstIndex(where: { $0 == firstKeptEntryId }) else {
+                Logger.model.errorFile("[KWWK] firstKeptEntryId \(firstKeptEntryId) missing from snapshot projection; tripping breaker")
+                markPrefixFailed(prefixDigest)
+                await setCompactingActivity(false)
+                if KWWKContextPolicy.enforcesHardLimit(for: contextLimit), tokensBefore > contextLimit {
+                    throw KWWKContextPolicy.overflowError
+                }
+                return .skipped
+            }
+            let keptMessages = Array(snapshotNonSystemMessages[firstKeptIndex...])
             let systemSnapshot = Self.buildSystemMessageSnapshot(from: snapshot.rawProjection, timestamp: nowMs)
 
-            let keptMessages: [KWWKAI.Message]
-            if firstKeptEntryId == recordId {
-                keptMessages = []
-            } else if let firstKeptIndex = nonSystemEntryIDs.firstIndex(where: { $0 == firstKeptEntryId }) {
-                keptMessages = Array(nonSystemMessages[firstKeptIndex...])
-            } else {
-                keptMessages = []
-            }
             let recapMessage = KWWKAI.Message.user(
                 KWWKAI.UserMessage(
                     text: Self.wrappedSummary(pureSummary),
@@ -359,8 +407,17 @@ final class KWWKContextCompactor: @unchecked Sendable {
             )
             let estimatedAfter = await estimatePostCompactionTokens(
                 messages: [recapMessage] + keptMessages,
-                systemParts: systemParts,
+                systemParts: snapshot.output.systemParts,
             )
+            guard estimatedAfter < tokensBefore else {
+                Logger.model.errorFile("[KWWK] compaction did not reduce token count (\(estimatedAfter) >= \(tokensBefore)); tripping breaker")
+                markPrefixFailed(prefixDigest)
+                await setCompactingActivity(false)
+                if KWWKContextPolicy.enforcesHardLimit(for: contextLimit), tokensBefore > contextLimit {
+                    throw KWWKContextPolicy.overflowError
+                }
+                return .skipped
+            }
 
             var compaction = ConversationCompaction(
                 summary: pureSummary,
@@ -560,53 +617,12 @@ final class KWWKContextCompactor: @unchecked Sendable {
             return ([], [], false)
         }
         let historyStartPos = KWWKContextPolicy.isCompactionSummary(sentMessages[nonSystem[0]]) ? 1 : 0
-        let irreducibleStartPos: Int
-        if !followsToolCalls {
-            // Trailing unanswered user messages (excluding any compaction summary).
-            var pos = nonSystem.count
-            while pos > historyStartPos {
-                let message = sentMessages[nonSystem[pos - 1]]
-                guard case let .user(user) = message, user.source != .compaction else { break }
-                pos -= 1
-            }
-            irreducibleStartPos = pos
-        } else {
-            // Latest tool-call group: owning assistant + its trailing tool results + any trailing visual image carriers.
-            var cursor = nonSystem.count - 1
-            while cursor >= historyStartPos, !KWWKContextPolicy.isToolResult(sentMessages[nonSystem[cursor]]) {
-                if case let .user(user) = sentMessages[nonSystem[cursor]], user.source != .compaction {
-                    cursor -= 1
-                } else {
-                    break
-                }
-            }
-            var callIDs: Set<String> = []
-            while cursor >= historyStartPos, case let .toolResult(result) = sentMessages[nonSystem[cursor]] {
-                callIDs.insert(result.toolCallId)
-                cursor -= 1
-            }
-            var ownerPos: Int?
-            if !callIDs.isEmpty {
-                for candidate in stride(from: cursor, through: historyStartPos, by: -1) {
-                    guard case let .assistant(reply) = sentMessages[nonSystem[candidate]] else { continue }
-                    let ownsCall = reply.content.contains { block in
-                        if case let .toolCall(call) = block { return callIDs.contains(call.id) }
-                        return false
-                    }
-                    if ownsCall {
-                        ownerPos = candidate
-                        break
-                    }
-                }
-            }
-            if let ownerPos {
-                irreducibleStartPos = ownerPos
-            } else if cursor >= historyStartPos, case .assistant = sentMessages[nonSystem[cursor]] {
-                irreducibleStartPos = cursor
-            } else {
-                irreducibleStartPos = min(cursor + 1, nonSystem.count)
-            }
-        }
+        let irreducibleStartPos = irreducibleStartPosition(
+            in: sentMessages,
+            nonSystem: nonSystem,
+            historyStartPos: historyStartPos,
+            followsToolCalls: followsToolCalls,
+        )
 
         let hasCompressibleHistory = irreducibleStartPos > historyStartPos
         let irreducibleMessages: [KWWKAI.Message] = irreducibleStartPos < nonSystem.count
@@ -616,6 +632,80 @@ final class KWWKContextCompactor: @unchecked Sendable {
             ? nonSystem[historyStartPos ..< irreducibleStartPos].map { sentMessages[$0] }
             : []
         return (irreducibleMessages, compressiblePrefix, hasCompressibleHistory)
+    }
+
+    /// Returns the `.fdconv` entry ID at the start of the active irreducible turn (`u_current` in Node 1, or the
+    /// owning `a_current` of the active tool-call group when `followsToolCalls == true`).
+    static func irreducibleStartEntryId(
+        in messages: [KWWKAI.Message],
+        entryIDs: [String?],
+        followsToolCalls: Bool,
+    ) -> String? {
+        let nonSystem = messages.indices.filter { !KWWKContextPolicy.isSystem(messages[$0]) }
+        guard !nonSystem.isEmpty else { return nil }
+        let historyStartPos = KWWKContextPolicy.isCompactionSummary(messages[nonSystem[0]]) ? 1 : 0
+        let startPos = irreducibleStartPosition(
+            in: messages,
+            nonSystem: nonSystem,
+            historyStartPos: historyStartPos,
+            followsToolCalls: followsToolCalls,
+        )
+        guard startPos < nonSystem.count else { return nil }
+        for pos in startPos ..< nonSystem.count {
+            let msgIdx = nonSystem[pos]
+            if msgIdx < entryIDs.count, let id = entryIDs[msgIdx] {
+                return id
+            }
+        }
+        return nil
+    }
+
+    private static func irreducibleStartPosition(
+        in messages: [KWWKAI.Message],
+        nonSystem: [Int],
+        historyStartPos: Int,
+        followsToolCalls: Bool,
+    ) -> Int {
+        if !followsToolCalls {
+            // Trailing unanswered user messages (excluding any compaction summary).
+            var pos = nonSystem.count
+            while pos > historyStartPos {
+                let message = messages[nonSystem[pos - 1]]
+                guard case let .user(user) = message, user.source != .compaction else { break }
+                pos -= 1
+            }
+            return pos
+        }
+        // Latest tool-call group: owning assistant + its trailing tool results + any trailing visual image carriers.
+        var cursor = nonSystem.count - 1
+        while cursor >= historyStartPos, !KWWKContextPolicy.isToolResult(messages[nonSystem[cursor]]) {
+            if case let .user(user) = messages[nonSystem[cursor]], user.source != .compaction {
+                cursor -= 1
+            } else {
+                break
+            }
+        }
+        var callIDs: Set<String> = []
+        while cursor >= historyStartPos, case let .toolResult(result) = messages[nonSystem[cursor]] {
+            callIDs.insert(result.toolCallId)
+            cursor -= 1
+        }
+        if !callIDs.isEmpty {
+            for candidate in stride(from: cursor, through: historyStartPos, by: -1) {
+                guard case let .assistant(reply) = messages[nonSystem[candidate]] else { continue }
+                let ownsCall = reply.content.contains { block in
+                    if case let .toolCall(call) = block { return callIDs.contains(call.id) }
+                    return false
+                }
+                if ownsCall {
+                    return candidate
+                }
+            }
+        }
+        if cursor >= historyStartPos, case .assistant = messages[nonSystem[cursor]] {
+            return cursor
+        }
+        return min(cursor + 1, nonSystem.count)
     }
 
     // MARK: Persistence Helpers
@@ -648,28 +738,59 @@ final class KWWKContextCompactor: @unchecked Sendable {
         return raw
     }
 
+    /// Verifies that compacting at `firstKeptEntryId` truly evicts at least one non-compaction, non-system in-context
+    /// history message entry on both `path` and the active `rawProjection` (preventing zero-eviction compactions and
+    /// infinite re-compaction loops).
+    static func hasEvictedHistory(
+        before firstKeptEntryId: String,
+        path: [ConversationEntry],
+        rawProjection: ConversationTree.Projection,
+    ) -> Bool {
+        guard let pathPos = path.firstIndex(where: { $0.id == firstKeptEntryId }) else {
+            return false
+        }
+        let hasPathEviction = path[..<pathPos].contains { entry in
+            ConversationTree.isInContext(entry) && isEvictableHistoryEntry(entry)
+        }
+        guard hasPathEviction else { return false }
+
+        guard let projPos = rawProjection.entries.firstIndex(where: { $0.entry.id == firstKeptEntryId }) else {
+            return false
+        }
+        return rawProjection.entries[..<projPos].contains { projected in
+            guard !projected.entry.isFlowDownCompaction, projected.entry.decodedCompaction == nil else {
+                return false
+            }
+            return projected.messages.contains { message in
+                let role = message["role"]?.stringValue
+                return role != nil && role != "system" && role != "compactionSummary"
+            }
+        }
+    }
+
+    private static func isEvictableHistoryEntry(_ entry: ConversationEntry) -> Bool {
+        if entry.isFlowDownCompaction || entry.decodedCompaction != nil { return false }
+        switch entry.body {
+        case .message(.user), .message(.assistant), .message(.toolResult), .customMessage, .branchSummary:
+            return true
+        case let .message(.unknown(raw)):
+            let role = raw["role"]?.stringValue
+            return role != nil && role != "system" && role != "compactionSummary"
+        default:
+            return false
+        }
+    }
+
     /// Maps `AgentContextCompactionResult.firstKeptMessageIndex` (indexed in non-system planning messages) back to a
-    /// valid `.fdconv` entry ID on `path` that is never a `toolResult`, never a tool-call attachment holder, and never
-    /// splits a multi-attachment user entry. Falls back to `fallbackRecordId` when nothing prior is kept verbatim.
+    /// real ancestor `.fdconv` entry ID on `path` that is non-`toolResult`, non-holder, non-system/compaction, and NOT
+    /// later than `maxFirstKeptEntryId` (start of the active irreducible turn: `u_current` in Node 1, or owning
+    /// `a_current` in Node 2). Never falls back to an unpersisted `recordId`.
     static func resolveFirstKeptEntryId(
         firstKeptMessageIndex: Int?,
         nonSystemEntryIDs: [String?],
         path: [ConversationEntry],
-        fallbackRecordId: String,
-    ) -> String {
-        guard let rawIndex = firstKeptMessageIndex, rawIndex >= 0, rawIndex < nonSystemEntryIDs.count else {
-            return fallbackRecordId
-        }
-        let pathIndexByID = Dictionary(path.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { _, latest in latest })
-        var candidatePos: Int?
-        for idx in rawIndex ..< nonSystemEntryIDs.count {
-            if let id = nonSystemEntryIDs[idx], let pos = pathIndexByID[id] {
-                candidatePos = pos
-                break
-            }
-        }
-        guard var pos = candidatePos else { return fallbackRecordId }
-
+        maxFirstKeptEntryId: String?,
+    ) -> String? {
         func isToolResultOrHolder(_ entry: ConversationEntry) -> Bool {
             switch entry.body {
             case .message(.toolResult):
@@ -687,7 +808,7 @@ final class KWWKContextCompactor: @unchecked Sendable {
         }
 
         func isSystemOrCompaction(_ entry: ConversationEntry) -> Bool {
-            if entry.isFlowDownCompaction { return true }
+            if entry.isFlowDownCompaction || entry.decodedCompaction != nil { return true }
             switch entry.body {
             case .compaction, .message(.system):
                 return true
@@ -698,6 +819,58 @@ final class KWWKContextCompactor: @unchecked Sendable {
             }
         }
 
+        func isValidKeptEntry(_ entry: ConversationEntry) -> Bool {
+            guard ConversationTree.isInContext(entry),
+                  !isSystemOrCompaction(entry),
+                  !isToolResultOrHolder(entry)
+            else { return false }
+            return isEvictableHistoryEntry(entry)
+        }
+
+        let pathIndexByID = Dictionary(path.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { _, latest in latest })
+
+        var maxPos: Int?
+        if let maxFirstKeptEntryId, var bound = pathIndexByID[maxFirstKeptEntryId] {
+            if isToolResultOrHolder(path[bound]) {
+                var owner: Int?
+                for candidate in stride(from: bound - 1, through: 0, by: -1) {
+                    let entry = path[candidate]
+                    guard ConversationTree.isInContext(entry) else { continue }
+                    if case .message(.assistant) = entry.body {
+                        owner = candidate
+                        break
+                    }
+                    if case let .message(.unknown(raw)) = entry.body, raw["role"]?.stringValue == "assistant" {
+                        owner = candidate
+                        break
+                    }
+                }
+                if let owner { bound = owner }
+            }
+            while bound >= 0, !isValidKeptEntry(path[bound]) {
+                bound -= 1
+            }
+            if bound >= 0 { maxPos = bound }
+        }
+
+        var candidatePos: Int?
+        if let rawIndex = firstKeptMessageIndex, rawIndex >= 0, rawIndex < nonSystemEntryIDs.count {
+            for idx in rawIndex ..< nonSystemEntryIDs.count {
+                if let id = nonSystemEntryIDs[idx], let pos = pathIndexByID[id] {
+                    candidatePos = pos
+                    break
+                }
+            }
+        }
+        if candidatePos == nil {
+            candidatePos = maxPos
+        }
+        guard var pos = candidatePos else { return nil }
+        if let maxPos, pos > maxPos {
+            pos = maxPos
+        }
+
+        let upperBound = maxPos ?? (path.count - 1)
         if isToolResultOrHolder(path[pos]) {
             // Walk back to the owning assistant entry on the path (keeping erased assistants that retain tool calls).
             var ownerPos: Int?
@@ -716,18 +889,24 @@ final class KWWKContextCompactor: @unchecked Sendable {
             if let ownerPos {
                 pos = ownerPos
             } else {
-                // Orphan tool result: advance past it.
-                while pos < path.count, isToolResultOrHolder(path[pos]) || isSystemOrCompaction(path[pos]) || !ConversationTree.isInContext(path[pos]) {
+                while pos <= upperBound, !isValidKeptEntry(path[pos]) {
                     pos += 1
                 }
-                guard pos < path.count else { return fallbackRecordId }
             }
         }
 
-        while pos < path.count, isSystemOrCompaction(path[pos]) || isToolResultOrHolder(path[pos]) || !ConversationTree.isInContext(path[pos]) {
+        while pos <= upperBound, !isValidKeptEntry(path[pos]) {
             pos += 1
         }
-        guard pos < path.count else { return fallbackRecordId }
+        if pos > upperBound {
+            if let maxPos, isValidKeptEntry(path[maxPos]) {
+                pos = maxPos
+            } else {
+                return nil
+            }
+        }
+        guard pos >= 0, pos < path.count, isValidKeptEntry(path[pos]) else { return nil }
+        if let maxPos, pos > maxPos { return nil }
         return path[pos].id
     }
 

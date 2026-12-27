@@ -478,6 +478,55 @@ struct FDConvPromptCacheTests {
         }
     }
 
+    @Test @MainActor
+    func `persisted compaction clears lastSentRequest so a failed post-compaction turn or local compaction never triggers a spurious cache-reset hint on the next cloud turn`() async throws {
+        // Case A: Turn 1 succeeds on cloud (sets lastSentRequest). Turn 2 compacts and persists, then fails with
+        // post-compaction overflow before entering `noteRequest`. Turn 3 sends a short prompt to the cloud model:
+        // because `persistCompaction` cleared `session.lastSentRequest = nil`, zero cache-reset hint is emitted.
+        let postCompactOverflowScript = Script(
+            [
+                .stream(Script.text(Self.long("Answer A", words: 800))),
+                .stream(Script.text("Answer C after recovery.")),
+            ],
+            defaultCompactionReply: .stream(Script.text(Self.long("Verbose recap", words: 550))),
+        )
+        try await S.run(capabilities: [], context: .short_4k, script: postCompactOverflowScript) { h in
+            try await Self.send(h, Self.long("Topic A", words: 800))
+            #expect(h.session.lastSentRequest != nil)
+            try await Self.send(h, Self.long("Topic B", words: 3_600))
+            #expect(Self.compactions(h) == [Self.compacted])
+            #expect(h.session.lastSentRequest == nil, "persistCompaction must immediately clear session.lastSentRequest")
+            #expect(Self.hints(h).isEmpty)
+
+            // Turn 3 sends to cloud after the failed post-compaction turn: must NOT emit a spurious cache-reset hint.
+            try await Self.send(h, "Short recovery question.")
+            #expect(Self.hints(h).isEmpty, "must not emit spurious cache-reset hint after compacted turn failed: \(h.rows)")
+        }
+
+        // Case B: Turn 1 runs on cloud (sets lastSentRequest), Turn 2 compacts on a local model (which does not
+        // record a cloud PromptCacheSnapshot), and Turn 3 returns to cloud: zero spurious cache-reset hint.
+        let localService = Self.localService([Self.long("Local answer B", words: 2_500), "Local answer C."])
+        let cloudScript = Script([
+            .stream(Script.text(Self.long("Cloud answer A", words: 2_500))),
+            .stream(Script.text("Cloud answer D.")),
+        ])
+        try await Self.withLocalModels(["unit-test-local-compact"], service: localService) {
+            try await S.run(capabilities: [], context: .medium_64k, script: cloudScript) { h in
+                try await Self.send(h, Self.long("Cloud topic A", words: 2_500))
+                #expect(h.session.lastSentRequest != nil)
+
+                // Local 8k model crosses 80% on Turn 2 and persists compaction without entering cloud `noteRequest`.
+                try await Self.send(h, Self.long("Local topic B", words: 2_500), model: "unit-test-local-compact")
+                #expect(Self.compactions(h) == [Self.compacted])
+                #expect(h.session.lastSentRequest == nil)
+
+                // Returning to cloud model must not compare against pre-compaction Turn 1 snapshot.
+                try await Self.send(h, "Back to cloud.")
+                #expect(Self.hints(h).isEmpty, "local compaction must clear cloud lastSentRequest: \(h.rows)")
+            }
+        }
+    }
+
     // MARK: Helpers
 
     static func userTexts(_ body: Data) -> [String] { FDConvActionsTests.userTexts(body) }

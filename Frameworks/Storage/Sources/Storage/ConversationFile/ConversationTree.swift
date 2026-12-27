@@ -525,6 +525,10 @@ public struct ConversationTree: Sendable {
         /// Entry IDs on the active path strictly after the latest valid compaction (or all entry IDs on the path when
         /// there is no valid compaction). Excludes the compaction entry itself and kept-tail entries from before it.
         public let postCompactionEntryIds: Set<String>
+        /// Entry IDs in the active projection scope that are at or after an erased model-visible context entry
+        /// (`message`, `customMessage`, `branchSummary`, `contextEdit`, or `flowdown.compaction`). Used to invalidate
+        /// stale pre-erasure provider usage anchors.
+        public let entryIdsAfterErasure: Set<String>
 
         public var messages: [ConversationJSON] { entries.flatMap(\.messages) }
         public func agentMessages() -> [PIAgentMessage] {
@@ -538,21 +542,33 @@ public struct ConversationTree: Sendable {
         let path = path(to: leafId)
         let settings = Self.contextSettings(path)
         let latestCompactionIndex = Self.latestValidCompactionIndex(on: path)
+        let activeCompactionId = latestCompactionIndex.map { path[$0].id }
         let postCompactionEntryIds: Set<String> = if let latestCompactionIndex {
             Set(path[(latestCompactionIndex + 1)...].map(\.id))
         } else {
             Set(path.map(\.id))
         }
-        let contextEntries = Self.contextEntries(path)
+        let unfilteredContext = Self.unfilteredContextEntries(path, latestCompactionIndex: latestCompactionIndex)
+        var sawErasedContextEntry = false
+        var entryIdsAfterErasure: Set<String> = []
+        for entry in unfilteredContext {
+            if entry.isErased, Self.affectsModelContextWhenErased(entry) {
+                sawErasedContextEntry = true
+            }
+            if sawErasedContextEntry {
+                entryIdsAfterErasure.insert(entry.id)
+            }
+        }
+        let contextEntries = unfilteredContext.filter(Self.isInContext)
         let invalidCompactions = path.indices.filter { index in
             guard !path[index].isErased, let compaction = path[index].decodedCompaction else { return false }
             return Self.compactionProblem(compaction, before: path[..<index]) != nil
         }.map { path[$0].id }
         let edits = Self.latestEdits(contextEntries)
         var projected: [(entry: ConversationEntry, messages: [ConversationJSON])] = []
-        for (index, entry) in contextEntries.enumerated() {
-            let isOlderCompaction = entry.decodedCompaction != nil && index > 0
-            projected.append((entry, isOlderCompaction ? [] : projectContextEntry(entry, edit: edits[entry.id])))
+        for entry in contextEntries {
+            let isSuppressedCompaction = entry.decodedCompaction != nil && entry.id != activeCompactionId
+            projected.append((entry, isSuppressedCompaction ? [] : projectContextEntry(entry, edit: edits[entry.id])))
         }
         let unpaired = projected.flatMap(\.messages)
         let paired = Self.pairToolCalls(projected.map(\.messages))
@@ -567,6 +583,7 @@ public struct ConversationTree: Sendable {
             hollowAssistantIds: paired.hollowGroups.map { projected[$0].entry.id },
             invalidCompactionIds: invalidCompactions,
             postCompactionEntryIds: postCompactionEntryIds,
+            entryIdsAfterErasure: entryIdsAfterErasure,
         )
     }
 
@@ -620,13 +637,13 @@ public struct ConversationTree: Sendable {
         return compactionIndex
     }
 
-    /// pi's `buildContextEntries` on the active path (the latest valid compaction), then erased entries removed except
-    /// assistants that keep their tool calls (a native compaction is never erased; `flowdown.compaction` can be).
-    static func contextEntries(_ path: [ConversationEntry]) -> [ConversationEntry] {
-        guard let compactionIndex = latestValidCompactionIndex(on: path),
+    /// Active context entries before filtering out erased entries.
+    static func unfilteredContextEntries(_ path: [ConversationEntry], latestCompactionIndex: Int? = nil) -> [ConversationEntry] {
+        let resolvedIndex = latestCompactionIndex ?? latestValidCompactionIndex(on: path)
+        guard let compactionIndex = resolvedIndex,
               let compaction = path[compactionIndex].decodedCompaction
         else {
-            return path.filter(isInContext)
+            return path
         }
         var result: [ConversationEntry] = [path[compactionIndex]]
         var foundFirstKept = false
@@ -638,7 +655,23 @@ public struct ConversationTree: Sendable {
             result.append(entry)
         }
         result.append(contentsOf: path[(compactionIndex + 1)...])
-        return result.filter(isInContext)
+        return result
+    }
+
+    private static func affectsModelContextWhenErased(_ entry: ConversationEntry) -> Bool {
+        if entry.isFlowDownCompaction { return true }
+        switch entry.body {
+        case .message, .customMessage, .branchSummary, .contextEdit:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// pi's `buildContextEntries` on the active path (the latest valid compaction), then erased entries removed except
+    /// assistants that keep their tool calls (a native compaction is never erased; `flowdown.compaction` can be).
+    static func contextEntries(_ path: [ConversationEntry]) -> [ConversationEntry] {
+        unfilteredContextEntries(path).filter(isInContext)
     }
 
     /// pi's `latestEdits`: per target, the last `context_edit` among `entries`, erased edits skipped (in pi an erased
