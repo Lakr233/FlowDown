@@ -136,70 +136,53 @@ struct ConversationExecutionTests {
     }
 
     @Test @MainActor
-    func `trim keeps current user message, throws when un-evictable, evicts tool pairs, and strips context tag in summaries`() async throws {
-        try await ConvTest.withSession { _, session in
-            let filler = String(repeating: "previous conversation content. ", count: 400)
-            let (trimmed, kept) = try await trim([
-                .system(content: .text("You are a helpful assistant.")),
-                .user(content: .text(filler)),
-                .assistant(content: .text(filler)),
-                .user(content: .text("What is the capital of France?")),
-            ], session)
-            #expect(trimmed && kept.count == 2)
-            guard case .system = kept[0], case let .user(.text(text), _) = kept[1] else {
-                Issue.record("expected system and final user message to survive trim")
-                return
-            }
-            #expect(text == "What is the capital of France?")
-
-            let systemFiller = String(repeating: "system prompt segment. ", count: 400)
-            let (threw, intact) = try await ConvTest.runOffMain {
-                var messages: [ChatRequestBody.Message] = [.system(content: .text(systemFiller)), .user(content: .text("Hello"))]
-                do {
-                    _ = try session.removeOutOfContextContents(&messages, nil, 64, preservesReasoning: false)
-                    return (false, messages)
-                } catch {
-                    return (true, messages)
-                }
-            }
-            #expect(threw && intact.count == 2)
-            guard case .user = intact[1] else {
-                Issue.record("the failed trim must leave the user message in place")
-                return
-            }
-
-            let (trimmedTools, afterTools) = try await trim([
-                .system(content: .text("You are a helpful assistant.")),
-                .user(content: .text(filler)),
-                .assistant(content: .text(filler), toolCalls: [.init(id: "call_1", function: .init(name: "lookup", arguments: "{}"))]),
-                .tool(content: .text("Sunny."), toolCallID: "call_1"),
-                .assistant(content: .text("It is sunny.")),
-                .user(content: .text("What about tomorrow?")),
-            ], session)
-            #expect(trimmedTools)
-            #expect(!afterTools.contains {
-                if case .tool = $0 { return true }
-                return false
-            })
-            guard case .user = afterTools.last else {
-                Issue.record("expected the final user message to survive the trim")
-                return
-            }
-
-            let detailFiller = String(repeating: "extra detail about packing. ", count: 250)
-            let stampedUser = ConversationSystemPromptBuilder.userMessageText("Plan a trip to Kyoto.\n\(detailFiller)", timestamp: ConvTest.sampleTimestamp)
-            let (trimmedStamped, summarized) = try await trim([
-                .system(content: .text("You are a helpful assistant.")),
-                .user(content: .text(stampedUser)),
-                .assistant(content: .text("Sure, here is a Kyoto itinerary.\n\(detailFiller)")),
-                .user(content: .text("What about Osaka?")),
-            ], session)
-            #expect(trimmedStamped)
-            let summaryText = try #require(summarized.compactMap { message -> String? in
-                if case let .system(.text(text), _) = message, text.contains("summarized due to context length") { return text }
+    func `context limit validation throws overflow error without removing messages, even after tool calls, and allows infinity`() async throws {
+        let filler = String(repeating: "previous conversation content. ", count: 400)
+        let overflowing: [ChatRequestBody.Message] = [
+            .system(content: .text("You are a helpful assistant.")),
+            .user(content: .text(filler)),
+            .assistant(content: .text(filler)),
+            .user(content: .text("What is the capital of France?")),
+        ]
+        let overflowError: Error? = try await ConvTest.runOffMain {
+            do {
+                try ConversationSession.validateContextLimit(overflowing, tools: nil, contextLength: 512, preservesReasoning: false)
                 return nil
-            }.first)
-            #expect(summaryText.contains("user: Plan a trip to Kyoto.") && !summaryText.contains("user: <context>"))
+            } catch {
+                return error
+            }
+        }
+        #expect(overflowError?.localizedDescription == KWWKContextPolicy.overflowErrorMessage)
+
+        let toolOverflow: [ChatRequestBody.Message] = [
+            .system(content: .text("You are a helpful assistant.")),
+            .user(content: .text("Fetch the report.")),
+            .assistant(content: nil, toolCalls: [.init(id: "call_1", function: .init(name: "lookup", arguments: "{}"))]),
+            .tool(content: .text(filler), toolCallID: "call_1"),
+        ]
+        let toolError: Error? = try await ConvTest.runOffMain {
+            do {
+                try ConversationSession.validateContextLimit(toolOverflow, tools: nil, contextLength: 512, preservesReasoning: false)
+                return nil
+            } catch {
+                return error
+            }
+        }
+        #expect(toolError?.localizedDescription == KWWKContextPolicy.overflowErrorMessage, "tool follow-ups must enforce the hard context limit too")
+
+        try await ConvTest.runOffMain {
+            try ConversationSession.validateContextLimit(
+                [.system(content: .text("You are a helpful assistant.")), .user(content: .text("Hello"))],
+                tools: nil,
+                contextLength: 512,
+                preservesReasoning: false,
+            )
+            try ConversationSession.validateContextLimit(
+                overflowing,
+                tools: nil,
+                contextLength: ModelContextLength.infinity.rawValue,
+                preservesReasoning: false,
+            )
         }
     }
 
@@ -241,14 +224,6 @@ struct ConversationExecutionTests {
         let content: String?
         let toolCallCount: Int
         let reasoning: String?
-    }
-
-    private func trim(_ messages: [ChatRequestBody.Message], _ session: ConversationSession, limit: Int = 512) async throws -> (Bool, [ChatRequestBody.Message]) {
-        try await ConvTest.runOffMain {
-            var copy = messages
-            let trimmed = try session.removeOutOfContextContents(&copy, nil, limit, preservesReasoning: false)
-            return (trimmed, copy)
-        }
     }
 
     @MainActor

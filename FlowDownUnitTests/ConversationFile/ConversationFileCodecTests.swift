@@ -137,6 +137,41 @@ struct ConversationFileCodecTests {
         let compaction = try ConversationLine(encoding: ConversationEntry(id: "k", parentId: nil, timestamp: ts, body: bodies[6]))
         #expect(compaction.json["systemMessage"]?["role"] == .string("system"))
         #expect(compaction.json["parentId"] == .null)
+        #expect(compaction.json["tokensAfter"] == nil)
+
+        var usage = PIUsage()
+        usage.input = 3200
+        usage.output = 300
+        usage.totalTokens = 3500
+        let fdSystem = PISystemMessage(
+            content: .text("sys snapshot"),
+            sections: ["time": .string("2026-12-28")],
+            toolsAdded: [.object(["name": .string("web_search")])],
+            timestamp: 6,
+        )
+        let fdCompaction = ConversationCompaction(
+            summary: "compacted summary",
+            firstKeptEntryId: "x",
+            tokensBefore: 120_000,
+            tokensAfter: 15_000,
+            systemMessage: fdSystem,
+            usage: usage,
+        )
+        let fdEntry = ConversationEntry(
+            id: "fc",
+            parentId: "e0",
+            timestamp: ts,
+            body: .custom(customType: ConversationFileFormat.CustomType.compaction, data: try ConversationJSONCoding.encode(fdCompaction)),
+        )
+        let fdLine = try ConversationLine(encoding: fdEntry)
+        #expect(fdLine.type == ConversationFileFormat.EntryType.custom)
+        #expect(fdLine.json["customType"] == .string("flowdown.compaction"))
+        #expect(fdLine.json["data"]?["tokensAfter"] == .int(15_000))
+        #expect(fdLine.json["data"]?["systemMessage"]?["role"] == .string("system"))
+        #expect(fdLine.json["data"]?["usage"]?["totalTokens"] == .int(3500))
+        let decodedFD = try fdLine.entry()
+        #expect(decodedFD.isFlowDownCompaction == true)
+        #expect(decodedFD.decodedCompaction == fdCompaction)
     }
 
     @Test

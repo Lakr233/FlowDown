@@ -47,6 +47,7 @@ struct FDConvAcceptanceTests {
         var rows: [String] = []
         var versions: [[String]] = []
         var hints: [String] = []
+        var compactions: [String] = []
         var notes: [String] = []
         /// The replies a Redo (Edit) replaced.
         var editedAway: [String] = []
@@ -174,7 +175,8 @@ struct FDConvAcceptanceTests {
         FDConv.report("acceptance prefix kwwk total: \(prefixes.description)")
         #expect(prefixes.branches == 4 && prefixes.cuts >= 1 && prefixes.relaunches >= 2, "\(prefixes.description)")
         let trim = try #require(kwwk["prompt-cache-trim"])
-        #expect(trim.hints.count == Self.checkPrefixes(trim, path: .kwwk).cuts, "one hint per cut: \(trim.hints)")
+        #expect(trim.compactions.count == Self.checkPrefixes(trim, path: .kwwk).cuts, "one compaction row per compaction: \(trim.compactions)")
+        #expect(trim.hints.isEmpty, "auto-compaction suppresses redundant cache-reset hints: \(trim.hints)")
 
         // The retry on the 6.0 path sends the request it replaces again, byte for byte: the reply is asked for under the
         // same message, so a cache keeps all of it.
@@ -314,11 +316,11 @@ struct FDConvAcceptanceTests {
         }
     }
 
-    /// The note of a cut to fit the context, in whichever system message holds it.
+    /// The compaction summary envelope carried in the first user message after auto-compaction.
     static func cutNote(_ body: Data) -> String? {
-        for message in KWWKBridgeTests.messages(body) where message["role"] as? String == "system" {
+        for message in KWWKBridgeTests.messages(body) where message["role"] as? String == "user" {
             let text = FDSeedScriptedServer.messageText(message)
-            if let range = text.range(of: ContextCut.notePrefix) { return String(text[range.lowerBound...]) }
+            if text.contains("<previous-session-summary>") { return text }
         }
         return nil
     }
@@ -709,7 +711,9 @@ final class AcceptanceRun {
             scenarios[name] = Scenario(
                 name: name, requests: requests(name), relations: relations[name] ?? [:], rows: shown.map(Self.describe),
                 versions: shown.filter { $0.role == .assistant }.map { session.previousVersions(of: $0).map(\.document) },
-                hints: shown.filter { $0.role == .hint }.map(\.document), notes: notes[name] ?? [], editedAway: editedAway[name] ?? [],
+                hints: shown.filter { $0.role == .hint }.map(\.document),
+                compactions: shown.filter { $0.role == .compaction }.map(\.document),
+                notes: notes[name] ?? [], editedAway: editedAway[name] ?? [],
             )
         }
     }

@@ -2,26 +2,23 @@ import ChatClientKit
 import Foundation
 import KWWKAI
 
-/// Today's prompt cache reset hint (#497, `ConversationSession.prepareRequestForSending`) on the 6.0 path. The run's
+/// Prompt cache reset detection (#497, `ConversationSession.prepareRequestForSending`) on the 6.0 path. The run's
 /// stream function reduces each request to what a prompt cache depends on (`PromptCacheSnapshot`, read from the request
-/// kwwk is about to send, as today's request messages give it) and compares it with the last request sent to a cloud
-/// model in the conversation (`ConversationSession.lastSentRequest`, in memory). As today:
+/// kwwk is about to send) and compares it with the last request sent to a cloud model in the conversation
+/// (`ConversationSession.lastSentRequest`, in memory):
 /// - a request that no longer starts with the last one writes one hint before its reply, with the reason
-///   (`PromptCacheResetReason.hintText`), in place of the trim hint when the request also made a new cut;
+///   (`PromptCacheResetReason.hintText`), except immediately after auto-compaction where the compacted prefix starts a
+///   fresh baseline;
 /// - only cloud models are compared; a request to any other model is not, and leaves the last cloud request in place;
 /// - the first request of a turn that sends the last user message again (Retry, Redo (Edit)) only has to keep the history
 ///   before that message;
 /// - the first request after a launch has nothing to compare with.
 enum KWWKPromptCache {
-    /// The request as `PromptCacheSnapshot` reads it: kwwk's context without the cut's note (`contextCut` stands for it),
-    /// as today's request messages; the earlier turns are the messages before those of the user message the run answers.
-    /// That message is one user message for each of its attachments, then one for its text (`turnUserMessages` in all):
-    /// they all start the turn, as today's `historyCount` leaves them out of the history (review of commit 8, L1).
-    /// On a turn's first request (when `resendingTurn` can be true, `FDConvSession.installTrim`), FlowDown's
-    /// `convertToLlm` merges or adds messages of other roles only and no generated-image holders have been appended yet,
-    /// so the turn starts at the `turnUserMessages`-th user message from the end.
+    /// The request as `PromptCacheSnapshot` reads it: kwwk's context as request messages; the earlier turns are the
+    /// messages before those of the user message the run answers. That message is one user message for each of its
+    /// attachments, then one for its text (`turnUserMessages` in all): they all start the turn.
     static func snapshot(
-        _ context: KWWKAI.Context, turnUserMessages: Int, model: (model: String, options: String), tools: [ChatRequestBody.Tool]?, contextCut: UUID?,
+        _ context: KWWKAI.Context, turnUserMessages: Int, model: (model: String, options: String), tools: [ChatRequestBody.Tool]?,
         preservesReasoning: Bool,
     ) -> PromptCacheSnapshot {
         let input: [KWWKAI.InputModality] = [.text, .image, .audio]
@@ -32,7 +29,7 @@ enum KWWKPromptCache {
         let current = ChatServiceBridgeRequest.messages(KWWKAI.Context(messages: Array(context.messages[turnStart...])), input: input, placement: .finalUserMessage)
         return PromptCacheSnapshot(
             model: model.model, options: model.options, tools: ChatServiceBridgeRequest.tools(context.tools, definitions: tools), messages: earlier + current,
-            noteIndex: nil, contextCut: contextCut, historyCount: earlier.filter { !$0.isSystemMessage }.count, preservesReasoning: preservesReasoning,
+            historyCount: earlier.filter { !$0.isSystemMessage }.count, preservesReasoning: preservesReasoning,
         )
     }
 
@@ -55,14 +52,14 @@ enum KWWKPromptCache {
         var history = 0
         var index = messages.startIndex
         while index < messages.endIndex, history < historyCount {
-            if !KWWKContextTrim.isSystem(messages[index]) { history += 1 }
+            if !KWWKContextPolicy.isSystem(messages[index]) { history += 1 }
             index += 1
         }
         return messages[index...].count(where: isUser)
     }
 
     static func isUser(_ message: KWWKAI.Message) -> Bool {
-        if case .user = message { return true }
+        if case let .user(user) = message { return user.source != .compaction }
         return false
     }
 }

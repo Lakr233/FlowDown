@@ -251,11 +251,22 @@ struct KWWKRequestRewrite: Sendable {
 
     var changesBody: Bool { responses || !strictToolNames.isEmpty || bodyFields != nil }
 
+    static func needsEmptyToolsCleanup(_ root: [String: Any]) -> Bool {
+        let hasTools = (root["tools"] as? [Any])?.isEmpty == false
+        if hasTools { return false }
+        return root["tools"] != nil || root["tool_choice"] != nil || root["parallel_tool_calls"] != nil
+    }
+
     func apply(toBody root: inout [String: Any]) {
         // First, so that body fields still win over what it writes (`store`, `instructions`), as they do today.
         if responses { Self.writingResponsesAsToday(&root) }
-        // kwwk sends `"tools": []` when no tools are on but the history has calls; today sends no `tools` then.
-        if let tools = root["tools"] as? [Any], tools.isEmpty { root.removeValue(forKey: "tools") }
+        // kwwk sends `"tools": []` when no tools are on but the history has calls, and summary compaction sets
+        // `tool_choice: "none"` / `parallel_tool_calls: false` with empty tools; strip all three when no tools exist.
+        if (root["tools"] as? [Any])?.isEmpty != false {
+            root.removeValue(forKey: "tools")
+            root.removeValue(forKey: "tool_choice")
+            root.removeValue(forKey: "parallel_tool_calls")
+        }
         if !strictToolNames.isEmpty, var tools = root["tools"] as? [[String: Any]] {
             var changed = false
             for index in tools.indices where strictToolNames.contains(Self.name(of: tools[index]) ?? "") {
@@ -365,7 +376,8 @@ struct KWWKRewritingHTTPClient: HTTPClient {
     func rewritten(headers: [String: String], body: Data?) -> (headers: [String: String], body: Data?) {
         var headers = headers
         rewrite.apply(toHeaders: &headers)
-        guard rewrite.changesBody, let body, var root = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else { return (headers, body) }
+        guard let body, var root = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else { return (headers, body) }
+        guard rewrite.changesBody || KWWKRequestRewrite.needsEmptyToolsCleanup(root) else { return (headers, body) }
         rewrite.apply(toBody: &root)
         // Written as today's client writes it: `JSONEncoder.stableRequestEncoder` (sorted keys, `/` left as it is, as kwwk
         // writes it too), or, with body fields, `JSONSerialization` with sorted keys, which writes `/` as `\/`.

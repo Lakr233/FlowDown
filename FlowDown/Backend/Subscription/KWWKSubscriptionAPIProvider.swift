@@ -112,12 +112,20 @@ struct KWWKSubscriptionAPIProvider: APIProvider, APIProviderSessionLifecycle {
         out: AssistantMessageStream.Continuation,
         bufferBeforeFirstContent: Bool,
     ) async -> AttemptOutcome {
-        let (delegate, routedModel, stampedOptions) = makeDelegate(
+        var (delegate, routedModel, stampedOptions) = makeDelegate(
             credentials: credentials,
             model: model,
             options: options,
         )
-        let upstream = delegate.stream(model: routedModel, context: context, options: stampedOptions)
+        var normalizedContext = context
+        if normalizedContext.tools?.isEmpty == true {
+            normalizedContext.tools = nil
+        }
+        if normalizedContext.tools == nil {
+            stampedOptions.toolChoice = nil
+            stampedOptions.parallelToolCalls = nil
+        }
+        let upstream = delegate.stream(model: routedModel, context: normalizedContext, options: stampedOptions)
         var pendingEvents: [AssistantMessageEvent] = []
         var flushed = !bufferBeforeFirstContent
 
@@ -330,6 +338,11 @@ struct KWWKSubscriptionAPIProvider: APIProvider, APIProviderSessionLifecycle {
     // MARK: Error Mapping & Helpers
 
     private func isAuthenticationFailure(_ message: KWWKAI.AssistantMessage) -> Bool {
+        if message.failure?.category == .contextOverflow
+            || KWWKContextPolicy.isRemoteContextOverflow(failure: message.failure, message: message.errorMessage)
+        {
+            return false
+        }
         if message.failure?.httpStatus == 401 { return true }
         let code = message.failure?.providerCode?.lowercased() ?? ""
         if code == "authentication_error" || code == "unauthorized" || code == "invalid_api_key" {
@@ -342,6 +355,39 @@ struct KWWKSubscriptionAPIProvider: APIProvider, APIProviderSessionLifecycle {
         let status = failure?.httpStatus
         let message = (failure?.message.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty)
             ?? (fallbackMessage?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty)
+        if provider == .kimiCode,
+           status == 413 || (status == 400 && (
+               message?.contains("2097152") == true
+                   || failure?.providerCode?.contains("2097152") == true
+           ))
+        {
+            return SubscriptionRequestFailure.failure(
+                .payloadTooLarge(.kimiCode),
+                status: status,
+                code: nil,
+                requestID: failure?.requestId,
+            )
+        }
+        if failure?.category == .contextOverflow || KWWKContextPolicy.isRemoteContextOverflow(failure: failure, message: message) {
+            let candidateCode = failure?.providerCode?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            let candidate = ProviderFailure(
+                message: message ?? KWWKContextPolicy.overflowErrorMessage,
+                httpStatus: status,
+                providerCode: candidateCode ?? KWWKContextPolicy.overflowProviderCode,
+                requestId: failure?.requestId,
+                shouldRetry: false,
+                upstreamMessage: failure?.upstreamMessage,
+            )
+            if candidate.category == .contextOverflow { return candidate }
+            return ProviderFailure(
+                message: message ?? KWWKContextPolicy.overflowErrorMessage,
+                httpStatus: 400,
+                providerCode: KWWKContextPolicy.overflowProviderCode,
+                requestId: failure?.requestId,
+                shouldRetry: false,
+                upstreamMessage: failure?.upstreamMessage,
+            )
+        }
         let details = SubscriptionRequestFailure.Details(
             code: failure?.providerCode,
             httpCode: status,

@@ -218,13 +218,85 @@ enum SubscriptionRequestFailure {
 
     /// kwwk's error for `error`: its text is what the person reads, and nothing is asked again. The code stays beside it, so
     /// a reply that met a notice-worthy limit or expiry can be told from the others in every language.
-    static func failure(_ error: SubscriptionError, status: Int? = nil, code: String? = nil, requestID: String? = nil) -> ProviderFailure {
-        ProviderFailure(message: error.errorDescription ?? "", httpStatus: status, providerCode: Self.code(of: error) ?? code, requestId: requestID, shouldRetry: false)
+    static func failure(
+        _ error: SubscriptionError,
+        status: Int? = nil,
+        code: String? = nil,
+        requestID: String? = nil,
+        upstreamMessage: String? = nil,
+    ) -> ProviderFailure {
+        ProviderFailure(
+            message: error.errorDescription ?? "",
+            httpStatus: status,
+            providerCode: Self.code(of: error) ?? code,
+            requestId: requestID,
+            shouldRetry: false,
+            upstreamMessage: upstreamMessage,
+        )
     }
 
     static func failure(status: Int, body: Data, requestID: String?, provider: SubscriptionProvider) -> ProviderFailure {
-        let details = Details((try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:])
-        return failure(error(status: status, details: details, provider: provider), status: status, code: details.code, requestID: requestID)
+        let jsonRoot = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+        let details = Details(jsonRoot ?? [:])
+        let plainText: String? = (jsonRoot == nil && (status == 400 || status == 413))
+            ? String(data: body, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            : nil
+
+        // Preserve Kimi Code's 2 MB payload limit (413 or 400 mentioning 2097152) ahead of generic context overflow.
+        if provider == .kimiCode {
+            let isPayloadTooLarge = status == 413
+                || (status == 400 && (
+                    details.message?.contains("2097152") == true
+                        || details.code?.contains("2097152") == true
+                        || plainText?.contains("2097152") == true
+                ))
+            if isPayloadTooLarge {
+                return failure(
+                    .payloadTooLarge(.kimiCode),
+                    status: status,
+                    code: nil,
+                    requestID: requestID,
+                )
+            }
+        }
+
+        let effectiveMessage = details.message ?? plainText
+        let rawFailure = ProviderFailure(
+            message: effectiveMessage ?? "",
+            httpStatus: status,
+            providerCode: details.code,
+            requestId: requestID,
+            shouldRetry: false,
+            upstreamMessage: effectiveMessage,
+        )
+        let isOverflow = KWWKContextPolicy.isRemoteContextOverflow(failure: rawFailure, message: effectiveMessage)
+        if isOverflow {
+            let candidate = ProviderFailure(
+                message: effectiveMessage ?? KWWKContextPolicy.overflowErrorMessage,
+                httpStatus: status == 401 ? 400 : status,
+                providerCode: details.code ?? KWWKContextPolicy.overflowProviderCode,
+                requestId: requestID,
+                shouldRetry: false,
+                upstreamMessage: effectiveMessage,
+            )
+            if candidate.category == .contextOverflow { return candidate }
+            return ProviderFailure(
+                message: effectiveMessage ?? KWWKContextPolicy.overflowErrorMessage,
+                httpStatus: 400,
+                providerCode: KWWKContextPolicy.overflowProviderCode,
+                requestId: requestID,
+                shouldRetry: false,
+                upstreamMessage: effectiveMessage,
+            )
+        }
+        let mapped = error(status: status, details: details, provider: provider)
+        let resolvedCode = Self.code(of: mapped) ?? details.code
+        return failure(
+            mapped,
+            status: status,
+            code: resolvedCode,
+            requestID: requestID,
+        )
     }
 
     // MARK: Events

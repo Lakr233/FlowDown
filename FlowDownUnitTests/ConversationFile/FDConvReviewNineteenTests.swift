@@ -255,6 +255,8 @@ struct FDConvReviewNineteenTests {
         let system = { (id: String, parent: String?, text: String) in
             FDConvStore.Record(id: id, parentId: parent, body: .message(.system(PISystemMessage(content: .text(text), timestamp: 0))))
         }
+        let compactSystem = PISystemMessage(content: .text("sys"), timestamp: 0)
+        let compactData = try ConversationJSONCoding.encode(ConversationCompaction(summary: "s", firstKeptEntryId: "u1", tokensBefore: 500, tokensAfter: 120, systemMessage: compactSystem))
         let shapes: [(String, [FDConvStore.Record], [String?])] = [
             ("the cache hint", R18.cacheRecords(), [nil]),
             ("branches", R18.branchRecords(), [nil, "x1", "hx"]),
@@ -265,15 +267,28 @@ struct FDConvReviewNineteenTests {
                 system("s0", nil, "Be brief."), Store.record(M.message("u1", parent: "s0", ms: 0, text: "q")),
                 system("s1", "u1", ""), Store.record(T.assistant("a1", parent: "s1", ms: 0, text: "first")),
             ], [nil]),
+            ("compaction markers", [
+                Store.record(M.message("u1", parent: nil, ms: 0, text: "q1")),
+                R10.hint("h1", parent: "u1", "before"),
+                FDConvStore.Record(id: "c1", parentId: "h1", body: .custom(customType: ConversationFileFormat.CustomType.compaction, data: compactData)),
+                Store.record(M.message("u2", parent: "c1", ms: 0, text: "q2")),
+                FDConvStore.Record(id: "c2", parentId: "u2", body: .compaction(ConversationCompaction(summary: "ext", firstKeptEntryId: "u2", tokensBefore: 600, systemMessage: compactSystem))),
+                Store.record(T.assistant("a2", parent: "c2", ms: 0, text: "ans")),
+            ], [nil]),
         ]
         for (name, records, leaves) in shapes {
             try R14.withStore(records) { store, _ throws in
                 for leaf in leaves {
-                    for role in Self.expectRoles(store.tree, leafId: leaf, "\(name), \(leaf ?? "active")") { seen.insert(role?.rawValue ?? "none") }
+                    for role in Self.expectAgree(store, leafId: leaf, "\(name), \(leaf ?? "active")") { seen.insert(role?.rawValue ?? "none") }
+                }
+                if name == "compaction markers" {
+                    #expect(store.supplementRows(before: "u2").isEmpty, "compaction stops supplementRows")
+                    #expect(store.supplementRows(before: "a2").isEmpty, "native compaction stops supplementRows")
+                    #expect(store.supplementRows(before: "c1") == ["h1"])
                 }
             }
         }
-        let every = Set(["none", "system", "user", "assistant", "toolHint", "webSearch", "hint", "userAttachmentHint"])
+        let every = Set(["none", "system", "user", "assistant", "toolHint", "webSearch", "hint", "userAttachmentHint", "compaction"])
         #expect(every.isSubset(of: seen), "\(every.subtracting(seen).sorted())")
     }
 }

@@ -148,11 +148,12 @@ struct FDConvRetestTests {
         var error: String?
         /// The hints written in the conversation.
         var hints: [String] = []
-        /// Its request left out the first message.
+        var compactions: [String] = []
+        /// Its request left out the raw earlier first message (replaced by a compaction summary).
         var leftOutFirst = false
         /// Its request held the attached file.
         var sentFile = false
-        var description: String { "sent \(sent), error \(error ?? "none"), hints \(hints), left out the first \(leftOutFirst), file \(sentFile)" }
+        var description: String { "sent \(sent), error \(error ?? "none"), hints \(hints), compactions \(compactions), left out the first \(leftOutFirst), file \(sentFile)" }
     }
 
     static let fileText = "Quarterly report."
@@ -171,10 +172,10 @@ struct FDConvRetestTests {
     /// "Fill" and `words` more words: each " word" is one token of the estimate.
     static func fill(_ words: Int) -> String { "Fill" + String(repeating: " word", count: words) }
 
-    static func outcome(_ wire: Data?, earlier: [String], error: String?, hints: [String]) -> Outcome {
+    static func outcome(_ wire: Data?, earlier: [String], error: String?, hints: [String], compactions: [String]) -> Outcome {
         let texts = wire.map(A.userTexts) ?? []
         return Outcome(
-            sent: wire != nil, error: error, hints: hints,
+            sent: wire != nil, error: error, hints: hints, compactions: compactions,
             leftOutFirst: wire != nil && !earlier.isEmpty && !texts.contains { $0.contains(earlier[0]) },
             sentFile: texts.contains { $0.contains(fileText) },
         )
@@ -184,50 +185,54 @@ struct FDConvRetestTests {
     @MainActor
     static func onFile(_ earlier: [String], _ last: String, attachments: [RichEditorView.Object.Attachment] = [], tools: Bool = true) async throws -> Outcome {
         var result = Outcome()
-        let script = Script(earlier.map { Script.Reply.stream(Script.text("Answer to \($0)")) } + [.stream(Script.text("OK"))])
+        let script = Script(
+            earlier.map { Script.Reply.stream(Script.text("Answer to \($0)")) } + [.stream(Script.text("OK"))],
+            defaultCompactionReply: .stream(Script.text("Summary of earlier turns.")),
+        )
         try await S.run(tools: PromptCacheTools.all, capabilities: [.tool], context: .short_4k, script: script) { h in
             ModelToolsManager.shared.toolSetProvider = { Self.toolSet }
             for text in earlier { try await h.sendAndWait(text, tools: tools) }
-            let before = h.script.bodies.count
+            let beforeLive = P.liveBodies(h).count
             try await h.sendAndWait(last, attachments: attachments, tools: tools)
-            let wire = h.script.bodies.count > before ? h.script.bodies.last : nil
+            let live = P.liveBodies(h)
+            let wire = live.count > beforeLive ? live.last : nil
             let row = h.session.messages.last { $0.role == .assistant }
             let error = row.flatMap { ReplyErrorDocument.description(in: $0.document) }
-            result = Self.outcome(wire, earlier: earlier, error: error, hints: P.hints(h))
+            result = Self.outcome(wire, earlier: earlier, error: error, hints: P.hints(h), compactions: P.compactions(h))
         }
         return result
     }
 
-    /// A first message that fits within the 4k context is sent; one over the 4k limit fails with the inference error.
+    /// A first message that fits within the 4k context is sent; one over the 4k limit fails directly with the overflow error.
     @Test @MainActor
     func `a first message within 4k context is sent and an oversized first message fails`() async throws {
-        let error = NSError(domain: String(localized: "Inference Service"), code: 1).localizedDescription
+        let error = KWWKContextPolicy.overflowErrorMessage
         #expect(try await Self.onFile([], Self.fill(500), tools: false) == Outcome(sent: true))
         #expect(try await Self.onFile([], Self.fill(4500), tools: false) == Outcome(error: error))
         #expect(try await Self.onFile([], Self.fill(500), tools: true) == Outcome(sent: true))
         #expect(try await Self.onFile([], Self.fill(4000), tools: true) == Outcome(error: error))
     }
 
-    /// A second message that fits keeps the earlier turn without a hint; one that overflows trims the earlier turn with the contextTrimmed hint.
+    /// A second message that fits under 80% keeps the earlier turn; one crossing 80% auto-compacts the earlier turn cleanly.
     @Test @MainActor
-    func `a second message on a 4k context trims earlier turns when overflowing`() async throws {
+    func `a second message on a 4k context auto-compacts earlier turns when crossing the threshold`() async throws {
         let earlier = [P.long("Earlier question.", words: 300)]
-        let cut = Outcome(sent: true, hints: [P.contextTrimmed], leftOutFirst: true)
+        let compacted = Outcome(sent: true, hints: [], compactions: [KWWKContextPolicy.compactedHintText], leftOutFirst: true)
         #expect(try await Self.onFile(earlier, Self.fill(200), tools: false) == Outcome(sent: true))
-        #expect(try await Self.onFile(earlier, Self.fill(3600), tools: false) == cut)
+        #expect(try await Self.onFile(earlier, Self.fill(3600), tools: false) == compacted)
         #expect(try await Self.onFile(earlier, Self.fill(200), tools: true) == Outcome(sent: true))
-        #expect(try await Self.onFile(earlier, Self.fill(3200), tools: true) == cut)
+        #expect(try await Self.onFile(earlier, Self.fill(3200), tools: true) == compacted)
     }
 
-    /// A file attached to the message is part of its turn, never an earlier message a cut may leave out:
-    /// a first message with a file over the context fails; a later one keeps the file and leaves out the earlier turn.
+    /// A file attached to the message is part of its turn, never an earlier message compaction may drop:
+    /// a first message with a file over the context fails directly; a later one keeps the file and compacts the earlier turn.
     @Test @MainActor
     func `a large file in the current turn counts as the turn`() async throws {
-        let error = NSError(domain: String(localized: "Inference Service"), code: 1).localizedDescription
+        let error = KWWKContextPolicy.overflowErrorMessage
         #expect(try await Self.onFile([], "Summarize the attached file.", attachments: [Self.file(words: 5000)]) == Outcome(error: error))
 
         let earlier = [P.long("Topic A")]
         let later = try await Self.onFile(earlier, "Summarize the attached file.", attachments: [Self.file(words: 2500)])
-        #expect(later == Outcome(sent: true, hints: [P.contextTrimmed], leftOutFirst: true, sentFile: true), "\(later)")
+        #expect(later == Outcome(sent: true, hints: [], compactions: [KWWKContextPolicy.compactedHintText], leftOutFirst: true, sentFile: true), "\(later)")
     }
 }

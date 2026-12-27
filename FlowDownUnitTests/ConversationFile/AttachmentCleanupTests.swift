@@ -742,6 +742,40 @@ struct AttachmentCleanupTests {
         }
     }
 
+    @Test
+    func `pre-compaction attachments referenced before flowdown compaction are never deleted in local or iCloud cleanup`() throws {
+        let sys = PISystemMessage(content: .text("sys"), timestamp: F.creationMs + 10)
+        let compaction = ConversationCompaction(summary: "earlier summary", firstKeptEntryId: "b", tokensBefore: 5000, tokensAfter: 800, systemMessage: sys)
+        let compactEntry = ConversationEntry(
+            id: "c1",
+            parentId: "b",
+            timestamp: ConversationTimestamp.string(milliseconds: F.creationMs + 3),
+            body: .custom(customType: ConversationFileFormat.CustomType.compaction, data: try ConversationJSONCoding.encode(compaction)),
+        )
+        let entries = [
+            Self.message("a", [Self.block(Self.one)]),
+            Self.message("b", parent: "a", ms: 2, [Self.block(Self.two)]),
+            compactEntry,
+            Self.message("d", parent: "c1", ms: 4, [Self.block(Self.three)]),
+        ]
+
+        try Self.withLocal("cleanup-compaction-local") { place in
+            try place.write(entries, [Self.one, Self.two, Self.three])
+            try place.erase(["d"], at: Self.now())
+            try place.index()
+            #expect(place.files == Set([Self.name(Self.one), Self.name(Self.two)]))
+        }
+
+        try Self.withICloud("cleanup-compaction-icloud") { _, place in
+            let start = Self.now()
+            try place.write(entries, [Self.one, Self.two, Self.three])
+            try place.erase(["d"], at: start - 8 * Self.day)
+            try place.index(at: start)
+            try place.look(at: start + Self.hour)
+            #expect(place.files == Set([Self.name(Self.one), Self.name(Self.two)]))
+        }
+    }
+
     // MARK: The App
 
     @Test

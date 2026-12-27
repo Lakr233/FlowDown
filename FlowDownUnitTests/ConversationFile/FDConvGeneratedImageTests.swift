@@ -302,10 +302,11 @@ struct FDConvGeneratedImageTests {
         }
     }
 
-    // MARK: Counted When Trimming (Ato 5706, Item 2)
+    // MARK: Counted When Compacting (Ato 5706, Item 2)
 
     /// Near the context length, the follow-up after a reply that generated images and called a tool counts the
-    /// transient image carriers (512 tokens each) for `.visual` models only, and 0 tokens for non-`.visual` models.
+    /// transient image carriers (512 tokens each) for `.visual` models only, triggering auto-compaction for `.visual`
+    /// while leaving non-`.visual` models untouched.
     @Test(arguments: [true, false]) @MainActor
     func `near the context length, a follow-up's generated images are counted, for a model that sees them only`(visual: Bool) async throws {
         typealias P = FDConvPromptCacheTests
@@ -315,103 +316,108 @@ struct FDConvGeneratedImageTests {
             Script.chunk(["role": "assistant", "content": "Drawing four, then looking it up."]), Script.chunk(["images": [13, 14, 15, 16].map { Self.image($0) }]),
             Script.chunk(["tool_calls": [call]]), Script.chunk([:], finish: "tool_calls"), Script.done,
         ]
-        let script = Script([
-            .stream(Script.text(P.long("Answer A"))), .stream(painted), .stream(Script.text("Cats are soft, says the lookup.")),
-            .stream(Script.text("You are welcome.")),
-        ])
+        let script = Script(
+            [
+                .stream(Script.text(P.long("Answer A"))), .stream(painted), .stream(Script.text("Cats are soft, says the lookup.")),
+                .stream(Script.text("You are welcome.")),
+            ],
+            defaultCompactionReply: .stream(Script.text("Summary of Topic A.")),
+        )
         try await S.run(tools: [lookup], capabilities: visual ? [.tool, .visual] : [.tool], context: .short_4k, script: script) { h in
             try await h.sendAndWait(P.long("Topic A"), tools: true)
             try await h.sendAndWait("Draw four cats and look cats up.", tools: true)
-            let bodies = h.script.bodies
-            try #require(bodies.count == 3, "\(h.rows)")
+            let live = P.liveBodies(h)
+            try #require(live.count == 3, "\(h.rows)")
+            #expect(visual ? !P.compactionBodies(h).isEmpty : P.compactionBodies(h).isEmpty)
+            #expect(S.entries(h.store.tree) { $0.isFlowDownCompaction }.count == (visual ? 1 : 0))
             let earlier = ["Topic A\\nword", "Answer A\\nword"]
-            let first = String(decoding: bodies[1], as: UTF8.self)
-            #expect(earlier.allSatisfy { first.contains($0) } && P.note(bodies[1]) == nil, "the first request of the turn fits")
+            let first = String(decoding: live[1], as: UTF8.self)
+            #expect(earlier.allSatisfy { first.contains($0) } && P.compactionRecap(live[1]) == nil, "the first request of the turn fits")
 
-            let followUp = String(decoding: bodies[2], as: UTF8.self)
+            let followUp = String(decoding: live[2], as: UTF8.self)
             let image = "user [image data:image/png;base64,]"
             let carriers = visual ? Array(repeating: image, count: 4) : []
             let tail = ["assistant Drawing four, then looking it up. calls call_1", "tool Cats are soft."] + carriers
-            #expect(Array(Self.messages(bodies[2]).suffix(tail.count)) == tail, "\(Self.messages(bodies[2]))")
-            #expect(Self.imageURLs(bodies[2]) == (visual ? [13, 14, 15, 16].map { Self.dataURL(Self.stored($0)) } : []))
+            #expect(Array(Self.messages(live[2]).suffix(tail.count)) == tail, "\(Self.messages(live[2]))")
+            #expect(Self.imageURLs(live[2]) == (visual ? [13, 14, 15, 16].map { Self.dataURL(Self.stored($0)) } : []))
             #expect(!followUp.contains("Received an image"))
             if visual {
-                #expect(!earlier.contains { followUp.contains($0) }, "the earlier turn is left out")
-                #expect(P.note(bodies[2])?.contains("user: Topic A") == true, "\(String(describing: P.note(bodies[2])))")
-                #expect(P.hints(h) == [P.contextTrimmed], "\(h.rows)")
+                #expect(!earlier.contains { followUp.contains($0) }, "the earlier turn is compacted away")
+                #expect(P.compactionRecap(live[2])?.contains("Summary of Topic A.") == true, "\(String(describing: P.compactionRecap(live[2])))")
+                #expect(P.compactions(h) == [P.compacted] && P.hints(h).isEmpty, "\(h.rows)")
             } else {
-                #expect(earlier.allSatisfy { followUp.contains($0) } && P.note(bodies[2]) == nil, "nothing is left out")
-                #expect(P.hints(h).isEmpty, "\(h.rows)")
+                #expect(earlier.allSatisfy { followUp.contains($0) } && P.compactionRecap(live[2]) == nil, "nothing is compacted")
+                #expect(P.compactions(h).isEmpty && P.hints(h).isEmpty, "\(h.rows)")
             }
 
             try await h.sendAndWait("Thanks.", tools: true)
-            #expect(try WireJSON.continues(bodies[2], into: #require(h.script.bodies.last)), "the next turn starts with the follow-up's request")
-            #expect(P.hints(h) == (visual ? [P.contextTrimmed] : []), "\(h.rows)")
-            for body in h.script.bodies { #expect(FDConvReviewTests.wireProblems(body).isEmpty, "\(FDConvReviewTests.wireProblems(body))") }
+            #expect(try WireJSON.continues(live[2], into: #require(P.liveBodies(h).last)), "the next turn starts with the follow-up's request")
+            #expect(P.compactions(h) == (visual ? [P.compacted] : []) && P.hints(h).isEmpty, "\(h.rows)")
+            for body in P.liveBodies(h) { #expect(FDConvReviewTests.wireProblems(body).isEmpty, "\(FDConvReviewTests.wireProblems(body))") }
         }
     }
 
-    /// `KWWKContextTrim.transform`: counts the transient image carrier (512 tokens) for `.visual` models, and adds 0
-    /// tokens (no placeholder text) for non-`.visual` models.
+    /// `KWWKContextPolicy.estimateTokens` + `KWWKContextCompactor`: counts the transient image carrier (512 tokens)
+    /// for `.visual` models, adds 0 tokens for non-`.visual` models, and enforces the 100% hard overflow error when
+    /// an irreducible visual follow-up exceeds the context limit.
     @Test
-    func `the context cut estimates a follow-up with its transient carriers, 512 tokens for visual and 0 for non-visual`() async throws {
+    func `context estimation counts transient carriers as 512 tokens for visual and 0 for non-visual, enforcing overflow on irreducible visual follow-ups`() async throws {
         let image = KWWKAI.ImageContent(data: Self.png(17).base64EncodedString(), mimeType: "image/png")
         let call = KWWKAI.ToolCall(id: "call_1", name: "lookup", arguments: .object(["query": .string("cats")]))
         func assistant(_ content: [KWWKAI.AssistantBlock], _ stopReason: KWWKAI.StopReason, _ timestamp: Int64) -> KWWKAI.Message {
             .assistant(KWWKAI.AssistantMessage(content: content, api: "openai-completions", provider: "openai", model: "gpt-4.1", stopReason: stopReason, timestamp: timestamp))
         }
-        let earlier: [KWWKAI.Message] = [
-            .user(KWWKAI.UserMessage(text: FDConvPromptCacheTests.long("Topic A", words: 400), timestamp: 1)),
-            assistant([.text(KWWKAI.TextContent(text: "Answer A."))], .stop, 2),
-        ]
         let turn: [KWWKAI.Message] = [
             .user(KWWKAI.UserMessage(text: "Draw a cat and look cats up.", timestamp: 3)),
             assistant([.text(KWWKAI.TextContent(text: "Drawing it.")), .image(image), .toolCall(call)], .toolUse, 4),
             .toolResult(KWWKAI.ToolResultMessage(toolCallId: "call_1", toolName: "lookup", content: [.text(KWWKAI.TextContent(text: "Cats are soft."))], timestamp: 5)),
         ]
-        func trim(_ contextLength: Int, _ capabilities: Set<ModelCapabilities>, history: Int) -> KWWKContextTrim {
-            KWWKContextTrim(
-                contextLength: contextLength, preservesThinking: false, historyCount: history, systemParts: ["You are FlowDown."], tools: [],
-                capabilities: capabilities, reusing: nil,
-            ) { _ in }
-        }
         func estimate(_ messages: [KWWKAI.Message]) async -> Int {
-            let probe = trim(.max, [], history: 0)
-            return await Task.detached { probe.estimate(messages, note: nil) }.value
+            await Task.detached {
+                KWWKContextPolicy.estimateTokens(messages: messages, systemParts: ["You are FlowDown."], tools: [], placement: .finalUserMessage, preservesThinking: false)
+            }.value
         }
 
-        for (messages, history) in [(earlier + turn, earlier.count), (turn, 0)] {
-            let seeing = await KWWKRequestPasses.replacingGeneratedImages(messages, capabilities: [.tool, .visual])
-            let blind = await KWWKRequestPasses.replacingGeneratedImages(messages, capabilities: [.tool])
-            let withImage = await estimate(seeing)
-            let withoutImage = await estimate(blind)
-            let raw = await estimate(messages)
-            #expect(withImage - withoutImage >= 512, "transient image carrier counts 512 tokens: \(withImage) vs \(withoutImage)")
-            #expect(withoutImage == raw, "non-visual adds zero placeholder tokens: \(withoutImage) vs \(raw)")
-            let limit = withImage - 1
+        let seeing = await KWWKRequestPasses.replacingGeneratedImages(turn, capabilities: [.tool, .visual])
+        let blind = await KWWKRequestPasses.replacingGeneratedImages(turn, capabilities: [.tool])
+        let withImage = await estimate(seeing)
+        let withoutImage = await estimate(blind)
+        let raw = await estimate(turn)
+        #expect(withImage - withoutImage >= 512, "transient image carrier counts 512 tokens: \(withImage) vs \(withoutImage)")
+        #expect(withoutImage == raw, "non-visual adds zero placeholder tokens: \(withoutImage) vs \(raw)")
 
-            // A model without `.visual`: no carrier, fits untouched.
-            let plain = trim(limit, [.tool], history: history)
-            let plainSent = await plain.transform(messages)
-            #expect(plainSent == blind)
-            let plainRequest = plain.takeRequest()
-            #expect(!plainRequest.made && !plainRequest.overflow && plainRequest.cutId == nil)
-
-            // A model with `.visual`: does not fit with the image carrier.
-            let visual = trim(limit, [.tool, .visual], history: history)
-            let sent = await visual.transform(messages)
-            let request = visual.takeRequest()
-            #expect(!request.overflow, "a follow-up after tool calls never fails the turn")
-            if history > 0 {
-                #expect(request.made && request.cutId != nil, "the earlier turn is left out")
-                #expect(sent.count < seeing.count && Array(seeing.suffix(sent.count)) == sent && !sent.contains(earlier[0]), "\(sent.count) of \(seeing.count)")
-            } else {
-                #expect(!request.made && request.cutId == nil && sent == seeing, "nothing earlier to leave out: sent whole")
-            }
+        let limit = withImage - 1
+        func compactor(_ capabilities: Set<ModelCapabilities>) -> KWWKContextCompactor {
+            let model = KWWKModelFactory.model(.init(identifier: "gpt-4.1", endpoint: KWWKParity.endpoint, capabilities: capabilities, contextWindow: limit))
+            let output = KWWKProjectionBridge.Output(systemPrompt: "You are FlowDown.", systemParts: ["You are FlowDown."], messages: turn, entryIDs: [nil, nil, nil], losses: [])
+            let snapshot = KWWKContextCompactor.ProjectionSnapshot(
+                output: output, path: [],
+                rawProjection: ConversationTree(contents: ConversationFileContents(header: nil, lines: [])).projection(),
+            )
+            return KWWKContextCompactor(
+                model: model, modelID: "test-model", contextLimit: limit, capabilities: capabilities, placement: .finalUserMessage,
+                tools: [], summaryReasoning: nil,
+                compactionStreamFn: { _, _, _ in throw KWWKContextPolicy.overflowError },
+                initialOutput: output,
+                setCompactingActivity: { _ in },
+                currentProjection: { snapshot },
+                persistCompaction: { _ in },
+            )
         }
+
+        let plain = compactor([.tool])
+        let plainSent = await plain.transformContext(turn, cancellation: nil)
+        #expect(plainSent == blind)
+        let plainRequest = plain.takeRequest()
+        #expect(!plainRequest.overflow && !plainRequest.cancelled && plainRequest.followsToolCalls)
+
+        let visualCompactor = compactor([.tool, .visual])
+        _ = await visualCompactor.transformContext(turn, cancellation: nil)
+        let visualRequest = visualCompactor.takeRequest()
+        #expect(visualRequest.overflow && !visualRequest.cancelled && visualRequest.followsToolCalls, "an irreducible visual follow-up over 100% must fail with overflow")
     }
 
-    /// `Request.followsToolCalls` is read before transient carriers are appended after tool results.
+    /// `RequestState.followsToolCalls` is read before transient carriers are appended after tool results.
     @Test
     func `a follow-up after a reply that generated an image still answers tool calls`() async throws {
         let image = KWWKAI.ImageContent(data: Self.png(18).base64EncodedString(), mimeType: "image/png")
@@ -425,27 +431,38 @@ struct FDConvGeneratedImageTests {
         ))
         let withImage = [user, assistant([.text(KWWKAI.TextContent(text: "Drawing it.")), .image(image), .toolCall(call)], 2), result]
         let withoutImage = [user, assistant([.text(KWWKAI.TextContent(text: "Drawing it.")), .toolCall(call)], 2), result]
-        func trim(_ capabilities: Set<ModelCapabilities>) -> KWWKContextTrim {
-            KWWKContextTrim(
-                contextLength: .max, preservesThinking: false, historyCount: 0, systemParts: ["You are FlowDown."], tools: [], capabilities: capabilities,
-                reusing: nil,
-            ) { _ in }
+        func compactor(_ capabilities: Set<ModelCapabilities>) -> KWWKContextCompactor {
+            let model = KWWKModelFactory.model(.init(identifier: "gpt-4.1", endpoint: KWWKParity.endpoint, capabilities: capabilities, contextWindow: 128_000))
+            let output = KWWKProjectionBridge.Output(systemPrompt: "You are FlowDown.", systemParts: ["You are FlowDown."], messages: [], entryIDs: [], losses: [])
+            let snapshot = KWWKContextCompactor.ProjectionSnapshot(
+                output: output, path: [],
+                rawProjection: ConversationTree(contents: ConversationFileContents(header: nil, lines: [])).projection(),
+            )
+            return KWWKContextCompactor(
+                model: model, modelID: "test-model", contextLimit: 128_000, capabilities: capabilities, placement: .finalUserMessage,
+                tools: [], summaryReasoning: nil,
+                compactionStreamFn: { _, _, _ in throw KWWKContextPolicy.overflowError },
+                initialOutput: output,
+                setCompactingActivity: { _ in },
+                currentProjection: { snapshot },
+                persistCompaction: { _ in },
+            )
         }
 
         for capabilities: Set<ModelCapabilities> in [[.tool, .visual], [.tool]] {
             let carrierCount = capabilities.contains(.visual) ? 1 : 0
             for (messages, carriers) in [(withImage, carrierCount), (withoutImage, 0)] {
-                let follows = trim(capabilities)
-                let sent = await follows.transform(messages)
+                let follows = compactor(capabilities)
+                let sent = await follows.transformContext(messages, cancellation: nil)
                 #expect(sent.count == messages.count + carriers, "\(capabilities): \(sent.count)")
                 if carriers > 0 {
-                    #expect(!KWWKContextTrim.followsToolCalls(sent), "sent transcript ends with transient visual carrier")
+                    #expect(!KWWKContextPolicy.followsToolCalls(sent), "sent transcript ends with transient visual carrier")
                 }
                 #expect(follows.takeRequest().followsToolCalls, "\(capabilities), \(carriers) carriers: follows tool calls")
                 #expect(follows.takeRequest().followsToolCalls, "kwwk asking again keeps it")
             }
-            let first = trim(capabilities)
-            _ = await first.transform([user])
+            let first = compactor(capabilities)
+            _ = await first.transformContext([user], cancellation: nil)
             #expect(!first.takeRequest().followsToolCalls, "the turn's first request resends the turn on a Retry")
         }
     }

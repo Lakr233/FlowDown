@@ -80,10 +80,11 @@ struct SubscriptionRequestModelsTests {
     func `the model manager knows it by its id`() async throws {
         try await T.with { manager in
             #expect(manager.cloudModel(identifier: T.chat)?.id == T.chat && manager.cloudModel(identifier: T.off)?.id == T.off)
-            #expect(manager.modelCapabilities(identifier: T.chat) == [.visual, .tool, .developerRole] && manager.modelContextLength(identifier: T.chat) == 200_000)
+            #expect(manager.modelCapabilities(identifier: T.chat) == [.visual, .tool, .developerRole] && manager.modelContextLength(identifier: T.chat) == 400_000)
             #expect(manager.modelName(identifier: T.chat) == "gpt-6.1-sol@ChatGPT" && manager.responseFormat(for: T.chat) == .responses)
             #expect(manager.subscriptionModels().map(\.id) == [T.chat])
-            #expect(KWWKModelRegistry.route(for: T.chat) == .cloud(T.chat) && KWWKModelRegistry.model(for: T.chat)?.provider == "fd.\(T.chat)")
+            let kwwkModel = try #require(KWWKModelRegistry.model(for: T.chat))
+            #expect(KWWKModelRegistry.route(for: T.chat) == .cloud(T.chat) && kwwkModel.provider == "fd.\(T.chat)" && kwwkModel.contextWindow == 400_000)
             #expect(manager.cloudModelSecretStatus(for: T.chat) == .available && !manager.isMissingSecret(forCloudModel: T.chat))
             try manager.ensureCloudModelSecretAvailable(for: T.chat)
         }
@@ -199,5 +200,61 @@ struct SubscriptionRequestModelsTests {
             #expect(try ShortcutsModelCatalog.resolveModelIdentifier(explicit: nil, in: snapshot) == T.off)
             _ = manager
         }
+    }
+
+    // MARK: Request Failures (Kimi Code 2 MB Precedence & Plain-Text Overflow Fallback)
+
+    @Test
+    func `Kimi Code 413 and 2097152 payload limits take precedence over generic context overflow, and non-JSON 400 or 413 falls back to UTF-8 text`() {
+        let expectedKimiPayloadMessage = SubscriptionError.payloadTooLarge(.kimiCode).errorDescription
+
+        // Kimi Code 413 with context-overflow phrasing must map to payloadTooLarge, not contextOverflow.
+        let kimi413Body = Data(#"{"error":{"message":"Request too large: maximum context length 2097152 bytes exceeded","code":"context_length_exceeded"}}"#.utf8)
+        let kimi413 = SubscriptionRequestFailure.failure(status: 413, body: kimi413Body, requestID: "req-k413", provider: .kimiCode)
+        #expect(kimi413.message == expectedKimiPayloadMessage)
+        #expect(!KWWKContextPolicy.isRemoteContextOverflow(failure: kimi413, message: kimi413.message))
+
+        // Kimi Code 400 mentioning 2097152 with context wording also maps to payloadTooLarge.
+        let kimi400Body = Data(#"{"error":{"message":"Prompt exceeds maximum context length and 2097152 byte limit"}}"#.utf8)
+        let kimi400 = SubscriptionRequestFailure.failure(status: 400, body: kimi400Body, requestID: "req-k400", provider: .kimiCode)
+        #expect(kimi400.message == expectedKimiPayloadMessage)
+        #expect(!KWWKContextPolicy.isRemoteContextOverflow(failure: kimi400, message: kimi400.message))
+
+        // Kimi Code 400 plain-text non-JSON body mentioning 2097152 also maps to payloadTooLarge.
+        let kimi400Plain = SubscriptionRequestFailure.failure(
+            status: 400,
+            body: Data("  request body exceeds limit 2097152 bytes  \n".utf8),
+            requestID: "req-k400p",
+            provider: .kimiCode,
+        )
+        #expect(kimi400Plain.message == expectedKimiPayloadMessage)
+        #expect(!KWWKContextPolicy.isRemoteContextOverflow(failure: kimi400Plain, message: kimi400Plain.message))
+
+        // Kimi Code 400 genuine token context overflow (no 2097152) still classifies as contextOverflow.
+        let kimiOverflowBody = Data(#"{"error":{"message":"This model's maximum context length is 262144 tokens.","code":"context_length_exceeded"}}"#.utf8)
+        let kimiOverflow = SubscriptionRequestFailure.failure(status: 400, body: kimiOverflowBody, requestID: "req-kctx", provider: .kimiCode)
+        #expect(kimiOverflow.category == .contextOverflow)
+        #expect(KWWKContextPolicy.isRemoteContextOverflow(failure: kimiOverflow, message: kimiOverflow.message))
+
+        // Non-JSON plain-text UTF-8 bodies on 400 and 413 fall back to trimmed text for overflow classification.
+        let plain400 = SubscriptionRequestFailure.failure(
+            status: 400,
+            body: Data("  This model's maximum context length is 8192 tokens.  \n".utf8),
+            requestID: "req-p400",
+            provider: .openRouter,
+        )
+        #expect(plain400.category == .contextOverflow)
+        #expect(plain400.message == "This model's maximum context length is 8192 tokens.")
+        #expect(KWWKContextPolicy.isRemoteContextOverflow(failure: plain400, message: plain400.message))
+
+        let plain413 = SubscriptionRequestFailure.failure(
+            status: 413,
+            body: Data("\n  context window exceeded: too many tokens  ".utf8),
+            requestID: "req-p413",
+            provider: .chatGPT,
+        )
+        #expect(plain413.category == .contextOverflow)
+        #expect(plain413.message == "context window exceeded: too many tokens")
+        #expect(KWWKContextPolicy.isRemoteContextOverflow(failure: plain413, message: plain413.message))
     }
 }

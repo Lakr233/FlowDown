@@ -32,8 +32,8 @@ import UIKit
 /// - Actions on what was written (commit 7): Retry is a new reply to the user's message on a new branch below it, a
 ///   message written again (Redo) a new message beside it, each run from the projection of its branch; Edit is a
 ///   `context_edit`; Delete erases in place, Delete and after erases the subtree; the previous versions button switches
-///   between the file's branches (`FDConvDisplayRows.branchVersions`, a select record). The context cut of today runs as
-///   kwwk's `transformContext` (`KWWKContextTrim`).
+///   between the file's branches (`FDConvDisplayRows.branchVersions`, a select record). Auto-compaction and context
+///   limit enforcement run via `KWWKContextCompactor`.
 /// - A conversation whose file exists but cannot be opened is not read from the database (`unavailable`): it shows the
 ///   error and takes no message.
 /// - The main thread never waits for the file (step 3, commit 3.5; Ato 5711 item 1): the package is opened on the
@@ -1480,7 +1480,12 @@ final class FDConvSession: @unchecked Sendable {
             // Being opened (step 3, commit 3.5): the rows added meanwhile, and nothing in place of the file's rows (Ato
             // 6170: never a reply's "Thinking…" row, which no reply is behind); the list says so when it takes long.
             let read = treeWhileWaiting.map { tree in
-                FDConvDisplayRows.rows(of: tree, conversationId: conversationId, emptyMessage: String(localized: "Empty message.")) { attachmentCache[$0] }
+                FDConvDisplayRows.rows(
+                    of: tree,
+                    conversationId: conversationId,
+                    emptyMessage: String(localized: "Empty message."),
+                    compactionMessage: KWWKContextPolicy.compactedHintText,
+                ) { attachmentCache[$0] }
             }
             baseRows = read?.messages ?? []
             baseAttachments = read?.attachments ?? [:]
@@ -1515,7 +1520,13 @@ final class FDConvSession: @unchecked Sendable {
         }
         publishLoadState(.loaded)
         let tree = store.tree
-        let built = FDConvDisplayRows.rows(of: tree, conversationId: conversationId, emptyMessage: String(localized: "Empty message."), attachmentData: attachmentData)
+        let built = FDConvDisplayRows.rows(
+            of: tree,
+            conversationId: conversationId,
+            emptyMessage: String(localized: "Empty message."),
+            compactionMessage: KWWKContextPolicy.compactedHintText,
+            attachmentData: attachmentData,
+        )
         loadAttachments()
         // The previous versions button switches between the file's branches: each row's versions are the other branches
         // where the conversation forks above it (`branchVersions`), never the converted `fd.versionOf` siblings on their
@@ -2710,6 +2721,7 @@ final class FDConvSession: @unchecked Sendable {
                     UIApplication.shared.endBackgroundTask(backgroundTask)
                     backgroundTask = .invalid
                 }
+                session.notePreExecutionMessages()
                 ConversationSessionManager.shared.markSessionExecuting(conversationId)
                 session.showActivity()
                 notify()
@@ -2833,7 +2845,11 @@ final class FDConvSession: @unchecked Sendable {
                 interrupt(live, turn: turn)
                 turn.live = nil
             }
-            writeError(error.localizedDescription, code: SubscriptionRequestFailure.code(of: error), turn: turn, reply: nil)
+            let rawDescription = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? String(localized: "Unknown Error")
+            let description = KWWKContextPolicy.isRemoteContextOverflow(error: error)
+                ? KWWKContextPolicy.formattedOverflowError(rawDetail: rawDescription)
+                : rawDescription
+            writeError(description, code: SubscriptionRequestFailure.code(of: error), turn: turn, reply: nil)
         }
         if let live = turn.live {
             // The run ended without the reply's end (it should not): what arrived is kept.
@@ -3026,25 +3042,31 @@ final class FDConvSession: @unchecked Sendable {
 
         let projection = KWWKProjectionBridge(
             target: model, capabilities: capabilities, placement: placement, includeDynamicSystemInfo: manager.includeDynamicSystemInfo,
-            tools: bridge.definitions, attachmentData: { [store] in store.attachmentData($0) },
+            tools: bridge.definitions, attachmentData: { [store] in store.attachmentData($0) }, modelID: modelID,
         )
         // The branch the send goes on: what it wrote, and above it (a retry's or a message written again's new branch is
         // not the one shown until its reply is written).
         let tree = store.tree
         let leaf = turn.parentId
-        let output = await Task.detached { await projection.convert(tree, leafId: leaf) }.value
+        let initialOutput = await Task.detached { await projection.convert(tree, leafId: leaf) }.value
         let cloudModels = manager.cloudModel(identifier: modelID).map { [$0] } ?? []
         let registry = await KWWKModelRegistry.registry(
             cloudModels: cloudModels, tools: bridge.definitions, client: httpClient, manager: manager, sessionID: conversationId,
         )
+        let compactor = makeContextCompactor(
+            model: model, modelID: modelID, capabilities: capabilities, placement: placement,
+            tools: bridge.definitions ?? [], registry: registry, projection: projection,
+            initialOutput: initialOutput, turn: turn, session: session,
+        )
+        let output = try await compactor.prepareBeforeFirstRequest(initialOutput: initialOutput)
         var options = KWWKModelFactory.agentOptions(
             model: model, capabilities: capabilities, registry: registry, systemPrompt: output.systemPrompt, messages: output.messages, tools: [],
             keepsSealedReasoning: SubscriptionModels.isSubscriptionModel(modelID),
         )
         bridge.install(into: &options)
-        installTrim(
-            into: &options, modelID: modelID, capabilities: capabilities, placement: placement, systemParts: output.systemParts,
-            historyCount: output.historyCount, turnUserMessages: KWWKPromptCache.turnUserMessages(output.messages, historyCount: output.historyCount),
+        installContextCompactor(
+            compactor, into: &options, modelID: modelID, capabilities: capabilities,
+            turnUserMessages: KWWKPromptCache.turnUserMessages(output.messages, historyCount: output.historyCount),
             tools: bridge.definitions, turn: turn,
         )
         let agent = Agent(options: options)
@@ -3060,59 +3082,146 @@ final class FDConvSession: @unchecked Sendable {
         return true
     }
 
-    /// Today's context cut as kwwk's `transformContext` (`KWWKContextTrim`): the session's cut for this model and context
-    /// length reused, a new cut kept in its place, its note after the system prompt; the model's capabilities say whether
-    /// the generated images a follow-up sends are counted (`.visual`). The stream function then fails a first
-    /// request that does not fit with nothing left to cut (today's error, never asked again), and writes the hint before the
-    /// request goes: today's prompt cache reset hint for a cloud model whose request no longer starts with the last one sent
-    /// (`KWWKPromptCache`), otherwise the trim hint when the request made a new cut.
     @MainActor
-    private func installTrim(
-        into options: inout AgentOptions, modelID: ModelManager.ModelIdentifier, capabilities: Set<ModelCapabilities>,
-        placement: ConversationSystemPromptBuilder.ContextPlacement, systemParts: [String], historyCount: Int, turnUserMessages: Int,
-        tools: [ChatRequestBody.Tool]?, turn: Turn,
+    private func makeContextCompactor(
+        model: KWWKAI.Model,
+        modelID: ModelManager.ModelIdentifier,
+        capabilities: Set<ModelCapabilities>,
+        placement: ConversationSystemPromptBuilder.ContextPlacement,
+        tools: [ChatRequestBody.Tool],
+        registry: APIRegistry,
+        projection: KWWKProjectionBridge,
+        initialOutput: KWWKProjectionBridge.Output,
+        turn: Turn,
+        session: ConversationSession,
+    ) -> KWWKContextCompactor {
+        let manager = ModelManager.shared
+        let contextLimit = manager.modelContextLength(identifier: modelID)
+        let mandatoryReasoning = manager.cloudModel(identifier: modelID)?.subscriptionMandatoryReasoning ?? false
+        let summaryReasoning = KWWKContextPolicy.summaryReasoning(for: model, mandatoryReasoning: mandatoryReasoning)
+        let compactionStreamFn = KWWKModelFactory.streamFn(registry: registry)
+        return KWWKContextCompactor(
+            model: model,
+            modelID: modelID,
+            contextLimit: contextLimit,
+            capabilities: capabilities,
+            placement: placement,
+            tools: tools,
+            summaryReasoning: summaryReasoning,
+            compactionStreamFn: compactionStreamFn,
+            initialOutput: initialOutput,
+            setCompactingActivity: { [weak session, weak turn] isCompacting in
+                guard let session, let turn, !turn.ended else { return }
+                if isCompacting {
+                    session.showActivity(KWWKContextPolicy.compactingActivityText)
+                } else {
+                    session.showActivity()
+                }
+            },
+            currentProjection: { [weak self, weak turn] in
+                let (tree, leaf): (ConversationTree, String?) = await MainActor.run {
+                    guard let self, let turn else {
+                        return (ConversationTree(contents: ConversationFileContents(header: nil, lines: [])), nil)
+                    }
+                    return (self.store.tree, turn.parentId)
+                }
+                return await Task.detached {
+                    let path = tree.path(to: leaf)
+                    let rawProjection = tree.projection(leafId: leaf)
+                    let output = await projection.convert(rawProjection)
+                    return KWWKContextCompactor.ProjectionSnapshot(output: output, path: path, rawProjection: rawProjection)
+                }.value
+            },
+            persistCompaction: { [weak self, weak turn] baseRecord in
+                guard !Task.isCancelled, let self, let turn, !turn.ended, !store.isClosed else {
+                    throw InferenceUserCancellationError()
+                }
+                let record = FDConvStore.Record(id: baseRecord.id, parentId: turn.parentId, body: baseRecord.body)
+                try await store.appendWaitingForFile([record], keepingLastLineOnActiveBranch: false)
+                turn.parentId = record.id
+                turn.written.append(record.id)
+                self.session?.lastSentRequest = nil
+                let row = newRow(.compaction, id: record.id)
+                row.update(\.document, to: KWWKContextPolicy.compactedHintText)
+                tail.append(row)
+                show()
+            },
+        )
+    }
+
+    /// Installs Node 2 auto-compaction, 100% hard overflow guard, and cloud prompt-cache tracking onto `AgentOptions`.
+    @MainActor
+    private func installContextCompactor(
+        _ compactor: KWWKContextCompactor,
+        into options: inout AgentOptions,
+        modelID: ModelManager.ModelIdentifier,
+        capabilities: Set<ModelCapabilities>,
+        turnUserMessages: Int,
+        tools: [ChatRequestBody.Tool]?,
+        turn: Turn,
     ) {
         let manager = ModelManager.shared
-        let contextLength = manager.modelContextLength(identifier: modelID)
-        let key = ContextCut.key(model: modelID, contextLength: contextLength)
         let preservesReasoning = capabilities.contains(.preservedThinking)
         // Today's `prepareRequestForSending`: only the requests of a cloud model are compared.
         let cacheModel = manager.cloudModel(identifier: modelID) == nil ? nil : manager.promptCacheModelKey(for: modelID)
         let resendsLastMessage = turn.resendsLastMessage
-        let keepCut: @MainActor (ContextCut?) -> Void = { [weak self] cut in self?.session?.contextCuts[key] = cut }
-        let trim = KWWKContextTrim(
-            contextLength: contextLength, preservesThinking: preservesReasoning, historyCount: historyCount,
-            systemParts: systemParts, tools: tools ?? [], placement: placement, capabilities: capabilities,
-            reusing: session?.contextCuts[key],
-        ) { cut in await keepCut(cut) }
-        options.transformContext = { messages, _ in await trim.transform(messages) }
+        options.transformContext = { messages, cancellation in
+            await compactor.transformContext(messages, cancellation: cancellation)
+        }
         guard let stream = options.streamFn else { return }
-        let noteRequest: @MainActor (PromptCacheSnapshot?, Bool, Bool) -> Void = { [weak self, weak turn] snapshot, madeCut, resending in
+        let noteRequest: @MainActor (PromptCacheSnapshot?, Bool) -> Void = { [weak self, weak turn] snapshot, resending in
             guard let turn, !turn.ended else { return }
-            self?.noteRequest(snapshot, madeCut: madeCut, resendingTurn: resending)
+            self?.noteRequest(snapshot, resendingTurn: resending, turn: turn)
         }
         options.streamFn = { model, context, streamOptions in
-            let request = trim.takeRequest()
-            if request.overflow { throw KWWKContextTrim.overflowError }
+            let request = compactor.takeRequest()
+            if request.cancelled {
+                return Self.abortedStream(for: model)
+            }
+            if request.overflow {
+                return Self.failedStream(for: model, failure: KWWKContextPolicy.overflowProviderFailure)
+            }
+            var updatedContext = context
+            let activeSystemPrompt = compactor.currentSystemPrompt
+            updatedContext.systemPrompt = activeSystemPrompt.isEmpty ? nil : activeSystemPrompt
             let snapshot = cacheModel.map { key in
                 KWWKPromptCache.snapshot(
-                    context, turnUserMessages: turnUserMessages, model: key, tools: tools, contextCut: request.cutId, preservesReasoning: preservesReasoning,
+                    updatedContext, turnUserMessages: turnUserMessages, model: key, tools: tools, preservesReasoning: preservesReasoning,
                 )
             }
-            // Resending the turn: its first request, not a follow-up after tool calls, read from the transcript before the
-            // holders of generated images (`Request.followsToolCalls`), so a Retry picks the hint 5.x picks.
-            await noteRequest(snapshot, request.made, resendsLastMessage && !request.followsToolCalls)
-            var context = context
-            context.systemPrompt = trim.systemPrompt(context.systemPrompt)
-            return try await stream(model, context, streamOptions)
+            await noteRequest(snapshot, resendsLastMessage && !request.followsToolCalls)
+            return try await stream(model, updatedContext, streamOptions)
         }
     }
 
-    /// Today's hints before a request (`prepareRequestForSending`): the cloud request compared with the last one sent and
-    /// kept in its place; one prompt cache reset hint when it no longer starts with it, otherwise the trim hint when the
-    /// request made a new cut.
+    private static func abortedStream(for model: KWWKAI.Model) -> AssistantMessageStream {
+        let (stream, continuation) = AssistantMessageStream.makeStream()
+        let aborted = KWWKAI.AssistantMessage(
+            content: [], api: model.api, provider: model.provider, model: model.id,
+            stopReason: .aborted, errorMessage: InferenceUserCancellationError().errorDescription,
+            timestamp: Timestamp.now(),
+        )
+        continuation.push(.error(reason: .aborted, error: aborted))
+        continuation.end(aborted)
+        return stream
+    }
+
+    private static func failedStream(for model: KWWKAI.Model, failure: ProviderFailure) -> AssistantMessageStream {
+        let (stream, continuation) = AssistantMessageStream.makeStream()
+        let failed = KWWKAI.AssistantMessage(
+            content: [], api: model.api, provider: model.provider, model: model.id,
+            stopReason: .error, errorMessage: failure.message, failure: failure,
+            timestamp: Timestamp.now(),
+        )
+        continuation.push(.error(reason: .error, error: failed))
+        continuation.end(failed)
+        return stream
+    }
+
+    /// Cloud prompt-cache reset hint before a request: auto-compaction clears `session.lastSentRequest = nil` on
+    /// persistence so the next cloud request starts a clean baseline without emitting a redundant reset hint.
     @MainActor
-    private func noteRequest(_ snapshot: PromptCacheSnapshot?, madeCut: Bool, resendingTurn: Bool) {
+    private func noteRequest(_ snapshot: PromptCacheSnapshot?, resendingTurn: Bool, turn _: Turn) {
         guard let session else { return }
         var reset: PromptCacheResetReason?
         if let snapshot {
@@ -3122,8 +3231,6 @@ final class FDConvSession: @unchecked Sendable {
         if let reset {
             Logger.model.infoFile("[KWWK] prompt cache reset for conversation \(conversationId): \(reset)")
             appendHint(reset.hintText)
-        } else if madeCut {
-            appendHint(String(localized: "Some messages have been removed to fit the model context length."))
         }
     }
 
@@ -3395,10 +3502,13 @@ final class FDConvSession: @unchecked Sendable {
         case .error:
             turn.failed = true
             if let live { interrupt(live, turn: turn, final: Self.hasReceived(reply) ? reply : earlier) }
-            let description = (reply.errorMessage ?? "").trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? String(localized: "Unknown Error")
+            let rawDescription = (reply.errorMessage ?? "").trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? String(localized: "Unknown Error")
             if ChatServiceBridgeProvider.isPrivateCloudComputeFailureText(reply) {
-                appendHint(description)
+                appendHint(rawDescription)
             } else {
+                let description = KWWKContextPolicy.isRemoteContextOverflow(failure: reply.failure, message: rawDescription)
+                    ? KWWKContextPolicy.formattedOverflowError(rawDetail: rawDescription)
+                    : rawDescription
                 writeError(description, code: reply.failure?.providerCode, turn: turn, reply: reply)
             }
         case .stop, .toolUse, .length:

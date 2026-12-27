@@ -60,8 +60,10 @@ public extension Message {
         case hint
         case webSearch
         case toolHint
+        case compaction
 
-        /// Supplement rows attached to a message; excludes `.toolHint` which holds persistent tool info.
+        /// Supplement rows attached to a message; excludes `.toolHint` which holds persistent tool info
+        /// and `.compaction` which marks a context compaction checkpoint.
         public var isSupplementKind: Bool {
             self == .userAttachmentHint || self == .hint || self == .webSearch
         }

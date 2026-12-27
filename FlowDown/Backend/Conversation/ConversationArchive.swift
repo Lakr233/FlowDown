@@ -193,6 +193,7 @@ enum ConversationArchive {
                     of: tree,
                     conversationId: resolvedId,
                     emptyMessage: String(localized: "Empty message."),
+                    compactionMessage: KWWKContextPolicy.compactedHintText,
                     attachmentData: { _ in nil },
                 )
             case .notDownloaded:

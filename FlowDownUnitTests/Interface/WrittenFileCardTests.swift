@@ -1,4 +1,5 @@
 import AlertController
+import Combine
 @testable import FlowDown
 import Foundation
 import Storage
@@ -34,18 +35,19 @@ struct WrittenFileCardTests {
     // MARK: Place
 
     @Test
-    func `the cards show below the answer of their turn, through every step of it, and pictures a tool read stay above`() async throws {
+    func `written file cards defer until the turn finishes while tool images stay above and completed turns stay visible`() async throws {
         try await withTemporarySession { session in
             session.addUser("A page.")
             let picture = session.addTool("flowdown_script")
             session.addAttachments([Item(type: .image, name: "photo", previewImage: Data([1]), imageRepresentation: Data([1]))], to: picture)
             let first = session.addTool("flowdown_script")
             session.addAttachments([Self.file("page.html"), Self.file("page.css")], to: first)
-            #expect(Self.kinds(session.listEntries(isExecuting: true)) == ["user A page.", "activity", "files photo", "files page.html,page.css"])
-            #expect(MessageListView.endsInRunningSummary(session.listEntries(isExecuting: true)), "one line says what it is at, not one below the cards too")
+            // While executing, written document cards stay deferred; tool images stay right below the activity block.
+            #expect(Self.kinds(session.listEntries(isExecuting: true)) == ["user A page.", "activity", "files photo"])
+            #expect(MessageListView.endsInRunningSummary(session.listEntries(isExecuting: true)), "tool images follow the running summary, not an extra blank loader")
 
             session.addAssistant("One more.")
-            #expect(Self.kinds(session.listEntries(isExecuting: true)) == ["user A page.", "activity", "files photo", "reply One more.", "files page.html,page.css"])
+            #expect(Self.kinds(session.listEntries(isExecuting: true)) == ["user A page.", "activity", "files photo", "reply One more."])
             #expect(!MessageListView.endsInRunningSummary(session.listEntries(isExecuting: true)))
             let ids = session.listEntries(isExecuting: true).map(\.id)
             #expect(Set(ids).count == ids.count)
@@ -53,16 +55,112 @@ struct WrittenFileCardTests {
             let second = session.addTool("flowdown_script")
             session.addAttachments([Self.file("notes.md")], to: second)
             session.addAssistant("Done.")
+            // Still executing: written document cards remain hidden until execution ends.
+            #expect(Self.kinds(session.listEntries(isExecuting: true)) == ["user A page.", "activity", "files photo", "reply One more.", "activity", "reply Done."])
+
+            // Turn finished (`isExecuting: false`): written document cards appear once below the final reply.
             let whole = ["user A page.", "activity", "files photo", "reply One more.", "activity", "reply Done.", "files page.html,page.css", "files notes.md"]
             #expect(Self.kinds(session.listEntries()) == whole, "\(Self.kinds(session.listEntries()))")
 
-            // The next turn starts below them, and a hint a turn ends with stays last.
+            // Turn 2 starts executing: Turn 1's completed written-file cards remain visible, while Turn 2's card stays hidden.
             session.addUser("Another.")
             session.addAttachments([Self.file("b.md")], to: session.addTool("flowdown_script"))
             session.addAssistant("Half")
+            #expect(Self.kinds(session.listEntries(isExecuting: true)) == whole + ["user Another.", "activity", "reply Half"])
+
+            // Turn 2 stops with a hint (`isExecuting: false`): Turn 2's written file appears before the trailing turn hint.
             session.appendNewMessage(role: .hint).update(\.document, to: "Stopped.")
-            let entries = Self.kinds(session.listEntries())
-            #expect(entries == whole + ["user Another.", "activity", "reply Half", "files b.md", "hint Stopped."], "\(entries)")
+            let stoppedEntries = Self.kinds(session.listEntries())
+            #expect(stoppedEntries == whole + ["user Another.", "activity", "reply Half", "files b.md", "hint Stopped."], "\(stoppedEntries)")
+
+            // Turn 3 ends with an error (`isExecuting: false`): Turn 3's written file still appears once the turn finishes.
+            session.addUser("Third.")
+            session.addAttachments([Self.file("c.md")], to: session.addTool("flowdown_script"))
+            session.addAssistant(ReplyErrorDocument.document(for: "Network failed."))
+            #expect(Self.kinds(session.listEntries(isExecuting: true)) == stoppedEntries + ["user Third.", "activity", "error"])
+            let erroredEntries = Self.kinds(session.listEntries())
+            #expect(erroredEntries == stoppedEntries + ["user Third.", "activity", "error", "files c.md"], "\(erroredEntries)")
+        }
+    }
+
+    @Test
+    func `sending Turn 2 keeps Turn 1 completed written file cards visible during the async pre-write executing window`() async throws {
+        // Part 1: Direct transient-window check right after `notePreExecutionMessages` + `isExecuting = true`
+        // before Turn 2's user message has been appended.
+        try await withTemporarySession { session in
+            session.addUser("Build summary.")
+            let firstTool = session.addTool("flowdown_script")
+            session.addAttachments([Self.file("summary.md")], to: firstTool)
+            session.addAssistant("Here is summary.md.")
+
+            let completedTurn1 = ["user Build summary.", "activity", "reply Here is summary.md.", "files summary.md"]
+            #expect(Self.kinds(session.listEntries(isExecuting: false)) == completedTurn1)
+
+            // Simulate Turn 2 send starting: `notePreExecutionMessages()` runs before `markSessionExecuting`.
+            // While `writeUserMessage` is still async-writing Turn 2's user message, `isExecuting` is true
+            // while `messages` still ends on Turn 1's completed reply.
+            session.notePreExecutionMessages()
+            let preWriteEntries = session.listEntries(isExecuting: true)
+            #expect(Self.kinds(preWriteEntries) == completedTurn1, "Turn 1 written-file card must not flash away before Turn 2 user message lands: \(Self.kinds(preWriteEntries))")
+            #expect(preWriteEntries.compactMap(\.aiReply).last?.isStreaming == false, "Turn 1 completed reply must not flip to isStreaming")
+
+            // Once Turn 2 writes its user message and creates a new written file, Turn 1's card stays visible
+            // while Turn 2's new written-file card remains deferred until Turn 2 completes.
+            session.addUser("Follow-up.")
+            let secondTool = session.addTool("flowdown_script")
+            session.addAttachments([Self.file("report.md")], to: secondTool)
+            session.addAssistant("Working on report.")
+            #expect(Self.kinds(session.listEntries(isExecuting: true)) == completedTurn1 + ["user Follow-up.", "activity", "reply Working on report."])
+
+            // Turn 2 finishes: `clearPreExecutionMessages()` + `isExecuting = false` reveals Turn 2's card.
+            session.clearPreExecutionMessages()
+            #expect(Self.kinds(session.listEntries(isExecuting: false)) == completedTurn1 + ["user Follow-up.", "activity", "reply Working on report.", "files report.md"])
+        }
+
+        // Part 2: End-to-end `FDConvSession` check observing every messages/execution update across Turn 2 send.
+        typealias W = FDConvWrittenFileTests
+        typealias Script = FDConvSessionTests.Script
+        let script = try Script([
+            .stream(W.running(W.adding("summary.md", "# Summary"))),
+            .stream(Script.text("Turn 1 done.")),
+            .held([Script.chunk(["role": "assistant", "content": "Turn 2 streaming"])], then: [Script.chunk([:], finish: "stop"), Script.done]),
+        ])
+        try await FDConvSessionTests.run(tools: [W.tool], script: script) { h in
+            try await h.sendAndWait("Write summary.", tools: true)
+            let listView = MessageListView()
+            listView.session = h.session
+
+            let beforeTurn2 = Self.kinds(listView.entries(from: h.session.messages, isExecuting: false))
+            #expect(beforeTurn2.contains("files summary.md"), "\(beforeTurn2)")
+
+            var observedKinds: [[String]] = []
+            let cancellable = h.session.messagesDidChange.sink { messages, _ in
+                let executing = ConversationSessionManager.shared.isSessionExecuting(h.session.id)
+                observedKinds.append(Self.kinds(listView.entries(from: messages, isExecuting: executing)))
+            }
+            let execCancellable = ConversationSessionManager.shared.executingSessionsPublisher
+                .map { $0.contains(h.session.id) }
+                .removeDuplicates()
+                .sink { executing in
+                    observedKinds.append(Self.kinds(listView.entries(from: h.session.messages, isExecuting: executing)))
+                }
+            defer {
+                cancellable.cancel()
+                execCancellable.cancel()
+            }
+
+            let finished = h.send("Second turn.", tools: true)
+            try await ConvTest.waitUntil(timeout: .seconds(30)) {
+                h.session.messages.contains { $0.role == .assistant && $0.document.contains("Turn 2 streaming") }
+            }
+            h.script.release()
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
+            try await h.settle()
+
+            #expect(!observedKinds.isEmpty)
+            for snapshot in observedKinds {
+                #expect(snapshot.contains("files summary.md"), "summary.md flashed hidden in snapshot: \(snapshot)")
+            }
         }
     }
 

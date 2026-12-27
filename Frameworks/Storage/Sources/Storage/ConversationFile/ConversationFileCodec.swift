@@ -251,7 +251,7 @@ public enum ConversationFileWriter {
     /// A compaction that breaks a format rule is never written (`ConversationTree.compactionProblem`): checked against
     /// the path the entry hangs on.
     static func validate(_ entry: ConversationEntry, in file: Data) throws {
-        guard case let .compaction(compaction) = entry.body else { return }
+        guard let compaction = entry.decodedCompaction else { return }
         let tree = ConversationTree(data: file)
         if let problem = ConversationTree.compactionProblem(compaction, before: tree.path(to: entry.parentId)[...]) { throw problem }
     }
@@ -268,7 +268,7 @@ public enum ConversationFileWriter {
     }
 
     public static func append(_ entry: ConversationEntry, toFileAt url: URL) throws {
-        if case .compaction = entry.body { try validate(entry, in: Data(contentsOf: url)) }
+        if entry.decodedCompaction != nil { try validate(entry, in: Data(contentsOf: url)) }
         try append(ConversationLine(encoding: entry), toFileAt: url)
     }
 

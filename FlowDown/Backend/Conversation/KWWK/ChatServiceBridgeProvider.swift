@@ -1,5 +1,8 @@
 import ChatClientKit
 import Foundation
+#if canImport(FoundationModels)
+    import FoundationModels
+#endif
 import KWWKAI
 import Storage
 
@@ -75,8 +78,10 @@ struct ChatServiceBridgeProvider: APIProvider {
         if capabilities.contains(.visual) { input.append(.image) }
         if capabilities.contains(.auditory) { input.append(.audio) }
         // kwwk keeps 5 images for a provider it does not know before the provider sees the context; today sends them all.
+        // Reserve proportional output headroom (window / 4) so 4k Apple Intelligence and 8k MLX compact cleanly.
         var compat = ModelCompat()
         compat.maxImagesPerRequest = Int.max
+        compat.omitsAutomaticOutputLimit = true
         return KWWKAI.Model(id: identifier, name: identifier, api: apiName, provider: scope.rawValue, input: input, contextWindow: contextWindow, compat: compat)
     }
 
@@ -129,12 +134,40 @@ struct ChatServiceBridgeProvider: APIProvider {
     }
 
     /// What today's session shows for a failed request (`doInfereExecute`): for Private Cloud Compute its explanation when
-    /// it has one, otherwise the error's description, trimmed. Never retried.
+    /// it has one, context-overflow classification for FoundationModels `exceededContextWindowSize`, otherwise the error's
+    /// description, trimmed. Never retried.
     func failure(for error: any Error) -> ProviderFailure {
         if scope == .privateCloudCompute, let text = PrivateCloudComputeCenter.shared.failureText(from: error) {
             return ProviderFailure(message: text, providerCode: Self.privateCloudComputeFailureCode, shouldRetry: false)
         }
-        return ProviderFailure(message: error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines), shouldRetry: false)
+        let message = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        if Self.isContextWindowOverflow(error, message: message) {
+            return ProviderFailure(
+                message: message.nilIfEmpty ?? KWWKContextPolicy.overflowErrorMessage,
+                providerCode: KWWKContextPolicy.overflowProviderCode,
+                shouldRetry: false,
+            )
+        }
+        return ProviderFailure(message: message, shouldRetry: false)
+    }
+
+    private static func isContextWindowOverflow(_ error: any Error, message: String) -> Bool {
+        #if canImport(FoundationModels)
+            if #available(iOS 26.0, macCatalyst 26.0, *),
+               let genError = error as? LanguageModelSession.GenerationError,
+               case .exceededContextWindowSize = genError
+            {
+                return true
+            }
+        #endif
+        let reflected = String(reflecting: error)
+        if reflected.localizedCaseInsensitiveContains("exceededContextWindowSize")
+            || reflected.localizedCaseInsensitiveContains("exceeded context window")
+        {
+            return true
+        }
+        return message.localizedCaseInsensitiveContains("exceededContextWindowSize")
+            || message.localizedCaseInsensitiveContains("exceeded context window")
     }
 
     /// Whether a failed turn carries the Private Cloud Compute explanation (shown as a hint, as today).

@@ -16,6 +16,7 @@ public enum ConversationFileFormat {
         public static let hint = "flowdown.hint"
         public static let meta = "flowdown.meta"
         public static let select = "flowdown.select"
+        public static let compaction = "flowdown.compaction"
         /// A legacy toolHint or webSearch row that has a result but no call (no `tool_request`): shown as a folded step
         /// exactly as today, never sent (pi's plain `custom` entries are not part of the context either). See
         /// `LegacyConversationConverter.Builder.appendLegacyStep` for the `data` fields.
@@ -513,25 +514,60 @@ public struct ConversationCompaction: Codable, Hashable, Sendable {
     public var summary: String
     public var firstKeptEntryId: String
     public var tokensBefore: Int64
+    public var tokensAfter: Int64?
     public var details: ConversationJSON?
     public var usage: PIUsage?
     public var fromHook: Bool?
     public var systemMessage: PISystemMessage
 
-    public init(summary: String, firstKeptEntryId: String, tokensBefore: Int64, systemMessage: PISystemMessage) {
+    public init(
+        summary: String,
+        firstKeptEntryId: String,
+        tokensBefore: Int64,
+        tokensAfter: Int64? = nil,
+        systemMessage: PISystemMessage,
+        details: ConversationJSON? = nil,
+        usage: PIUsage? = nil,
+        fromHook: Bool? = nil,
+    ) {
         self.summary = summary
         self.firstKeptEntryId = firstKeptEntryId
         self.tokensBefore = tokensBefore
+        self.tokensAfter = tokensAfter
+        self.details = details
+        self.usage = usage
+        self.fromHook = fromHook
         self.systemMessage = systemMessage
     }
 
-    private enum CodingKeys: String, CodingKey { case summary, firstKeptEntryId, tokensBefore, details, usage, fromHook, systemMessage }
+    public init(
+        summary: String,
+        firstKeptEntryId: String,
+        tokensBefore: Int64,
+        systemMessage: PISystemMessage,
+        tokensAfter: Int64?,
+        details: ConversationJSON? = nil,
+        usage: PIUsage? = nil,
+        fromHook: Bool? = nil,
+    ) {
+        self.summary = summary
+        self.firstKeptEntryId = firstKeptEntryId
+        self.tokensBefore = tokensBefore
+        self.tokensAfter = tokensAfter
+        self.details = details
+        self.usage = usage
+        self.fromHook = fromHook
+        self.systemMessage = systemMessage
+    }
+
+    private enum CodingKeys: String, CodingKey { case summary, firstKeptEntryId, tokensBefore, tokensAfter, details, usage, fromHook, systemMessage }
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         summary = try container.decode(String.self, forKey: .summary)
         firstKeptEntryId = try container.decode(String.self, forKey: .firstKeptEntryId)
         tokensBefore = try container.decode(Int64.self, forKey: .tokensBefore)
+        tokensAfter = try container.decodeIfPresent(Int64.self, forKey: .tokensAfter)
         details = try container.decodeIfPresent(ConversationJSON.self, forKey: .details)
         usage = try container.decodeIfPresent(PIUsage.self, forKey: .usage)
         fromHook = try container.decodeIfPresent(Bool.self, forKey: .fromHook)
@@ -547,6 +583,7 @@ public struct ConversationCompaction: Codable, Hashable, Sendable {
         try container.encode(summary, forKey: .summary)
         try container.encode(firstKeptEntryId, forKey: .firstKeptEntryId)
         try container.encode(tokensBefore, forKey: .tokensBefore)
+        try container.encodeIfPresent(tokensAfter, forKey: .tokensAfter)
         try container.encodeIfPresent(details, forKey: .details)
         try container.encodeIfPresent(usage, forKey: .usage)
         try container.encodeIfPresent(fromHook, forKey: .fromHook)
@@ -742,6 +779,27 @@ public struct ConversationEntry: Hashable, Sendable, Codable {
         case let .custom(customType, _): customType
         case let .customMessage(value): value.customType
         default: nil
+        }
+    }
+
+    /// True when this entry is a FlowDown `flowdown.compaction` custom entry (distinct from native pi `compaction`).
+    public var isFlowDownCompaction: Bool {
+        if case let .custom(customType, _) = body, customType == ConversationFileFormat.CustomType.compaction {
+            return true
+        }
+        return false
+    }
+
+    /// Decoded compaction payload for either a native pi `compaction` entry or a valid `flowdown.compaction` custom entry.
+    public var decodedCompaction: ConversationCompaction? {
+        switch body {
+        case let .compaction(compaction):
+            return compaction
+        case let .custom(customType, data) where customType == ConversationFileFormat.CustomType.compaction:
+            guard let data else { return nil }
+            return try? ConversationJSONCoding.decode(ConversationCompaction.self, from: data)
+        default:
+            return nil
         }
     }
 }

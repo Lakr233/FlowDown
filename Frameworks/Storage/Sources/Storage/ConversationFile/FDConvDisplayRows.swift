@@ -51,12 +51,14 @@ public enum FDConvDisplayRows {
     /// The rows of the branch that ends at `leafId` (the active branch when nil).
     /// - Parameters:
     ///   - emptyMessage: the app's "Empty message." in the app language.
+    ///   - compactionMessage: the app's "Context automatically compacted." in the app language.
     ///   - attachmentData: the package's bytes by `fd.file`.
     public static func rows(
         of tree: ConversationTree,
         conversationId: String,
         leafId: String? = nil,
         emptyMessage: String = "Empty message.",
+        compactionMessage: String = "Context automatically compacted.",
         attachmentData: (String) -> Data?
     ) -> Rows {
         var rows = Rows()
@@ -114,6 +116,10 @@ public enum FDConvDisplayRows {
                 let row = makeRow(id: entry.id, conversationId: conversationId, role: hintRole(data), creation: creation)
                 row.document = data?["text"]?.stringValue ?? ""
                 rows.messages.append(row)
+            } else if entry.decodedCompaction != nil {
+                let row = makeRow(id: entry.id, conversationId: conversationId, role: .compaction, creation: creation)
+                row.document = compactionMessage
+                rows.messages.append(row)
             }
         }
         return rows
@@ -132,8 +138,11 @@ public enum FDConvDisplayRows {
             }
         }
         if let step = item.legacyStep { return legacyStepRole(step) }
-        guard case let .custom(customType, data) = item.entry.body, customType == ConversationFileFormat.CustomType.hint else { return nil }
-        return hintRole(data)
+        if case let .custom(customType, data) = item.entry.body, customType == ConversationFileFormat.CustomType.hint {
+            return hintRole(data)
+        }
+        if item.entry.decodedCompaction != nil { return .compaction }
+        return nil
     }
 
     /// Whether `blocks` carry any attachment block (image, audio, or document).

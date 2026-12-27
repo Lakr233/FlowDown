@@ -450,33 +450,38 @@ struct FDConvActionsTests {
         }
     }
 
-    /// Today's context cut on the 6.0 path: a request that does not fit leaves out the oldest turns, and today's hint
-    /// is written once (the prompt cache reset hint, as the cut request no longer starts with the one before it); the
-    /// next requests keep the same cut, so each extends the one before.
+    /// Auto-compaction on the 6.0 path: once the conversation reaches 80% of the 4k context window, a `flowdown.compaction`
+    /// record is persisted with a `.compaction` row (and no redundant prompt-cache reset hint), earlier raw turns are
+    /// replaced by `<previous-session-summary>` on the wire while full UI history stays intact, and subsequent turns
+    /// extend the compacted prefix cleanly.
     @Test @MainActor
-    func `context cut: the oldest turns are left out, one hint, and the requests after it keep the cut`() async throws {
+    func `auto-compaction: earlier turns compact once at 80% with one compaction row and later requests keep the prefix`() async throws {
         try await S.run(context: .short_4k, script: Script([])) { h in
             let filler = String(repeating: "lorem ipsum dolor sit amet consectetur ", count: 120)
-            let hint = PromptCacheResetReason.contextTrimmed.hintText
-            var cutAt: Int?
-            for turn in 1 ... 8 where cutAt == nil {
+            let compactedRow = "compaction \(KWWKContextPolicy.compactedHintText)"
+            var compactedTurn: Int?
+            for turn in 1 ... 8 where compactedTurn == nil {
                 try await h.sendAndWait("Turn \(turn).\n\(filler)")
-                if h.rows.contains("hint \(hint)") { cutAt = turn - 1 }
+                if h.rows.contains(compactedRow) { compactedTurn = turn }
             }
-            let cut = try #require(cutAt, "no cut in 8 turns of ~1000 tokens with a 4k context")
-            let bodies = h.script.bodies
-            for (earlier, later) in zip(bodies.prefix(cut), bodies.prefix(cut).dropFirst()) {
-                #expect(Self.extends(Self.sent(later), Self.sent(earlier)), "before the cut each request extends the one before")
+            let turnIndex = try #require(compactedTurn, "no auto-compaction in 8 turns of ~1000 tokens with a 4k context")
+            let liveBodies = h.script.bodies.filter { !String(decoding: $0, as: UTF8.self).contains("<conversation_records_jsonl>") }
+            let cut = turnIndex - 1
+            for (earlier, later) in zip(liveBodies.prefix(cut), liveBodies.prefix(cut).dropFirst()) {
+                #expect(Self.extends(Self.sent(later), Self.sent(earlier)), "before compaction each live request extends the one before")
             }
-            let users = Self.userTexts(bodies[cut])
-            #expect(!users.contains { $0.contains("Turn 1.") } && users.last?.contains("Turn \(cut + 1).") == true, "\(users.map { $0.prefix(40) })")
-            #expect(h.records.contains("hint \(hint)"))
+            let users = Self.userTexts(liveBodies[cut])
+            #expect(users.first?.contains("<previous-session-summary>") == true, "\(users.map { $0.prefix(40) })")
+            #expect(!users.contains { $0.contains("Turn 1.") } && users.last?.contains("Turn \(turnIndex).") == true, "\(users.map { $0.prefix(40) })")
+            #expect(h.records.contains("compaction"))
+            #expect(h.session.messages.filter { $0.role == .hint }.isEmpty, "compaction suppresses redundant cache-reset hint: \(h.rows)")
+            #expect(h.rows.contains { $0.hasPrefix("user Turn 1.") }, "UI preserves full history")
 
             try await h.sendAndWait("Short.")
             try await h.sendAndWait("Shorter.")
-            #expect(h.rows.filter { $0 == "hint \(hint)" }.count == 1, "one hint: the cut is kept")
-            let after = h.script.bodies.suffix(3).map(Self.sent)
-            #expect(Self.extends(after[1], after[0]) && Self.extends(after[2], after[1]), "the requests after the cut keep its prefix")
+            #expect(h.rows.filter { $0 == compactedRow }.count == 1, "one compaction row: the compacted prefix is kept")
+            let afterLive = h.script.bodies.filter { !String(decoding: $0, as: UTF8.self).contains("<conversation_records_jsonl>") }.suffix(3).map(Self.sent)
+            #expect(Self.extends(afterLive[1], afterLive[0]) && Self.extends(afterLive[2], afterLive[1]), "the requests after compaction keep its prefix")
             #expect(h.databaseRows.messages == 0)
         }
     }
