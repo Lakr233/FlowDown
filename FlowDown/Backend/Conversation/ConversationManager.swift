@@ -96,17 +96,54 @@ class ConversationManager: NSObject {
         return drafts
     }
 
+    /// Staged large-text filenames currently referenced by any draft or unwritten message.
+    var referencedStagedLargeTextFiles: Set<String> {
+        var names: Set<String> = []
+        for draft in temporaryEditorObjects.values {
+            for attachment in draft.attachments {
+                if let staged = attachment.stagedFileName, !staged.isEmpty { names.insert(staged) }
+            }
+        }
+        for pending in unwrittenMessages {
+            for attachment in pending.object.attachments {
+                if let staged = attachment.stagedFileName, !staged.isEmpty { names.insert(staged) }
+            }
+        }
+        return names
+    }
+
+    private func cleanupUnreferencedStagedFiles(candidates: Set<String>) {
+        guard !candidates.isEmpty else { return }
+        let referenced = referencedStagedLargeTextFiles
+        for name in candidates where !referenced.contains(name) {
+            LargeTextAttachmentStaging.remove(fileName: name)
+        }
+    }
+
+    private static func stagedFileNames(in object: RichEditorView.Object?) -> Set<String> {
+        guard let object else { return [] }
+        return Set(object.attachments.compactMap { $0.stagedFileName?.nilIfEmpty })
+    }
+
     func getRichEditorObject(identifier: Conversation.ID) -> RichEditorView.Object? { temporaryEditorObjects[identifier] }
-    func setRichEditorObject(identifier: Conversation.ID, _ object: RichEditorView.Object?) { temporaryEditorObjects[identifier] = object }
+    func setRichEditorObject(identifier: Conversation.ID, _ object: RichEditorView.Object?) {
+        let previous = Self.stagedFileNames(in: temporaryEditorObjects[identifier])
+        temporaryEditorObjects[identifier] = object
+        cleanupUnreferencedStagedFiles(candidates: previous)
+    }
     func clearRichEditorObject() {
+        let previous = referencedStagedLargeTextFiles
         temporaryEditorObjects.removeAll()
         unwrittenMessages.removeAll()
+        cleanupUnreferencedStagedFiles(candidates: previous)
     }
 
     /// Drops what was written and not sent in these conversations.
     func forgetUnsent(in isIncluded: (Conversation.ID) -> Bool) {
+        let previous = referencedStagedLargeTextFiles
         temporaryEditorObjects = temporaryEditorObjects.filter { !isIncluded($0.key) }
         unwrittenMessages.removeAll { isIncluded($0.conversation) }
+        cleanupUnreferencedStagedFiles(candidates: previous)
     }
 
     /// Until `forgetUnwrittenMessage` is called with what this returns. On the main thread.
@@ -119,7 +156,14 @@ class ConversationManager: NSObject {
     /// One that goes back to the composer still does.
     func forgetUnwrittenMessage(_ id: UUID?) {
         guard let index = unwrittenMessages.firstIndex(where: { $0.id == id && !$0.goesBack }) else { return }
-        putBackMessages(of: unwrittenMessages.remove(at: index).conversation)
+        let removed = unwrittenMessages.remove(at: index)
+        putBackMessages(of: removed.conversation)
+        let candidates = Self.stagedFileNames(in: removed.object)
+        guard !candidates.isEmpty else { return }
+        // Defer one main-queue turn so `FDConvSession.restoreComposer`'s async restore runs first on failed/cancelled sends.
+        DispatchQueue.main.async { [weak self] in
+            self?.cleanupUnreferencedStagedFiles(candidates: candidates)
+        }
     }
 
     func dataAreaSwitchBegins() {

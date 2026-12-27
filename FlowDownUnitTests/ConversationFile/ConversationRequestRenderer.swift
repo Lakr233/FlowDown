@@ -244,6 +244,11 @@ struct ConversationRequestRenderer {
                 id: fd["id"]?.stringValue.flatMap(UUID.init(uuidString:)) ?? UUID(), type: type, name: fd["name"]?.stringValue ?? "",
                 previewImage: preview, imageRepresentation: type == .text ? Data() : file, textRepresentation: text,
                 storageSuffix: fd["storageSuffix"]?.stringValue ?? "",
+                isTruncated: fd["truncated"]?.boolValue ?? false,
+                totalLines: fd["totalLines"]?.int64Value.map(Int.init),
+                totalCharacters: fd["totalCharacters"]?.int64Value.map(Int.init),
+                originalByteCount: fd["bytes"]?.int64Value,
+                conversationFile: fd["conversationFile"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 },
             )
         }
     }

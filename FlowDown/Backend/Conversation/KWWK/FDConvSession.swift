@@ -249,6 +249,10 @@ final class FDConvSession: @unchecked Sendable {
     var unwrittenNoticeId: Row.ID { "\(conversationId).unwritten" }
     /// Rows other features added that are not in the file yet (see `save()`).
     private var pending: [Row.ID: Pending] = [:]
+    /// Serial FIFO chain for `write(_:files:)` calls that must persist large-text originals into `files/` before appending JSONL.
+    private var pendingAsyncRowWrites: (id: UUID, task: Task<Void, Never>)?
+    /// Rows currently queued in `pendingAsyncRowWrites` so an intervening `rebuild()` keeps them in `tail` without flicker.
+    private var inFlightAsyncRowIDs: Set<Row.ID> = []
     /// The send in progress: set while `perform` runs. Sends never overlap (`send`); the agent's events go to the turn
     /// they were sent for, never to this.
     private var turn: Turn?
@@ -1530,7 +1534,11 @@ final class FDConvSession: @unchecked Sendable {
         // progress not written yet (the reply being received, a tool running), which a rebuild mid-send must not drop
         // (review item 13).
         let running = turn.map { !$0.ended } ?? false
-        tail.removeAll { row in pending[row.objectId] == nil && !(running && tree.entry(id: row.objectId) == nil) }
+        tail.removeAll { row in
+            pending[row.objectId] == nil
+                && !inFlightAsyncRowIDs.contains(row.objectId)
+                && !(running && tree.entry(id: row.objectId) == nil)
+        }
         let kept = Set(tail.map(\.objectId))
         tailAttachments = tailAttachments.filter { kept.contains($0.key) }
         show()
@@ -1641,6 +1649,49 @@ final class FDConvSession: @unchecked Sendable {
         missingAttachments.remove(name)
         rebuild()
         return .here(session?.attachments(for: messageID).lazy.compactMap(\.editorAttachment).first { $0.id == item.id })
+    }
+
+    /// Resolves `<package>/files/<conversationFile>` for a truncated text attachment after draining any pending
+    /// File Provider edits (O(1) no-op when not in iCloud mode or when no requests wait). Triggers iCloud download
+    /// and returns nil if the file is currently an evicted placeholder so callers fall back gracefully.
+    @MainActor
+    func resolveConversationFileURL(for item: AttachmentsBar.Item) async -> URL? {
+        guard item.type == .text, let relativePath = item.conversationFile, !relativePath.isEmpty else { return nil }
+        await FilesRequestRunner.shared.drainPendingRequests(waitingAtMost: 2)
+        guard !isOpening, openError == nil, !store.isClosed else { return nil }
+        guard let url = store.conversationFileURLIfPresent(relativePath: relativePath) else { return nil }
+        let status = await Task.detached {
+            DataAreaItems.withoutMaterializing { DataAreaItems.status(of: url) }
+        }.value
+        switch status {
+        case .downloaded:
+            return url
+        case .notDownloaded:
+            Task.detached { try? DataAreaRegistry.area(containing: url)?.startDownloading(url) }
+            return nil
+        case .missing:
+            return nil
+        }
+    }
+
+    /// Synchronous fast-path resolution when no iCloud File Provider requests are pending.
+    @MainActor
+    func resolveConversationFileURLIfImmediate(for item: AttachmentsBar.Item) -> URL? {
+        guard item.type == .text, let relativePath = item.conversationFile, !relativePath.isEmpty else { return nil }
+        guard !isOpening, openError == nil, !store.isClosed else { return nil }
+        guard let url = store.conversationFileURLIfPresent(relativePath: relativePath) else { return nil }
+        let status = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: url) }
+        return status == .downloaded ? url : nil
+    }
+
+    /// Waits for any queued asynchronous `write(_:files:)` calls (such as Shortcut persistence of large attachments)
+    /// to finish writing their files and appending their JSONL records.
+    @MainActor
+    func waitForPendingRowWrites() async {
+        while let current = pendingAsyncRowWrites {
+            await current.task.value
+            if pendingAsyncRowWrites?.id == current.id { break }
+        }
     }
 
     /// The same for a file of a previous version of `messageID` (`versionAttachments`), whose records have no rows.
@@ -2193,6 +2244,47 @@ final class FDConvSession: @unchecked Sendable {
             afterOpening.append(.writeRow(row, files))
             return
         }
+        let needsConversationFileWrite = row.role == .user && files.contains {
+            $0.type == .text && $0.isTruncated && ($0.stagedFileName != nil || $0.conversationFile != nil)
+        }
+        if pendingAsyncRowWrites != nil || needsConversationFileWrite {
+            let previous = pendingAsyncRowWrites?.task
+            let writeID = UUID()
+            inFlightAsyncRowIDs.insert(row.objectId)
+            let task = Task { @MainActor [weak self] in
+                await previous?.value
+                await self?.writeRowWithConversationFiles(row, files: files)
+                if let self, pendingAsyncRowWrites?.id == writeID {
+                    pendingAsyncRowWrites = nil
+                }
+            }
+            pendingAsyncRowWrites = (writeID, task)
+            return
+        }
+        appendRowRecord(row, files: files)
+    }
+
+    @MainActor
+    private func writeRowWithConversationFiles(_ row: Row, files: [RichEditorView.Object.Attachment]) async {
+        defer { inFlightAsyncRowIDs.remove(row.objectId) }
+        if isOpening { await waitUntilOpen() }
+        guard !isDeleted, !store.isClosed else { return }
+        guard row.role == .user, !files.isEmpty else {
+            appendRowRecord(row, files: files)
+            inFlightAsyncRowIDs.remove(row.objectId)
+            rebuild()
+            return
+        }
+        let prepared = (try? await storeLargeTextConversationFiles(in: files, throwsOnError: false))
+            ?? (attachments: files, wroteConversationFile: false, stagedFileNames: [])
+        appendRowRecord(row, files: prepared.attachments)
+        if prepared.wroteConversationFile { notifyConversationFilesChanged() }
+        LargeTextAttachmentStaging.removeIfUnreferenced(prepared.stagedFileNames)
+        inFlightAsyncRowIDs.remove(row.objectId)
+        rebuild()
+    }
+
+    private func appendRowRecord(_ row: Row, files: [RichEditorView.Object.Attachment]) {
         let ms = Self.now()
         let body: ConversationEntryBody
         switch row.role {
@@ -2216,6 +2308,52 @@ final class FDConvSession: @unchecked Sendable {
             return
         }
         append(FDConvStore.Record(id: row.objectId, parentId: nextParent, body: body), in: turn)
+    }
+
+    @MainActor
+    private func storeLargeTextConversationFiles(
+        in attachments: [RichEditorView.Object.Attachment],
+        throwsOnError: Bool,
+    ) async throws -> (attachments: [RichEditorView.Object.Attachment], wroteConversationFile: Bool, stagedFileNames: [String]) {
+        var updatedAttachments: [RichEditorView.Object.Attachment] = []
+        updatedAttachments.reserveCapacity(attachments.count)
+        var wroteConversationFile = false
+        var stagedFileNames: [String] = []
+        for attachment in attachments {
+            var updated = attachment
+            if updated.type == .text, updated.isTruncated {
+                if let stagedName = updated.stagedFileName, !stagedName.isEmpty {
+                    stagedFileNames.append(stagedName)
+                    if let stagedURL = LargeTextAttachmentStaging.existingFileURL(for: stagedName) {
+                        let preferred = LargeTextAttachmentProcessor.preferredConversationFileName(for: updated)
+                        do {
+                            let storedName = try await store.storeConversationFileWaitingForFile(from: stagedURL, preferredName: preferred)
+                            updated.conversationFile = storedName
+                            updated.stagedFileName = nil
+                            wroteConversationFile = true
+                        } catch {
+                            if throwsOnError { throw error }
+                            Logger.app.errorFile("[KWWK] cannot store large text attachment into files/: \(error.logCode)")
+                            updated.conversationFile = nil
+                            updated.stagedFileName = nil
+                        }
+                    } else if let existing = updated.conversationFile, !existing.isEmpty,
+                              store.conversationFileURLIfPresent(relativePath: existing) != nil
+                    {
+                        updated.stagedFileName = nil
+                    } else {
+                        updated.stagedFileName = nil
+                        updated.conversationFile = nil
+                    }
+                } else if let existing = updated.conversationFile, !existing.isEmpty {
+                    if store.conversationFileURLIfPresent(relativePath: existing) == nil {
+                        updated.conversationFile = nil
+                    }
+                }
+            }
+            updatedAttachments.append(updated)
+        }
+        return (updatedAttachments, wroteConversationFile, stagedFileNames)
     }
 
     // MARK: Writing
@@ -2328,9 +2466,16 @@ final class FDConvSession: @unchecked Sendable {
             )
             return .text(PITextContent(text: "", fd: fd))
         case .text:
+            let textBytes = Data(attachment.textRepresentation.utf8)
             let fd = BlockFD(
-                kind: "document", file: fileName(Data(attachment.textRepresentation.utf8), ConversationAttachmentFile.text),
-                preview: preview, name: attachment.name, id: id, storageSuffix: suffix,
+                kind: "document", file: fileName(textBytes, ConversationAttachmentFile.text),
+                preview: preview, name: attachment.name,
+                bytes: attachment.isTruncated ? (attachment.originalByteCount ?? Int64(textBytes.count)) : nil,
+                id: id, storageSuffix: suffix,
+                conversationFile: attachment.conversationFile,
+                truncated: attachment.isTruncated ? true : nil,
+                totalLines: attachment.isTruncated ? attachment.totalLines : nil,
+                totalCharacters: attachment.isTruncated ? attachment.totalCharacters : nil,
             )
             return .text(PITextContent(text: "", fd: fd))
         }
@@ -2343,6 +2488,8 @@ final class FDConvSession: @unchecked Sendable {
                 id: object.id.uuidString, messageId: rowId, type: object.type.rawValue, name: object.name, previewImageData: object.previewImage,
                 imageRepresentation: object.imageRepresentation, representedDocument: object.textRepresentation, storageSuffix: object.storageSuffix,
                 creation: creation,
+                conversationFile: object.conversationFile, isTruncated: object.isTruncated,
+                totalLines: object.totalLines, totalCharacters: object.totalCharacters, originalByteCount: object.originalByteCount,
             )
         }
     }
@@ -2499,6 +2646,7 @@ final class FDConvSession: @unchecked Sendable {
 
     @MainActor
     private func perform(modelID: ModelManager.ModelIdentifier, object: RichEditorView.Object, message: UUID?, retrying: String?) async {
+        await waitForPendingRowWrites()
         guard let session else { return }
         let turn = Turn(modelID: modelID)
         turn.unwrittenMessage = message
@@ -2844,9 +2992,11 @@ final class FDConvSession: @unchecked Sendable {
         _ text: String, attachments: [RichEditorView.Object.Attachment], timestamp: String, placement: ConversationSystemPromptBuilder.ContextPlacement,
         dependencies: ConversationSystemPromptBuilder.Dependencies, turn: Turn,
     ) async throws {
+        let prepared: (attachments: [RichEditorView.Object.Attachment], wroteConversationFile: Bool, stagedFileNames: [String])
         var blocks: [PIContentBlock] = []
         do {
-            for attachment in attachments {
+            prepared = try await storeLargeTextConversationFiles(in: attachments, throwsOnError: true)
+            for attachment in prepared.attachments {
                 blocks.append(try await storedAttachmentBlockWaitingForFile(attachment))
             }
         } catch { throw UnsavedMessage(underlying: error) }
@@ -2863,11 +3013,13 @@ final class FDConvSession: @unchecked Sendable {
         do { try await store.appendWaitingForFile([record], keepingLastLineOnActiveBranch: false) } catch {
             throw UnsavedMessage(underlying: error)
         }
+        if prepared.wroteConversationFile { notifyConversationFilesChanged() }
         ConversationManager.shared.forgetUnwrittenMessage(turn.unwrittenMessage)
+        LargeTextAttachmentStaging.removeIfUnreferenced(prepared.stagedFileNames)
         turn.parentId = record.id
         turn.written.append(record.id)
         tail.append(row)
-        if !attachments.isEmpty { tailAttachments[row.objectId] = displayAttachments(attachments, rowId: row.objectId, creation: row.creation) }
+        if !prepared.attachments.isEmpty { tailAttachments[row.objectId] = displayAttachments(prepared.attachments, rowId: row.objectId, creation: row.creation) }
         show(sent: row)
     }
 

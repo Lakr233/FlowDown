@@ -14,6 +14,7 @@ struct MessageAttachmentMenuContext {
     /// Without it the menu does not offer it.
     var onAddToInput: (@MainActor (AttachmentsBar.Item) -> Void)?
     var findFile: (@MainActor (AttachmentsBar.Item) async -> FDConvSession.LateAttachment)?
+    var resolveConversationFile: (@MainActor (AttachmentsBar.Item) async -> URL?)? = nil
     var viewControllerProvider: @MainActor () -> UIViewController?
 
     /// Gives `body` the attachment with its file. One the rows show without its file is looked for first; while that is in
@@ -248,14 +249,59 @@ enum MessageMenuExecutor {
     /// Takes a sent message back into the composer, in place of what is there.
     private static func redoEditing(_ messageID: Message.ID, of session: ConversationSession, in editor: RichEditorView) {
         guard !isSessionReadOnly(session), let message = session.message(for: messageID) else { return }
-        let attachments = session.attachments(for: messageID).compactMap(\.editorAttachment).map {
-            RichEditorView.Object.Attachment(
-                type: $0.type,
-                name: $0.name,
-                previewImage: $0.previewImage,
-                imageRepresentation: $0.imageRepresentation,
-                textRepresentation: $0.textRepresentation,
-                storageSuffix: $0.storageSuffix,
+        let rawAttachments = session.attachments(for: messageID).compactMap(\.editorAttachment)
+        let hasTruncated = rawAttachments.contains { $0.type == .text && $0.isTruncated }
+        let hasPendingFilesRequests = !(FilesCopyKeeper.shared.target?.requests.names().isEmpty ?? true)
+        if hasTruncated, hasPendingFilesRequests {
+            let composerID = editor.storage.id
+            Task { @MainActor [weak editor] in
+                await FilesRequestRunner.shared.drainPendingRequests(waitingAtMost: 2)
+                guard let editor, editor.storage.id == composerID else { return }
+                finishRedoEditing(messageID: messageID, message: message, rawAttachments: rawAttachments, of: session, in: editor)
+            }
+            return
+        }
+        finishRedoEditing(messageID: messageID, message: message, rawAttachments: rawAttachments, of: session, in: editor)
+    }
+
+    private static func finishRedoEditing(
+        messageID: Message.ID,
+        message: Message,
+        rawAttachments: [RichEditorView.Object.Attachment],
+        of session: ConversationSession,
+        in editor: RichEditorView,
+    ) {
+        guard !isSessionReadOnly(session) else { return }
+        let attachments = rawAttachments.map { item -> RichEditorView.Object.Attachment in
+            if item.type == .text, item.isTruncated {
+                let sourceURL = session.engine?.resolveConversationFileURLIfImmediate(for: item)
+                    ?? LargeTextAttachmentStaging.existingFileURL(for: item.stagedFileName)
+                let stagedName = sourceURL.flatMap {
+                    try? LargeTextAttachmentStaging.stageCopy(of: $0, preferredName: item.name)
+                }
+                let preservedConversationFile: String? = stagedName != nil ? item.conversationFile : nil
+                return RichEditorView.Object.Attachment(
+                    type: .text,
+                    name: item.name,
+                    previewImage: item.previewImage,
+                    imageRepresentation: Data(),
+                    textRepresentation: item.textRepresentation,
+                    storageSuffix: item.storageSuffix,
+                    isTruncated: true,
+                    totalLines: item.totalLines,
+                    totalCharacters: item.totalCharacters,
+                    originalByteCount: item.originalByteCount,
+                    stagedFileName: stagedName,
+                    conversationFile: preservedConversationFile,
+                )
+            }
+            return RichEditorView.Object.Attachment(
+                type: item.type,
+                name: item.name,
+                previewImage: item.previewImage,
+                imageRepresentation: item.imageRepresentation,
+                textRepresentation: item.textRepresentation,
+                storageSuffix: item.storageSuffix,
             )
         }
         // A send that waits for those photos was for the draft that goes now.
@@ -264,6 +310,9 @@ enum MessageMenuExecutor {
         editor.refill(withText: message.document, attachments: attachments)
         session.noteResending(messageID)
         session.deleteCurrentAndAfter(messageIdentifier: messageID)
+        if attachments.contains(where: { $0.type == .text && $0.isTruncated }) {
+            editor.scheduleLargeTextToolAlertIfNeeded()
+        }
         Task { @MainActor in editor.focus() }
     }
 
@@ -427,15 +476,30 @@ enum MessageMenuExecutor {
             Indicator.present(title: "Copied", preset: .done, referencingView: anchorView)
 
         case .shareAttachment:
-            guard let anchor = anchorView ?? context.viewControllerProvider()?.view,
-                  let file = exportFile(for: attachment)
-            else { return }
-            DisposableExporter.make(files: [file], title: "Share")?
+            guard let anchor = anchorView ?? context.viewControllerProvider()?.view else { return }
+            if attachment.type == .text, attachment.isTruncated, let resolve = context.resolveConversationFile {
+                Task { @MainActor [weak anchor] in
+                    guard let anchor else { return }
+                    let fullURL = await resolve(attachment) ?? LargeTextAttachmentStaging.existingFileURL(for: attachment.stagedFileName)
+                    Self.shareExporter(for: attachment, fullFileURL: fullURL)?.run(anchor: anchor, mode: .text)
+                }
+                return
+            }
+            Self.shareExporter(for: attachment, fullFileURL: LargeTextAttachmentStaging.existingFileURL(for: attachment.stagedFileName))?
                 .run(anchor: anchor, mode: .text)
 
         case .exportAttachment:
             guard let anchor = anchorView ?? context.viewControllerProvider()?.view else { return }
-            exporter(for: attachment)?.run(anchor: anchor, mode: .file)
+            if attachment.type == .text, attachment.isTruncated, let resolve = context.resolveConversationFile {
+                Task { @MainActor [weak anchor] in
+                    guard let anchor else { return }
+                    let fullURL = await resolve(attachment) ?? LargeTextAttachmentStaging.existingFileURL(for: attachment.stagedFileName)
+                    Self.exporter(for: attachment, fullFileURL: fullURL)?.run(anchor: anchor, mode: .file)
+                }
+                return
+            }
+            exporter(for: attachment, fullFileURL: LargeTextAttachmentStaging.existingFileURL(for: attachment.stagedFileName))?
+                .run(anchor: anchor, mode: .file)
 
         case .addAttachmentToInput:
             guard !context.isFailedMigrationReadOnly else { return }
@@ -447,8 +511,31 @@ enum MessageMenuExecutor {
     }
 
     /// Saves the file where the user picks, and nowhere else: no copy in Exports.
-    static func exporter(for attachment: AttachmentsBar.Item) -> DisposableExporter? {
-        exportFile(for: attachment).flatMap { DisposableExporter.make(files: [$0], title: "Export Document", keepsPublicCopy: false) }
+    static func exporter(for attachment: AttachmentsBar.Item, fullFileURL: URL? = nil) -> DisposableExporter? {
+        if attachment.type == .text, attachment.isTruncated, let fullFileURL,
+           let streaming = DisposableExporter.make(
+               copyingFileAt: fullFileURL,
+               displayName: attachment.name,
+               title: "Export Document",
+               keepsPublicCopy: false,
+           )
+        {
+            return streaming
+        }
+        return exportFile(for: attachment).flatMap { DisposableExporter.make(files: [$0], title: "Export Document", keepsPublicCopy: false) }
+    }
+
+    static func shareExporter(for attachment: AttachmentsBar.Item, fullFileURL: URL? = nil) -> DisposableExporter? {
+        if attachment.type == .text, attachment.isTruncated, let fullFileURL,
+           let streaming = DisposableExporter.make(
+               copyingFileAt: fullFileURL,
+               displayName: attachment.name,
+               title: "Share",
+           )
+        {
+            return streaming
+        }
+        return exportFile(for: attachment).flatMap { DisposableExporter.make(files: [$0], title: "Share") }
     }
 
     // MARK: - Trace Search Source Actions

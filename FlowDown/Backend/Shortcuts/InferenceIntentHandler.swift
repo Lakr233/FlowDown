@@ -148,13 +148,28 @@ enum InferenceIntentHandler {
         }
         let shouldBuildAttachments = options.saveToConversation || includeAttachmentsInResult
         var attachmentsForConversation: [RichEditorView.Object.Attachment] = []
+        var handedOffAttachments = false
+        defer {
+            if !handedOffAttachments {
+                for attachment in attachmentsForConversation {
+                    LargeTextAttachmentStaging.remove(fileName: attachment.stagedFileName)
+                }
+            }
+        }
         var contentParts: [ChatRequestBody.Message.ContentPart] = []
 
         if !attachments.isEmpty {
             guard options.allowsAttachments else { throw ShortcutError.invalidAttachment }
             for file in attachments {
-                let textAttachment = try ShortcutFileReader.readTextAttachment(from: file)
-                requestMessages.append(.user(content: .text("[\(textAttachment.name)]\n\(textAttachment.textRepresentation)")))
+                let textAttachment = try ShortcutFileReader.readTextAttachment(from: file, stageOriginal: shouldBuildAttachments)
+                if let rendered = await ConversationAttachmentRenderer.message(
+                    for: textAttachment,
+                    supportsVision: modelCapabilities.contains(.visual),
+                    supportsAudio: modelCapabilities.contains(.auditory),
+                    hasScriptTool: false,
+                ) {
+                    requestMessages.append(rendered)
+                }
                 if shouldBuildAttachments { attachmentsForConversation.append(textAttachment) }
             }
         }
@@ -248,6 +263,7 @@ enum InferenceIntentHandler {
             guard case let .function(forcedName, _, _, _) = forcedTool, let call = toolRequests.first(where: { $0.name == forcedName }) else {
                 throw ShortcutError.emptyResponse
             }
+            if includeAttachmentsInResult { handedOffAttachments = true }
             return ExecutionResult(response: call.args, persistedDocument: call.args, reasoning: "", attachments: attachmentsForConversation, modelIdentifier: modelIdentifier)
         }
 
@@ -270,7 +286,10 @@ enum InferenceIntentHandler {
             case .userMessage: trimmedMessage
             case let .custom(hint): hint
             }
+            handedOffAttachments = true
             await dependencies.persistConversation(modelIdentifier, trimmedMessage, attachmentsForConversation, persistedDocument, trimmedReasoning, Date(), resolvedTitleSource)
+        } else if includeAttachmentsInResult {
+            handedOffAttachments = true
         }
 
         return ExecutionResult(response: response, persistedDocument: persistedDocument, reasoning: trimmedReasoning, attachments: attachmentsForConversation, modelIdentifier: modelIdentifier)
@@ -327,6 +346,7 @@ enum InferenceIntentHandler {
     static func flushConversationFile(for conversationID: Conversation.ID) async {
         if let session = await MainActor.run(body: { ConversationSessionManager.shared.cachedSession(for: conversationID) }) {
             await session.waitUntilOpen()
+            await session.engine?.waitForPendingRowWrites()
         }
         _ = try? await DataAreaQueue.conversation(conversationID).perform {}
     }

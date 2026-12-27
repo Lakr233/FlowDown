@@ -100,7 +100,13 @@ class AttachmentsBar: EditorSectionView {
             editor?.cancelLoadingPhoto(itemIdentifier)
             return
         }
-        attachments.removeValue(forKey: itemIdentifier)
+        let removed = attachments.removeValue(forKey: itemIdentifier)
+        if let removed {
+            LargeTextAttachmentStaging.removeIfUnreferenced(removed.stagedFileName)
+        }
+        if let editor, !attachments.values.contains(where: { $0.type == .text && $0.isTruncated }) {
+            editor.lastAlertedLargeTextToolState = nil
+        }
     }
 
     func show(loading ids: [ItemIdentifier]) {
@@ -181,9 +187,42 @@ extension AttachmentsBar: UICollectionViewDelegate, UICollectionViewDelegateFlow
         return previewForContextMenuProvider?(collectionView, configuration)
     }
 
+    enum TextAttachmentPreviewTarget: Equatable {
+        case quickLook(URL)
+        case readOnlyExcerpt(text: String, title: String?)
+        case editableText(text: String)
+        case htmlPage(text: String)
+    }
+
+    static func resolvePreviewTarget(
+        for item: Item,
+        isComposer: Bool,
+        fullFileURL: URL?,
+        runsPage: Bool = false,
+    ) -> TextAttachmentPreviewTarget {
+        if item.isTruncated {
+            if let fullFileURL, FileManager.default.fileExists(atPath: fullFileURL.path) {
+                return .quickLook(fullFileURL)
+            }
+            return .readOnlyExcerpt(text: item.textRepresentation, title: item.name.nilIfEmpty)
+        }
+        if isComposer {
+            return .editableText(text: item.textRepresentation)
+        }
+        if runsPage, ["html", "htm"].contains(URL(fileURLWithPath: item.name).pathExtension.lowercased()) {
+            return .htmlPage(text: item.textRepresentation)
+        }
+        return .readOnlyExcerpt(text: item.textRepresentation, title: item.name.nilIfEmpty)
+    }
+
     func presentPreview(for item: Item) {
         assert(Thread.isMainThread)
         if let storage, item.type == .text {
+            if item.isTruncated {
+                let stagedURL = LargeTextAttachmentStaging.existingFileURL(for: item.stagedFileName)
+                previewItemDataSource = Self.presentTruncatedTextPreview(for: item, fullFileURL: stagedURL, from: self)
+                return
+            }
             let controller = TextEditorController(text: item.textRepresentation) { [weak self] output in
                 guard let self, (try? output.write(to: storage.absoluteURL(item.storageSuffix), atomically: true, encoding: .utf8)) != nil else { return }
                 var attachment = item
@@ -197,12 +236,64 @@ extension AttachmentsBar: UICollectionViewDelegate, UICollectionViewDelegateFlow
         previewItemDataSource = Self.presentReadOnlyPreview(for: item, storage: storage, from: self)
     }
 
+    @MainActor
+    static func presentMessageAttachmentPreview(
+        for item: Item,
+        context: MessageAttachmentMenuContext?,
+        from view: UIView,
+        runsPage: Bool = false,
+        retain: @escaping @MainActor (Any?) -> Void,
+    ) {
+        if item.type == .text, item.isTruncated {
+            if let resolveConversationFile = context?.resolveConversationFile {
+                Task { @MainActor [weak view] in
+                    guard let view else { return }
+                    let resolvedURL = await resolveConversationFile(item) ?? LargeTextAttachmentStaging.existingFileURL(for: item.stagedFileName)
+                    retain(Self.presentTruncatedTextPreview(for: item, fullFileURL: resolvedURL, from: view))
+                }
+            } else {
+                let fallbackURL = LargeTextAttachmentStaging.existingFileURL(for: item.stagedFileName)
+                retain(Self.presentTruncatedTextPreview(for: item, fullFileURL: fallbackURL, from: view))
+            }
+            return
+        }
+        retain(Self.presentReadOnlyPreview(for: item, from: view, runsPage: runsPage))
+    }
+
+    @discardableResult
+    static func presentTruncatedTextPreview(for item: Item, fullFileURL: URL?, from view: UIView) -> Any? {
+        assert(Thread.isMainThread)
+        guard let presenter = view.parentViewController else { return nil }
+        if let fullFileURL, let previewDataSource = makeQuickLookDataSource(forFileAt: fullFileURL, displayName: item.name) {
+            let controller = QLPreviewController()
+            controller.dataSource = previewDataSource
+            controller.delegate = previewDataSource
+            if presenter.presentOnTop(controller, animated: true) {
+                return previewDataSource
+            }
+            return nil
+        }
+        let fallback = TextEditorController(text: item.textRepresentation, readOnly: true, title: item.name.nilIfEmpty)
+        presenter.presentOnTop(fallback, animated: true)
+        return nil
+    }
+
     /// - Parameter runsPage: whether a web page opens as the page (`textPreview`).
     @discardableResult
-    static func presentReadOnlyPreview(for item: Item, storage: TemporaryStorage? = nil, from view: UIView, runsPage: Bool = false) -> Any? {
+    static func presentReadOnlyPreview(
+        for item: Item,
+        storage: TemporaryStorage? = nil,
+        fullFileURL: URL? = nil,
+        from view: UIView,
+        runsPage: Bool = false,
+    ) -> Any? {
         assert(Thread.isMainThread)
         let presenter = view.parentViewController
         if item.type == .text {
+            if item.isTruncated {
+                let resolved = fullFileURL ?? LargeTextAttachmentStaging.existingFileURL(for: item.stagedFileName)
+                return presentTruncatedTextPreview(for: item, fullFileURL: resolved, from: view)
+            }
             presenter?.present(textPreview(for: item, runsPage: runsPage), animated: true)
             return nil
         }
@@ -217,6 +308,30 @@ extension AttachmentsBar: UICollectionViewDelegate, UICollectionViewDelegateFlow
             presenter?.present(TextEditorController(text: item.textRepresentation, readOnly: true), animated: true)
         }
         return nil
+    }
+
+    /// Creates a disposable temp copy of `sourceURL` with a clean display filename so `QLPreviewController`
+    /// renders the full file and cleans up ONLY the disposable copy on dismiss/deinit, never touching `sourceURL`.
+    static func makeQuickLookDataSource(forFileAt sourceURL: URL, displayName: String) -> SingleItemDataSource? {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: sourceURL.path, isDirectory: &isDirectory), !isDirectory.boolValue else {
+            return nil
+        }
+        let stagingDir = disposableResourcesDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        guard (try? FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)) != nil else {
+            return nil
+        }
+        let previewName = LargeTextAttachmentProcessor.previewFileName(for: displayName, fallback: sourceURL.lastPathComponent)
+        let dest = stagingDir.appendingPathComponent(previewName, isDirectory: false)
+        do {
+            try FileManager.default.copyItem(at: sourceURL, to: dest)
+        } catch {
+            try? FileManager.default.removeItem(at: stagingDir)
+            return nil
+        }
+        return SingleItemDataSource(url: dest) {
+            try? FileManager.default.removeItem(at: stagingDir)
+        }
     }
 
     /// With `runsPage` (a page the model wrote for the user) a web page opens as the page, its scripts running, with a
@@ -347,9 +462,11 @@ private final class AttachmentCell: UICollectionViewCell {
     }
 }
 
-private final class SingleItemDataSource: NSObject, QLPreviewControllerDelegate, QLPreviewControllerDataSource {
+final class SingleItemDataSource: NSObject, QLPreviewControllerDelegate, QLPreviewControllerDataSource {
     private let url: NSURL
     private var cleanup: (() -> Void)?
+
+    var previewURL: URL { url as URL }
 
     init(url: URL, cleanup: (() -> Void)? = nil) {
         self.url = url as NSURL

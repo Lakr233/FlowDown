@@ -82,6 +82,16 @@ struct KWWKProjectionBridge {
     /// For calls stored without a group: `ConversationSession.normalizeStoredToolRequest`.
     var normalizeLegacyCall: (ToolRequest) async -> ToolRequest = { await ConversationSession.normalizeStoredToolRequest($0) }
 
+    /// Whether `flowdown_script` is enabled in this request's tool set.
+    var hasScriptTool: Bool {
+        let scriptToolName = MTFlowDownScriptTool().toolName
+        return tools?.contains { tool in
+            switch tool {
+            case let .function(name, _, _, _): name == scriptToolName
+            }
+        } ?? false
+    }
+
     /// The branch that ends at `leafId` (the active branch when nil).
     func convert(_ tree: ConversationTree, leafId: String? = nil) async -> Output {
         await convert(leafId.map { tree.projection(leafId: $0) } ?? tree.projection())
@@ -377,7 +387,11 @@ private extension KWWKProjectionBridge {
         func renderedAttachments(of message: ConversationJSON) async -> [ChatRequestBody.Message] {
             let attachments = KWWKProjectionBridge.editorAttachments(of: message, data: bridge.attachmentData)
             guard !attachments.isEmpty else { return [] }
-            return await ConversationAttachmentRenderer.messages(for: attachments, modelCapabilities: bridge.capabilities)
+            return await ConversationAttachmentRenderer.messages(
+                for: attachments,
+                modelCapabilities: bridge.capabilities,
+                hasScriptTool: bridge.hasScriptTool,
+            )
         }
     }
 }
@@ -521,6 +535,11 @@ extension KWWKProjectionBridge {
                 id: fd["id"]?.stringValue.flatMap(UUID.init(uuidString:)) ?? UUID(), type: type, name: fd["name"]?.stringValue ?? "",
                 previewImage: preview, imageRepresentation: type == .text ? Data() : file, textRepresentation: text,
                 storageSuffix: fd["storageSuffix"]?.stringValue ?? "",
+                isTruncated: fd["truncated"]?.boolValue ?? false,
+                totalLines: fd["totalLines"]?.int64Value.map(Int.init),
+                totalCharacters: fd["totalCharacters"]?.int64Value.map(Int.init),
+                originalByteCount: fd["bytes"]?.int64Value,
+                conversationFile: fd["conversationFile"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 },
             )
         }
     }

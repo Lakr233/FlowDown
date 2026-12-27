@@ -122,6 +122,7 @@ enum DataMaintenance {
     @MainActor
     static func cleanUp() {
         cleanCaches()
+        LargeTextAttachmentStaging.removeAll()
         removeTemporaryContents(in: FileManager.default.temporaryDirectory)
         HubModelDownloader.removeUnfinishedDownloads(in: localModelDownloadTempDirProvider())
         ConversationManager.shared.removeAllEditorObjects()

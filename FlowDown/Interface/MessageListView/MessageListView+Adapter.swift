@@ -291,11 +291,30 @@ extension MessageListView {
                       !MessageMenuExecutor.isSessionReadOnly(session),
                       let editor = findRichEditor()
                 else { return }
+                if item.type == .text, item.isTruncated {
+                    let hasPendingRequests = !(FilesCopyKeeper.shared.target?.requests.names().isEmpty ?? true)
+                    if hasPendingRequests {
+                        Task { @MainActor [weak self, weak editor] in
+                            guard let self, let editor, !MessageMenuExecutor.isSessionReadOnly(session) else { return }
+                            let resolvedURL = await session?.engine?.resolveConversationFileURL(for: item)
+                            if editor.importMessageAttachment(item, sourceConversationFileURL: resolvedURL) != nil {
+                                Indicator.present(title: "Added", preset: .done, referencingView: self)
+                            }
+                        }
+                        return
+                    }
+                    let resolvedURL = session?.engine?.resolveConversationFileURLIfImmediate(for: item)
+                    if editor.importMessageAttachment(item, sourceConversationFileURL: resolvedURL) != nil {
+                        Indicator.present(title: "Added", preset: .done, referencingView: self)
+                    }
+                    return
+                }
                 if editor.importMessageAttachment(item) != nil {
                     Indicator.present(title: "Added", preset: .done, referencingView: self)
                 }
             },
             findFile: { [weak self] in await self?.session?.engine?.lookAgain(for: $0, of: messageID) ?? .here(nil) },
+            resolveConversationFile: { [weak self] in await self?.session?.engine?.resolveConversationFileURL(for: $0) },
             viewControllerProvider: { [weak self] in self?.parentViewController },
         )
     }

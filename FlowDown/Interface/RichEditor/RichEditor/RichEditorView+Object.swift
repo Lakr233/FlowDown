@@ -62,8 +62,15 @@ extension RichEditorView {
 
         struct Attachment: Codable, Identifiable, Hashable {
             enum AttachmentType: String, Codable { case image, text, audio }
-            /// The longest text file a conversation takes, from the user or from the model.
+            /// The longest text file a conversation takes from the model (`Chat.addFile`).
             static let maxTextCharacters = 1_000_000
+            /// The largest user text attachment accepted before rejection (32 MB UTF-8 bytes).
+            static let maxTextBytes = 32 * 1024 * 1024
+            /// Inline text threshold: attachments exceeding either limit are head/tail truncated and saved to `files/`.
+            static let maxInlineTextLines = 200
+            static let maxInlineTextCharacters = 65_535
+            static let truncatedExcerptEdgeLines = 100
+            static let truncatedExcerptEdgeCharacters = 30_000
 
             let id: UUID
             let type: AttachmentType
@@ -72,6 +79,17 @@ extension RichEditorView {
             var imageRepresentation: Data
             var textRepresentation: String
             var storageSuffix: String
+            var isTruncated: Bool
+            var totalLines: Int?
+            var totalCharacters: Int?
+            var originalByteCount: Int64?
+            var stagedFileName: String?
+            var conversationFile: String?
+
+            private enum CodingKeys: String, CodingKey {
+                case id, type, name, previewImage, imageRepresentation, textRepresentation, storageSuffix
+                case isTruncated, totalLines, totalCharacters, originalByteCount, stagedFileName, conversationFile
+            }
 
             init(
                 id: UUID = .init(),
@@ -81,6 +99,12 @@ extension RichEditorView {
                 imageRepresentation: Data = Data(),
                 textRepresentation: String = "",
                 storageSuffix: String = UUID().uuidString,
+                isTruncated: Bool = false,
+                totalLines: Int? = nil,
+                totalCharacters: Int? = nil,
+                originalByteCount: Int64? = nil,
+                stagedFileName: String? = nil,
+                conversationFile: String? = nil,
             ) {
                 self.id = id
                 self.type = type
@@ -89,6 +113,46 @@ extension RichEditorView {
                 self.imageRepresentation = imageRepresentation
                 self.textRepresentation = textRepresentation
                 self.storageSuffix = storageSuffix
+                self.isTruncated = isTruncated
+                self.totalLines = totalLines
+                self.totalCharacters = totalCharacters
+                self.originalByteCount = originalByteCount
+                self.stagedFileName = stagedFileName
+                self.conversationFile = conversationFile
+            }
+
+            init(from decoder: any Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                id = try container.decode(UUID.self, forKey: .id)
+                type = try container.decode(AttachmentType.self, forKey: .type)
+                name = try container.decode(String.self, forKey: .name)
+                previewImage = try container.decode(Data.self, forKey: .previewImage)
+                imageRepresentation = try container.decode(Data.self, forKey: .imageRepresentation)
+                textRepresentation = try container.decode(String.self, forKey: .textRepresentation)
+                storageSuffix = try container.decode(String.self, forKey: .storageSuffix)
+                isTruncated = try container.decodeIfPresent(Bool.self, forKey: .isTruncated) ?? false
+                totalLines = try container.decodeIfPresent(Int.self, forKey: .totalLines)
+                totalCharacters = try container.decodeIfPresent(Int.self, forKey: .totalCharacters)
+                originalByteCount = try container.decodeIfPresent(Int64.self, forKey: .originalByteCount)
+                stagedFileName = try container.decodeIfPresent(String.self, forKey: .stagedFileName)
+                conversationFile = try container.decodeIfPresent(String.self, forKey: .conversationFile)
+            }
+
+            func encode(to encoder: any Encoder) throws {
+                var container = encoder.container(keyedBy: CodingKeys.self)
+                try container.encode(id, forKey: .id)
+                try container.encode(type, forKey: .type)
+                try container.encode(name, forKey: .name)
+                try container.encode(previewImage, forKey: .previewImage)
+                try container.encode(imageRepresentation, forKey: .imageRepresentation)
+                try container.encode(textRepresentation, forKey: .textRepresentation)
+                try container.encode(storageSuffix, forKey: .storageSuffix)
+                if isTruncated { try container.encode(true, forKey: .isTruncated) }
+                try container.encodeIfPresent(totalLines, forKey: .totalLines)
+                try container.encodeIfPresent(totalCharacters, forKey: .totalCharacters)
+                try container.encodeIfPresent(originalByteCount, forKey: .originalByteCount)
+                try container.encodeIfPresent(stagedFileName, forKey: .stagedFileName)
+                try container.encodeIfPresent(conversationFile, forKey: .conversationFile)
             }
         }
 
@@ -114,12 +178,74 @@ extension RichEditorView.Object.Attachment {
     }
 
     init?(file: URL, storage: TemporaryStorage) {
-        guard let url = storage.duplicateIfNeeded(file) else { return nil }
-        guard let content = try? String(contentsOf: file) else {
-            if url != file { try? FileManager.default.removeItem(at: url) }
-            return nil
+        guard let built = try? Self.makeTextAttachment(file: file, storage: storage) else { return nil }
+        self = built
+    }
+
+    static func makeTextAttachment(
+        file: URL,
+        storage: TemporaryStorage,
+        stagingDirectory: URL = LargeTextAttachmentStaging.directory,
+    ) throws -> Self {
+        let prepared = try LargeTextAttachmentProcessor.prepare(
+            fileURL: file,
+            preferredName: file.lastPathComponent,
+            stageOriginal: true,
+            stagingDirectory: stagingDirectory,
+        )
+        let ext = file.pathExtension.isEmpty ? "txt" : file.pathExtension
+        let suffix: String
+        do {
+            suffix = try storage.write(Data(prepared.textRepresentation.utf8), fileExtension: ext)
+        } catch {
+            LargeTextAttachmentStaging.remove(fileName: prepared.stagedFileName, in: stagingDirectory)
+            throw error
         }
-        self.init(type: .text, name: file.lastPathComponent, textRepresentation: content, storageSuffix: url.lastPathComponent)
+        return Self(
+            type: .text,
+            name: file.lastPathComponent,
+            textRepresentation: prepared.textRepresentation,
+            storageSuffix: suffix,
+            isTruncated: prepared.isTruncated,
+            totalLines: prepared.isTruncated ? prepared.totalLines : nil,
+            totalCharacters: prepared.isTruncated ? prepared.totalCharacters : nil,
+            originalByteCount: prepared.isTruncated ? prepared.originalByteCount : nil,
+            stagedFileName: prepared.stagedFileName,
+        )
+    }
+
+    static func makeTextAttachment(
+        text: String,
+        name: String,
+        storage: TemporaryStorage,
+        stagingDirectory: URL = LargeTextAttachmentStaging.directory,
+    ) throws -> Self {
+        let prepared = try LargeTextAttachmentProcessor.prepare(
+            text: text,
+            preferredName: name,
+            stageOriginal: true,
+            stagingDirectory: stagingDirectory,
+        )
+        let ext = (name as NSString).pathExtension
+        let safeExt = (!ext.isEmpty && ext.lowercased() != "pdf") ? ext : "txt"
+        let suffix: String
+        do {
+            suffix = try storage.write(Data(prepared.textRepresentation.utf8), fileExtension: safeExt)
+        } catch {
+            LargeTextAttachmentStaging.remove(fileName: prepared.stagedFileName, in: stagingDirectory)
+            throw error
+        }
+        return Self(
+            type: .text,
+            name: name,
+            textRepresentation: prepared.textRepresentation,
+            storageSuffix: suffix,
+            isTruncated: prepared.isTruncated,
+            totalLines: prepared.isTruncated ? prepared.totalLines : nil,
+            totalCharacters: prepared.isTruncated ? prepared.totalCharacters : nil,
+            originalByteCount: prepared.isTruncated ? prepared.originalByteCount : nil,
+            stagedFileName: prepared.stagedFileName,
+        )
     }
 
     static func makeAudioAttachment(transcoded: AudioTranscoder.Result, storage: TemporaryStorage?, suggestedName: String?) async throws -> Self {
