@@ -180,6 +180,7 @@ extension ConversationSession {
         rows: [Message]? = nil,
         contextPlacement: ConversationSystemPromptBuilder.ContextPlacement = .finalUserMessage,
         includeDynamicSystemInfo: Bool = ModelManager.shared.includeDynamicSystemInfo,
+        hasScriptTool: Bool = false,
     ) async {
         let stored = rows ?? messages
         let groups = toolCallGroups(in: stored)
@@ -193,7 +194,13 @@ extension ConversationSession {
             case .system:
                 if !message.document.isEmpty { requestMessages.append(.system(content: .text(message.document))) }
             case .user:
-                requestMessages.append(contentsOf: await makeMessageFromAttachments(attachments(for: message.objectId).compactMap(\.editorAttachment), modelCapabilities: modelCapabilities))
+                requestMessages.append(
+                    contentsOf: await makeMessageFromAttachments(
+                        attachments(for: message.objectId).compactMap(\.editorAttachment),
+                        modelCapabilities: modelCapabilities,
+                        hasScriptTool: hasScriptTool,
+                    ),
+                )
                 if !message.document.isEmpty {
                     let timestamp = (includeDynamicSystemInfo && contextPlacement == .finalUserMessage) ? promptTimestamp(of: message) : nil
                     requestMessages.append(.user(content: .text(ConversationSystemPromptBuilder.userMessageText(message.document, timestamp: timestamp))))

@@ -522,7 +522,7 @@ final class FilesCopyKeeper: @unchecked Sendable {
         } catch {
             let status = FDConvStore.packageStatus(of: source)
             if status == .missing { return }
-            if status == .notDownloaded || (error as? POSIXError)?.code == .EDEADLK { return putPlaceholder(path, .notDownloaded, &pass) }
+            if status == .notDownloaded || DataAreaItems.isEvicted(error) { return putPlaceholder(path, .notDownloaded, &pass) }
             refuse(path, error as NSError, &pass)
         }
     }
@@ -623,7 +623,16 @@ final class FilesCopyKeeper: @unchecked Sendable {
         case .downloaded:
             var lines: [String] = []
             func walk(_ dir: URL, prefix: String) {
-                for item in DataAreaItems.list(in: dir) {
+                let items: [DataAreaItem]
+                do {
+                    items = try DataAreaItems.contents(of: dir)
+                } catch {
+                    if DataAreaItems.isEvicted(error) {
+                        lines.append("\(prefix.isEmpty ? "files" : prefix)|d|0")
+                    }
+                    return
+                }
+                for item in items {
                     let rel = prefix.isEmpty ? item.name : "\(prefix)/\(item.name)"
                     if item.status == .notDownloaded {
                         lines.append("\(rel)|\(item.isDirectory ? "d" : "f")|0")

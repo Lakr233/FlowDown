@@ -1700,7 +1700,15 @@ public final class FDConvStore {
         let data = Self.copiedContents(contents, as: id, creation: creation).serialized()
         let location = location
         try queue.run("copy the file of conversation \(conversationId)") {
-            try Self.copyPackage(location.resolve(), to: package, jsonl: data)
+            let source = try location.resolve()
+            let missingFiles = try ConversationPackage.undownloadedFiles(in: source)
+            if let first = missingFiles.first {
+                for missing in missingFiles {
+                    try? DataAreaRegistry.area(containing: missing)?.startDownloading(missing)
+                }
+                throw DataAreaError.notDownloaded(path: first.path)
+            }
+            try Self.copyPackage(source, to: package, jsonl: data)
         }
         return package
     }
@@ -1735,6 +1743,13 @@ public final class FDConvStore {
                             throw DataAreaError.notDownloaded(path: relativePath(ofPackage: source, root: root) ?? source.lastPathComponent)
                         case .downloaded:
                             break
+                        }
+                        let missingFiles = try ConversationPackage.undownloadedFiles(in: source)
+                        if let first = missingFiles.first {
+                            for missing in missingFiles {
+                                try? DataAreaRegistry.area(containing: missing)?.startDownloading(missing)
+                            }
+                            throw DataAreaError.notDownloaded(path: relativePath(ofPackage: source, root: root) ?? first.lastPathComponent)
                         }
                         guard packageStatus(of: package) == .missing else {
                             let existing = try? DataAreaFiles.read(ConversationPackage.jsonlURL(package: package))

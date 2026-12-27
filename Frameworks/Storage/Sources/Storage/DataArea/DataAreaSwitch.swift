@@ -348,6 +348,14 @@ public enum DataAreaMerger {
                             for conflictURL in loaded.conflictPackageURLs {
                                 skipped += try ConversationPackage.mergeFiles(from: conflictURL, into: actual, preserveConflicts: true, skipUndownloaded: true)
                             }
+                            for fileConflict in loaded.conflictUserFiles {
+                                try ConversationPackage.mergeSingleFile(
+                                    from: fileConflict.versionURL,
+                                    relativePath: fileConflict.relativePath,
+                                    into: actual,
+                                    preserveConflicts: true,
+                                )
+                            }
                             return skipped
                         }
                         for skipped in skippedFiles {
@@ -360,6 +368,14 @@ public enum DataAreaMerger {
                             var skipped = try ConversationPackage.mergeFiles(from: item.url, into: actual, preserveConflicts: true, skipUndownloaded: true)
                             for conflictURL in loaded.conflictPackageURLs {
                                 skipped += try ConversationPackage.mergeFiles(from: conflictURL, into: actual, preserveConflicts: true, skipUndownloaded: true)
+                            }
+                            for fileConflict in loaded.conflictUserFiles {
+                                try ConversationPackage.mergeSingleFile(
+                                    from: fileConflict.versionURL,
+                                    relativePath: fileConflict.relativePath,
+                                    into: actual,
+                                    preserveConflicts: true,
+                                )
                             }
                             return skipped
                         }
@@ -426,6 +442,7 @@ public enum DataAreaMerger {
         var undownloadedAttachments: [String]
         var undownloadedFiles: [String]
         var conflictPackageURLs: [URL]
+        var conflictUserFiles: [(relativePath: String, versionURL: URL)] = []
     }
 
     /// Whether every file in the folder `package` is in `other` too, with the same bytes (streaming, never loading large
@@ -510,6 +527,21 @@ public enum DataAreaMerger {
 
             scanUndownloadedFiles(in: actual)
 
+            var conflictUserFiles: [(relativePath: String, versionURL: URL)] = []
+            if includeConflicts {
+                for entry in ConversationConflicts.userFileConflicts(in: actual, versions: source.versions) {
+                    for version in entry.conflicts {
+                        let status = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: version.url) }
+                        if status == .notDownloaded {
+                            try? source.startDownloading(version.url)
+                            undownloadedFiles.append(entry.relativePath)
+                        } else if status == .downloaded {
+                            conflictUserFiles.append((entry.relativePath, version.url))
+                        }
+                    }
+                }
+            }
+
             if !jsonlVersions.isEmpty || !packageVersions.isEmpty {
                 var files: [Data] = [currentJsonl]
                 for version in jsonlVersions {
@@ -536,6 +568,7 @@ public enum DataAreaMerger {
                     undownloadedAttachments: undownloaded,
                     undownloadedFiles: undownloadedFiles,
                     conflictPackageURLs: packageVersions.map(\.url),
+                    conflictUserFiles: conflictUserFiles,
                 )
             }
 
@@ -545,6 +578,7 @@ public enum DataAreaMerger {
                 undownloadedAttachments: undownloaded,
                 undownloadedFiles: undownloadedFiles,
                 conflictPackageURLs: [],
+                conflictUserFiles: conflictUserFiles,
             )
         }
     }

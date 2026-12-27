@@ -1,4 +1,5 @@
 import Foundation
+import Storage
 import UIKit
 
 final class DisposableExporter: NSObject {
@@ -94,12 +95,13 @@ final class DisposableExporter: NSObject {
             return nil
         }
         let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let candidate = trimmed.isEmpty ? sourceURL.lastPathComponent : trimmed
+        var candidate = trimmed.isEmpty ? sourceURL.lastPathComponent : trimmed
         let ns = candidate as NSString
-        let ext = ns.pathExtension
-        let stem = ns.deletingPathExtension.sanitizedFileName
-        let safeStem = stem.isEmpty ? "Attachment" : stem
-        let fileName = ext.isEmpty ? safeStem : "\(safeStem).\(ext)"
+        if ns.pathExtension.lowercased() == "pdf", sourceURL.pathExtension.lowercased() != "pdf" {
+            let stem = ns.deletingPathExtension.trimmingCharacters(in: .whitespacesAndNewlines)
+            candidate = stem.isEmpty ? "Attachment.txt" : "\(stem).txt"
+        }
+        let fileName = ConversationPackage.sanitizedConversationFileName(candidate, fallback: "Attachment.txt")
         let destination = stagingDir.appendingPathComponent(fileName)
         do {
             try FileManager.default.copyItem(at: sourceURL, to: destination)

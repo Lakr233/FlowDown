@@ -14,6 +14,7 @@ typealias ScriptHostBlock = @convention(block) @Sendable (ScriptHostCall) -> Any
 /// Each run asks the user first while Require Confirmation is on, like the other tools that are not `.general`.
 /// Nothing the user sees calls it a script; the model-facing description still does.
 final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
+    static let name = "flowdown_script"
     static let defaultTimeout = 10
     static let timeoutRange = 1 ... 60
 
@@ -23,7 +24,7 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
     }
 
     var access: ModelToolAccess { .code }
-    var toolName: String { "flowdown_script" }
+    var toolName: String { Self.name }
     var toolDescription: String {
         """
         Run a short JavaScript snippet inside this app and get back the value of its last expression (a top-level return also works) plus anything it printed. Use it to look through the user's other conversations in this app, to read files in the current conversation folder, to give the user a file in this chat, to read and change files in the user's shared folder, or to read or change device and app state through Objective-C when no other tool can. Every run is shown to the user, who may be asked to approve it, so do what you need in one run.

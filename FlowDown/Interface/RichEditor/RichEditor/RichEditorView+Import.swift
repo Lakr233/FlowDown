@@ -101,7 +101,7 @@ extension RichEditorView {
         do {
             let attachment = try Object.Attachment.makeTextAttachment(text: content, name: displayName, storage: target)
             insert(attachment, into: target)
-            if attachment.isTruncated {
+            if attachment.hasReadableFullTextOriginal {
                 scheduleLargeTextToolAlertIfNeeded(for: target)
             }
         } catch LargeTextAttachmentProcessor.Error.textTooLong {
@@ -160,7 +160,7 @@ extension RichEditorView {
         do {
             let attachment = try Object.Attachment.makeTextAttachment(text: content, name: fileName, storage: target)
             insert(attachment, into: target)
-            if attachment.isTruncated {
+            if attachment.hasReadableFullTextOriginal {
                 if let batch {
                     batch.recordTruncated()
                 } else {
@@ -181,6 +181,8 @@ extension RichEditorView {
     func importMessageAttachment(
         _ item: Object.Attachment,
         sourceConversationFileURL: URL? = nil,
+        preStagedFileName: String? = nil,
+        skipSyncOriginalLookup: Bool = false,
         deferToolAlertTo batch: LargeTextImportBatch? = nil,
     ) -> Object.Attachment? {
         guard delegate?.onRichEditorIsReadOnly() != true, !toolApproval.isPresenting else { return nil }
@@ -243,15 +245,22 @@ extension RichEditorView {
                 return nil
             }
             if item.isTruncated {
-                let resolvedOriginalURL: URL? = if let sourceConversationFileURL,
-                                                   FileManager.default.fileExists(atPath: sourceConversationFileURL.path)
-                {
-                    sourceConversationFileURL
+                let stagedName: String?
+                if skipSyncOriginalLookup {
+                    stagedName = preStagedFileName?.nilIfEmpty
+                } else if let preStagedFileName, !preStagedFileName.isEmpty {
+                    stagedName = preStagedFileName
                 } else {
-                    LargeTextAttachmentStaging.existingFileURL(for: item.stagedFileName)
-                }
-                let stagedName = resolvedOriginalURL.flatMap {
-                    try? LargeTextAttachmentStaging.stageCopy(of: $0, preferredName: item.name)
+                    let resolvedOriginalURL: URL? = if let sourceConversationFileURL,
+                                                       FileManager.default.fileExists(atPath: sourceConversationFileURL.path)
+                    {
+                        sourceConversationFileURL
+                    } else {
+                        LargeTextAttachmentStaging.existingFileURL(for: item.stagedFileName)
+                    }
+                    stagedName = resolvedOriginalURL.flatMap {
+                        try? LargeTextAttachmentStaging.stageCopy(of: $0, preferredName: item.name)
+                    }
                 }
                 let preservedConversationFile: String? = stagedName != nil ? item.conversationFile : nil
                 let imported = Object.Attachment(
@@ -269,10 +278,12 @@ extension RichEditorView {
                     conversationFile: preservedConversationFile,
                 )
                 attachmentsBar.insert(item: imported)
-                if let batch {
-                    batch.recordTruncated()
-                } else {
-                    scheduleLargeTextToolAlertIfNeeded(for: storage)
+                if imported.hasReadableFullTextOriginal {
+                    if let batch {
+                        batch.recordTruncated()
+                    } else {
+                        scheduleLargeTextToolAlertIfNeeded(for: storage)
+                    }
                 }
                 return imported
             }
@@ -449,7 +460,10 @@ extension RichEditorView {
             process(imageData: data)
             return
         }
-        importPlainTextFile(file, into: storage)
+        let target = storage
+        importQueue.enqueue { [weak self] in
+            await self?.importPlainTextFile(file, into: target)
+        }
     }
 
     /// Loads files that were picked or dropped, one after another, into the conversation they were chosen in.
@@ -496,14 +510,16 @@ extension RichEditorView {
             await processPDFSerialized(file: file, into: target, batch: batch)
             return
         }
-        importPlainTextFile(file, into: target, batch: batch)
+        await importPlainTextFile(file, into: target, batch: batch)
     }
 
-    private func importPlainTextFile(_ file: URL, into target: TemporaryStorage, batch: LargeTextImportBatch? = nil) {
+    private func importPlainTextFile(_ file: URL, into target: TemporaryStorage, batch: LargeTextImportBatch? = nil) async {
         do {
-            let attachment = try Object.Attachment.makeTextAttachment(file: file, storage: target)
+            let attachment = try await Task.detached(priority: .userInitiated) {
+                try Object.Attachment.makeTextAttachment(file: file, storage: target)
+            }.value
             insert(attachment, into: target)
-            if attachment.isTruncated {
+            if attachment.hasReadableFullTextOriginal {
                 if let batch {
                     batch.recordTruncated()
                 } else {
@@ -520,6 +536,11 @@ extension RichEditorView {
     }
 
     func presentLargeTextToolAlert(for state: LargeTextAttachmentToolState) async -> LargeTextToolAlertOutcome {
+        guard !isPresentingLargeTextToolAlert else {
+            return state.enableButtonTitle == nil ? .acknowledged : .sendExcerptOnly
+        }
+        isPresentingLargeTextToolAlert = true
+        defer { isPresentingLargeTextToolAlert = false }
         if let customPresenter = largeTextToolAlertPresenter {
             return await customPresenter(state)
         }
@@ -555,6 +576,8 @@ extension RichEditorView {
     }
 
     func presentLargeTextToolAlertIfNeededForCurrentDraft() async {
+        guard !isPresentingLargeTextToolAlert, !isLargeTextSendPending else { return }
+        guard attachmentsBar.attachments.values.contains(where: \.hasReadableFullTextOriginal) else { return }
         let state = currentLargeTextToolState
         guard state.needsAlert else { return }
         let outcome = await presentLargeTextToolAlert(for: state)
@@ -710,7 +733,7 @@ extension RichEditorView {
         do {
             let attachment = try Object.Attachment.makeTextAttachment(text: text, name: fileName, storage: target)
             insert(attachment, into: target)
-            if attachment.isTruncated {
+            if attachment.hasReadableFullTextOriginal {
                 if let batch {
                     batch.recordTruncated()
                 } else if isOpen(target) {
@@ -907,7 +930,6 @@ extension RichEditorView: UIDropInteractionDelegate {
         let batch = LargeTextImportBatch()
         let target: TemporaryStorage
         private var remainingProviders: Int
-        private var hasTextCapableWork = false
         private weak var editor: RichEditorView?
 
         init(count: Int, target: TemporaryStorage, editor: RichEditorView) {
@@ -916,13 +938,9 @@ extension RichEditorView: UIDropInteractionDelegate {
             self.editor = editor
         }
 
-        func markTextCapable() {
-            hasTextCapableWork = true
-        }
-
         func providerFinished() {
             remainingProviders -= 1
-            guard remainingProviders == 0, hasTextCapableWork, let editor else { return }
+            guard remainingProviders == 0, let editor else { return }
             let batch = batch
             let target = target
             editor.importQueue.enqueue { [weak editor] in
@@ -938,21 +956,86 @@ extension RichEditorView: UIDropInteractionDelegate {
         let localAttachments = MenuHost.localDraggedAttachments(in: session)
         if !localAttachments.isEmpty {
             let target = storage
-            let batch = LargeTextImportBatch()
-            var insertedAny = false
-            for dragged in localAttachments {
-                let sourceURL = ConversationSessionManager.shared.cachedSession(for: dragged.conversationID)?
-                    .engine?.resolveConversationFileURLIfImmediate(for: dragged.item)
-                if importMessageAttachment(dragged.item, sourceConversationFileURL: sourceURL, deferToolAlertTo: batch) != nil {
-                    insertedAny = true
+            let hasTruncated = localAttachments.contains { $0.item.type == .text && $0.item.isTruncated }
+            if !hasTruncated {
+                var insertedAny = false
+                for dragged in localAttachments {
+                    if importMessageAttachment(dragged.item) != nil {
+                        insertedAny = true
+                    }
                 }
+                if insertedAny {
+                    Indicator.present(title: "Added", preset: .done, referencingView: self)
+                }
+                return
             }
-            if insertedAny {
-                Indicator.present(title: "Added", preset: .done, referencingView: self)
-            }
-            if batch.hasTruncatedAttachment {
-                importQueue.enqueue { [weak self] in
-                    await self?.presentLargeTextToolAlertIfNeeded(for: batch, target: target)
+            importQueue.enqueue { [weak self] in
+                guard let self, self.isOpen(target),
+                      self.delegate?.onRichEditorIsReadOnly() != true, !self.toolApproval.isPresenting
+                else { return }
+                let batch = LargeTextImportBatch()
+                var insertedAny = false
+                var hasUndownloaded = false
+                for dragged in localAttachments {
+                    if dragged.item.type == .text, dragged.item.isTruncated {
+                        let engine = ConversationSessionManager.shared.cachedSession(for: dragged.conversationID)?.engine
+                        let resolution: FDConvSession.ConversationFileResolution = if let engine {
+                            await engine.resolveConversationFile(for: dragged.item)
+                        } else {
+                            .missing
+                        }
+                        guard self.isOpen(target),
+                              self.delegate?.onRichEditorIsReadOnly() != true, !self.toolApproval.isPresenting
+                        else { return }
+                        switch resolution {
+                        case let .available(url):
+                            let staged = await Task.detached(priority: .userInitiated) {
+                                try? LargeTextAttachmentStaging.stageCopy(of: url, preferredName: dragged.item.name)
+                            }.value
+                            guard self.isOpen(target),
+                                  self.delegate?.onRichEditorIsReadOnly() != true, !self.toolApproval.isPresenting
+                            else {
+                                LargeTextAttachmentStaging.removeIfUnreferenced(staged)
+                                return
+                            }
+                            if self.importMessageAttachment(dragged.item, preStagedFileName: staged, skipSyncOriginalLookup: true, deferToolAlertTo: batch) != nil {
+                                insertedAny = true
+                            } else {
+                                LargeTextAttachmentStaging.removeIfUnreferenced(staged)
+                            }
+                        case .notDownloaded:
+                            hasUndownloaded = true
+                        case .missing:
+                            let staged = await Task.detached(priority: .userInitiated) { () -> String? in
+                                guard let existing = LargeTextAttachmentStaging.existingFileURL(for: dragged.item.stagedFileName) else { return nil }
+                                return try? LargeTextAttachmentStaging.stageCopy(of: existing, preferredName: dragged.item.name)
+                            }.value
+                            guard self.isOpen(target),
+                                  self.delegate?.onRichEditorIsReadOnly() != true, !self.toolApproval.isPresenting
+                            else {
+                                LargeTextAttachmentStaging.removeIfUnreferenced(staged)
+                                return
+                            }
+                            if self.importMessageAttachment(dragged.item, preStagedFileName: staged, skipSyncOriginalLookup: true, deferToolAlertTo: batch) != nil {
+                                insertedAny = true
+                            } else {
+                                LargeTextAttachmentStaging.removeIfUnreferenced(staged)
+                            }
+                        }
+                    } else if self.importMessageAttachment(dragged.item, deferToolAlertTo: batch) != nil {
+                        insertedAny = true
+                    }
+                }
+                if hasUndownloaded {
+                    self.parentViewController?.presentSimpleAlert(
+                        title: "Downloading Conversation",
+                        message: "This conversation is downloading from iCloud. Please try again shortly.",
+                    )
+                } else if insertedAny {
+                    Indicator.present(title: "Added", preset: .done, referencingView: self)
+                }
+                if batch.hasTruncatedAttachment {
+                    await self.presentLargeTextToolAlertIfNeeded(for: batch, target: target)
                 }
             }
             return
@@ -974,7 +1057,6 @@ extension RichEditorView: UIDropInteractionDelegate {
                             result.staged.forEach { try? FileManager.default.removeItem(at: $0.cleanupDir) }
                             return
                         }
-                        if !result.empty { tracker.markTextCapable() }
                         enqueueFolderImports(result, into: target, batch: tracker.batch)
                     }
                 }
@@ -988,9 +1070,6 @@ extension RichEditorView: UIDropInteractionDelegate {
                         Task { @MainActor [weak self] in
                             defer { tracker.providerFinished() }
                             guard let text else { return }
-                            if EditorBehavior.pasteLargeTextContentAsFile, text.count > 512 {
-                                tracker.markTextCapable()
-                            }
                             self?.importQueue.enqueue { [weak self] in
                                 self?.handleDroppedText(text, into: target, batch: tracker.batch)
                             }
@@ -1002,9 +1081,6 @@ extension RichEditorView: UIDropInteractionDelegate {
                         Task { @MainActor [weak self] in
                             defer { tracker.providerFinished() }
                             guard let text else { return }
-                            if EditorBehavior.pasteLargeTextContentAsFile, text.count > 512 {
-                                tracker.markTextCapable()
-                            }
                             self?.importQueue.enqueue { [weak self] in
                                 self?.handleDroppedText(text, into: target, batch: tracker.batch)
                             }
@@ -1036,7 +1112,6 @@ extension RichEditorView: UIDropInteractionDelegate {
                                 return
                             }
                             if let photo { cancelLoadingPhoto(photo) }
-                            if !result.empty { tracker.markTextCapable() }
                             enqueueFolderImports(result, into: target, batch: tracker.batch)
                         }
                         return
@@ -1054,7 +1129,6 @@ extension RichEditorView: UIDropInteractionDelegate {
                             try? FileManager.default.removeItem(at: staged.cleanupDir)
                             return
                         }
-                        if photo == nil { tracker.markTextCapable() }
                         enqueueFile(staged, into: target, photo: photo, batch: tracker.batch)
                     }
                 }
@@ -1086,7 +1160,6 @@ extension RichEditorView: UIDocumentPickerDelegate {
         guard !urls.isEmpty else { return }
         let target = storage
         let batch = LargeTextImportBatch()
-        var hasTextCapableFile = false
         for url in urls {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
@@ -1095,13 +1168,10 @@ extension RichEditorView: UIDocumentPickerDelegate {
                 continue
             }
             let isPhoto = UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true
-            if !isPhoto { hasTextCapableFile = true }
             enqueueFile(staged, into: target, photo: isPhoto ? beginLoadingPhoto(into: target) : nil, batch: batch)
         }
-        if hasTextCapableFile {
-            importQueue.enqueue { [weak self] in
-                await self?.presentLargeTextToolAlertIfNeeded(for: batch, target: target)
-            }
+        importQueue.enqueue { [weak self] in
+            await self?.presentLargeTextToolAlertIfNeeded(for: batch, target: target)
         }
     }
 }

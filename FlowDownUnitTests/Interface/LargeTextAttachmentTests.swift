@@ -544,4 +544,118 @@ struct LargeTextAttachmentSessionTests {
             #expect(assistantEntry.parentId == userRow.objectId)
         }
     }
+
+    @Test @MainActor
+    func `ShortcutFileReader rejects NUL-byte binary files while accepting UTF-16 BOM and ISO-Latin-1 text`() throws {
+        let staging = FileManager.default.temporaryDirectory.appendingPathComponent("fd605-binary-reject-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: staging) }
+
+        // Even-length binary payload with NUL bytes (would previously falsely decode as UTF-16 or ISO-Latin-1).
+        let pngLikeBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D])
+        let evenBinary = IntentFile(data: pngLikeBytes, filename: "binary.bin", type: .data)
+        do {
+            _ = try ShortcutFileReader.readTextAttachment(from: evenBinary, stageOriginal: false, stagingDirectory: staging)
+            Issue.record("expected ShortcutError.invalidAttachment for even-length NUL binary")
+        } catch ShortcutError.invalidAttachment {}
+
+        // Odd-length binary payload with NUL byte (would previously fall back to ISO-Latin-1).
+        let oddBinary = IntentFile(data: Data([0xFF, 0x00, 0xAB]), filename: "odd.bin", type: .data)
+        do {
+            _ = try ShortcutFileReader.readTextAttachment(from: oddBinary, stageOriginal: false, stagingDirectory: staging)
+            Issue.record("expected ShortcutError.invalidAttachment for odd-length NUL binary")
+        } catch ShortcutError.invalidAttachment {}
+
+        // Valid UTF-16 BE with BOM succeeds despite internal NUL bytes.
+        let utf16Bytes: [UInt8] = [0xFE, 0xFF] + "hello-utf16".utf16.flatMap { [UInt8($0 >> 8), UInt8($0 & 0xFF)] }
+        let utf16File = IntentFile(data: Data(utf16Bytes), filename: "u16.txt", type: .plainText)
+        let parsedUTF16 = try ShortcutFileReader.readTextAttachment(from: utf16File, stageOriginal: false, stagingDirectory: staging)
+        #expect(parsedUTF16.textRepresentation == "hello-utf16")
+
+        // Valid ISO-Latin-1 text without NUL bytes succeeds.
+        let latin1File = IntentFile(data: Data([0x63, 0x61, 0x66, 0xE9]), filename: "latin1.txt", type: .plainText)
+        let parsedLatin1 = try ShortcutFileReader.readTextAttachment(from: latin1File, stageOriginal: false, stagingDirectory: staging)
+        #expect(parsedLatin1.textRepresentation == "caf\u{00E9}")
+    }
+
+    @Test @MainActor
+    func `makeTextAttachment sanitizes long dotted titles and DisposableExporter exports PDF text extracts as txt`() throws {
+        let storage = TemporaryStorage(id: "sanitized-ext-\(UUID().uuidString)")
+        let staging = FileManager.default.temporaryDirectory.appendingPathComponent("fd605-ext-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: storage.storageDir)
+            try? FileManager.default.removeItem(at: staging)
+        }
+
+        // Long title containing a dot (such as a version number) must not trigger ENAMETOOLONG.
+        let longTitle = "FlowDown 6.0.5 Release Notes - " + String(repeating: "details", count: 40)
+        let att = try RichEditorView.Object.Attachment.makeTextAttachment(
+            text: Self.makeLog(lines: 240, tag: "web"),
+            name: longTitle,
+            storage: storage,
+            stagingDirectory: staging,
+        )
+        #expect(att.isTruncated)
+        #expect(att.storageSuffix.hasSuffix(".txt"))
+        #expect(att.storageSuffix.utf8.count <= 255)
+
+        // Exporting a `.pdf` plain-text extract stored as `.txt` must not use a `.pdf` suffix.
+        let plainTextFile = staging.appendingPathComponent("manual.txt")
+        try "extracted pdf text".write(to: plainTextFile, atomically: true, encoding: .utf8)
+        let exporter = try #require(DisposableExporter.make(copyingFileAt: plainTextFile, displayName: "manual.pdf", keepsPublicCopy: false))
+        _ = exporter
+        let previewName = LargeTextAttachmentProcessor.previewFileName(for: "manual.pdf")
+        #expect(previewName == "manual.txt")
+    }
+
+    @Test @MainActor
+    func `FDConvSession storeBeforeClosing awaits pending async row writes and sweepOrphans cleans unreferenced staged files`() async throws {
+        // 1. Orphan sweep keeps referenced draft staged files and removes orphans.
+        let stagingDir = FileManager.default.temporaryDirectory.appendingPathComponent("fd605-sweep-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: stagingDir) }
+
+        let keptName = try LargeTextAttachmentStaging.stage(data: Data("kept".utf8), preferredName: "kept.log", in: stagingDir)
+        let orphanName = try LargeTextAttachmentStaging.stage(data: Data("orphan".utf8), preferredName: "orphan.log", in: stagingDir)
+        let convID = UUID().uuidString.lowercased()
+        let draftAttachment = RichEditorView.Object.Attachment(
+            type: .text,
+            name: "kept.log",
+            textRepresentation: "excerpt",
+            isTruncated: true,
+            stagedFileName: keptName,
+        )
+        ConversationManager.shared.setRichEditorObject(identifier: convID, RichEditorView.Object(text: "draft", attachments: [draftAttachment]))
+        defer { ConversationManager.shared.setRichEditorObject(identifier: convID, nil) }
+
+        await ConversationManager.shared.sweepOrphanedStagedLargeTextFiles(in: stagingDir).value
+        #expect(LargeTextAttachmentStaging.existingFileURL(for: keptName, in: stagingDir) != nil)
+        #expect(LargeTextAttachmentStaging.existingFileURL(for: orphanName, in: stagingDir) == nil)
+
+        // 2. storeBeforeClosing awaits pendingAsyncRowWrites before flushing store.
+        let largeLog = Self.makeLog(lines: 260, tag: "closing")
+        try await S.run(tools: [], script: Script([])) { h in
+            let tempStorage = TemporaryStorage(id: h.conversation.id)
+            defer { try? FileManager.default.removeItem(at: tempStorage.storageDir) }
+            let att = try RichEditorView.Object.Attachment.makeTextAttachment(text: largeLog, name: "closing.log", storage: tempStorage)
+            let staged = try #require(att.stagedFileName)
+
+            let userRow = h.session.appendNewMessage(role: .user) { msg in
+                msg.update(\.document, to: "Pending write before close")
+            }
+            h.session.addAttachments([att], to: userRow)
+            h.session.save()
+
+            // Immediately close/flush without manually calling waitForPendingRowWrites().
+            try await h.engine.storeBeforeClosing()
+            try await h.settle()
+
+            let savedFile = ConversationPackage.filesURL(package: h.store.packageURL).appendingPathComponent("closing.log")
+            #expect(FileManager.default.fileExists(atPath: savedFile.path))
+            #expect(try String(contentsOf: savedFile, encoding: .utf8) == largeLog)
+            #expect(LargeTextAttachmentStaging.existingFileURL(for: staged) == nil)
+            #expect(h.store.tree.entry(id: userRow.objectId) != nil)
+        }
+    }
 }

@@ -1651,37 +1651,71 @@ final class FDConvSession: @unchecked Sendable {
         return .here(session?.attachments(for: messageID).lazy.compactMap(\.editorAttachment).first { $0.id == item.id })
     }
 
-    /// Resolves `<package>/files/<conversationFile>` for a truncated text attachment after draining any pending
-    /// File Provider edits (O(1) no-op when not in iCloud mode or when no requests wait). Triggers iCloud download
-    /// and returns nil if the file is currently an evicted placeholder so callers fall back gracefully.
-    @MainActor
-    func resolveConversationFileURL(for item: AttachmentsBar.Item) async -> URL? {
-        guard item.type == .text, let relativePath = item.conversationFile, !relativePath.isEmpty else { return nil }
-        await FilesRequestRunner.shared.drainPendingRequests(waitingAtMost: 2)
-        guard !isOpening, openError == nil, !store.isClosed else { return nil }
-        guard let url = store.conversationFileURLIfPresent(relativePath: relativePath) else { return nil }
-        let status = await Task.detached {
-            DataAreaItems.withoutMaterializing { DataAreaItems.status(of: url) }
-        }.value
-        switch status {
-        case .downloaded:
-            return url
-        case .notDownloaded:
-            Task.detached { try? DataAreaRegistry.area(containing: url)?.startDownloading(url) }
-            return nil
-        case .missing:
-            return nil
-        }
+    enum ConversationFileResolution: Equatable, Sendable {
+        case available(URL)
+        case notDownloaded(URL)
+        case missing
     }
 
-    /// Synchronous fast-path resolution when no iCloud File Provider requests are pending.
+    /// Resolves `<package>/files/<conversationFile>` for a truncated text attachment off the main thread after
+    /// draining any pending File Provider edits (O(1) no-op when not in iCloud mode or when no requests wait).
+    /// When the file is an evicted iCloud placeholder, triggers `startDownloading` (falling back to `FileManager`
+    /// when unregistered), optionally waits briefly, and returns `.notDownloaded(url)` so callers never silently
+    /// strip `conversationFile` for an evicted file.
     @MainActor
-    func resolveConversationFileURLIfImmediate(for item: AttachmentsBar.Item) -> URL? {
-        guard item.type == .text, let relativePath = item.conversationFile, !relativePath.isEmpty else { return nil }
-        guard !isOpening, openError == nil, !store.isClosed else { return nil }
-        guard let url = store.conversationFileURLIfPresent(relativePath: relativePath) else { return nil }
-        let status = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: url) }
-        return status == .downloaded ? url : nil
+    func resolveConversationFile(
+        for item: AttachmentsBar.Item,
+        waitForDownload: TimeInterval = 0.25,
+    ) async -> ConversationFileResolution {
+        guard item.type == .text, let relativePath = item.conversationFile, !relativePath.isEmpty else { return .missing }
+        await FilesRequestRunner.shared.drainPendingRequests(waitingAtMost: 2)
+        guard !isOpening, openError == nil, !store.isClosed else { return .missing }
+        guard let url = ConversationPackage.conversationFileURL(package: store.packageURL, relativePath: relativePath) else {
+            return .missing
+        }
+        return await Task.detached(priority: .userInitiated) {
+            let status = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: url) }
+            switch status {
+            case .downloaded:
+                return .available(url)
+            case .missing:
+                return .missing
+            case .notDownloaded:
+                if let area = DataAreaRegistry.area(containing: url) {
+                    try? area.startDownloading(url)
+                } else {
+                    try? FileManager.default.startDownloadingUbiquitousItem(at: url)
+                }
+                let afterTrigger = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: url) }
+                if afterTrigger == .downloaded { return .available(url) }
+                if afterTrigger == .missing { return .missing }
+                if waitForDownload > 0 {
+                    let deadline = Date().addingTimeInterval(waitForDownload)
+                    while Date() < deadline {
+                        if Task.isCancelled { break }
+                        try? await Task.sleep(for: .milliseconds(50))
+                        let current = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: url) }
+                        switch current {
+                        case .downloaded:
+                            return .available(url)
+                        case .missing:
+                            return .missing
+                        case .notDownloaded:
+                            continue
+                        }
+                    }
+                }
+                return .notDownloaded(url)
+            }
+        }.value
+    }
+
+    @MainActor
+    func resolveConversationFileURL(for item: AttachmentsBar.Item) async -> URL? {
+        if case let .available(url) = await resolveConversationFile(for: item) {
+            return url
+        }
+        return nil
     }
 
     /// Waits for any queued asynchronous `write(_:files:)` calls (such as Shortcut persistence of large attachments)
@@ -2244,9 +2278,7 @@ final class FDConvSession: @unchecked Sendable {
             afterOpening.append(.writeRow(row, files))
             return
         }
-        let needsConversationFileWrite = row.role == .user && files.contains {
-            $0.type == .text && $0.isTruncated && ($0.stagedFileName != nil || $0.conversationFile != nil)
-        }
+        let needsConversationFileWrite = row.role == .user && files.contains(where: \.hasReadableFullTextOriginal)
         if pendingAsyncRowWrites != nil || needsConversationFileWrite {
             let previous = pendingAsyncRowWrites?.task
             let writeID = UUID()
@@ -2315,6 +2347,9 @@ final class FDConvSession: @unchecked Sendable {
         in attachments: [RichEditorView.Object.Attachment],
         throwsOnError: Bool,
     ) async throws -> (attachments: [RichEditorView.Object.Attachment], wroteConversationFile: Bool, stagedFileNames: [String]) {
+        if attachments.contains(where: \.hasReadableFullTextOriginal) {
+            await FilesRequestRunner.shared.drainPendingRequests(waitingAtMost: 2)
+        }
         var updatedAttachments: [RichEditorView.Object.Attachment] = []
         updatedAttachments.reserveCapacity(attachments.count)
         var wroteConversationFile = false
@@ -2337,16 +2372,29 @@ final class FDConvSession: @unchecked Sendable {
                             updated.conversationFile = nil
                             updated.stagedFileName = nil
                         }
-                    } else if let existing = updated.conversationFile, !existing.isEmpty,
-                              store.conversationFileURLIfPresent(relativePath: existing) != nil
-                    {
+                    } else if let existing = updated.conversationFile, !existing.isEmpty {
+                        let packageURL = store.packageURL
+                        let present = await Task.detached(priority: .userInitiated) {
+                            guard let url = ConversationPackage.conversationFileURL(package: packageURL, relativePath: existing) else {
+                                return false
+                            }
+                            return DataAreaItems.withoutMaterializing { DataAreaItems.status(of: url) != .missing }
+                        }.value
                         updated.stagedFileName = nil
+                        if !present { updated.conversationFile = nil }
                     } else {
                         updated.stagedFileName = nil
                         updated.conversationFile = nil
                     }
                 } else if let existing = updated.conversationFile, !existing.isEmpty {
-                    if store.conversationFileURLIfPresent(relativePath: existing) == nil {
+                    let packageURL = store.packageURL
+                    let present = await Task.detached(priority: .userInitiated) {
+                        guard let url = ConversationPackage.conversationFileURL(package: packageURL, relativePath: existing) else {
+                            return false
+                        }
+                        return DataAreaItems.withoutMaterializing { DataAreaItems.status(of: url) != .missing }
+                    }.value
+                    if !present {
                         updated.conversationFile = nil
                     }
                 }
@@ -2829,7 +2877,9 @@ final class FDConvSession: @unchecked Sendable {
         let modelID = turn.modelID
         let manager = ModelManager.shared
         let capabilities = manager.modelCapabilities(identifier: modelID)
-        let modelWillExecuteTools = if case let .bool(value) = object.options[.tools] { value } else { false }
+        let modelWillExecuteTools = capabilities.contains(.tool) && {
+            if case let .bool(value) = object.options[.tools] { value } else { false }
+        }()
         let placement = ConversationSystemPromptBuilder.contextPlacement(for: modelID)
         let dependencies = ConversationSystemPromptBuilder.Dependencies.live()
 
@@ -3426,6 +3476,7 @@ final class FDConvSession: @unchecked Sendable {
             turn.live = nil
             turn.ended = true
         }
+        await waitForPendingRowWrites()
         try await store.writeUnwritten()
     }
 

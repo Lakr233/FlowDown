@@ -47,7 +47,7 @@ final class AiMessageView: MessageListRowView, AttachmentRowView {
         attachmentsView.onPreview = { [weak self] item in
             guard let self else { return }
             AttachmentsBar.presentMessageAttachmentPreview(for: item, context: attachmentMenuContext, from: self) { [weak self] in
-                self?.previewDataSource = $0
+                if let ds = $0 { self?.previewDataSource = ds }
             }
         }
         contentView.addSubview(markdownView)
@@ -313,7 +313,7 @@ final class ToolAttachmentsView: MessageListRowView, AttachmentRowView {
         attachmentsView.onPreview = { [weak self] item in
             guard let self else { return }
             AttachmentsBar.presentMessageAttachmentPreview(for: item, context: attachmentMenuContext, from: self, runsPage: true) { [weak self] in
-                self?.previewDataSource = $0
+                if let ds = $0 { self?.previewDataSource = ds }
             }
         }
         contentView.addSubview(attachmentsView)

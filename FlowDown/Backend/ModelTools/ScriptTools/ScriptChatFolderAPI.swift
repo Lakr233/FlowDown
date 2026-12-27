@@ -12,6 +12,9 @@ final class ScriptChatFolderAPI: @unchecked Sendable {
     static let scope = ScriptFileAPI.Scope.conversationFolder
     static let defaultDownloadTimeout: TimeInterval = 10
     static let defaultPollInterval: TimeInterval = 0.1
+    /// Leaves a brief margin before the script's hard timeout so iCloud download waits report a clear
+    /// "still downloading from iCloud" error instead of racing into a script timeout.
+    static let downloadTimeReserve: TimeInterval = 1
 
     static var noFolderMessage: String { scope.noFolderMessage }
     static var relativePathMessage: String { scope.relativePathMessage }
@@ -93,7 +96,7 @@ final class ScriptChatFolderAPI: @unchecked Sendable {
     func listFiles(
         _ arguments: [Any],
         timeRemaining: () -> TimeInterval = { .infinity },
-        shouldStop: () -> Bool = { false },
+        shouldStop: @escaping @Sendable () -> Bool = { false },
     ) throws -> [[String: Any]] {
         let root = try requireRoot()
         let location = try parseLocation(arguments.first, in: root, allowsRoot: true)
@@ -145,7 +148,10 @@ final class ScriptChatFolderAPI: @unchecked Sendable {
                     }
                     var inspected = item.url
                     if ScriptFileAPI.isLink(inspected) {
-                        guard let real = ScriptFileAPI.realPath(inspected.path), ScriptFileAPI.isInside(real, realRoot) else {
+                        guard let real = ScriptFileAPI.realPath(inspected.path),
+                              ScriptFileAPI.isInside(real, realRoot),
+                              !Self.hasHiddenRelativeSegment(resolvedPath: real, realRoot: realRoot)
+                        else {
                             entry["type"] = "link"
                             return entry
                         }
@@ -167,7 +173,7 @@ final class ScriptChatFolderAPI: @unchecked Sendable {
     func readFile(
         _ arguments: [Any],
         timeRemaining: () -> TimeInterval = { .infinity },
-        shouldStop: () -> Bool = { false },
+        shouldStop: @escaping @Sendable () -> Bool = { false },
     ) throws -> [String: Any] {
         let root = try requireRoot()
         let location = try parseLocation(arguments.first, in: root, allowsRoot: false)
@@ -175,17 +181,17 @@ final class ScriptChatFolderAPI: @unchecked Sendable {
         let window = try options.lineWindow()
         let target = try requireReadyTarget(location, in: root, timeRemaining: timeRemaining, shouldStop: shouldStop)
         _ = try ScriptFileAPI.regularFileSize(at: target.url, location: target, scope: Self.scope)
-        let file = try readingCoordinated(target) { actual in
-            try ScriptFileAPI.readTextFileAt(actual, location: target, scope: Self.scope)
+        let lines = try readingCoordinated(target, timeRemaining: timeRemaining, shouldStop: shouldStop) { actual in
+            try ScriptFileAPI.readLinesAt(actual, location: target, scope: Self.scope, runState: runState)
         }
-        return runState.remember(try ScriptFileAPI.lines(of: file.text, path: target.path, window: window))
+        return runState.remember(try ScriptFileAPI.lines(ofLines: lines, path: target.path, window: window))
     }
 
     /// `Chat.readDocument(path, {startLine, lineCount, startPage})`: reads PDF text/pages or plain text documents.
     func readDocument(
         _ arguments: [Any],
         timeRemaining: () -> TimeInterval = { .infinity },
-        shouldStop: () -> Bool = { false },
+        shouldStop: @escaping @Sendable () -> Bool = { false },
     ) throws -> [String: Any] {
         let root = try requireRoot()
         let location = try parseLocation(arguments.first, in: root, allowsRoot: false)
@@ -198,7 +204,7 @@ final class ScriptChatFolderAPI: @unchecked Sendable {
             throw ScriptFileAPI.failure(ScriptFileAPI.unsupportedFormatMessage)
         }
         _ = try ScriptFileAPI.regularFileSize(at: target.url, location: target, scope: Self.scope)
-        return try readingCoordinated(target) { actual in
+        return try readingCoordinated(target, timeRemaining: timeRemaining, shouldStop: shouldStop) { actual in
             try ScriptFileAPI.readDocumentAt(
                 actual,
                 location: target,
@@ -215,13 +221,13 @@ final class ScriptChatFolderAPI: @unchecked Sendable {
     func readImage(
         _ arguments: [Any],
         timeRemaining: () -> TimeInterval = { .infinity },
-        shouldStop: () -> Bool = { false },
+        shouldStop: @escaping @Sendable () -> Bool = { false },
     ) throws -> [String: Any] {
         let root = try requireRoot()
         let location = try parseLocation(arguments.first, in: root, allowsRoot: false)
         let target = try requireReadyTarget(location, in: root, timeRemaining: timeRemaining, shouldStop: shouldStop)
         _ = try ScriptFileAPI.regularFileSize(at: target.url, location: target, scope: Self.scope)
-        return try readingCoordinated(target) { actual in
+        return try readingCoordinated(target, timeRemaining: timeRemaining, shouldStop: shouldStop) { actual in
             try ScriptFileAPI.readImageAt(actual, location: target, scope: Self.scope, runState: runState)
         }
     }
@@ -254,14 +260,29 @@ final class ScriptChatFolderAPI: @unchecked Sendable {
         }
     }
 
+    private static func hasHiddenRelativeSegment(resolvedPath: String, realRoot: String) -> Bool {
+        guard resolvedPath != realRoot else { return false }
+        let prefix = realRoot == "/" ? "/" : realRoot + "/"
+        guard resolvedPath.hasPrefix(prefix) else { return true }
+        let relative = String(resolvedPath.dropFirst(prefix.count))
+        return relative.split(separator: "/").contains { ScriptFileAPI.isHidden(String($0)) }
+    }
+
     /// Ensures the conversation folder and every traversed component exist, are downloaded from iCloud if needed,
-    /// and resolve strictly inside `<conv>.fdconv/files/`.
+    /// and resolve strictly inside `<conv>.fdconv/files/` without escaping via symlinks or exposing hidden dot files.
     private func prepareTarget(
         _ location: ScriptFileAPI.Location,
         in root: URL,
         timeRemaining: () -> TimeInterval,
         shouldStop: () -> Bool,
     ) throws -> ResolvedTarget {
+        let rootIsLink = DataAreaItems.withoutMaterializing { () -> Bool in
+            var info = stat()
+            return lstat(root.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFLNK
+        }
+        if rootIsLink {
+            throw ScriptFileAPI.failure(Self.scope.outsideMessage)
+        }
         let rootStatus = try ensureDownloaded(
             logicalURL: root,
             probeURL: root,
@@ -270,7 +291,23 @@ final class ScriptChatFolderAPI: @unchecked Sendable {
             shouldStop: shouldStop,
         )
         guard rootStatus == .downloaded else { return .missingRoot(location) }
-        guard let realRoot = ScriptFileAPI.realPath(root.path) else { return .missingRoot(location) }
+        let rootResolution: (realRoot: String, realParent: String?)? = DataAreaItems.withoutMaterializing {
+            var info = stat()
+            guard lstat(root.path, &info) == 0 else { return nil }
+            if (info.st_mode & S_IFMT) == S_IFLNK { return ("", nil) }
+            guard let realRoot = ScriptFileAPI.realPath(root.path) else { return nil }
+            let realParent = ScriptFileAPI.realPath(root.deletingLastPathComponent().path)
+            return (realRoot, realParent)
+        }
+        guard let rootResolution else { return .missingRoot(location) }
+        guard !rootResolution.realRoot.isEmpty,
+              let realParent = rootResolution.realParent,
+              ScriptFileAPI.isInside(rootResolution.realRoot, realParent),
+              rootResolution.realRoot != realParent
+        else {
+            throw ScriptFileAPI.failure(Self.scope.outsideMessage)
+        }
+        let realRoot = rootResolution.realRoot
         guard !location.isRoot else {
             return .ready(
                 ScriptFileAPI.Location(path: "", components: [], url: URL(fileURLWithPath: realRoot)),
@@ -287,37 +324,45 @@ final class ScriptChatFolderAPI: @unchecked Sendable {
             let nextRealURL = URL(fileURLWithPath: nextRealPath)
             let nextLogicalURL = currentLogical.appendingPathComponent(component)
 
-            var info = stat()
-            if lstat(nextRealPath, &info) == 0 {
-                if (info.st_mode & S_IFMT) == S_IFLNK {
-                    guard let resolved = ScriptFileAPI.realPath(nextRealPath) else {
+            let probed: (exists: Bool, mode: mode_t) = DataAreaItems.withoutMaterializing {
+                var info = stat()
+                guard lstat(nextRealPath, &info) == 0 else { return (false, 0) }
+                return (true, info.st_mode & S_IFMT)
+            }
+            if probed.exists {
+                if probed.mode == S_IFLNK {
+                    let resolved = DataAreaItems.withoutMaterializing { ScriptFileAPI.realPath(nextRealPath) }
+                    guard let resolved else {
                         throw ScriptFileAPI.failure("\(prefixPath) is a link that leads nowhere.")
                     }
                     guard ScriptFileAPI.isInside(resolved, realRoot) else {
                         throw ScriptFileAPI.failure(Self.scope.outsideMessage)
                     }
+                    guard !Self.hasHiddenRelativeSegment(resolvedPath: resolved, realRoot: realRoot) else {
+                        throw ScriptFileAPI.failure(Self.scope.hiddenNameMessage)
+                    }
                     let targetURL = URL(fileURLWithPath: resolved)
-                    var targetInfo = stat()
-                    if lstat(resolved, &targetInfo) == 0 {
-                        let targetMode = targetInfo.st_mode & S_IFMT
-                        if targetMode == S_IFREG || targetMode == S_IFDIR {
-                            let targetStatus = try ensureDownloaded(
-                                logicalURL: nextLogicalURL,
-                                probeURL: targetURL,
-                                displayPath: prefixPath,
-                                timeRemaining: timeRemaining,
-                                shouldStop: shouldStop,
-                            )
-                            guard targetStatus == .downloaded else { return .missingItem(location) }
-                        }
+                    let targetMode: mode_t? = DataAreaItems.withoutMaterializing {
+                        var targetInfo = stat()
+                        guard lstat(resolved, &targetInfo) == 0 else { return nil }
+                        return targetInfo.st_mode & S_IFMT
+                    }
+                    if targetMode == S_IFREG || targetMode == S_IFDIR {
+                        let targetStatus = try ensureDownloaded(
+                            logicalURL: targetURL,
+                            probeURL: targetURL,
+                            displayPath: prefixPath,
+                            timeRemaining: timeRemaining,
+                            shouldStop: shouldStop,
+                        )
+                        guard targetStatus == .downloaded else { return .missingItem(location) }
                     }
                     currentReal = resolved
-                    currentLogical = nextLogicalURL
+                    currentLogical = targetURL
                     continue
                 }
 
-                let mode = info.st_mode & S_IFMT
-                if mode == S_IFREG || mode == S_IFDIR {
+                if probed.mode == S_IFREG || probed.mode == S_IFDIR {
                     let itemStatus = try ensureDownloaded(
                         logicalURL: nextLogicalURL,
                         probeURL: nextRealURL,
@@ -327,9 +372,13 @@ final class ScriptChatFolderAPI: @unchecked Sendable {
                     )
                     guard itemStatus == .downloaded else { return .missingItem(location) }
                 }
-                guard let resolved = ScriptFileAPI.realPath(nextRealPath) else { return .missingItem(location) }
+                let resolved = DataAreaItems.withoutMaterializing { ScriptFileAPI.realPath(nextRealPath) }
+                guard let resolved else { return .missingItem(location) }
                 guard ScriptFileAPI.isInside(resolved, realRoot) else {
                     throw ScriptFileAPI.failure(Self.scope.outsideMessage)
+                }
+                guard !Self.hasHiddenRelativeSegment(resolvedPath: resolved, realRoot: realRoot) else {
+                    throw ScriptFileAPI.failure(Self.scope.hiddenNameMessage)
                 }
                 currentReal = resolved
                 currentLogical = nextLogicalURL
@@ -342,16 +391,23 @@ final class ScriptChatFolderAPI: @unchecked Sendable {
                     shouldStop: shouldStop,
                 )
                 guard itemStatus == .downloaded else { return .missingItem(location) }
-                var materializedInfo = stat()
-                guard lstat(nextRealPath, &materializedInfo) == 0 else { return .missingItem(location) }
-                guard let resolved = ScriptFileAPI.realPath(nextRealPath) else {
-                    if (materializedInfo.st_mode & S_IFMT) == S_IFLNK {
+                let materialized: (exists: Bool, isLink: Bool, resolved: String?) = DataAreaItems.withoutMaterializing {
+                    var info = stat()
+                    guard lstat(nextRealPath, &info) == 0 else { return (false, false, nil) }
+                    return (true, (info.st_mode & S_IFMT) == S_IFLNK, ScriptFileAPI.realPath(nextRealPath))
+                }
+                guard materialized.exists else { return .missingItem(location) }
+                guard let resolved = materialized.resolved else {
+                    if materialized.isLink {
                         throw ScriptFileAPI.failure("\(prefixPath) is a link that leads nowhere.")
                     }
                     return .missingItem(location)
                 }
                 guard ScriptFileAPI.isInside(resolved, realRoot) else {
                     throw ScriptFileAPI.failure(Self.scope.outsideMessage)
+                }
+                guard !Self.hasHiddenRelativeSegment(resolvedPath: resolved, realRoot: realRoot) else {
+                    throw ScriptFileAPI.failure(Self.scope.hiddenNameMessage)
                 }
                 currentReal = resolved
                 currentLogical = nextLogicalURL
@@ -365,6 +421,12 @@ final class ScriptChatFolderAPI: @unchecked Sendable {
     }
 
     // MARK: iCloud Bounded Download & Coordinated Reads
+
+    private func effectiveDownloadBudget(timeRemaining: () -> TimeInterval) -> TimeInterval {
+        let remaining = timeRemaining()
+        guard remaining.isFinite else { return max(0, downloadTimeout) }
+        return max(0, min(downloadTimeout, remaining - Self.downloadTimeReserve))
+    }
 
     private func triggerDownload(logicalURL: URL, probeURL: URL) {
         if let requestDownload {
@@ -393,7 +455,7 @@ final class ScriptChatFolderAPI: @unchecked Sendable {
 
         triggerDownload(logicalURL: logicalURL, probeURL: probeURL)
 
-        let budget = max(0, min(downloadTimeout, timeRemaining()))
+        let budget = effectiveDownloadBudget(timeRemaining: timeRemaining)
         let deadline = Date().addingTimeInterval(budget)
         let interval = max(0.005, pollInterval)
 
@@ -419,17 +481,17 @@ final class ScriptChatFolderAPI: @unchecked Sendable {
     ) throws -> [DataAreaItem] {
         do {
             return try DataAreaItems.withoutMaterializing { try DataAreaItems.contents(of: dirURL) }
-        } catch let error as POSIXError where error.code == .EDEADLK {
+        } catch where DataAreaItems.isEvicted(error) {
             if shouldStop() { throw ScriptConversationAPI.stoppedError }
             triggerDownload(logicalURL: logicalURL, probeURL: dirURL)
-            let budget = max(0, min(downloadTimeout, timeRemaining()))
+            let budget = effectiveDownloadBudget(timeRemaining: timeRemaining)
             let deadline = Date().addingTimeInterval(budget)
             let interval = max(0.005, pollInterval)
             while true {
                 if shouldStop() { throw ScriptConversationAPI.stoppedError }
                 do {
                     return try DataAreaItems.withoutMaterializing { try DataAreaItems.contents(of: dirURL) }
-                } catch let retryError as POSIXError where retryError.code == .EDEADLK {
+                } catch where DataAreaItems.isEvicted(error) {
                     let remaining = deadline.timeIntervalSinceNow
                     if remaining <= 0 {
                         throw ScriptFileAPI.failure(Self.downloadingMessage(for: displayPath))
@@ -445,11 +507,36 @@ final class ScriptChatFolderAPI: @unchecked Sendable {
         }
     }
 
-    private func readingCoordinated<T>(_ location: ScriptFileAPI.Location, _ body: (URL) throws -> T) throws -> T {
-        do {
-            return try DataAreaFiles.reading(location.url) { actual in
-                try body(actual)
+    private func readingCoordinated<T>(
+        _ location: ScriptFileAPI.Location,
+        timeRemaining: () -> TimeInterval,
+        shouldStop: @escaping @Sendable () -> Bool,
+        _ body: (URL) throws -> T,
+    ) throws -> T {
+        if shouldStop() { throw ScriptConversationAPI.stoppedError }
+        let canceller = CoordinationCanceller()
+        let remaining = timeRemaining()
+        let budget = remaining.isFinite ? max(0.25, min(downloadTimeout, remaining - Self.downloadTimeReserve)) : max(0.25, downloadTimeout)
+        let deadline = Date().addingTimeInterval(budget)
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+        timer.schedule(deadline: .now() + .milliseconds(50), repeating: .milliseconds(50), leeway: .milliseconds(10))
+        timer.setEventHandler {
+            if shouldStop() || Date() >= deadline {
+                canceller.cancel()
             }
+        }
+        timer.resume()
+        defer { timer.cancel() }
+        do {
+            return try canceller.run(mayWrite: {}) {
+                try DataAreaFiles.reading(location.url) { actual in
+                    if shouldStop() { throw ScriptConversationAPI.stoppedError }
+                    return try body(actual)
+                }
+            }
+        } catch is CancellationError {
+            if shouldStop() { throw ScriptConversationAPI.stoppedError }
+            throw ScriptFileAPI.failure(Self.downloadingMessage(for: location.path))
         } catch let error as NSError where error.domain == ScriptFileAPI.errorDomain || error.domain == ScriptConversationAPI.stoppedError.domain {
             throw error
         } catch {

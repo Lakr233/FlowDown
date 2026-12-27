@@ -283,7 +283,10 @@ extension ConversationManager {
         defer { if isScoped { url.stopAccessingSecurityScopedResource() } }
         let folder = disposableResourcesDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let copy = folder.appendingPathComponent("conversation").appendingPathExtension(ConversationFileFormat.packageExtension)
+        let hasPackageExt = url.pathExtension.lowercased() == ConversationFileFormat.packageExtension
+        let copy = hasPackageExt
+            ? folder.appendingPathComponent("conversation").appendingPathExtension(ConversationFileFormat.packageExtension)
+            : folder.appendingPathComponent("conversation", isDirectory: true)
         do {
             try DataAreaFiles.reading(url) {
                 guard isReadable(package: $0) else { throw CocoaError(.fileReadTooLarge, userInfo: [NSFilePathErrorKey: url.path]) }

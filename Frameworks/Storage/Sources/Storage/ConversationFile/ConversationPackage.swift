@@ -95,12 +95,28 @@ public enum ConversationPackage {
         package.appendingPathComponent(ConversationFileFormat.filesDirectoryName, isDirectory: true)
     }
 
+    /// Rejects true Unicode control characters (`Cc`) and explicit bidirectional override/isolate controls
+    /// while permitting harmless format joiners such as ZWJ (`U+200D`) and ZWNJ (`U+200C`) used in emoji sequences.
+    public static func isForbiddenControlScalar(_ scalar: Unicode.Scalar) -> Bool {
+        if scalar.properties.generalCategory == .control { return true }
+        switch scalar.value {
+        case 0x061C, // ARABIC LETTER MARK
+             0x200E, // LEFT-TO-RIGHT MARK
+             0x200F, // RIGHT-TO-LEFT MARK
+             0x202A ... 0x202E, // BIDI EMBEDDING / OVERRIDE / PDF
+             0x2066 ... 0x2069: // BIDI ISOLATES / PDI
+            return true
+        default:
+            return false
+        }
+    }
+
     /// Validates and normalizes a relative path under a conversation package's `files/` folder.
-    /// Rejects empty paths, leading `/`, backslashes, NUL or control characters, `.` / `..`, hidden dot-prefixed
+    /// Rejects empty paths, leading `/`, backslashes, NUL or control/bidi characters, `.` / `..`, hidden dot-prefixed
     /// segments, overlong segments (> 255 UTF-8 bytes), and top-level `conversation.jsonl` (case-insensitive).
     public static func normalizedConversationFileRelativePath(_ raw: String) -> String? {
         guard !raw.isEmpty, !raw.hasPrefix("/"), !raw.contains("\\"), !raw.contains("\0") else { return nil }
-        guard !raw.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return nil }
+        guard !raw.unicodeScalars.contains(where: isForbiddenControlScalar) else { return nil }
         let parts = raw.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
         guard !parts.isEmpty else { return nil }
         for part in parts {
@@ -136,7 +152,7 @@ public enum ConversationPackage {
             var scalars = String.UnicodeScalarView()
             scalars.reserveCapacity(nfc.unicodeScalars.count)
             for scalar in nfc.unicodeScalars {
-                if scalar == "/" || scalar == ":" || scalar == "\\" || scalar.value == 0 || CharacterSet.controlCharacters.contains(scalar) {
+                if scalar == "/" || scalar == ":" || scalar == "\\" || scalar.value == 0 || isForbiddenControlScalar(scalar) {
                     scalars.append("-")
                 } else {
                     scalars.append(scalar)
@@ -221,9 +237,18 @@ public enum ConversationPackage {
         }
     }
 
+    static func isSymbolicLink(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFLNK
+    }
+
     /// Copies a regular file or directory tree from `source` to non-existent `destination` streaming file by file.
+    /// Refuses symbolic links so traversal never loops or escapes outside the source tree.
     public static func copyTreeStreaming(from source: URL, to destination: URL) throws {
         let manager = FileManager.default
+        guard !isSymbolicLink(source) else {
+            throw FilesChangeError.invalidDocument("symbolic links are not supported")
+        }
         var isDir: ObjCBool = false
         guard manager.fileExists(atPath: source.path, isDirectory: &isDir) else {
             throw CocoaError(.fileReadNoSuchFile, userInfo: [NSFilePathErrorKey: source.path])
@@ -241,25 +266,55 @@ public enum ConversationPackage {
     }
 
     /// Recursively copies `sourcePackage/files/` into `destinationPackage/files/` (preserving empty subdirectories,
-    /// streaming regular files via `FilesCopy.clone`, never filtering through `AttachmentCleanup`).
+    /// streaming regular files via `FilesCopy.clone`, never filtering through `AttachmentCleanup`, never following
+    /// symlinks, and never cloning bare `.icloud` placeholders). Throws `DataAreaError.notDownloaded` before mutating
+    /// if any item under `sourcePackage/files/` is not downloaded yet.
     static func copyFilesDirectory(from sourcePackage: URL, to destinationPackage: URL) throws {
         let manager = FileManager.default
         let sourceFiles = filesURL(package: sourcePackage)
-        guard manager.fileExists(atPath: sourceFiles.path) else { return }
+        guard !isSymbolicLink(sourceFiles) else { return }
+        let sourceStatus = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: sourceFiles) }
+        switch sourceStatus {
+        case .missing:
+            return
+        case .notDownloaded:
+            throw DataAreaError.notDownloaded(path: sourceFiles.path)
+        case .downloaded:
+            break
+        }
+        if let firstMissing = try undownloadedFiles(in: sourcePackage).first {
+            throw DataAreaError.notDownloaded(path: firstMissing.path)
+        }
         let destinationFiles = filesURL(package: destinationPackage)
         func copyFolder(_ src: URL, to dst: URL) throws {
+            guard !isSymbolicLink(src) else { return }
             try manager.createDirectory(at: dst, withIntermediateDirectories: true)
-            let names = try manager.contentsOfDirectory(atPath: src.path).sorted()
-            for name in names {
-                if name.hasPrefix("."), DataAreaItems.placeholderTarget(name) == nil { continue }
-                let srcItem = src.appendingPathComponent(name)
-                let dstItem = dst.appendingPathComponent(name)
-                var isDir: ObjCBool = false
-                guard manager.fileExists(atPath: srcItem.path, isDirectory: &isDir) else { continue }
-                if isDir.boolValue {
-                    try copyFolder(srcItem, to: dstItem)
+            let items: [DataAreaItem]
+            do {
+                items = try DataAreaItems.withoutMaterializing { try DataAreaItems.contents(of: src) }
+            } catch {
+                if DataAreaItems.isEvicted(error) {
+                    throw DataAreaError.notDownloaded(path: src.path)
+                }
+                throw error
+            }
+            for item in items {
+                guard item.status == .downloaded else {
+                    throw DataAreaError.notDownloaded(path: item.url.path)
+                }
+                guard !isSymbolicLink(item.url) else { continue }
+                let dstItem = dst.appendingPathComponent(item.name, isDirectory: item.isDirectory)
+                if item.isDirectory {
+                    try copyFolder(item.url, to: dstItem)
                 } else {
-                    try FilesCopy.clone(srcItem, to: dstItem)
+                    do {
+                        try FilesCopy.clone(item.url, to: dstItem)
+                    } catch {
+                        if DataAreaItems.isEvicted(error) {
+                            throw DataAreaError.notDownloaded(path: item.url.path)
+                        }
+                        throw error
+                    }
                 }
             }
         }
@@ -270,6 +325,7 @@ public enum ConversationPackage {
     static func undownloadedFiles(in package: URL) throws -> [URL] {
         try DataAreaItems.withoutMaterializing {
             let root = filesURL(package: package)
+            guard !isSymbolicLink(root) else { return [] }
             switch DataAreaItems.status(of: root) {
             case .missing: return []
             case .notDownloaded: return [root]
@@ -277,19 +333,23 @@ public enum ConversationPackage {
             }
             var missing: [URL] = []
             func walk(_ dir: URL) throws {
+                guard !isSymbolicLink(dir) else { return }
                 let items: [DataAreaItem]
                 do {
                     items = try DataAreaItems.contents(of: dir)
                 } catch CocoaError.fileReadNoSuchFile {
                     return
-                } catch let error as POSIXError where error.code == .EDEADLK {
-                    missing.append(dir)
-                    return
+                } catch {
+                    if DataAreaItems.isEvicted(error) {
+                        missing.append(dir)
+                        return
+                    }
+                    throw error
                 }
                 for item in items {
                     if item.status == .notDownloaded {
                         missing.append(item.url)
-                    } else if item.isDirectory {
+                    } else if item.isDirectory, !isSymbolicLink(item.url) {
                         try walk(item.url)
                     }
                 }
@@ -299,11 +359,108 @@ public enum ConversationPackage {
         }
     }
 
+    private static func splitConflictName(_ name: String) -> (stem: String, ext: String) {
+        let ns = name as NSString
+        let ext = ns.pathExtension
+        let stem = ns.deletingPathExtension
+        if !ext.isEmpty, ext.utf8.count <= 20, !stem.isEmpty {
+            return (stem, ext)
+        }
+        return (name, "")
+    }
+
+    private static func conflictName(for originalName: String, index: Int) -> String {
+        let (stem, ext) = splitConflictName(originalName)
+        let suffix = index == 1 ? " (conflict)" : " (conflict \(index))"
+        let extPart = ext.isEmpty ? "" : ".\(ext)"
+        let budget = max(1, 255 - suffix.utf8.count - extPart.utf8.count)
+        var trimmed = stem
+        if trimmed.utf8.count > budget {
+            var out = ""
+            var used = 0
+            for ch in trimmed {
+                let count = ch.utf8.count
+                if used + count > budget { break }
+                out.append(ch)
+                used += count
+            }
+            trimmed = out.isEmpty ? "file" : out
+        }
+        return trimmed + suffix + extPart
+    }
+
+    private static func isConflictSibling(_ candidate: String, of original: String) -> Bool {
+        let (_, ext) = splitConflictName(original)
+        let (cStem, cExt) = splitConflictName(candidate)
+        guard cExt.caseInsensitiveCompare(ext) == .orderedSame else { return false }
+        if cStem.hasSuffix(" (conflict)") {
+            return candidate.caseInsensitiveCompare(conflictName(for: original, index: 1)) == .orderedSame
+        }
+        guard let markerRange = cStem.range(of: " (conflict ", options: .backwards),
+              cStem.hasSuffix(")")
+        else { return false }
+        let digits = cStem[markerRange.upperBound ..< cStem.index(before: cStem.endIndex)]
+        guard let index = Int(digits), index >= 2 else { return false }
+        return candidate.caseInsensitiveCompare(conflictName(for: original, index: index)) == .orderedSame
+    }
+
+    /// Merges a single regular file (such as a per-file `NSFileVersion` conflict version inside `files/`)
+    /// into `destinationPackage/files/<relativePath>`, preserving differing bytes alongside as `<stem> (conflict).<ext>`.
+    static func mergeSingleFile(
+        from sourceFile: URL,
+        relativePath: String,
+        into destinationPackage: URL,
+        preserveConflicts: Bool = true,
+    ) throws {
+        guard !isSymbolicLink(sourceFile),
+              let dstItem = conversationFileURL(package: destinationPackage, relativePath: relativePath)
+        else { return }
+        let manager = FileManager.default
+        let dstDir = dstItem.deletingLastPathComponent()
+        try manager.createDirectory(at: dstDir, withIntermediateDirectories: true)
+        let dstStatus = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: dstItem) }
+        var dstIsDir: ObjCBool = false
+        let dstExists = dstStatus == .downloaded && manager.fileExists(atPath: dstItem.path, isDirectory: &dstIsDir)
+        if dstStatus == .missing {
+            try writeFileAtomically(from: sourceFile, to: dstItem)
+        } else if dstExists, !dstIsDir.boolValue {
+            if try !ConversationAttachmentFile.filesHaveEqualContent(sourceFile, dstItem), preserveConflicts {
+                try writeConflictFile(from: sourceFile, originalName: dstItem.lastPathComponent, into: dstDir)
+            }
+        } else if preserveConflicts {
+            try writeConflictFile(from: sourceFile, originalName: dstItem.lastPathComponent, into: dstDir)
+        }
+    }
+
+    private static func writeConflictFile(from srcFile: URL, originalName: String, into dstDir: URL) throws {
+        let manager = FileManager.default
+        let srcHash = try ConversationAttachmentFile.sha256Hex(fileAt: srcFile)
+        var index = 1
+        while true {
+            let candidateName = conflictName(for: originalName, index: index)
+            let candidateURL = dstDir.appendingPathComponent(candidateName, isDirectory: false)
+            let status = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: candidateURL) }
+            if status == .missing {
+                try writeFileAtomically(from: srcFile, to: candidateURL)
+                return
+            }
+            var isDir: ObjCBool = false
+            if status == .downloaded, manager.fileExists(atPath: candidateURL.path, isDirectory: &isDir), !isDir.boolValue {
+                if (try? ConversationAttachmentFile.sha256Hex(fileAt: candidateURL)) == srcHash {
+                    return
+                }
+            }
+            index += 1
+        }
+    }
+
     /// Recursively merges `sourcePackage/files/` into `destinationPackage/files/` using streaming copies and SHA-256
-    /// comparisons (never loading large files into memory).
+    /// comparisons (never loading large files into memory and never following symbolic links).
     /// - When `skipUndownloaded` is false, throws `DataAreaError.notDownloaded` before mutating if any entry under
     ///   `sourcePackage/files/` is undownloaded.
     /// - When `skipUndownloaded` is true, records skipped relative paths and continues merging downloaded entries.
+    /// - When `validatePaths` is true, skips entries whose relative path fails `normalizedConversationFileRelativePath`
+    ///   (such as top-level `files/conversation.jsonl` in externally imported packages).
     /// - When the same relative path exists in both with differing bytes and `preserveConflicts` is true, preserves BOTH
     ///   files by writing the source copy alongside as `<stem> (conflict).<ext>` / `<stem> (conflict 2).<ext>` (skipping
     ///   duplicates with matching SHA-256).
@@ -313,10 +470,12 @@ public enum ConversationPackage {
         into destinationPackage: URL,
         preserveConflicts: Bool = true,
         skipUndownloaded: Bool = false,
+        validatePaths: Bool = false,
     ) throws -> [String] {
         let manager = FileManager.default
         let sourceFiles = filesURL(package: sourcePackage)
         let destinationFiles = filesURL(package: destinationPackage)
+        guard !isSymbolicLink(sourceFiles) else { return [] }
 
         let sourceStatus = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: sourceFiles) }
         switch sourceStatus {
@@ -339,61 +498,10 @@ public enum ConversationPackage {
         try manager.createDirectory(at: destinationFiles, withIntermediateDirectories: true)
         var skipped: [String] = []
 
-        func splitName(_ name: String) -> (stem: String, ext: String) {
-            let ns = name as NSString
-            let ext = ns.pathExtension
-            let stem = ns.deletingPathExtension
-            if !ext.isEmpty, ext.utf8.count <= 20, !stem.isEmpty {
-                return (stem, ext)
-            }
-            return (name, "")
-        }
-
-        func conflictName(for originalName: String, index: Int) -> String {
-            let (stem, ext) = splitName(originalName)
-            let suffix = index == 1 ? " (conflict)" : " (conflict \(index))"
-            let extPart = ext.isEmpty ? "" : ".\(ext)"
-            let budget = max(1, 255 - suffix.utf8.count - extPart.utf8.count)
-            var trimmed = stem
-            if trimmed.utf8.count > budget {
-                var out = ""
-                var used = 0
-                for ch in trimmed {
-                    let count = ch.utf8.count
-                    if used + count > budget { break }
-                    out.append(ch)
-                    used += count
-                }
-                trimmed = out.isEmpty ? "file" : out
-            }
-            return trimmed + suffix + extPart
-        }
-
-        func copyConflictFile(from srcFile: URL, originalName: String, into dstDir: URL) throws {
-            let srcHash = try ConversationAttachmentFile.sha256Hex(fileAt: srcFile)
-            var index = 1
-            while true {
-                let candidateName = conflictName(for: originalName, index: index)
-                let candidateURL = dstDir.appendingPathComponent(candidateName, isDirectory: false)
-                let status = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: candidateURL) }
-                if status == .missing {
-                    try writeFileAtomically(from: srcFile, to: candidateURL)
-                    return
-                }
-                var isDir: ObjCBool = false
-                if status == .downloaded, manager.fileExists(atPath: candidateURL.path, isDirectory: &isDir), !isDir.boolValue {
-                    if (try? ConversationAttachmentFile.sha256Hex(fileAt: candidateURL)) == srcHash {
-                        return
-                    }
-                }
-                index += 1
-            }
-        }
-
         func conflictDirectoryURL(for originalName: String, in dstDir: URL) throws -> URL {
             var index = 1
             while true {
-                let candidateName = conflictName(for: originalName, index: index)
+                let candidateName = Self.conflictName(for: originalName, index: index)
                 let candidateURL = dstDir.appendingPathComponent(candidateName, isDirectory: true)
                 let status = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: candidateURL) }
                 if status == .missing {
@@ -409,18 +517,28 @@ public enum ConversationPackage {
         }
 
         func mergeFolder(_ srcDir: URL, into dstDir: URL, prefix: String) throws {
+            guard !isSymbolicLink(srcDir) else { return }
             let items: [DataAreaItem]
             do {
                 items = try DataAreaItems.withoutMaterializing { try DataAreaItems.contents(of: srcDir) }
             } catch CocoaError.fileReadNoSuchFile {
                 return
-            } catch let error as POSIXError where skipUndownloaded && (error.code == .EDEADLK || error.code == .ENOENT) {
-                skipped.append(prefix.isEmpty ? ConversationFileFormat.filesDirectoryName : prefix)
-                return
+            } catch {
+                if skipUndownloaded, DataAreaItems.isEvictedOrMissing(error) {
+                    skipped.append(prefix.isEmpty ? ConversationFileFormat.filesDirectoryName : prefix)
+                    return
+                }
+                if DataAreaItems.isEvicted(error) {
+                    throw DataAreaError.notDownloaded(path: srcDir.path)
+                }
+                throw error
             }
 
             for item in items {
                 let rel = prefix.isEmpty ? item.name : "\(prefix)/\(item.name)"
+                if validatePaths, normalizedConversationFileRelativePath(rel) == nil {
+                    continue
+                }
                 if item.status == .notDownloaded {
                     if skipUndownloaded {
                         skipped.append(rel)
@@ -428,6 +546,7 @@ public enum ConversationPackage {
                     }
                     throw DataAreaError.notDownloaded(path: item.url.path)
                 }
+                guard !isSymbolicLink(item.url) else { continue }
                 let dstItem = dstDir.appendingPathComponent(item.name, isDirectory: item.isDirectory)
                 let dstStatus = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: dstItem) }
                 if item.isDirectory {
@@ -450,13 +569,20 @@ public enum ConversationPackage {
                             try writeFileAtomically(from: item.url, to: dstItem)
                         } else if dstExists, !dstIsDir.boolValue {
                             if try !ConversationAttachmentFile.filesHaveEqualContent(item.url, dstItem), preserveConflicts {
-                                try copyConflictFile(from: item.url, originalName: item.name, into: dstDir)
+                                try Self.writeConflictFile(from: item.url, originalName: item.name, into: dstDir)
                             }
                         } else if preserveConflicts {
-                            try copyConflictFile(from: item.url, originalName: item.name, into: dstDir)
+                            try Self.writeConflictFile(from: item.url, originalName: item.name, into: dstDir)
                         }
-                    } catch let error as POSIXError where skipUndownloaded && (error.code == .EDEADLK || error.code == .ENOENT) {
-                        skipped.append(rel)
+                    } catch {
+                        if skipUndownloaded, DataAreaItems.isEvictedOrMissing(error) {
+                            skipped.append(rel)
+                            continue
+                        }
+                        if DataAreaItems.isEvicted(error) {
+                            throw DataAreaError.notDownloaded(path: item.url.path)
+                        }
+                        throw error
                     }
                 }
             }
@@ -478,23 +604,6 @@ public enum ConversationPackage {
             if sourceStatus == .missing { return true }
             if sourceStatus == .notDownloaded { return false }
 
-            func splitName(_ name: String) -> (stem: String, ext: String) {
-                let ns = name as NSString
-                let ext = ns.pathExtension
-                let stem = ns.deletingPathExtension
-                if !ext.isEmpty, ext.utf8.count <= 20, !stem.isEmpty {
-                    return (stem, ext)
-                }
-                return (name, "")
-            }
-
-            func isConflictPrefix(_ candidate: String, of original: String) -> Bool {
-                let (stem, ext) = splitName(original)
-                let (cStem, cExt) = splitName(candidate)
-                guard cExt.caseInsensitiveCompare(ext) == .orderedSame else { return false }
-                return cStem == "\(stem) (conflict)" || (cStem.hasPrefix("\(stem) (conflict ") && cStem.hasSuffix(")"))
-            }
-
             func checkFolder(_ srcDir: URL, in dstDir: URL) -> Bool {
                 guard let items = try? DataAreaItems.contents(of: srcDir) else { return false }
                 var dstDirExists: ObjCBool = false
@@ -515,7 +624,7 @@ public enum ConversationPackage {
                         }
                         let siblings = (try? DataAreaItems.contents(of: dstDir)) ?? []
                         let matchedConflictDir = siblings.contains { sib in
-                            sib.isDirectory && sib.status == .downloaded && isConflictPrefix(sib.name, of: item.name) && checkFolder(item.url, in: sib.url)
+                            sib.isDirectory && sib.status == .downloaded && Self.isConflictSibling(sib.name, of: item.name) && checkFolder(item.url, in: sib.url)
                         }
                         if !matchedConflictDir { return false }
                     } else {
@@ -530,7 +639,7 @@ public enum ConversationPackage {
                         guard let srcHash = try? ConversationAttachmentFile.sha256Hex(fileAt: item.url) else { return false }
                         let siblings = (try? DataAreaItems.contents(of: dstDir)) ?? []
                         let matchedConflictFile = siblings.contains { sib in
-                            !sib.isDirectory && sib.status == .downloaded && isConflictPrefix(sib.name, of: item.name)
+                            !sib.isDirectory && sib.status == .downloaded && Self.isConflictSibling(sib.name, of: item.name)
                                 && (try? ConversationAttachmentFile.sha256Hex(fileAt: sib.url)) == srcHash
                         }
                         if !matchedConflictFile { return false }

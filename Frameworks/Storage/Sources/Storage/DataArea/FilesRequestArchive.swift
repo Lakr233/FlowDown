@@ -216,6 +216,52 @@ public enum FilesRequestArchive {
         return true
     }
 
+    private enum AncestorValidation {
+        case ok
+        case waiting(URL)
+        case conflict(String)
+    }
+
+    /// Walks `files/` and every ancestor directory component of `subpath` (excluding the leaf itself) so an evicted
+    /// ancestor returns `.waiting` instead of silently looking `.missing`, and a regular file or symlink along the
+    /// path returns `.conflict` instead of looping forever with `fileWriteFileExists`.
+    private static func validateConversationFileAncestors(for subpath: String, in package: URL) -> AncestorValidation {
+        let manager = FileManager.default
+        let filesDir = ConversationPackage.filesURL(package: package)
+        let components = subpath.split(separator: "/").map(String.init)
+        var dirsToCheck: [URL] = [filesDir]
+        var cursor = filesDir
+        for part in components.dropLast() {
+            cursor = cursor.appendingPathComponent(part, isDirectory: true)
+            dirsToCheck.append(cursor)
+        }
+        return DataAreaItems.withoutMaterializing {
+            for dir in dirsToCheck {
+                if ConversationPackage.isSymbolicLink(dir) {
+                    return .conflict("a symbolic link exists along the folder path")
+                }
+                switch DataAreaItems.status(of: dir) {
+                case .notDownloaded:
+                    return .waiting(dir)
+                case .missing:
+                    return .ok
+                case .downloaded:
+                    var isDir: ObjCBool = false
+                    if manager.fileExists(atPath: dir.path, isDirectory: &isDir), !isDir.boolValue {
+                        return .conflict("a file already exists along the folder path")
+                    }
+                }
+            }
+            return .ok
+        }
+    }
+
+    private static func isSameInode(_ lhs: URL, _ rhs: URL) -> Bool {
+        var a = stat(), b = stat()
+        guard lstat(lhs.path, &a) == 0, lstat(rhs.path, &b) == 0 else { return false }
+        return a.st_dev == b.st_dev && a.st_ino == b.st_ino
+    }
+
     private static func changeConversationFile(
         _ request: FilesRequest, payload: URL, in area: any DataArea, _ mayWrite: () throws -> Void,
     ) throws -> Outcome {
@@ -246,8 +292,26 @@ public enum FilesRequestArchive {
                     guard manager.fileExists(atPath: payload.path), try isSafeFileOrTree(at: payload) else {
                         throw FilesChangeError.invalidDocument("conversation file payload is missing or invalid")
                     }
-                    if DataAreaItems.withoutMaterializing({ DataAreaItems.status(of: targetURL) }) == .notDownloaded {
+                    switch validateConversationFileAncestors(for: subpath, in: actual) {
+                    case .ok: break
+                    case let .waiting(url): return .waiting(url)
+                    case let .conflict(reason): return .superseded(reason)
+                    }
+                    let targetStatus = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: targetURL) }
+                    if targetStatus == .notDownloaded {
                         return .waiting(targetURL)
+                    }
+                    var payloadIsDir: ObjCBool = false
+                    guard manager.fileExists(atPath: payload.path, isDirectory: &payloadIsDir) else {
+                        throw FilesChangeError.invalidDocument("conversation file payload is missing")
+                    }
+                    if targetStatus == .downloaded {
+                        var targetIsDir: ObjCBool = false
+                        if manager.fileExists(atPath: targetURL.path, isDirectory: &targetIsDir),
+                           targetIsDir.boolValue != payloadIsDir.boolValue
+                        {
+                            return .superseded("a different item type already exists at the destination")
+                        }
                     }
                     let parentDir = targetURL.deletingLastPathComponent()
                     try manager.createDirectory(at: parentDir, withIntermediateDirectories: true)
@@ -261,6 +325,11 @@ public enum FilesRequestArchive {
                 case .createConversationDirectory:
                     guard let targetURL = ConversationPackage.conversationFileURL(package: actual, relativePath: subpath) else {
                         throw FilesChangeError.invalidDocument("invalid conversation directory path")
+                    }
+                    switch validateConversationFileAncestors(for: subpath, in: actual) {
+                    case .ok: break
+                    case let .waiting(url): return .waiting(url)
+                    case let .conflict(reason): return .superseded(reason)
                     }
                     let status = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: targetURL) }
                     if status == .notDownloaded { return .waiting(targetURL) }
@@ -282,8 +351,33 @@ public enum FilesRequestArchive {
                         throw FilesChangeError.invalidDocument("invalid conversation file move destination")
                     }
                     if destSubpath == subpath { return done(actual, id: id, request, in: area) }
+                    switch validateConversationFileAncestors(for: subpath, in: actual) {
+                    case .ok: break
+                    case let .waiting(url): return .waiting(url)
+                    case let .conflict(reason): return .superseded(reason)
+                    }
+                    switch validateConversationFileAncestors(for: destSubpath, in: actual) {
+                    case .ok: break
+                    case let .waiting(url): return .waiting(url)
+                    case let .conflict(reason): return .superseded(reason)
+                    }
+                    let srcParentRel = (subpath as NSString).deletingLastPathComponent
+                    let dstParentRel = (destSubpath as NSString).deletingLastPathComponent
+                    let isCaseOnlySameParent = srcParentRel == dstParentRel
+                        && srcURL.lastPathComponent.caseInsensitiveCompare(dstURL.lastPathComponent) == .orderedSame
+                    let deterministicTemp = srcURL.deletingLastPathComponent()
+                        .appendingPathComponent(".fd-rename-\(request.id)", isDirectory: false)
                     let srcStatus = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: srcURL) }
                     let dstStatus = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: dstURL) }
+                    if isCaseOnlySameParent,
+                       srcStatus == .missing,
+                       dstStatus == .missing,
+                       manager.fileExists(atPath: deterministicTemp.path)
+                    {
+                        // Crash recovery after step 1 of a same-parent case-only rename.
+                        try manager.moveItem(at: deterministicTemp, to: dstURL)
+                        return done(actual, id: id, request, in: area)
+                    }
                     switch srcStatus {
                     case .notDownloaded:
                         return .waiting(srcURL)
@@ -293,10 +387,19 @@ public enum FilesRequestArchive {
                     case .downloaded:
                         break
                     }
-                    if destSubpath.caseInsensitiveCompare(subpath) == .orderedSame {
-                        let temp = srcURL.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString)")
-                        try manager.moveItem(at: srcURL, to: temp)
-                        try manager.moveItem(at: temp, to: dstURL)
+                    if isCaseOnlySameParent {
+                        if manager.fileExists(atPath: deterministicTemp.path) {
+                            try manager.removeItem(at: deterministicTemp)
+                        }
+                        try manager.moveItem(at: srcURL, to: deterministicTemp)
+                        do {
+                            try manager.moveItem(at: deterministicTemp, to: dstURL)
+                        } catch {
+                            if manager.fileExists(atPath: deterministicTemp.path), !manager.fileExists(atPath: srcURL.path) {
+                                try? manager.moveItem(at: deterministicTemp, to: srcURL)
+                            }
+                            throw error
+                        }
                         return done(actual, id: id, request, in: area)
                     }
                     let dstParent = dstURL.deletingLastPathComponent()
@@ -304,6 +407,9 @@ public enum FilesRequestArchive {
                     if manager.fileExists(atPath: dstParent.path) {
                         let siblings = DataAreaItems.withoutMaterializing { DataAreaItems.list(in: dstParent) }
                         if let clash = siblings.first(where: { $0.name.caseInsensitiveCompare(dstLeaf) == .orderedSame }) {
+                            if isSameInode(srcURL, clash.url) {
+                                return done(actual, id: id, request, in: area)
+                            }
                             if clash.status == .notDownloaded { return .waiting(clash.url) }
                             return .superseded("a file already exists at the move destination")
                         }
@@ -315,6 +421,11 @@ public enum FilesRequestArchive {
                 case .deleteConversationFile:
                     guard let targetURL = ConversationPackage.conversationFileURL(package: actual, relativePath: subpath) else {
                         throw FilesChangeError.invalidDocument("invalid conversation file delete path")
+                    }
+                    switch validateConversationFileAncestors(for: subpath, in: actual) {
+                    case .ok: break
+                    case let .waiting(url): return .waiting(url)
+                    case .conflict: return done(actual, id: id, request, in: area)
                     }
                     let status = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: targetURL) }
                     switch status {

@@ -104,7 +104,7 @@ class AttachmentsBar: EditorSectionView {
         if let removed {
             LargeTextAttachmentStaging.removeIfUnreferenced(removed.stagedFileName)
         }
-        if let editor, !attachments.values.contains(where: { $0.type == .text && $0.isTruncated }) {
+        if let editor, !attachments.values.contains(where: \.hasReadableFullTextOriginal) {
             editor.lastAlertedLargeTextToolState = nil
         }
     }
@@ -215,25 +215,57 @@ extension AttachmentsBar: UICollectionViewDelegate, UICollectionViewDelegateFlow
         return .readOnlyExcerpt(text: item.textRepresentation, title: item.name.nilIfEmpty)
     }
 
+    /// Deduplicates rapid double-taps on message attachment preview while async `files/` resolution is in flight.
+    @MainActor private static var inFlightMessagePreviewViews: Set<ObjectIdentifier> = []
+
     func presentPreview(for item: Item) {
         assert(Thread.isMainThread)
         if let storage, item.type == .text {
             if item.isTruncated {
                 let stagedURL = LargeTextAttachmentStaging.existingFileURL(for: item.stagedFileName)
-                previewItemDataSource = Self.presentTruncatedTextPreview(for: item, fullFileURL: stagedURL, from: self)
+                if let ds = Self.presentTruncatedTextPreview(for: item, fullFileURL: stagedURL, from: self) {
+                    previewItemDataSource = ds
+                }
                 return
             }
             let controller = TextEditorController(text: item.textRepresentation) { [weak self] output in
-                guard let self, (try? output.write(to: storage.absoluteURL(item.storageSuffix), atomically: true, encoding: .utf8)) != nil else { return }
-                var attachment = item
-                attachment.textRepresentation = output
-                insert(item: attachment)
+                guard let self else { return }
+                let editor = ancestor(of: RichEditorView.self)
+                do {
+                    let prepared = try LargeTextAttachmentProcessor.prepare(
+                        text: output,
+                        preferredName: item.name,
+                        stageOriginal: true,
+                    )
+                    guard (try? prepared.textRepresentation.write(to: storage.absoluteURL(item.storageSuffix), atomically: true, encoding: .utf8)) != nil else {
+                        LargeTextAttachmentStaging.remove(fileName: prepared.stagedFileName)
+                        return
+                    }
+                    var attachment = item
+                    attachment.textRepresentation = prepared.textRepresentation
+                    attachment.isTruncated = prepared.isTruncated
+                    attachment.totalLines = prepared.isTruncated ? prepared.totalLines : nil
+                    attachment.totalCharacters = prepared.isTruncated ? prepared.totalCharacters : nil
+                    attachment.originalByteCount = prepared.isTruncated ? prepared.originalByteCount : nil
+                    attachment.stagedFileName = prepared.stagedFileName
+                    attachment.conversationFile = nil
+                    insert(item: attachment)
+                    if attachment.hasReadableFullTextOriginal {
+                        editor?.scheduleLargeTextToolAlertIfNeeded(for: storage)
+                    }
+                } catch LargeTextAttachmentProcessor.Error.textTooLong {
+                    editor?.delegate?.onRichEditorError(NSLocalizedString("Text too long.", comment: ""))
+                } catch {
+                    editor?.delegate?.onRichEditorError(NSLocalizedString("Failed to save text.", comment: ""))
+                }
             }
             parentViewController?.present(controller, animated: true)
             return
         }
         if let onOpen { return onOpen(item) }
-        previewItemDataSource = Self.presentReadOnlyPreview(for: item, storage: storage, from: self)
+        if let ds = Self.presentReadOnlyPreview(for: item, storage: storage, from: self) {
+            previewItemDataSource = ds
+        }
     }
 
     @MainActor
@@ -246,18 +278,39 @@ extension AttachmentsBar: UICollectionViewDelegate, UICollectionViewDelegateFlow
     ) {
         if item.type == .text, item.isTruncated {
             if let resolveConversationFile = context?.resolveConversationFile {
+                let viewKey = ObjectIdentifier(view)
+                guard inFlightMessagePreviewViews.insert(viewKey).inserted else { return }
                 Task { @MainActor [weak view] in
+                    defer { inFlightMessagePreviewViews.remove(viewKey) }
                     guard let view else { return }
-                    let resolvedURL = await resolveConversationFile(item) ?? LargeTextAttachmentStaging.existingFileURL(for: item.stagedFileName)
-                    retain(Self.presentTruncatedTextPreview(for: item, fullFileURL: resolvedURL, from: view))
+                    switch await resolveConversationFile(item) {
+                    case let .available(url):
+                        if let ds = Self.presentTruncatedTextPreview(for: item, fullFileURL: url, from: view) {
+                            retain(ds)
+                        }
+                    case .notDownloaded:
+                        (context?.viewControllerProvider() ?? view.parentViewController)?.presentSimpleAlert(
+                            title: "Downloading Conversation",
+                            message: "This conversation is downloading from iCloud. Please try again shortly.",
+                        )
+                    case .missing:
+                        let fallbackURL = LargeTextAttachmentStaging.existingFileURL(for: item.stagedFileName)
+                        if let ds = Self.presentTruncatedTextPreview(for: item, fullFileURL: fallbackURL, from: view) {
+                            retain(ds)
+                        }
+                    }
                 }
             } else {
                 let fallbackURL = LargeTextAttachmentStaging.existingFileURL(for: item.stagedFileName)
-                retain(Self.presentTruncatedTextPreview(for: item, fullFileURL: fallbackURL, from: view))
+                if let ds = Self.presentTruncatedTextPreview(for: item, fullFileURL: fallbackURL, from: view) {
+                    retain(ds)
+                }
             }
             return
         }
-        retain(Self.presentReadOnlyPreview(for: item, from: view, runsPage: runsPage))
+        if let ds = Self.presentReadOnlyPreview(for: item, from: view, runsPage: runsPage) {
+            retain(ds)
+        }
     }
 
     @discardableResult

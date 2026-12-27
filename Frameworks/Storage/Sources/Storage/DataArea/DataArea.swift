@@ -331,6 +331,32 @@ public enum DataAreaItems {
         return try body()
     }
 
+    /// Extracts the POSIX error code from either a top-level `POSIXError` or a `CocoaError` / `NSError`
+    /// carrying an underlying `NSPOSIXErrorDomain` error (such as `FileManager.contentsOfDirectory` throwing
+    /// `CocoaError` wrapping `EDEADLK` for an evicted iCloud directory under `withoutMaterializing`).
+    public static func posixErrorCode(of error: Error) -> POSIXErrorCode? {
+        if let posix = error as? POSIXError { return posix.code }
+        let nsError = error as NSError
+        if nsError.domain == NSPOSIXErrorDomain {
+            return POSIXErrorCode(rawValue: Int32(nsError.code))
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return posixErrorCode(of: underlying)
+        }
+        return nil
+    }
+
+    /// Whether `error` reports an evicted dataless iCloud item (`EDEADLK`), unwrapped across `POSIXError` and `CocoaError`.
+    public static func isEvicted(_ error: Error) -> Bool {
+        posixErrorCode(of: error) == .EDEADLK
+    }
+
+    /// Whether `error` reports an evicted or raced-missing item (`EDEADLK` or `ENOENT`), unwrapped across `POSIXError` and `CocoaError`.
+    public static func isEvictedOrMissing(_ error: Error) -> Bool {
+        guard let code = posixErrorCode(of: error) else { return false }
+        return code == .EDEADLK || code == .ENOENT
+    }
+
     /// The items whose resource values could not be read, so each is logged once and not on every look.
     private static let loggedReadFailures = OSAllocatedUnfairLock<Set<String>>(initialState: [])
 

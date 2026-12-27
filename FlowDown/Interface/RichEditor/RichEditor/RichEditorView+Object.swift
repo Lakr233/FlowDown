@@ -1,4 +1,5 @@
 import Foundation
+import Storage
 import UIKit
 
 extension Notification.Name {
@@ -85,6 +86,13 @@ extension RichEditorView {
             var originalByteCount: Int64?
             var stagedFileName: String?
             var conversationFile: String?
+
+            /// Whether this truncated text attachment still has a readable full original (either staged for send
+            /// or stored in `<conv>.fdconv/files/`). When the original was deleted (both nil), enabling tools would
+            /// not let the model read the full file, so `"Cannot Read Full File"` alerts do not apply.
+            var hasReadableFullTextOriginal: Bool {
+                type == .text && isTruncated && (stagedFileName?.isEmpty == false || conversationFile?.isEmpty == false)
+            }
 
             private enum CodingKeys: String, CodingKey {
                 case id, type, name, previewImage, imageRepresentation, textRepresentation, storageSuffix
@@ -182,6 +190,20 @@ extension RichEditorView.Object.Attachment {
         self = built
     }
 
+    private static func sanitizedStorageExtension(from fileName: String, fallback: String = "txt") -> String {
+        let raw = (fileName as NSString).pathExtension
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".").union(.whitespacesAndNewlines))
+        guard !raw.isEmpty,
+              raw.lowercased() != "pdf",
+              raw.utf8.count <= 20,
+              !raw.unicodeScalars.contains(where: {
+                  $0 == "/" || $0 == "\\" || $0 == ":" || $0.properties.isWhitespace
+                      || ConversationPackage.isForbiddenControlScalar($0)
+              })
+        else { return fallback }
+        return raw
+    }
+
     static func makeTextAttachment(
         file: URL,
         storage: TemporaryStorage,
@@ -193,7 +215,7 @@ extension RichEditorView.Object.Attachment {
             stageOriginal: true,
             stagingDirectory: stagingDirectory,
         )
-        let ext = file.pathExtension.isEmpty ? "txt" : file.pathExtension
+        let ext = sanitizedStorageExtension(from: file.lastPathComponent)
         let suffix: String
         do {
             suffix = try storage.write(Data(prepared.textRepresentation.utf8), fileExtension: ext)
@@ -226,8 +248,7 @@ extension RichEditorView.Object.Attachment {
             stageOriginal: true,
             stagingDirectory: stagingDirectory,
         )
-        let ext = (name as NSString).pathExtension
-        let safeExt = (!ext.isEmpty && ext.lowercased() != "pdf") ? ext : "txt"
+        let safeExt = sanitizedStorageExtension(from: name)
         let suffix: String
         do {
             suffix = try storage.write(Data(prepared.textRepresentation.utf8), fileExtension: safeExt)

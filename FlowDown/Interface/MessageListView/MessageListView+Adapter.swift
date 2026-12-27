@@ -292,20 +292,58 @@ extension MessageListView {
                       let editor = findRichEditor()
                 else { return }
                 if item.type == .text, item.isTruncated {
-                    let hasPendingRequests = !(FilesCopyKeeper.shared.target?.requests.names().isEmpty ?? true)
-                    if hasPendingRequests {
-                        Task { @MainActor [weak self, weak editor] in
-                            guard let self, let editor, !MessageMenuExecutor.isSessionReadOnly(session) else { return }
-                            let resolvedURL = await session?.engine?.resolveConversationFileURL(for: item)
-                            if editor.importMessageAttachment(item, sourceConversationFileURL: resolvedURL) != nil {
+                    let expectedStorageID = editor.storage.id
+                    Task { @MainActor [weak self, weak editor] in
+                        guard let self, let editor,
+                              editor.storage.id == expectedStorageID,
+                              !MessageMenuExecutor.isSessionReadOnly(session)
+                        else { return }
+                        let resolution: FDConvSession.ConversationFileResolution = if let engine = session?.engine {
+                            await engine.resolveConversationFile(for: item)
+                        } else {
+                            .missing
+                        }
+                        guard editor.storage.id == expectedStorageID,
+                              !MessageMenuExecutor.isSessionReadOnly(session)
+                        else { return }
+                        switch resolution {
+                        case let .available(url):
+                            let staged = await Task.detached(priority: .userInitiated) {
+                                try? LargeTextAttachmentStaging.stageCopy(of: url, preferredName: item.name)
+                            }.value
+                            guard editor.storage.id == expectedStorageID,
+                                  !MessageMenuExecutor.isSessionReadOnly(session)
+                            else {
+                                LargeTextAttachmentStaging.removeIfUnreferenced(staged)
+                                return
+                            }
+                            if editor.importMessageAttachment(item, preStagedFileName: staged, skipSyncOriginalLookup: true) != nil {
                                 Indicator.present(title: "Added", preset: .done, referencingView: self)
+                            } else {
+                                LargeTextAttachmentStaging.removeIfUnreferenced(staged)
+                            }
+                        case .notDownloaded:
+                            parentViewController?.presentSimpleAlert(
+                                title: "Downloading Conversation",
+                                message: "This conversation is downloading from iCloud. Please try again shortly.",
+                            )
+                        case .missing:
+                            let staged = await Task.detached(priority: .userInitiated) { () -> String? in
+                                guard let existing = LargeTextAttachmentStaging.existingFileURL(for: item.stagedFileName) else { return nil }
+                                return try? LargeTextAttachmentStaging.stageCopy(of: existing, preferredName: item.name)
+                            }.value
+                            guard editor.storage.id == expectedStorageID,
+                                  !MessageMenuExecutor.isSessionReadOnly(session)
+                            else {
+                                LargeTextAttachmentStaging.removeIfUnreferenced(staged)
+                                return
+                            }
+                            if editor.importMessageAttachment(item, preStagedFileName: staged, skipSyncOriginalLookup: true) != nil {
+                                Indicator.present(title: "Added", preset: .done, referencingView: self)
+                            } else {
+                                LargeTextAttachmentStaging.removeIfUnreferenced(staged)
                             }
                         }
-                        return
-                    }
-                    let resolvedURL = session?.engine?.resolveConversationFileURLIfImmediate(for: item)
-                    if editor.importMessageAttachment(item, sourceConversationFileURL: resolvedURL) != nil {
-                        Indicator.present(title: "Added", preset: .done, referencingView: self)
                     }
                     return
                 }
@@ -314,7 +352,7 @@ extension MessageListView {
                 }
             },
             findFile: { [weak self] in await self?.session?.engine?.lookAgain(for: $0, of: messageID) ?? .here(nil) },
-            resolveConversationFile: { [weak self] in await self?.session?.engine?.resolveConversationFileURL(for: $0) },
+            resolveConversationFile: { [weak self] in await self?.session?.engine?.resolveConversationFile(for: $0) ?? .missing },
             viewControllerProvider: { [weak self] in self?.parentViewController },
         )
     }

@@ -185,17 +185,24 @@ struct ConversationFilesStorageTests {
 
             // Avoids overwriting an undownloaded iCloud placeholder.
             let placeholderTarget = ConversationPackage.filesURL(package: store.packageURL).appendingPathComponent("remote.csv")
-            _ = try F.placeholder(for: placeholderTarget)
+            let placeholderURL = try F.placeholder(for: placeholderTarget)
             let besidePlaceholder = try await store.storeConversationFileWaitingForFile(data: Data("local csv".utf8), preferredName: "remote.csv")
             #expect(besidePlaceholder == "remote 2.csv")
 
-            // Create nested and empty subdirectories and verify FDConvStore.copyPackage copies everything.
+            // Create nested and empty subdirectories and verify FDConvStore.copyPackage guards undownloaded placeholders
+            // and copies all materialized files/subdirectories once downloaded.
             let emptySub = ConversationPackage.filesURL(package: store.packageURL).appendingPathComponent("empty-dir", isDirectory: true)
             try FileManager.default.createDirectory(at: emptySub, withIntermediateDirectories: true)
             let nestedFile = ConversationPackage.filesURL(package: store.packageURL).appendingPathComponent("nested/deep.txt")
             try Self.writeFile("deep", to: nestedFile)
 
             let copyURL = sandbox.folder.appendingPathComponent("copied.fdconv", isDirectory: true)
+            #expect(throws: DataAreaError.self) {
+                try FDConvStore.copyPackage(store.packageURL, to: copyURL)
+            }
+            try? FileManager.default.removeItem(at: copyURL)
+            try FileManager.default.removeItem(at: placeholderURL)
+
             try FDConvStore.copyPackage(store.packageURL, to: copyURL)
             #expect(try Data(contentsOf: ConversationPackage.filesURL(package: copyURL).appendingPathComponent("server.log")) == Data("hello world".utf8))
             #expect(try Data(contentsOf: ConversationPackage.filesURL(package: copyURL).appendingPathComponent("server 2.log")) == Data("version two".utf8))
@@ -320,7 +327,8 @@ struct ConversationFilesStorageTests {
             #expect(try Data(contentsOf: mergedFiles.appendingPathComponent("doc (conflict).txt")) == Data("incoming-v2".utf8))
             #expect(try Data(contentsOf: mergedFiles.appendingPathComponent("extra/new.csv")) == Data("brand-new".utf8))
 
-            // A copied-out conversation folder (not .fdconv) with flat user files beside conversation.jsonl is still rejected.
+            // A copied-out conversation folder (not .fdconv) with flat user files beside conversation.jsonl is still rejected,
+            // even when it also holds a user-created attachments/ or files/ subfolder.
             let copiedOut = sandbox.folder.appendingPathComponent("My Chat", isDirectory: true)
             try FileManager.default.createDirectory(at: copiedOut, withIntermediateDirectories: true)
             try FileManager.default.copyItem(at: ConversationPackage.jsonlURL(package: existing), to: ConversationPackage.jsonlURL(package: copiedOut))
@@ -328,6 +336,230 @@ struct ConversationFilesStorageTests {
             #expect(throws: FilesChangeError.self) {
                 _ = try FilesConversationChange.contents(ofConversationFromOutside: copiedOut)
             }
+            try Self.writeFile("user-att", to: copiedOut.appendingPathComponent("attachments/notes.txt"))
+            #expect(throws: FilesChangeError.self) {
+                _ = try FilesConversationChange.contents(ofConversationFromOutside: copiedOut)
+            }
+            // Even without flat files beside conversation.jsonl, a user attachments/ folder holding arbitrary user files is rejected.
+            try FileManager.default.removeItem(at: copiedOut.appendingPathComponent("doc.txt"))
+            #expect(throws: FilesChangeError.self) {
+                _ = try FilesConversationChange.contents(ofConversationFromOutside: copiedOut)
+            }
+
+            // Importing an external .fdconv package skips invalid files/conversation.jsonl entries.
+            let withBadFile = sandbox.folder.appendingPathComponent("bad-user-file.fdconv", isDirectory: true)
+            try FileManager.default.copyItem(at: existing, to: withBadFile)
+            try Self.writeFile("shadow-jsonl", to: ConversationPackage.filesURL(package: withBadFile).appendingPathComponent("conversation.jsonl"))
+            _ = try FilesConversationChange.importPackage(withBadFile, into: area)
+            #expect(!F.exists(ConversationPackage.filesURL(package: existing).appendingPathComponent("conversation.jsonl")))
+        }
+    }
+
+    // MARK: 7. Pre-Merge Review Hardening (Long Conflict Stems, ZWJ, Symlinks, Eviction, Per-File Conflicts, Requests)
+
+    @Test
+    func `filesAreContained matches truncated conflict stems for filenames exceeding 240 bytes`() throws {
+        try Sandbox.with("long-conflict-stem") { sandbox in
+            let id = F.newId()
+            let src1 = try F.package(id: id, entries: ["m1"], root: sandbox.folder.appendingPathComponent("src1"))
+            let src2 = try F.package(id: id, entries: ["m1"], root: sandbox.folder.appendingPathComponent("src2"))
+            let dst = try F.package(id: id, entries: ["m1"], root: sandbox.folder.appendingPathComponent("dst"))
+
+            // 246-byte ASCII stem + ".txt" = 250 bytes (> 240 bytes so conflictName truncates stem!).
+            let longASCII = String(repeating: "a", count: 246) + ".txt"
+            // Multi-byte UTF-8 filename > 240 bytes (82 3-byte chars = 246 bytes + ".log" = 250 bytes).
+            let longUTF8 = String(repeating: "\u{2605}", count: 82) + ".log"
+
+            try Self.writeFile("dst-ascii", to: ConversationPackage.filesURL(package: dst).appendingPathComponent(longASCII))
+            try Self.writeFile("src1-ascii", to: ConversationPackage.filesURL(package: src1).appendingPathComponent(longASCII))
+            try Self.writeFile("src2-ascii", to: ConversationPackage.filesURL(package: src2).appendingPathComponent(longASCII))
+            try Self.writeFile("dst-utf8", to: ConversationPackage.filesURL(package: dst).appendingPathComponent(longUTF8))
+            try Self.writeFile("src1-utf8", to: ConversationPackage.filesURL(package: src1).appendingPathComponent(longUTF8))
+
+            try ConversationPackage.mergeFiles(from: src1, into: dst, preserveConflicts: true)
+            try ConversationPackage.mergeFiles(from: src2, into: dst, preserveConflicts: true)
+
+            #expect(ConversationPackage.filesAreContained(from: src1, in: dst))
+            #expect(ConversationPackage.filesAreContained(from: src2, in: dst))
+        }
+    }
+
+    @Test
+    func `ZWJ emoji filenames are accepted while bidi override and control chars are rejected`() {
+        let zwjName = "\u{1F469}\u{200D}\u{1F4BB} Notes.md"
+        #expect(ConversationPackage.normalizedConversationFileRelativePath(zwjName) == zwjName)
+        #expect(ConversationPackage.sanitizedConversationFileName(zwjName) == zwjName)
+
+        // Explicit bidi override (Trojan Source) and ASCII control chars must be rejected.
+        #expect(ConversationPackage.normalizedConversationFileRelativePath("bad\u{202E}txt.exe") == nil)
+        #expect(ConversationPackage.normalizedConversationFileRelativePath("Icon\r") == nil)
+        #expect(ConversationPackage.sanitizedConversationFileName("bad\u{202E}name.txt") == "bad-name.txt")
+    }
+
+    @Test
+    func `symlinks are rejected or skipped across copy merge clone and duplicate refuses undownloaded files`() throws {
+        try Sandbox.with("symlinks-and-duplicate") { sandbox in
+            let id = F.newId()
+            let src = try F.package(id: id, entries: ["m1"], root: sandbox.folder.appendingPathComponent("src"))
+            let secret = sandbox.folder.appendingPathComponent("outside-secret.txt")
+            try Self.writeFile("top-secret", to: secret)
+
+            let srcFiles = ConversationPackage.filesURL(package: src)
+            try Self.writeFile("safe", to: srcFiles.appendingPathComponent("safe.txt"))
+            let linkURL = srcFiles.appendingPathComponent("escape.txt")
+            try FileManager.default.createSymbolicLink(at: linkURL, withDestinationURL: secret)
+
+            // FilesCopy.clone refuses symlinks directly with ELOOP.
+            #expect(throws: POSIXError.self) {
+                try FilesCopy.clone(linkURL, to: sandbox.folder.appendingPathComponent("cloned-link.txt"))
+            }
+            // copyTreeStreaming refuses symlinks.
+            #expect(throws: FilesChangeError.self) {
+                try ConversationPackage.copyTreeStreaming(from: srcFiles, to: sandbox.folder.appendingPathComponent("tree-out"))
+            }
+            // clonePackage & mergeFiles & copyFilesDirectory skip symlinks without copying outside target.
+            let clonedPkg = sandbox.folder.appendingPathComponent("cloned.fdconv", isDirectory: true)
+            _ = try FilesCopy.clonePackage(src, to: clonedPkg)
+            #expect(F.exists(ConversationPackage.filesURL(package: clonedPkg).appendingPathComponent("safe.txt")))
+            #expect(!F.exists(ConversationPackage.filesURL(package: clonedPkg).appendingPathComponent("escape.txt")))
+
+            let mergedDst = try F.package(id: id, entries: ["m1"], root: sandbox.folder.appendingPathComponent("merged"))
+            try ConversationPackage.mergeFiles(from: src, into: mergedDst)
+            #expect(F.exists(ConversationPackage.filesURL(package: mergedDst).appendingPathComponent("safe.txt")))
+            #expect(!F.exists(ConversationPackage.filesURL(package: mergedDst).appendingPathComponent("escape.txt")))
+
+            // copyFilesDirectory refuses undownloaded .icloud placeholders instead of cloning them into a duplicated package.
+            try FileManager.default.removeItem(at: linkURL)
+            _ = try F.placeholder(for: srcFiles.appendingPathComponent("evicted.log"))
+            let dupDst = sandbox.folder.appendingPathComponent("dup.fdconv", isDirectory: true)
+            let err = #expect(throws: DataAreaError.self) {
+                try FDConvStore.copyPackage(src, to: dupDst)
+            }
+            if case .notDownloaded? = err {
+                // expected
+            } else {
+                Issue.record("expected DataAreaError.notDownloaded, got \(String(describing: err))")
+            }
+            #expect(!F.exists(dupDst))
+        }
+    }
+
+    @Test
+    func `DataAreaItems unwraps CocoaError POSIX underlying errors and ConversationConflicts resolves per-file versions in files`() throws {
+        // Unwrapping CocoaError wrapping NSPOSIXErrorDomain EDEADLK & ENOENT.
+        let cocoaEDEADLK = NSError(
+            domain: NSCocoaErrorDomain,
+            code: NSFileReadUnknownError,
+            userInfo: [NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(EDEADLK))],
+        )
+        let cocoaENOENT = NSError(
+            domain: NSCocoaErrorDomain,
+            code: NSFileReadNoSuchFileError,
+            userInfo: [NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT))],
+        )
+        #expect(DataAreaItems.isEvicted(cocoaEDEADLK))
+        #expect(DataAreaItems.isEvictedOrMissing(cocoaEDEADLK))
+        #expect(DataAreaItems.isEvictedOrMissing(cocoaENOENT))
+        #expect(!DataAreaItems.isEvicted(cocoaENOENT))
+        #expect(DataAreaItems.isEvicted(POSIXError(.EDEADLK)))
+
+        // Per-file NSFileVersion conflict inside files/.
+        try Sandbox.with("per-file-conflict") { sandbox in
+            let versions = FakeVersionProvider()
+            let area = try ConvArea.area(sandbox, versions: versions)
+            let id = F.newId()
+            let pkg = try F.package(id: id, entries: ["m1"], root: area.conversationsURL)
+            let targetFile = ConversationPackage.filesURL(package: pkg).appendingPathComponent("notes/spec.md")
+            try Self.writeFile("local-spec", to: targetFile)
+            let conflictCopy = sandbox.folder.appendingPathComponent("spec-conflict.md")
+            try Self.writeFile("remote-spec", to: conflictCopy)
+            versions.add(DataAreaConflictVersion(id: "v-file-1", url: conflictCopy, modificationDate: nil, savingComputer: "Mac"), of: targetFile)
+
+            #expect(try ConversationConflicts.resolve(package: pkg, versions: versions))
+            #expect(versions.conflictVersions(of: targetFile).isEmpty)
+            #expect(try String(contentsOf: targetFile, encoding: .utf8) == "local-spec")
+            let conflictSibling = targetFile.deletingLastPathComponent().appendingPathComponent("spec (conflict).md")
+            #expect(try String(contentsOf: conflictSibling, encoding: .utf8) == "remote-spec")
+        }
+    }
+
+    @Test
+    func `FilesRequestArchive hardens case-only rename recovery, ancestor conflicts, type mismatch, and FilesUnsavedFolder keeps user fdmodel directories`() throws {
+        try Sandbox.with("requests-harden") { sandbox in
+            let area = try ConvArea.area(sandbox)
+            let id = F.newId()
+            let pkg = try F.package(id: id, entries: ["m1"], root: area.conversationsURL)
+            let relPkg = try #require(FDConvStore.relativePath(ofPackage: pkg, root: area.conversationsURL))
+            let filesDir = ConversationPackage.filesURL(package: pkg)
+            let secretStore = SecretStore(backend: FakeKeychainBackend())
+
+            // 1. Deterministic crash recovery for same-parent case-only rename.
+            let renameReq = FilesRequest(
+                id: "req-case-1",
+                areaId: "a1",
+                createdMs: F.creationMs + 10,
+                action: .moveConversationFile,
+                path: relPkg,
+                conversationId: id,
+                subpath: "notes.txt",
+                destinationSubpath: "Notes.txt",
+            )
+            try Self.writeFile("recovered-body", to: filesDir.appendingPathComponent(".fd-rename-\(renameReq.id)"))
+            let recovered = try FilesRequestArchive.carryOut(renameReq, payload: sandbox.folder, in: area, secretStore: secretStore)
+            if case .done = recovered {} else { Issue.record("expected .done on rename recovery, got \(recovered)") }
+            #expect(try String(contentsOf: filesDir.appendingPathComponent("Notes.txt"), encoding: .utf8) == "recovered-body")
+
+            // 2. Write payload refuses replacing an existing directory with a regular file.
+            try FileManager.default.createDirectory(at: filesDir.appendingPathComponent("folder", isDirectory: true), withIntermediateDirectories: true)
+            let filePayload = sandbox.folder.appendingPathComponent("single.txt")
+            try Self.writeFile("not-a-dir", to: filePayload)
+            let writeOverDirReq = FilesRequest(
+                areaId: "a1",
+                createdMs: F.creationMs + 20,
+                action: .writeConversationFile,
+                path: relPkg,
+                conversationId: id,
+                subpath: "folder",
+                payloadIsDirectory: false,
+            )
+            let typeConflict = try FilesRequestArchive.carryOut(writeOverDirReq, payload: filePayload, in: area, secretStore: secretStore)
+            if case .superseded = typeConflict {} else { Issue.record("expected .superseded when file overwrites dir, got \(typeConflict)") }
+
+            // 3. Ancestor regular file conflict supersedes cleanly instead of failing repeatedly.
+            try Self.writeFile("blocking-file", to: filesDir.appendingPathComponent("blocker"))
+            let underBlockerReq = FilesRequest(
+                areaId: "a1",
+                createdMs: F.creationMs + 30,
+                action: .createConversationDirectory,
+                path: relPkg,
+                conversationId: id,
+                subpath: "blocker/child",
+            )
+            let ancestorConflict = try FilesRequestArchive.carryOut(underBlockerReq, payload: sandbox.folder, in: area, secretStore: secretStore)
+            if case .superseded = ancestorConflict {} else { Issue.record("expected .superseded on non-dir ancestor, got \(ancestorConflict)") }
+
+            // 4. Evicted ancestor returns .waiting on delete instead of silently dropping the delete.
+            let evictedParent = filesDir.appendingPathComponent("evicted-dir")
+            _ = try F.placeholder(for: evictedParent)
+            let deleteInEvictedReq = FilesRequest(
+                areaId: "a1",
+                createdMs: F.creationMs + 40,
+                action: .deleteConversationFile,
+                path: relPkg,
+                conversationId: id,
+                subpath: "evicted-dir/item.txt",
+            )
+            let deleteWaiting = try FilesRequestArchive.carryOut(deleteInEvictedReq, payload: sandbox.folder, in: area, secretStore: secretStore)
+            if case .waiting = deleteWaiting {} else { Issue.record("expected .waiting for evicted ancestor, got \(deleteWaiting)") }
+
+            // 5. FilesUnsavedFolder with secretStripping == .none preserves a directory named *.fdmodel without EISDIR.
+            let userModelDir = sandbox.folder.appendingPathComponent("custom.fdmodel", isDirectory: true)
+            try Self.writeFile("inside-dir", to: userModelDir.appendingPathComponent("readme.txt"))
+            let stateDir = sandbox.folder.appendingPathComponent("State", isDirectory: true)
+            try FilesUnsavedFolder.keep(userModelDir, as: "custom.fdmodel", atMs: 123, stateFolder: stateDir, secretStripping: .none)
+            let unsavedDir = stateDir.appendingPathComponent(FileProviderBridgeContract.unsavedFolderName, isDirectory: true)
+            let kept = try FileManager.default.contentsOfDirectory(atPath: unsavedDir.path)
+            #expect(kept.count == 1 && kept[0].hasSuffix("-custom.fdmodel"))
         }
     }
 }

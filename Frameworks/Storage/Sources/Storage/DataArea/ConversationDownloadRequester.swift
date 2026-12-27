@@ -158,9 +158,18 @@ public struct DataAreaPackageDownloads: UbiquitousDownloading {
         let jsonlStandardized = jsonl.standardizedFileURL
         var files: [URL] = DataAreaItems.status(of: jsonl) == .downloaded ? [] : [jsonl]
         func collect(_ folder: URL) {
-            for item in DataAreaItems.list(in: folder) {
+            let items: [DataAreaItem]
+            do {
+                items = try DataAreaItems.contents(of: folder)
+            } catch {
+                if DataAreaItems.isEvicted(error) {
+                    files.append(folder)
+                }
+                return
+            }
+            for item in items {
                 if item.status == .notDownloaded, item.url.standardizedFileURL != jsonlStandardized { files.append(item.url) }
-                if item.isDirectory { collect(item.url) }
+                if item.isDirectory, item.status == .downloaded { collect(item.url) }
             }
         }
         collect(package)

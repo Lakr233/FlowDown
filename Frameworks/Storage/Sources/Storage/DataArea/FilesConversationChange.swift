@@ -47,18 +47,42 @@ public enum FilesConversationChange {
     /// files have other names there, and would be left out without a word.
     public static func contents(ofConversationFromOutside package: URL) throws -> (data: Data, contents: ConversationFileContents, id: String) {
         let found = try contents(ofPackageFromOutside: package)
-        let names = try FileManager.default.contentsOfDirectory(atPath: package.path)
+        let manager = FileManager.default
+        let names = try manager.contentsOfDirectory(atPath: package.path)
         let allowed = [
             ConversationFileFormat.jsonlFileName,
             ConversationFileFormat.attachmentsDirectoryName,
             ConversationFileFormat.filesDirectoryName,
         ]
-        if !names.contains(ConversationFileFormat.attachmentsDirectoryName),
-           names.contains(where: { !allowed.contains($0) && !$0.hasPrefix(".") && !$0.contains(".corrupt-") }),
-           !ConversationAttachmentReference.all(in: found.data).isEmpty
-           || package.pathExtension.lowercased() != ConversationFileFormat.packageExtension
-        {
+        // Reject any unexpected top-level file/folder beside `conversation.jsonl` (such as a copied-out `<title>` folder
+        // from the Files app), even if the user also created a folder named `attachments` or `files` inside it.
+        if names.contains(where: { !allowed.contains($0) && !$0.hasPrefix(".") && !$0.contains(".corrupt-") }) {
             throw FilesChangeError.invalidDocument("the folder of a conversation, not its .fdconv")
+        }
+        for folderName in [ConversationFileFormat.attachmentsDirectoryName, ConversationFileFormat.filesDirectoryName]
+            where names.contains(folderName)
+        {
+            var isDir: ObjCBool = false
+            let url = package.appendingPathComponent(folderName)
+            guard manager.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
+                throw FilesChangeError.invalidDocument("the folder of a conversation, not its .fdconv")
+            }
+        }
+        if names.contains(ConversationFileFormat.attachmentsDirectoryName) {
+            let attDir = package.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
+            let referenced = Set(ConversationAttachmentReference.all(in: found.data).map(\.file))
+            let attEntries = (try? manager.contentsOfDirectory(atPath: attDir.path)) ?? []
+            let hasPackageExtension = package.pathExtension.lowercased() == ConversationFileFormat.packageExtension
+            for entry in attEntries where !entry.hasPrefix(".") {
+                var isDir: ObjCBool = false
+                let entryURL = attDir.appendingPathComponent(entry)
+                if manager.fileExists(atPath: entryURL.path, isDirectory: &isDir), isDir.boolValue {
+                    throw FilesChangeError.invalidDocument("the folder of a conversation, not its .fdconv")
+                }
+                if !hasPackageExtension, !referenced.contains(entry), !AttachmentCleanup.isContentName(entry) {
+                    throw FilesChangeError.invalidDocument("the folder of a conversation, not its .fdconv")
+                }
+            }
         }
         return found
     }
@@ -85,7 +109,7 @@ public enum FilesConversationChange {
         try manager.createDirectory(at: package, withIntermediateDirectories: true)
         let expired = AttachmentCleanup.expired(merging: files, in: package)
         try addAttachments(attachmentNames(in: edited).filter { !expired.contains($0) }, of: edited, to: package)
-        try ConversationPackage.mergeFiles(from: edited, into: package, preserveConflicts: true, skipUndownloaded: false)
+        try ConversationPackage.mergeFiles(from: edited, into: package, preserveConflicts: true, skipUndownloaded: false, validatePaths: true)
         if merged.data != current { try DataAreaFiles.replaceItem(at: url, with: merged.data) }
         return merged
     }
@@ -288,7 +312,7 @@ public enum FilesConversationChange {
                     return
                 case .nothingNew:
                     title = ConversationInfo(contents: here).title
-                    try ConversationPackage.mergeFiles(from: source, into: package, preserveConflicts: true, skipUndownloaded: false)
+                    try ConversationPackage.mergeFiles(from: source, into: package, preserveConflicts: true, skipUndownloaded: false, validatePaths: true)
                     isWritten = true
                     return
                 case let .merge(new):
@@ -315,7 +339,7 @@ public enum FilesConversationChange {
                 if !isGood { Logger.database.errorFile("[KWWK] an attachment of the opened conversation \(id) is not what its name says, left out") }
                 return isGood
             }
-            try ConversationPackage.mergeFiles(from: source, into: package, preserveConflicts: true, skipUndownloaded: false)
+            try ConversationPackage.mergeFiles(from: source, into: package, preserveConflicts: true, skipUndownloaded: false, validatePaths: true)
             try ConversationPackage.write(jsonl: jsonl, attachments: [:], to: package)
             isWritten = true
         }

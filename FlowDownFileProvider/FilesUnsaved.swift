@@ -64,8 +64,14 @@
         }
 
         /// Keeps a copy of what was written (`FilesUnsavedFolder`).
-        func keep(_ url: URL, atMs: Int64) throws {
-            try FilesUnsavedFolder.keep(url, as: url.lastPathComponent, atMs: atMs, stateFolder: stateFolder)
+        func keep(_ url: URL, atMs: Int64, secretStripping: FilesUnsavedFolder.SecretStrippingMode = .automatic) throws {
+            try FilesUnsavedFolder.keep(
+                url,
+                as: url.lastPathComponent,
+                atMs: atMs,
+                stateFolder: stateFolder,
+                secretStripping: secretStripping,
+            )
         }
 
         private func write(_ all: [String: FilesUnsavedReason]) throws {

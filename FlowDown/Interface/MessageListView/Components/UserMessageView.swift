@@ -39,7 +39,7 @@ final class UserMessageView: MessageListRowView, AttachmentRowView, TextLabelVie
         attachmentsView.onPreview = { [weak self] item in
             guard let self else { return }
             AttachmentsBar.presentMessageAttachmentPreview(for: item, context: attachmentMenuContext, from: self) { [weak self] in
-                self?.previewDataSource = $0
+                if let ds = $0 { self?.previewDataSource = ds }
             }
         }
         [bubble, textView, attachmentsView].forEach(contentView.addSubview)

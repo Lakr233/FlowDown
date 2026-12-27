@@ -13,9 +13,60 @@ final class ScriptFileRunState: @unchecked Sendable {
     static let maxPicturesPerRun = 10
     static let pictureLimitMessage = "At most \(maxPicturesPerRun) pictures can be attached per run. Read the others in another run."
 
+    private struct CachedLinesEntry {
+        let key: TextFileCacheKey
+        let lines: [String]
+    }
+
+    private struct TextFileCacheKey: Equatable, Sendable {
+        let path: String
+        let dev: dev_t
+        let ino: ino_t
+        let size: off_t
+        let mtimeSec: Int
+        let mtimeNsec: Int
+
+        init?(url: URL) {
+            var info = stat()
+            guard stat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
+            path = url.standardizedFileURL.path
+            dev = info.st_dev
+            ino = info.st_ino
+            size = info.st_size
+            mtimeSec = info.st_mtimespec.tv_sec
+            mtimeNsec = info.st_mtimespec.tv_nsec
+        }
+    }
+
     private let lock = NSLock()
     private var collectedImages: [ModelToolOutput.Attachment] = []
     private var collectedNotes: [String] = []
+    private var cachedTextFiles: [CachedLinesEntry] = []
+
+    func cachedLines(for url: URL) -> [String]? {
+        guard let key = TextFileCacheKey(url: url) else { return nil }
+        return lock.withLock {
+            cachedTextFiles.first(where: { $0.key == key })?.lines
+        }
+    }
+
+    func storeCachedLines(_ lines: [String], for url: URL) {
+        guard let key = TextFileCacheKey(url: url) else { return }
+        lock.withLock {
+            cachedTextFiles.removeAll { $0.key.path == key.path }
+            cachedTextFiles.append(CachedLinesEntry(key: key, lines: lines))
+            if cachedTextFiles.count > 4 {
+                cachedTextFiles.removeFirst(cachedTextFiles.count - 4)
+            }
+        }
+    }
+
+    func invalidateCachedLines(for url: URL) {
+        let normalized = url.standardizedFileURL.path
+        lock.withLock {
+            cachedTextFiles.removeAll { $0.key.path == normalized }
+        }
+    }
 
     /// The pictures this run read, in order.
     var images: [ModelToolOutput.Attachment] { lock.withLock { collectedImages } }
@@ -274,8 +325,8 @@ final class ScriptFileAPI: @unchecked Sendable {
         let location = try locate(arguments.first, in: root, allowsRoot: false)
         let options = try Options(arguments, at: 1, of: "readText", allowing: ["startLine", "lineCount"])
         let window = try options.lineWindow()
-        let file = try Self.readTextFileAt(location.url, location: location, scope: .sharedFolder)
-        return runState.remember(try Self.lines(of: file.text, path: location.path, window: window))
+        let lines = try Self.readLinesAt(location.url, location: location, scope: .sharedFolder, runState: runState)
+        return runState.remember(try Self.lines(ofLines: lines, path: location.path, window: window))
     }
 
     /// `FlowDown.writeText(path, text)`: creates or overwrites a UTF-8 text file, and the folders above it when missing.
@@ -295,6 +346,7 @@ final class ScriptFileAPI: @unchecked Sendable {
         } catch {
             throw Self.failure("Could not write \(location.path).")
         }
+        runState.invalidateCachedLines(for: location.url)
         markChanged(location.parentPath)
         return ["path": location.path, "created": existing == nil, "size": data.count]
     }
@@ -334,6 +386,7 @@ final class ScriptFileAPI: @unchecked Sendable {
         var updated = file.text
         updated.replaceSubrange(match.range, with: match.replacement)
         let size = try write(updated, like: file, to: location)
+        runState.invalidateCachedLines(for: location.url)
         markChanged(location.parentPath)
         return ["path": location.path, "line": line, "size": size]
     }
@@ -499,9 +552,14 @@ final class ScriptFileAPI: @unchecked Sendable {
             if type?.conforms(to: .image) == true { throw isPicture }
             throw readsAsText(type) ? textTooLarge(location) : failure(unsupportedFormatMessage)
         }
+        if let cached = runState.cachedLines(for: url) {
+            return runState.remember(try lines(ofLines: cached, path: location.path, window: window))
+        }
         let data = try readData(at: url, location: location, mapped: true)
         if let file = decodeText(data) {
-            return runState.remember(try lines(of: file.text, path: location.path, window: window))
+            let split = splitLines(of: file.text)
+            runState.storeCachedLines(split, for: url)
+            return runState.remember(try lines(ofLines: split, path: location.path, window: window))
         }
         if picture(in: data) != nil { throw isPicture }
         throw readsAsText(type) && !containsNUL(data) ? notTextEncoding(location) : failure(unsupportedFormatMessage)
@@ -894,11 +952,34 @@ final class ScriptFileAPI: @unchecked Sendable {
         text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\n", with: "\r\n")
     }
 
+    static func readLinesAt(
+        _ url: URL,
+        location: Location,
+        scope: Scope = .sharedFolder,
+        runState: ScriptFileRunState,
+    ) throws -> [String] {
+        if let cached = runState.cachedLines(for: url) {
+            return cached
+        }
+        let file = try readTextFileAt(url, location: location, scope: scope)
+        let split = splitLines(of: file.text)
+        runState.storeCachedLines(split, for: url)
+        return split
+    }
+
+    static func splitLines(of text: String) -> [String] {
+        var parts = text.split(omittingEmptySubsequences: false) { $0 == "\n" || $0 == "\r\n" || $0 == "\r" }
+        if parts.last?.isEmpty == true { parts.removeLast() }
+        return parts.map(String.init)
+    }
+
     /// Lines `[startLine, startLine + lineCount)` of `text`, counted from 1 and joined with plain line breaks, cut short
     /// before they would take more than `textBudget` as JSON. A line too long on its own comes back cut, with a note.
     static func lines(of text: String, path: String, window: LineWindow) throws -> [String: Any] {
-        var lines = text.split(omittingEmptySubsequences: false) { $0 == "\n" || $0 == "\r\n" }
-        if lines.last?.isEmpty == true { lines.removeLast() }
+        try lines(ofLines: splitLines(of: text), path: path, window: window)
+    }
+
+    static func lines(ofLines lines: [String], path: String, window: LineWindow) throws -> [String: Any] {
         let total = lines.count
         guard total > 0 else {
             return ["path": path, "text": "", "startLine": 1, "endLine": 0, "totalLines": 0, "nextStartLine": NSNull()]
@@ -908,7 +989,7 @@ final class ScriptFileAPI: @unchecked Sendable {
         }
         let first = window.startLine - 1
         let end = window.lineCount.map { first + min($0, total - first) } ?? total
-        var kept: [Substring] = []
+        var kept: [String] = []
         var bytes = 0
         var note: String?
         for index in first ..< end {
@@ -916,7 +997,7 @@ final class ScriptFileAPI: @unchecked Sendable {
             let size = line.reduce(kept.isEmpty ? 0 : 2) { $0 + ConversationReader.jsonSize(of: $1) }
             if bytes + size > textBudget {
                 if kept.isEmpty {
-                    kept.append(Substring(ConversationReader.slice(String(line), offset: 0, maxCharacters: .max, maxBytes: textBudget).text))
+                    kept.append(ConversationReader.slice(line, offset: 0, maxCharacters: .max, maxBytes: textBudget).text)
                     note = "Line \(index + 1) of \(path) is too long to show whole, so only its start is included."
                 }
                 break

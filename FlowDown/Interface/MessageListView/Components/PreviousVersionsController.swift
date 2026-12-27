@@ -183,7 +183,7 @@ private final class VersionCardView: UIView {
         attachmentsView.onPreview = { [weak self] item in
             guard let self else { return }
             AttachmentsBar.presentMessageAttachmentPreview(for: item, context: attachmentMenuContext, from: self, runsPage: true) { [weak self] in
-                self?.previewDataSource = $0
+                if let ds = $0 { self?.previewDataSource = ds }
             }
         }
         copyButton = makePlainButton(title: String(localized: "Copy"), textStyle: .subheadline, insets: .init(top: 6, leading: 0, bottom: 6, trailing: 12), color: .secondaryLabel) {

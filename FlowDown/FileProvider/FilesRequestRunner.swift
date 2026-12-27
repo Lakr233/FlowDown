@@ -329,10 +329,18 @@ final class FilesRequestRunner: @unchecked Sendable {
         } else {
             (request.path as NSString).lastPathComponent
         }
+        let secretStripping: FilesUnsavedFolder.SecretStrippingMode = if request.action.isModel {
+            .model
+        } else if request.action.isSubscriptionModel {
+            .subscriptionModel
+        } else {
+            .none
+        }
         do {
             try FilesUnsavedFolder.keep(
                 payload, as: leafName, atMs: request.createdMs,
                 stateFolder: FileProviderBridgeContract.stateDirectoryURL(containerURL: containerURL),
+                secretStripping: secretStripping,
             )
             return true
         } catch {

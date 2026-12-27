@@ -84,7 +84,8 @@ struct KWWKProjectionBridge {
 
     /// Whether `flowdown_script` is enabled in this request's tool set.
     var hasScriptTool: Bool {
-        let scriptToolName = MTFlowDownScriptTool().toolName
+        guard capabilities.contains(.tool) else { return false }
+        let scriptToolName = MTFlowDownScriptTool.name
         return tools?.contains { tool in
             switch tool {
             case let .function(name, _, _, _): name == scriptToolName

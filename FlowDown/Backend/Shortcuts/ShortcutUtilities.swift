@@ -91,7 +91,7 @@ enum ShortcutFileReader {
         let name = file.filename.nilIfEmpty ?? file.fileURL?.lastPathComponent.nilIfEmpty ?? String(localized: "Attachment")
         let ext = inferredFileExtension(from: file)?.lowercased()
         let isPDF = ext == "pdf" || file.type?.conforms(to: .pdf) == true
-        if !isPDF, file.data.isEmpty, let url = file.fileURL {
+        if !isPDF, let url = file.fileURL {
             let accessed = url.startAccessingSecurityScopedResource()
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
             if let size = LargeTextAttachmentProcessor.regularFileByteSize(at: url),
@@ -106,7 +106,7 @@ enum ShortcutFileReader {
         }
         let decodedText = isPDF
             ? PDFDocument(data: data)?.string
-            : [String.Encoding.utf8, .utf16, .isoLatin1].lazy.compactMap { String(data: data, encoding: $0) }.first
+            : decodePlainText(from: data)
         guard let text = decodedText?.nilIfEmpty else { throw ShortcutError.invalidAttachment }
         let prepared: LargeTextAttachmentProcessor.Prepared
         do {
@@ -133,6 +133,17 @@ enum ShortcutFileReader {
             originalByteCount: prepared.isTruncated ? prepared.originalByteCount : nil,
             stagedFileName: prepared.stagedFileName,
         )
+    }
+
+    private static func decodePlainText(from data: Data) -> String? {
+        if data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF]) {
+            return String(data: data, encoding: .utf16)
+        }
+        guard !data.contains(0) else { return nil }
+        if data.starts(with: [0xEF, 0xBB, 0xBF]) {
+            return String(data: data.dropFirst(3), encoding: .utf8)
+        }
+        return String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1)
     }
 }
 

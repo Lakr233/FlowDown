@@ -112,6 +112,18 @@ class ConversationManager: NSObject {
         return names
     }
 
+    /// Sweeps any orphaned staged large-text files (for example left behind after a crash) off the main thread,
+    /// keeping every file referenced by restored drafts or unwritten messages and any file created after the snapshot.
+    @MainActor
+    @discardableResult
+    func sweepOrphanedStagedLargeTextFiles(in directory: URL = LargeTextAttachmentStaging.directory) -> Task<Void, Never> {
+        let referenced = referencedStagedLargeTextFiles
+        let snapshotTime = Date()
+        return Task.detached(priority: .utility) {
+            LargeTextAttachmentStaging.sweepOrphans(keeping: referenced, createdBefore: snapshotTime, in: directory)
+        }
+    }
+
     private func cleanupUnreferencedStagedFiles(candidates: Set<String>) {
         guard !candidates.isEmpty else { return }
         let referenced = referencedStagedLargeTextFiles
@@ -185,7 +197,11 @@ class ConversationManager: NSObject {
         guard !messages.isEmpty, messages.allSatisfy(\.goesBack) else { return }
         unwrittenMessages.removeAll { $0.conversation == conversation }
         // A conversation that was deleted meanwhile gets nothing back.
-        guard files.known(conversation) != .deleted else { return }
+        guard files.known(conversation) != .deleted else {
+            let candidates = messages.reduce(into: Set<String>()) { $0.formUnion(Self.stagedFileNames(in: $1.object)) }
+            cleanupUnreferencedStagedFiles(candidates: candidates)
+            return
+        }
         let draft = messages.reversed().reduce(getRichEditorObject(identifier: conversation)) { Self.object($1.object, before: $0) }
         setRichEditorObject(identifier: conversation, draft)
         NotificationCenter.default.post(name: NSNotification.Name("RefreshRichEditor"), object: conversation)

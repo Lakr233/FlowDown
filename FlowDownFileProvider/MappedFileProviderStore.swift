@@ -1508,6 +1508,23 @@
             }
         }
 
+        private func mirrorSlotRoot(for url: URL) -> (slotDir: URL, rootItemURL: URL)? {
+            let mirrorComponents = SharedFilesFolder.normalizedComponents(of: config.mirrorRootURL)
+            let targetComponents = SharedFilesFolder.normalizedComponents(of: url)
+            guard targetComponents.count >= mirrorComponents.count + 3,
+                  Array(targetComponents.prefix(mirrorComponents.count)) == mirrorComponents
+            else {
+                return nil
+            }
+            let category = targetComponents[mirrorComponents.count]
+            let hash = targetComponents[mirrorComponents.count + 1]
+            let leaf = targetComponents[mirrorComponents.count + 2]
+            let slotDir = config.mirrorRootURL
+                .appendingPathComponent(category, isDirectory: true)
+                .appendingPathComponent(hash, isDirectory: true)
+            return (slotDir, slotDir.appendingPathComponent(leaf))
+        }
+
         private func parseMirrorSlot(for url: URL) -> (category: String, hash: String)? {
             let mirrorComponents = SharedFilesFolder.normalizedComponents(of: config.mirrorRootURL)
             let targetComponents = SharedFilesFolder.normalizedComponents(of: url)
@@ -1739,20 +1756,34 @@
                     return changed
                 } catch {
                     let atMs = ConversationTimestamp.milliseconds(of: config.now())
-                    let ext = url.pathExtension.lowercased()
-                    let isModel = ext == SmallFileKind.model.fileExtension || ext == SmallFileKind.managedModel.fileExtension
+                    let secretStripping: FilesUnsavedFolder.SecretStrippingMode
+                    let isModel: Bool
+                    switch id {
+                    case .cloudModel:
+                        secretStripping = .model
+                        isModel = true
+                    case .subscriptionModel:
+                        secretStripping = .subscriptionModel
+                        isModel = true
+                    default:
+                        secretStripping = .none
+                        isModel = false
+                    }
                     let reason = Self.unsavedReason(error, isModel: isModel, atMs: atMs)
                     Self.logger.error("[FPMap] a change was not saved: \(reason.kind.rawValue, privacy: .public) \(reason.domain, privacy: .public) \(reason.code)")
                     guard let id else { return [] }
+                    let slotInfo = mirrorSlotRoot(for: url)
+                    let keepTarget: URL = if case .conversationUserFile = id { slotInfo?.rootItemURL ?? url } else { url }
+                    let stampDir = slotInfo?.slotDir ?? url.deletingLastPathComponent()
                     do {
-                        try unsaved.keep(url, atMs: atMs)
+                        try unsaved.keep(keepTarget, atMs: atMs, secretStripping: secretStripping)
                     } catch { Self.logger.error("[FPMap] what was not saved cannot be kept: \(FilesErrorCause(error).text, privacy: .public)") }
                     do { try unsaved.set(reason, for: id.rawIdentifier) } catch {
                         Self.logger.error("[FPMap] cannot mark an item as not saved: \(FilesErrorCause(error).text, privacy: .public)")
                     }
                     if case .cloudModel = id { Self.removeKey(fromMirror: url) }
                     if case .subscriptionModel = id { Self.removeSubscriptionCredentials(fromMirror: url) }
-                    try? FileManager.default.removeItem(at: url.deletingLastPathComponent().appendingPathComponent(Self.mirrorStampSidecarName, isDirectory: false))
+                    try? FileManager.default.removeItem(at: stampDir.appendingPathComponent(Self.mirrorStampSidecarName, isDirectory: false))
                     return [id.parent.itemIdentifier, id.itemIdentifier]
                 }
             }
@@ -2632,7 +2663,9 @@
             let isDirectory = (values?.isDirectory ?? item.isDirectory) && !isPackage
             let type: UTType = isDirectory ? .folder : (values?.contentType ?? UTType(filenameExtension: item.url.pathExtension) ?? .data)
             let childCount: Int? = if isDirectory {
-                DataAreaItems.list(in: item.url).count
+                DataAreaItems.list(in: item.url).count { child in
+                    ConversationPackage.normalizedConversationFileRelativePath("\(subpath)/\(child.name)") != nil
+                }
             } else {
                 nil
             }
@@ -2717,8 +2750,12 @@
                     guard vals?.isDirectory == true, vals?.isPackage != true else {
                         throw SharedFilesError.notADirectory(id.rawIdentifier)
                     }
-                    return try items(in: dirURL).map { child in
-                        makeConversationUserFileEntry(packageRel: packageRel, subpath: "\(subpath)/\(child.name)", item: child, area: area)
+                    return try items(in: dirURL).compactMap { child in
+                        let childSubpath = "\(subpath)/\(child.name)"
+                        guard ConversationPackage.normalizedConversationFileRelativePath(childSubpath) != nil else {
+                            return nil
+                        }
+                        return makeConversationUserFileEntry(packageRel: packageRel, subpath: childSubpath, item: child, area: area)
                     }
                 }
             }
@@ -2939,7 +2976,7 @@
 
         private static func isValidConversationUserLeafName(_ name: String) -> Bool {
             guard SharedFilesFolder.isValidName(name), !name.hasPrefix("."), !name.contains("\\") else { return false }
-            return !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+            return !name.unicodeScalars.contains(where: ConversationPackage.isForbiddenControlScalar)
         }
 
         private func validateConversationUserDestination(
@@ -3134,14 +3171,43 @@
             case .downloaded:
                 break
             }
-            if try Self.containsNonRegularOrDirectory(at: mirrorURL) {
+            let fm = FileManager.default
+            var realIsDirFlag: ObjCBool = false
+            guard fm.fileExists(atPath: realURL.path, isDirectory: &realIsDirFlag) else {
+                throw SharedFilesError.noSuchItem(id.rawIdentifier)
+            }
+            let realIsDir = realIsDirFlag.boolValue
+            let realValues = try? realURL.resourceValues(forKeys: [.isPackageKey])
+            let realIsPackage = realValues?.isPackage ?? false
+            if realIsDir, !realIsPackage {
+                // Non-package directories cannot be overwritten via itemChanged; child edits belong to their own items.
+                throw MappedFileProviderError.invalidDocument("conversation folder cannot be overwritten directly")
+            }
+
+            let expectedSlotDir = mirrorSlotDirectory(category: "convuser", key: "\(packageRel)/\(subpath)")
+            let slotDir: URL
+            let mirrorRoot: URL
+            if let slotInfo = mirrorSlotRoot(for: mirrorURL),
+               SharedFilesFolder.normalizedComponents(of: slotInfo.slotDir) == SharedFilesFolder.normalizedComponents(of: expectedSlotDir)
+            {
+                slotDir = slotInfo.slotDir
+                mirrorRoot = slotInfo.rootItemURL
+            } else {
+                slotDir = expectedSlotDir
+                mirrorRoot = mirrorURL
+            }
+
+            if try Self.containsNonRegularOrDirectory(at: mirrorRoot) {
                 throw MappedFileProviderError.invalidDocument("conversation file contains unsupported item type")
             }
             var isDirFlag: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: mirrorURL.path, isDirectory: &isDirFlag) else {
+            guard fm.fileExists(atPath: mirrorRoot.path, isDirectory: &isDirFlag) else {
                 throw SharedFilesError.noSuchItem(id.rawIdentifier)
             }
             let isDirectory = isDirFlag.boolValue
+            guard isDirectory == realIsDir else {
+                throw MappedFileProviderError.invalidDocument("conversation file item type does not match target")
+            }
             let nowMs = ConversationTimestamp.milliseconds(of: config.now())
 
             if let areaId = area.copy?.areaId {
@@ -3158,10 +3224,9 @@
                 try change(
                     request,
                     payload: { payloadURL in
-                        try ConversationPackage.copyTreeStreaming(from: mirrorURL, to: payloadURL)
+                        try ConversationPackage.copyTreeStreaming(from: mirrorRoot, to: payloadURL)
                     },
                     inCopy: { payloadURL in
-                        let fm = FileManager.default
                         let parent = realURL.deletingLastPathComponent()
                         try fm.createDirectory(at: parent, withIntermediateDirectories: true)
                         let stagingRoot = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: parent, create: true)
@@ -3173,19 +3238,18 @@
                 )
             } else {
                 try DataAreaFiles.writing(realURL, options: .forReplacing) { coordinatedTarget in
-                    let fm = FileManager.default
                     let parent = coordinatedTarget.deletingLastPathComponent()
                     try fm.createDirectory(at: parent, withIntermediateDirectories: true)
                     let stagingRoot = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: parent, create: true)
                     defer { try? fm.removeItem(at: stagingRoot) }
                     let staging = stagingRoot.appendingPathComponent(coordinatedTarget.lastPathComponent)
-                    try ConversationPackage.copyTreeStreaming(from: mirrorURL, to: staging)
+                    try ConversationPackage.copyTreeStreaming(from: mirrorRoot, to: staging)
                     try FilesCopy.swap(staging, into: coordinatedTarget)
                 }
             }
 
             let stamp = Self.recursiveStamp(of: realURL)
-            let stampURL = mirrorURL.deletingLastPathComponent().appendingPathComponent(Self.mirrorStampSidecarName, isDirectory: false)
+            let stampURL = slotDir.appendingPathComponent(Self.mirrorStampSidecarName, isDirectory: false)
             try? Data(stamp.utf8).write(to: stampURL, options: .atomic)
         }
 
@@ -3840,8 +3904,12 @@
             let area = resolveActiveArea()
             let convRoot = try area.folder(DataAreaLayout.conversations)
 
+            let hasPackageExt = sourceURL.pathExtension.lowercased() == ConversationFileFormat.packageExtension
+            let stagedName = hasPackageExt
+                ? "import-\(UUID().uuidString).\(ConversationFileFormat.packageExtension)"
+                : "import-\(UUID().uuidString)"
             let staged = FileManager.default.temporaryDirectory
-                .appendingPathComponent("import-\(UUID().uuidString).\(ConversationFileFormat.packageExtension)", isDirectory: true)
+                .appendingPathComponent(stagedName, isDirectory: true)
             defer { try? FileManager.default.removeItem(at: staged) }
             try DataAreaFiles.reading(sourceURL) { try FileManager.default.copyItem(at: $0, to: staged) }
             let (_, contents, id) = try Self.checked { try FilesConversationChange.contents(ofConversationFromOutside: staged) }

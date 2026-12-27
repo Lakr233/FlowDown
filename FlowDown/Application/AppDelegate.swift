@@ -93,6 +93,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         // Exports and Generated Images, made in the background: in the Files app on iPhone and iPad, in iCloud Drive on a
         // Mac when iCloud is there and sync is on.
         if !isRunningTests {
+            ConversationManager.shared.sweepOrphanedStagedLargeTextFiles()
             PublicFolder.prepare()
             #if DEBUG
                 PublicFolder.saveDebugGeneratedImageIfRequested()

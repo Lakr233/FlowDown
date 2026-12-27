@@ -503,6 +503,55 @@ struct ScriptChatFolderAPITests {
             #expect(!message.contains("/var/") && !message.contains("/Users/") && !message.contains(fixture.base.path), "\(message)")
         }
     }
+
+    @Test
+    func `root symlink is refused, hidden symlink targets are blocked, and standalone CR line endings split accurately`() throws {
+        let fixture = try Self.makePackage()
+        defer { try? FileManager.default.removeItem(at: fixture.base) }
+        try FileManager.default.createDirectory(at: fixture.files, withIntermediateDirectories: true)
+
+        // 1. Internal symlink pointing to a hidden dot-file inside files/ must be blocked on read and listed as "link".
+        try F.write("top-secret", to: ".secret.txt", in: fixture.files)
+        try F.write("nested-secret", to: ".hidden-dir/doc.txt", in: fixture.files)
+        try FileManager.default.createSymbolicLink(
+            at: fixture.files.appendingPathComponent("alias.txt"),
+            withDestinationURL: fixture.files.appendingPathComponent(".secret.txt"),
+        )
+        try FileManager.default.createSymbolicLink(
+            at: fixture.files.appendingPathComponent("dir-alias"),
+            withDestinationURL: fixture.files.appendingPathComponent(".hidden-dir"),
+        )
+        // 2. Standalone CR line breaks split into 3 logical lines matching LargeTextAttachmentProcessor.
+        try F.write("first\rsecond\rthird\r", to: "legacy-cr.txt", in: fixture.files)
+
+        let api = ScriptChatFolderAPI(root: { fixture.files })
+        let listed = try api.listFiles([])
+        let aliasEntry = try #require(listed.first { $0["name"] as? String == "alias.txt" })
+        let dirAliasEntry = try #require(listed.first { $0["name"] as? String == "dir-alias" })
+        #expect(aliasEntry["type"] as? String == "link")
+        #expect(dirAliasEntry["type"] as? String == "link")
+        #expect(F.message { try api.readFile(["alias.txt"]) } == ScriptChatFolderAPI.hiddenNameMessage)
+        #expect(F.message { try api.readFile(["dir-alias/doc.txt"]) } == ScriptChatFolderAPI.hiddenNameMessage)
+        #expect(F.message { try api.listFiles(["dir-alias"]) } == ScriptChatFolderAPI.hiddenNameMessage)
+
+        let crPage = try api.readFile(["legacy-cr.txt", ["startLine": 2, "lineCount": 1]])
+        #expect(crPage["text"] as? String == "second")
+        #expect(crPage["totalLines"] as? Int == 3)
+        #expect(crPage["nextStartLine"] as? Int == 3)
+
+        // 3. Root `files/` itself being a symlink must be refused as escaping the conversation folder.
+        let outsideDir = fixture.base.appendingPathComponent("outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        try F.write("leaked", to: "secret.txt", in: outsideDir)
+        let symlinkPkg = fixture.base.appendingPathComponent("12-00-01-deadbeef.fdconv", isDirectory: true)
+        try FileManager.default.createDirectory(at: symlinkPkg, withIntermediateDirectories: true)
+        let symlinkFiles = ConversationPackage.filesURL(package: symlinkPkg)
+        try FileManager.default.createSymbolicLink(at: symlinkFiles, withDestinationURL: outsideDir)
+
+        let symlinkAPI = ScriptChatFolderAPI(root: { symlinkFiles })
+        #expect(F.message { try symlinkAPI.listFiles([]) } == ScriptChatFolderAPI.outsideMessage)
+        #expect(F.message { try symlinkAPI.readFile(["secret.txt"]) } == ScriptChatFolderAPI.outsideMessage)
+    }
 }
 
 private final class DownloadLog: @unchecked Sendable {

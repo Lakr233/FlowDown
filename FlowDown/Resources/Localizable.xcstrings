@@ -88788,7 +88788,7 @@
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "« Outils » et « Fonctionnalités avancées » sont désactivés, le modèle ne peut donc pas lire le fichier complet. Les pièces jointes texte intégrées sont limitées à 200 lignes ou 65 535 caractères. Seuls le début et la fin seront envoyés, et le fichier complet sera enregistré dans le dossier de cette conversation."
+            "value" : "« Outils » et « Fonctionnalités avancées » sont désactivés, le modèle ne peut donc pas lire le fichier complet. Les pièces jointes texte intégrées sont limitées à 200 lignes ou 65\u00a0535 caractères. Seuls le début et la fin seront envoyés, et le fichier complet sera enregistré dans le dossier de cette conversation."
           }
         },
         "ja" : {
@@ -88834,13 +88834,13 @@
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "«Herramientas» está desactivada, por lo que el modelo no puede leer el archivo completo. Los archivos de texto adjuntos directamente tienen un límite de 200 líneas o 65.535 caracteres. Solo se enviarán el principio y el final, y el archivo completo se guardará en la carpeta de esta conversación."
+            "value" : "La opción «Herramientas» está desactivada, por lo que el modelo no puede leer el archivo completo. Los archivos de texto adjuntos directamente tienen un límite de 200 líneas o 65.535 caracteres. Solo se enviarán el principio y el final, y el archivo completo se guardará en la carpeta de esta conversación."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "« Outils » est désactivé, le modèle ne peut donc pas lire le fichier complet. Les pièces jointes texte intégrées sont limitées à 200 lignes ou 65 535 caractères. Seuls le début et la fin seront envoyés, et le fichier complet sera enregistré dans le dossier de cette conversation."
+            "value" : "L’option « Outils » est désactivée, le modèle ne peut donc pas lire le fichier complet. Les pièces jointes texte intégrées sont limitées à 200 lignes ou 65\u00a0535 caractères. Seuls le début et la fin seront envoyés, et le fichier complet sera enregistré dans le dossier de cette conversation."
           }
         },
         "ja" : {
@@ -88886,13 +88886,13 @@
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "«Funciones avanzadas» está desactivada, por lo que el modelo no puede leer el archivo completo. Los archivos de texto adjuntos directamente tienen un límite de 200 líneas o 65.535 caracteres. Solo se enviarán el principio y el final, y el archivo completo se guardará en la carpeta de esta conversación."
+            "value" : "La opción «Funciones avanzadas» está desactivada, por lo que el modelo no puede leer el archivo completo. Los archivos de texto adjuntos directamente tienen un límite de 200 líneas o 65.535 caracteres. Solo se enviarán el principio y el final, y el archivo completo se guardará en la carpeta de esta conversación."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "« Fonctionnalités avancées » est désactivé, le modèle ne peut donc pas lire le fichier complet. Les pièces jointes texte intégrées sont limitées à 200 lignes ou 65 535 caractères. Seuls le début et la fin seront envoyés, et le fichier complet sera enregistré dans le dossier de cette conversation."
+            "value" : "L’option « Fonctionnalités avancées » est désactivée, le modèle ne peut donc pas lire le fichier complet. Les pièces jointes texte intégrées sont limitées à 200 lignes ou 65\u00a0535 caractères. Seuls le début et la fin seront envoyés, et le fichier complet sera enregistré dans le dossier de cette conversation."
           }
         },
         "ja" : {
@@ -88944,7 +88944,7 @@
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Le modèle sélectionné ne prend pas en charge les outils et ne peut donc pas lire le fichier complet. Les pièces jointes texte intégrées sont limitées à 200 lignes ou 65 535 caractères. Seuls le début et la fin seront envoyés, et le fichier complet sera enregistré dans le dossier de cette conversation."
+            "value" : "Le modèle sélectionné ne prend pas en charge les outils et ne peut donc pas lire le fichier complet. Les pièces jointes texte intégrées sont limitées à 200 lignes ou 65\u00a0535 caractères. Seuls le début et la fin seront envoyés, et le fichier complet sera enregistré dans le dossier de cette conversation."
           }
         },
         "ja" : {

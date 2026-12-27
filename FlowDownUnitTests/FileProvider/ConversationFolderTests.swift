@@ -713,6 +713,61 @@
                 #expect(rows.count == 41 && rows.contains { $0.name == "file 40.md" })
             }
         }
+
+        @Test(arguments: Kind.allCases)
+        func `listConversationUserDirectory filters invalid subdirectory names and permits ZWJ emoji names`(kind: Kind) throws {
+            let f = try Fixture(kind)
+            defer { f.cleanup() }
+            let chat = try f.add(title: "SubdirFilter")
+            let subDir = chat.filesURL.appendingPathComponent("sub", isDirectory: true)
+            try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+            let zwjName = "\u{1F469}\u{200D}\u{1F4BB} Notes.md"
+            try Data("ok".utf8).write(to: subDir.appendingPathComponent(zwjName))
+            try Data("bad-ctrl".utf8).write(to: subDir.appendingPathComponent("Icon\r"))
+            try Data("bad-slash".utf8).write(to: subDir.appendingPathComponent("bad\\name.txt"))
+
+            let subID = chat.userFile("sub")
+            let children = try f.store.children(of: subID)
+            #expect(children.map(\.name) == [zwjName])
+            #expect(try f.store.entry(for: subID).childCount == 1)
+            #expect(MappedItemID.parse(children[0].itemIdentifier) == .conversationUserFile(package: chat.path, subpath: "sub/\(zwjName)"))
+        }
+
+        @Test(arguments: Kind.allCases)
+        func `itemChanged on materialized package subfile writes back whole package and refuses non-package directory`(kind: Kind) throws {
+            let f = try Fixture(kind)
+            defer { f.cleanup() }
+            let chat = try f.add(title: "PackageWriteBack")
+
+            // 1. Package (.rtfd) inside files/ containing two files.
+            let rtfdDir = chat.filesURL.appendingPathComponent("Doc.rtfd", isDirectory: true)
+            try FileManager.default.createDirectory(at: rtfdDir, withIntermediateDirectories: true)
+            try Data("original-rtf".utf8).write(to: rtfdDir.appendingPathComponent("TXT.rtf"))
+            try Data("embedded-image".utf8).write(to: rtfdDir.appendingPathComponent("photo.png"))
+
+            let rtfdID = chat.userFile("Doc.rtfd")
+            let mirrorPkg = try f.open(rtfdID)
+            let mirrorSubfile = mirrorPkg.appendingPathComponent("TXT.rtf")
+            try Data("updated-rtf".utf8).write(to: mirrorSubfile)
+
+            // iOS reports itemChanged on a child URL inside the materialized package!
+            _ = try f.store.itemChanged(at: mirrorSubfile)
+            #expect(try Data(contentsOf: rtfdDir.appendingPathComponent("TXT.rtf")) == Data("updated-rtf".utf8))
+            #expect(try Data(contentsOf: rtfdDir.appendingPathComponent("photo.png")) == Data("embedded-image".utf8))
+            #expect(!F.exists(rtfdDir.appendingPathComponent(".fp-stamp")))
+            #expect(F.exists(mirrorPkg.deletingLastPathComponent().appendingPathComponent(".fp-stamp")))
+
+            // 2. Non-package regular directory refuses itemChanged instead of overwriting.
+            let plainDir = chat.filesURL.appendingPathComponent("PlainFolder", isDirectory: true)
+            try FileManager.default.createDirectory(at: plainDir, withIntermediateDirectories: true)
+            try Data("keep-me".utf8).write(to: plainDir.appendingPathComponent("a.txt"))
+            let plainID = chat.userFile("PlainFolder")
+            let mirrorPlain = try f.open(plainID)
+            #expect(throws: MappedFileProviderError.self) {
+                _ = try f.store.itemChanged(at: mirrorPlain.appendingPathComponent("a.txt"))
+            }
+            #expect(try Data(contentsOf: plainDir.appendingPathComponent("a.txt")) == Data("keep-me".utf8))
+        }
     }
 
     private extension MappedFileProviderStore {

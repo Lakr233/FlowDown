@@ -41,7 +41,10 @@ class RichEditorView: EditorSectionView {
     var lastAlertedLargeTextToolState: LargeTextAttachmentToolState?
     /// Test hook overriding `AlertViewController` presentation for deterministic unit tests.
     var largeTextToolAlertPresenter: (@MainActor (LargeTextAttachmentToolState) async -> LargeTextToolAlertOutcome)?
-    private var isPresentingLargeTextSendAlert = false
+    /// Shared lock preventing import-time and send-time `"Cannot Read Full File"` alerts from stacking or
+    /// letting Send bypass an active/queued import alert.
+    var isPresentingLargeTextToolAlert = false
+    var isLargeTextSendPending = false
     private lazy var editorHeightConstraint: NSLayoutConstraint = {
         let constraint = heightAnchor.constraint(equalToConstant: 0)
         constraint.priority = .defaultHigh
@@ -277,7 +280,7 @@ class RichEditorView: EditorSectionView {
     }
 
     func submitValues() {
-        guard !isPresentingLargeTextSendAlert else { return }
+        guard !isLargeTextSendPending, !isPresentingLargeTextToolAlert else { return }
         updateVisualInputHint()
         guard !visualInputHint.isActive, attachmentsBar.loadingIDs.isEmpty else { return }
         var object = collectObject()
@@ -286,15 +289,15 @@ class RichEditorView: EditorSectionView {
         }
         guard !object.hasEmptyContent else { return }
 
-        let hasTruncatedText = object.attachments.contains { $0.type == .text && $0.isTruncated }
+        let hasTruncatedText = object.attachments.contains(where: \.hasReadableFullTextOriginal)
         let toolState = currentLargeTextToolState
         if hasTruncatedText, toolState.needsAlert, toolState != lastAlertedLargeTextToolState {
             let expectedStorageID = storage.id
-            isPresentingLargeTextSendAlert = true
+            isLargeTextSendPending = true
             isUserInteractionEnabled = false
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                defer { self.isPresentingLargeTextSendAlert = false }
+                defer { self.isLargeTextSendPending = false }
                 let outcome = await self.presentLargeTextToolAlert(for: toolState)
                 guard self.storage.id == expectedStorageID else {
                     self.isUserInteractionEnabled = true

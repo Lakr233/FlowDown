@@ -77,10 +77,23 @@ enum LargeTextAttachmentStaging {
         }
     }
 
-    nonisolated static func sweepOrphans(keeping referenced: Set<String>, in directory: URL = Self.directory) {
-        guard let items = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
+    nonisolated static func sweepOrphans(
+        keeping referenced: Set<String>,
+        createdBefore cutoff: Date? = nil,
+        in directory: URL = Self.directory,
+    ) {
+        let manager = FileManager.default
+        guard let items = try? manager.contentsOfDirectory(atPath: directory.path) else { return }
         for item in items where !referenced.contains(item) {
-            try? FileManager.default.removeItem(at: directory.appendingPathComponent(item, isDirectory: false))
+            let url = directory.appendingPathComponent(item, isDirectory: false)
+            if let cutoff,
+               let attrs = try? manager.attributesOfItem(atPath: url.path),
+               let date = (attrs[.creationDate] as? Date) ?? (attrs[.modificationDate] as? Date),
+               date > cutoff
+            {
+                continue
+            }
+            try? manager.removeItem(at: url)
         }
     }
 
@@ -168,9 +181,15 @@ enum LargeTextAttachmentProcessor: Sendable {
     /// Deterministically produces a non-overlapping head/tail excerpt capped at
     /// 100 lines / 30,000 chars on each end.
     nonisolated static func truncate(_ text: String) -> TruncationResult {
-        let lines = lineRanges(in: text)
+        truncate(text, lines: lineRanges(in: text), totalCharacters: text.count)
+    }
+
+    private nonisolated static func truncate(
+        _ text: String,
+        lines: [(content: Range<String.Index>, full: Range<String.Index>)],
+        totalCharacters: Int,
+    ) -> TruncationResult {
         let totalLines = lines.count
-        let totalCharacters = text.count
         guard !lines.isEmpty else {
             return TruncationResult(
                 excerpt: "",
@@ -287,7 +306,8 @@ enum LargeTextAttachmentProcessor: Sendable {
         guard byteCount <= RichEditorView.Object.Attachment.maxTextBytes else {
             throw Error.textTooLong
         }
-        let totalLines = countLines(in: text)
+        let lines = lineRanges(in: text)
+        let totalLines = lines.count
         let totalCharacters = text.count
         guard shouldTruncate(totalLines: totalLines, totalCharacters: totalCharacters) else {
             return Prepared(
@@ -299,7 +319,7 @@ enum LargeTextAttachmentProcessor: Sendable {
                 stagedFileName: nil,
             )
         }
-        let result = truncate(text)
+        let result = truncate(text, lines: lines, totalCharacters: totalCharacters)
         let stagedName: String? = if stageOriginal {
             try LargeTextAttachmentStaging.stage(data: Data(text.utf8), preferredName: preferredName, in: stagingDirectory)
         } else {
@@ -347,7 +367,8 @@ enum LargeTextAttachmentProcessor: Sendable {
         let utf8ByteCount = decoded.text.utf8.count
         guard utf8ByteCount <= maxBytes else { throw Error.textTooLong }
 
-        let totalLines = countLines(in: decoded.text)
+        let lines = lineRanges(in: decoded.text)
+        let totalLines = lines.count
         let totalCharacters = decoded.text.count
         let resolvedName = preferredName ?? fileURL.lastPathComponent
         let originalByteCount = Int64(decoded.preservesRawBytesForScriptAPI ? mappedData.count : utf8ByteCount)
@@ -363,7 +384,7 @@ enum LargeTextAttachmentProcessor: Sendable {
             )
         }
 
-        let result = truncate(decoded.text)
+        let result = truncate(decoded.text, lines: lines, totalCharacters: totalCharacters)
         let stagedName: String? = if stageOriginal {
             if decoded.preservesRawBytesForScriptAPI {
                 try LargeTextAttachmentStaging.stageCopy(of: fileURL, preferredName: resolvedName, in: stagingDirectory)
