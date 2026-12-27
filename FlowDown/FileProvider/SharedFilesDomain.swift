@@ -61,6 +61,7 @@
             .workingSet,
             NSFileProviderItemIdentifier(FileProviderBridgeContract.conversationsContainerIdentifier),
             NSFileProviderItemIdentifier(FileProviderBridgeContract.cloudModelsContainerIdentifier),
+            NSFileProviderItemIdentifier(FileProviderBridgeContract.subscriptionModelsContainerIdentifier),
             NSFileProviderItemIdentifier(FileProviderBridgeContract.localModelsContainerIdentifier),
         ]
 
@@ -84,6 +85,10 @@
 
         static func signalCloudModelChanges() {
             FilesSignals.shared.changed([NSFileProviderItemIdentifier(FileProviderBridgeContract.cloudModelsContainerIdentifier)])
+        }
+
+        static func signalSubscriptionModelChanges() {
+            FilesSignals.shared.changed([NSFileProviderItemIdentifier(FileProviderBridgeContract.subscriptionModelsContainerIdentifier)])
         }
 
         static func signalLocalModelChanges() {

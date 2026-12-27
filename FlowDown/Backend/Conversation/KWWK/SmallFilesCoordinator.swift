@@ -26,6 +26,7 @@ final class SmallFilesCoordinator: @unchecked Sendable {
         var lastForegroundRefreshAt: Date?
         var darwinObserver: FileProviderDarwinNotify.Observer?
         var cloudModelsObserver: AnyCancellable?
+        var subscriptionModelsObserver: AnyCancellable?
     }
 
     private let state = OSAllocatedUnfairLock(uncheckedState: State())
@@ -198,13 +199,14 @@ final class SmallFilesCoordinator: @unchecked Sendable {
         reload(kinds: Set(SmallFileKind.allCases), in: area, generation: token, onlyIfChanged: true, completion: {})
     }
 
-    /// Triggered when `FlowDownFileProvider` notifies the app of an external change in Files: reloads cloud models
-    /// incrementally without touching MCP servers or templates.
+    /// Triggered when `FlowDownFileProvider` notifies the app of an external change in Files: wakes pending iCloud
+    /// requests and reloads cloud and subscription models incrementally without touching MCP servers or templates.
     func handleFileProviderExternalChange() {
+        FilesRequestRunner.shared.wake()
         let scanner = state.withLockUnchecked { $0.scanner }
         guard let scanner else { return }
-        Logger.app.infoFile("[SmallFiles] external File Provider change detected; reloading cloud models")
-        scanner.triggerScan(kinds: [.model])
+        Logger.app.infoFile("[SmallFiles] external File Provider change detected; reloading cloud and subscription models")
+        scanner.triggerScan(kinds: [.model, .managedModel])
     }
 
     /// Replaces the active Darwin notification observer (tests).
@@ -254,6 +256,20 @@ final class SmallFilesCoordinator: @unchecked Sendable {
                             FilesRequestRunner.shared.wake()
                             DataAreaQueue.smallFiles(.model).enqueue {
                                 SharedFilesDomain.signalCloudModelChanges()
+                            }
+                        }
+                }
+                if s.subscriptionModelsObserver == nil {
+                    s.subscriptionModelsObserver = SubscriptionAccountStore.shared.accounts
+                        .dropFirst()
+                        .map { _ in () }
+                        .merge(with: SubscriptionAccountStore.shared.removals.map { _ in () })
+                        .debounce(for: .milliseconds(150), scheduler: DispatchQueue.global(qos: .utility))
+                        .sink { _ in
+                            FilesRequestRunner.shared.wake()
+                            DataAreaQueue.smallFiles(.managedModel).enqueue {
+                                FilesCopyKeeper.shared.changed(subscriptionModels: true)
+                                SharedFilesDomain.signalSubscriptionModelChanges()
                             }
                         }
                 }

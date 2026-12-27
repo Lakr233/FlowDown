@@ -29,6 +29,7 @@
 
         static let conversationUTTypeIdentifier = "wiki.qaq.fdconv"
         static let cloudModelUTTypeIdentifier = "wiki.qaq.fdmodel"
+        static let subscriptionModelUTTypeIdentifier = "wiki.qaq.fdmm"
         static let localModelUTTypeIdentifier = LocalModel.packageTypeIdentifier
     }
 
@@ -93,6 +94,7 @@
     enum MappedRootKind: String, CaseIterable, Sendable {
         case conversations = "__fd_conversations__"
         case cloudModels = "__fd_cloud_models__"
+        case subscriptionModels = "__fd_subscription_models__"
         case localModels = "__fd_local_models__"
 
         var itemIdentifier: NSFileProviderItemIdentifier {
@@ -108,6 +110,7 @@
         case conversationFolder(String) // relativePath of a package: what is in it, to look at
         case conversationFile(String, name: String) // relativePath of a package, and a name in its folder
         case cloudModel(String) // <objectId>.fdmodel under Models/
+        case subscriptionModel(String) // <objectId>.fdmm under ManagedModels/
         case localModel(String) // relativePath under Models.Local/
 
         static let convDirPrefix = FileProviderBridgeContract.conversationFolderPrefix
@@ -115,6 +118,7 @@
         static let convFolderPrefix = FileProviderBridgeContract.conversationContentsPrefix
         static let convFilePrefix = "convfile:"
         static let cloudModelPrefix = "cmodel:"
+        static let subscriptionModelPrefix = "smodel:"
         static let localModelPrefix = "lmodel:"
 
         var rawIdentifier: String {
@@ -126,6 +130,7 @@
             case let .conversationFolder(rel): Self.convFolderPrefix + rel
             case let .conversationFile(rel, name): Self.convFilePrefix + rel + "/" + name
             case let .cloudModel(name): Self.cloudModelPrefix + name
+            case let .subscriptionModel(name): Self.subscriptionModelPrefix + name
             case let .localModel(rel): Self.localModelPrefix + rel
             }
         }
@@ -153,6 +158,8 @@
                 return .conversationFolder(rel)
             case .cloudModel:
                 return .virtualRoot(.cloudModels)
+            case .subscriptionModel:
+                return .virtualRoot(.subscriptionModels)
             case let .localModel(rel):
                 if let slash = rel.lastIndex(of: "/") {
                     let parentRel = String(rel[..<slash])
@@ -206,6 +213,11 @@
                 let fileName = String(raw.dropFirst(cloudModelPrefix.count))
                 guard SmallFileKind.model.parseFileName(fileName) != nil else { return nil }
                 return .cloudModel(fileName)
+            }
+            if raw.hasPrefix(subscriptionModelPrefix) {
+                let fileName = String(raw.dropFirst(subscriptionModelPrefix.count))
+                guard SmallFileKind.managedModel.parseFileName(fileName) != nil else { return nil }
+                return .subscriptionModel(fileName)
             }
             if raw.hasPrefix(localModelPrefix) {
                 let rel = String(raw.dropFirst(localModelPrefix.count))
@@ -720,6 +732,7 @@
         /// The changes waiting for FlowDown, read once for a listing that goes through many folders.
         var waitingConversations: WaitingChanges?
         var waitingModels: WaitingChanges?
+        var waitingSubscriptionModels: WaitingChanges?
 
         /// Whether items can be not downloaded.
         var isUbiquitous: Bool { copy != nil }
@@ -731,6 +744,7 @@
 
         var conversationsURL: URL? { rootURL?.appendingPathComponent(DataAreaLayout.conversations, isDirectory: true) }
         var modelsURL: URL? { rootURL?.appendingPathComponent(DataAreaLayout.models, isDirectory: true) }
+        var managedModelsURL: URL? { rootURL?.appendingPathComponent(DataAreaLayout.managedModels, isDirectory: true) }
         var deletedURL: URL? { rootURL?.appendingPathComponent(DataAreaLayout.deleted, isDirectory: true) }
 
         /// A folder of the data area. Throws the reason when the data area cannot be used.
@@ -752,9 +766,10 @@
 
     /// Core mapped storage engine backing `FileProviderExtension`.
     ///
-    /// Keeps existing `SharedFilesFolder` items intact at the root while exposing three virtual folders:
+    /// Keeps existing `SharedFilesFolder` items intact at the root while exposing four virtual folders:
     /// - `__fd_conversations__` (Conversations, `.fdconv` packages with human-readable titles)
     /// - `__fd_cloud_models__` (Cloud Models, secret-guarded `.fdmodel` files)
+    /// - `__fd_subscription_models__` (Subscription Models, zero-credential `.fdmm` files)
     /// - `__fd_local_models__` (Local MLX model folders under `Models.Local/`)
     final class MappedFileProviderStore: @unchecked Sendable {
         private static let logger = os.Logger(subsystem: "wiki.qaq.flow.FlowDownFileProvider", category: "FPMap")
@@ -894,6 +909,8 @@
         private func hasLocalContent() -> Bool {
             let models = config.localDataURL.appendingPathComponent(DataAreaLayout.models, isDirectory: true)
             if DataAreaItems.list(in: models).contains(where: { SmallFileKind.model.parseFileName($0.name) != nil }) { return true }
+            let managedModels = config.localDataURL.appendingPathComponent(DataAreaLayout.managedModels, isDirectory: true)
+            if DataAreaItems.list(in: managedModels).contains(where: { SmallFileKind.managedModel.parseFileName($0.name) != nil }) { return true }
             let conversations = config.localDataURL.appendingPathComponent(DataAreaLayout.conversations, isDirectory: true)
             let items = FileManager.default.enumerator(at: conversations, includingPropertiesForKeys: nil)
             while let item = items?.nextObject() as? URL {
@@ -1012,6 +1029,8 @@
                 area.conversationsURL.flatMap { countConversationFolderChildren(at: $0, relativeFolder: nil, area: area) }
             case .cloudModels:
                 try? listCloudModelEntries(area: area).count
+            case .subscriptionModels:
+                try? listSubscriptionModelEntries(area: area).count
             case .localModels:
                 try? listLocalModelChildren(relativePath: nil).count
             }
@@ -1112,6 +1131,14 @@
                 }
                 return found
 
+            case .subscriptionModel:
+                let area = resolveActiveArea()
+                let models = try listSubscriptionModelEntries(area: area)
+                guard let found = models.first(where: { $0.identifier == id.rawIdentifier }) else {
+                    throw SharedFilesError.noSuchItem(id.rawIdentifier)
+                }
+                return found
+
             case let .localModel(rel):
                 let url = config.localModelsURL.appendingPathComponent(rel)
                 guard FileManager.default.fileExists(atPath: url.path) else {
@@ -1132,8 +1159,9 @@
         /// The data area as it is now, with the changes that wait.
         private func areaForListing() -> ResolvedDataArea {
             var area = resolveActiveArea(forceRefresh: true)
-            area.waitingConversations = waitingChanges(in: area, models: false)
-            area.waitingModels = waitingChanges(in: area, models: true)
+            area.waitingConversations = waitingChanges(in: area, kind: .conversation)
+            area.waitingModels = waitingChanges(in: area, kind: .cloudModel)
+            area.waitingSubscriptionModels = waitingChanges(in: area, kind: .subscriptionModel)
             return area
         }
 
@@ -1152,6 +1180,8 @@
                     return try listConversationDirectory(at: area.folder(DataAreaLayout.conversations), relativeFolder: nil, area: area)
                 case .cloudModels:
                     return try listCloudModelEntries(area: area)
+                case .subscriptionModels:
+                    return try listSubscriptionModelEntries(area: area)
                 case .localModels:
                     return try listLocalModelChildren(relativePath: nil)
                 }
@@ -1166,7 +1196,7 @@
             case let .conversationFolder(rel):
                 return try conversationFolderEntries(rel, area: area)
 
-            case .conversationPackage, .conversationFile, .cloudModel:
+            case .conversationPackage, .conversationFile, .cloudModel, .subscriptionModel:
                 throw SharedFilesError.notADirectory(id.rawIdentifier)
 
             case let .localModel(rel):
@@ -1244,7 +1274,8 @@
         func watchableURL(for identifier: NSFileProviderItemIdentifier) -> URL? {
             guard let id = MappedItemID.parse(identifier) else { return nil }
             switch id {
-            case .virtualRoot(.conversations), .virtualRoot(.cloudModels), .conversationDir, .conversationPackage, .conversationFolder, .conversationFile, .cloudModel:
+            case .virtualRoot(.conversations), .virtualRoot(.cloudModels), .virtualRoot(.subscriptionModels),
+                 .conversationDir, .conversationPackage, .conversationFolder, .conversationFile, .cloudModel, .subscriptionModel:
                 if case .unavailable = resolveActiveArea().root { return config.bridgeStateURL }
             default: break
             }
@@ -1256,6 +1287,7 @@
                 switch kind {
                 case .conversations: return area.conversationsURL
                 case .cloudModels: return area.modelsURL
+                case .subscriptionModels: return area.managedModelsURL
                 case .localModels: return config.localModelsURL
                 }
             case let .conversationDir(rel):
@@ -1264,6 +1296,8 @@
                 return resolveActiveArea().conversationsURL?.appendingPathComponent(rel, isDirectory: true)
             case let .cloudModel(fileName):
                 return resolveActiveArea().modelsURL?.appendingPathComponent(fileName, isDirectory: false)
+            case let .subscriptionModel(fileName):
+                return resolveActiveArea().managedModelsURL?.appendingPathComponent(fileName, isDirectory: false)
             case let .localModel(rel):
                 return config.localModelsURL.appendingPathComponent(rel)
             }
@@ -1273,10 +1307,10 @@
 
         /// The name `entry(for:)` would find for `key`, without listing `folder` again: Files asks for the address of every
         /// row it shows. Nil when the folder was not listed yet or something the names were made from is not as it was then.
-        private func listedName(of key: String, inside folder: MappedItemID, models: Bool) -> String? {
+        private func listedName(of key: String, inside folder: MappedItemID, kind: WaitingKind) -> String? {
             guard let listed = cache.withLock({ $0.listedNames[folder.rawIdentifier] }), let name = listed.names[key] else { return nil }
             let area = resolveActiveArea()
-            guard listed.root == area.root, listed.copy == area.copy, listed.waiting == waitingChanges(in: area, models: models) else { return nil }
+            guard listed.root == area.root, listed.copy == area.copy, listed.waiting == waitingChanges(in: area, kind: kind) else { return nil }
             let isUnchanged = DataAreaItems.withoutMaterializing {
                 listed.stamps.allSatisfy { Self.stamp(URL(fileURLWithPath: $0.key, isDirectory: false)) ?? "" == $0.value }
             }
@@ -1312,13 +1346,13 @@
             case let .conversationPackage(rel):
                 let hash = Self.sha256Hex(rel)
                 let slot = mirrorSlotDirectory(category: "conv", key: rel)
-                let fileName: String = listedName(of: rel, inside: id.parent, models: false) ?? (try? entry(for: id).name) ?? (rel as NSString).lastPathComponent
+                let fileName: String = listedName(of: rel, inside: id.parent, kind: .conversation) ?? (try? entry(for: id).name) ?? (rel as NSString).lastPathComponent
                 rememberMirrorSlot(category: "conv", hash: hash, identifier: id.rawIdentifier, slotDirectory: slot, persistSidecar: false)
                 return slot.appendingPathComponent(fileName, isDirectory: false)
 
             case let .conversationFolder(rel):
                 let slot = mirrorSlotDirectory(category: "convfold", key: rel)
-                let name = listedName(of: id.rawIdentifier, inside: id.parent, models: false) ?? (try? entry(for: id).name)
+                let name = listedName(of: id.rawIdentifier, inside: id.parent, kind: .conversation) ?? (try? entry(for: id).name)
                     ?? ((rel as NSString).lastPathComponent as NSString).deletingPathExtension
                 rememberMirrorSlot(category: "convfold", hash: Self.sha256Hex(rel), identifier: id.rawIdentifier, slotDirectory: slot, persistSidecar: false)
                 return slot.appendingPathComponent(name, isDirectory: true)
@@ -1331,8 +1365,15 @@
             case let .cloudModel(fileName):
                 let hash = Self.sha256Hex(fileName)
                 let slot = mirrorSlotDirectory(category: "cmodel", key: fileName)
-                let displayName: String = listedName(of: fileName, inside: id.parent, models: true) ?? (try? entry(for: id).name) ?? fileName
+                let displayName: String = listedName(of: fileName, inside: id.parent, kind: .cloudModel) ?? (try? entry(for: id).name) ?? fileName
                 rememberMirrorSlot(category: "cmodel", hash: hash, identifier: id.rawIdentifier, slotDirectory: slot, persistSidecar: false)
+                return slot.appendingPathComponent(displayName, isDirectory: false)
+
+            case let .subscriptionModel(fileName):
+                let hash = Self.sha256Hex(fileName)
+                let slot = mirrorSlotDirectory(category: "smodel", key: fileName)
+                let displayName: String = listedName(of: fileName, inside: id.parent, kind: .subscriptionModel) ?? (try? entry(for: id).name) ?? fileName
+                rememberMirrorSlot(category: "smodel", hash: hash, identifier: id.rawIdentifier, slotDirectory: slot, persistSidecar: false)
                 return slot.appendingPathComponent(displayName, isDirectory: false)
 
             case let .localModel(rel):
@@ -1462,6 +1503,18 @@
                     }
                     return nil
                 }
+            case "smodel":
+                let area = resolveActiveArea()
+                guard let managedModelsURL = area.managedModelsURL else { return nil }
+                return DataAreaItems.withoutMaterializing {
+                    for item in DataAreaItems.list(in: managedModelsURL) where !item.isDirectory {
+                        guard SmallFileKind.managedModel.parseFileName(item.name) != nil else { continue }
+                        if Self.sha256Hex(item.name) == hash {
+                            return .subscriptionModel(item.name)
+                        }
+                    }
+                    return nil
+                }
             case "lmodel":
                 var queue: [String?] = [nil]
                 while !queue.isEmpty {
@@ -1570,6 +1623,8 @@
                 try materializeConversationFile(rel, name: name, to: url)
             case let .cloudModel(fileName):
                 try materializeCloudModel(fileName: fileName, to: url)
+            case let .subscriptionModel(fileName):
+                try materializeSubscriptionModel(fileName: fileName, to: url)
             case let .localModel(rel):
                 try materializeLocalModel(relativePath: rel, to: url)
             }
@@ -1604,7 +1659,9 @@
                     return changed
                 } catch {
                     let atMs = ConversationTimestamp.milliseconds(of: config.now())
-                    let reason = Self.unsavedReason(error, isModel: url.pathExtension.lowercased() == SmallFileKind.model.fileExtension, atMs: atMs)
+                    let ext = url.pathExtension.lowercased()
+                    let isModel = ext == SmallFileKind.model.fileExtension || ext == SmallFileKind.managedModel.fileExtension
+                    let reason = Self.unsavedReason(error, isModel: isModel, atMs: atMs)
                     Self.logger.error("[FPMap] a change was not saved: \(reason.kind.rawValue, privacy: .public) \(reason.domain, privacy: .public) \(reason.code)")
                     guard let id else { return [] }
                     do {
@@ -1614,6 +1671,7 @@
                         Self.logger.error("[FPMap] cannot mark an item as not saved: \(FilesErrorCause(error).text, privacy: .public)")
                     }
                     if case .cloudModel = id { Self.removeKey(fromMirror: url) }
+                    if case .subscriptionModel = id { Self.removeSubscriptionCredentials(fromMirror: url) }
                     try? FileManager.default.removeItem(at: url.deletingLastPathComponent().appendingPathComponent(Self.mirrorStampSidecarName, isDirectory: false))
                     return [id.parent.itemIdentifier, id.itemIdentifier]
                 }
@@ -1640,6 +1698,13 @@
             }
             guard clean != data else { return }
             do { try clean.write(to: url, options: .atomic) } catch { try? FileManager.default.removeItem(at: url) }
+        }
+
+        private static func removeSubscriptionCredentials(fromMirror url: URL) {
+            guard let data = try? Data(contentsOf: url), FilesManagedModelFile.withoutCredentials(data) != nil else {
+                try? FileManager.default.removeItem(at: url)
+                return
+            }
         }
 
         private func withUnsavedReasons(_ entries: [MappedFileProviderEntry]) -> [MappedFileProviderEntry] {
@@ -1687,6 +1752,10 @@
                 try writeBackCloudModelChange(fileName: fileName, mirrorURL: url)
                 postDarwinDidChangeNotification()
                 return [MappedRootKind.cloudModels.itemIdentifier, id.itemIdentifier]
+            case let .subscriptionModel(fileName):
+                try writeBackSubscriptionModelChange(fileName: fileName, mirrorURL: url)
+                postDarwinDidChangeNotification()
+                return [MappedRootKind.subscriptionModels.itemIdentifier, id.itemIdentifier]
             case let .localModel(rel) where LocalModel.isPackageName(rel):
                 // The settings in it may be newer than the copy that was handed out. Opened again, it is the real one.
                 Self.logger.error("[FPMap] a change to a local model package was not saved: it can only be read")
@@ -1729,6 +1798,11 @@
                 postDarwinDidChangeNotification()
                 return (entry, [MappedRootKind.cloudModels.itemIdentifier])
 
+            case .virtualRoot(.subscriptionModels):
+                let entry = try importSubscriptionModel(from: fileURL)
+                postDarwinDidChangeNotification()
+                return (entry, [MappedRootKind.subscriptionModels.itemIdentifier])
+
             case .virtualRoot(.localModels):
                 let entry = try importLocalModel(from: fileURL, into: nil)
                 postDarwinDidChangeNotification()
@@ -1742,7 +1816,7 @@
             case .conversationFolder:
                 throw MappedFileProviderError.protectedItem(parentIdentifier.rawValue)
 
-            case .conversationPackage, .conversationFile, .cloudModel:
+            case .conversationPackage, .conversationFile, .cloudModel, .subscriptionModel:
                 throw SharedFilesError.notADirectory(parentIdentifier.rawValue)
             }
         }
@@ -1773,13 +1847,13 @@
                 postDarwinDidChangeNotification()
                 return (entry, [parentIdentifier])
 
-            case .virtualRoot(.conversations), .virtualRoot(.cloudModels), .conversationDir:
+            case .virtualRoot(.conversations), .virtualRoot(.cloudModels), .virtualRoot(.subscriptionModels), .conversationDir:
                 throw MappedFileProviderError.unsupportedOperation("Cannot create custom directories inside \(parentID.rawIdentifier)")
 
             case .conversationFolder:
                 throw MappedFileProviderError.protectedItem(parentIdentifier.rawValue)
 
-            case .conversationPackage, .conversationFile, .cloudModel:
+            case .conversationPackage, .conversationFile, .cloudModel, .subscriptionModel:
                 throw SharedFilesError.notADirectory(parentIdentifier.rawValue)
             }
         }
@@ -1820,6 +1894,9 @@
                 let updated = try renameCloudModel(fileName: fileName, toName: itemName)
                 postDarwinDidChangeNotification()
                 return (updated, [MappedRootKind.cloudModels.itemIdentifier, id.itemIdentifier])
+
+            case .subscriptionModel:
+                throw MappedFileProviderError.unsupportedOperation("Subscription model files cannot be renamed")
 
             case let .localModel(rel):
                 let updated = try moveLocalModel(relativePath: rel, toParent: parentRelativePath(of: rel), newName: itemName)
@@ -1901,6 +1978,11 @@
                 postDarwinDidChangeNotification()
                 return [MappedRootKind.cloudModels.itemIdentifier]
 
+            case let .subscriptionModel(fileName):
+                try deleteSubscriptionModel(fileName: fileName)
+                postDarwinDidChangeNotification()
+                return [MappedRootKind.subscriptionModels.itemIdentifier]
+
             case let .localModel(rel):
                 try deleteLocalModel(relativePath: rel)
                 postDarwinDidChangeNotification()
@@ -1971,7 +2053,7 @@
         private func countConversationFolderChildren(at dirURL: URL, relativeFolder: String?, area: ResolvedDataArea) -> Int? {
             DataAreaItems.withoutMaterializing {
                 guard let items = try? items(in: dirURL) else { return nil }
-                let deleted = waitingChanges(in: area, models: false).deleted
+                let deleted = waitingChanges(in: area, kind: .conversation).deleted
                 var count = 0
                 for item in items {
                     if item.url.pathExtension.lowercased() == ConversationFileFormat.packageExtension {
@@ -2014,7 +2096,7 @@
                 let titles = titlesFile?.entries ?? [:]
                 // Whether the stamps tell of every change to the names.
                 var isTraceable = titlesFile != nil || stamps[config.titlesFileURL.path] == ""
-                let waiting = waitingChanges(in: area, models: false)
+                let waiting = waitingChanges(in: area, kind: .conversation)
 
                 var dirEntries: [MappedFileProviderEntry] = []
                 struct PkgCandidate {
@@ -2380,17 +2462,29 @@
 
         // MARK: Changes To The Copy
 
+        private enum WaitingKind { case conversation, cloudModel, subscriptionModel }
+
         /// The changes FlowDown has not carried out yet, as Files has to show them.
-        private func waitingChanges(in area: ResolvedDataArea, models: Bool) -> WaitingChanges {
-            if let known = models ? area.waitingModels : area.waitingConversations { return known }
+        private func waitingChanges(in area: ResolvedDataArea, kind: WaitingKind) -> WaitingChanges {
+            switch kind {
+            case .conversation: if let known = area.waitingConversations { return known }
+            case .cloudModel: if let known = area.waitingModels { return known }
+            case .subscriptionModel: if let known = area.waitingSubscriptionModels { return known }
+            }
             var result = WaitingChanges()
             guard let areaId = area.copy?.areaId else { return result }
-            for request in config.requests.all() where request.areaId == areaId && request.action.isModel == models {
-                switch request.action {
-                case .deleteConversation, .deleteModel: result.deleted.insert(request.path)
-                case .importConversation, .importModel: result.deleted.remove(request.path)
-                case .renameConversation, .renameModel: result.names[request.path] = request.name
-                case .editConversation, .editModel: result.names[request.path] = nil
+            for request in config.requests.all() where request.areaId == areaId {
+                switch (kind, request.action) {
+                case (.conversation, .deleteConversation), (.cloudModel, .deleteModel), (.subscriptionModel, .deleteSubscriptionModel):
+                    result.deleted.insert(request.path)
+                case (.conversation, .importConversation), (.cloudModel, .importModel), (.subscriptionModel, .importSubscriptionModel):
+                    result.deleted.remove(request.path)
+                case (.conversation, .renameConversation), (.cloudModel, .renameModel):
+                    result.names[request.path] = request.name
+                case (.conversation, .editConversation), (.cloudModel, .editModel), (.subscriptionModel, .editSubscriptionModel):
+                    result.names[request.path] = nil
+                default:
+                    break
                 }
             }
             return result
@@ -2791,7 +2885,7 @@
                     var capabilities: NSFileProviderItemCapabilities = [.allowsReading, .allowsDeleting]
                 }
                 var candidates: [ModelCandidate] = []
-                let waiting = waitingChanges(in: area, models: true)
+                let waiting = waitingChanges(in: area, kind: .cloudModel)
 
                 for item in try items(in: modelsURL) where !item.isDirectory {
                     guard let objectId = SmallFileKind.model.parseFileName(item.name), !waiting.deleted.contains(item.name),
@@ -2983,11 +3077,17 @@
         }
 
         private func importCloudModel(from sourceURL: URL) throws -> MappedFileProviderEntry {
+            guard sourceURL.pathExtension.lowercased() != SmallFileKind.managedModel.fileExtension else {
+                throw MappedFileProviderError.invalidDocument("Subscription model files cannot be imported into Cloud Models")
+            }
             let area = resolveActiveArea()
             let modelsURL = try area.folder(DataAreaLayout.models)
             let deletedURL = try area.folder(DataAreaLayout.deleted)
 
             let data = try DataAreaFiles.read(sourceURL)
+            if (try? ManagedModelFile.decode(from: data)) != nil {
+                throw MappedFileProviderError.invalidDocument("Subscription model files cannot be imported into Cloud Models")
+            }
             // CRITICAL SECRET GUARD: reject any imported .fdmodel containing plaintext secrets or corrupt payload.
             let payload = try Self.checked { try FilesModelFile.edited(data) }
             guard SmallFileKind.isValidObjectId(payload.objectId) else {
@@ -3035,6 +3135,297 @@
             try DataAreaFiles.writeSmallFile(finalData, to: targetURL)
 
             return try entry(for: .cloudModel(fileName))
+        }
+
+        // MARK: - Subscription Models Implementation
+
+        private func requireSubscriptionModel(_ fileName: String, in area: ResolvedDataArea, orNotDownloaded: Bool = false) throws -> URL {
+            let url = try area.folder(DataAreaLayout.managedModels).appendingPathComponent(fileName, isDirectory: false)
+            if let refused = area.copy?.refusedSubscriptionModels[fileName] { throw MappedFileProviderError.unavailable(Self.reason(refused)) }
+            let status = DataAreaItems.status(of: url)
+            if status == .missing { throw SharedFilesError.noSuchItem(fileName) }
+            if status == .notDownloaded, area.isUbiquitous, !orNotDownloaded { throw notDownloaded(url) }
+            return url
+        }
+
+        private func readSubscriptionModel(at url: URL) throws -> (file: ManagedModelFile, data: Data) {
+            let data: Data
+            do { data = try DataAreaFiles.reading(url, config.readModelFile) } catch {
+                let reason = FilesReason.modelUnreadable(FilesErrorCause(error))
+                logOnce(reason)
+                throw MappedFileProviderError.unavailable(reason)
+            }
+            switch FilesManagedModelFile(data: data) {
+            case let .usable(file, safeData):
+                return (file, safeData)
+            case let .unusable(keepsKey, _, _):
+                let reason: FilesReason = keepsKey ? .modelKeepsKey : .modelDamaged
+                logOnce(reason)
+                throw MappedFileProviderError.unavailable(reason)
+            }
+        }
+
+        private func time(ofChangeTo model: ManagedModelFile?) -> Int64 {
+            max(ConversationTimestamp.milliseconds(of: config.now()), ConversationTimestamp.after(model?.effectiveModifiedMs ?? 0))
+        }
+
+        private func listSubscriptionModelEntries(area: ResolvedDataArea) throws -> [MappedFileProviderEntry] {
+            let managedModelsURL = try area.folder(DataAreaLayout.managedModels)
+            let deletedURL = try area.folder(DataAreaLayout.deleted)
+            return try DataAreaItems.withoutMaterializing {
+                var listed: ListedNames?
+                defer { remember(listed, inside: MappedRootKind.subscriptionModels.rawValue) }
+                var stamps = [managedModelsURL.path: Self.stamp(managedModelsURL) ?? "", deletedURL.path: Self.stamp(deletedURL) ?? ""]
+                var isTraceable = true
+                var deletedIds: Set<String> = []
+                for item in try items(in: deletedURL) where !item.isDirectory {
+                    if let parsed = SmallFileKind.parseMarkerName(item.name), parsed.kind == .managedModel {
+                        deletedIds.insert(parsed.id.lowercased())
+                    }
+                }
+
+                struct SubscriptionModelCandidate {
+                    let fileName: String
+                    var objectId: String
+                    var displayName: String
+                    var size: Int64 = 0
+                    var creationDate: Date?
+                    var modificationDate: Date?
+                    var isDownloaded = true
+                    var capabilities: NSFileProviderItemCapabilities = [.allowsReading, .allowsDeleting]
+                }
+                var candidates: [SubscriptionModelCandidate] = []
+                let waiting = waitingChanges(in: area, kind: .subscriptionModel)
+
+                for item in try items(in: managedModelsURL) where !item.isDirectory {
+                    guard let objectId = SmallFileKind.managedModel.parseFileName(item.name),
+                          !waiting.deleted.contains(item.name),
+                          area.copy?.refusedSubscriptionModels[item.name] == nil
+                    else { continue }
+                    guard !deletedIds.contains(objectId.lowercased()) else { continue }
+
+                    var candidate = SubscriptionModelCandidate(fileName: item.name, objectId: objectId, displayName: objectId)
+                    defer { candidates.append(candidate) }
+
+                    var data: Data?
+                    var failure: FilesErrorCause?
+                    if item.status == .downloaded, !item.isPlaceholder {
+                        stamps[item.url.path] = Self.stamp(item.url) ?? ""
+                        do { data = try config.readModelFile(item.url) } catch { failure = FilesErrorCause(error) }
+                    }
+                    if data == nil, !item.isPlaceholder { isTraceable = false }
+                    let values = try? item.url.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey, .fileSizeKey])
+                    guard let data else {
+                        if let failure, !failure.isNotDownloaded {
+                            candidate.size = Int64(values?.fileSize ?? 0)
+                            candidate.creationDate = values?.creationDate
+                            candidate.modificationDate = values?.contentModificationDate
+                            logOnce(.modelUnreadable(failure))
+                        } else {
+                            candidate.isDownloaded = false
+                            candidate.capabilities.insert(.allowsWriting)
+                        }
+                        continue
+                    }
+
+                    let decodedFile: ManagedModelFile?
+                    switch FilesManagedModelFile(data: data) {
+                    case let .usable(file, safeData):
+                        decodedFile = file
+                        candidate.displayName = FilesManagedModelFile.displayTitle(for: file)
+                        candidate.size = Int64(safeData.count)
+                        if FilesManagedModelFile.isKnownProvider(file.provider) {
+                            candidate.capabilities.insert(.allowsWriting)
+                        }
+                    case let .unusable(keepsKey, known, name):
+                        decodedFile = known
+                        if let name { candidate.displayName = name }
+                        candidate.size = Int64(data.count)
+                        logOnce(keepsKey ? .modelKeepsKey : .modelDamaged)
+                    }
+
+                    candidate.creationDate = decodedFile?.creation ?? values?.creationDate
+                    let payloadModDate = decodedFile.map { Date(timeIntervalSince1970: TimeInterval($0.effectiveModifiedMs) / 1000.0) }
+                    candidate.modificationDate = area.copy != nil && payloadModDate != nil ? payloadModDate
+                        : [payloadModDate, values?.contentModificationDate].compactMap(\.self).max()
+                    if let decodedFile, !decodedFile.objectId.isEmpty { candidate.objectId = decodedFile.objectId }
+                }
+
+                for (fileName, refused) in area.copy?.refusedSubscriptionModels ?? [:] where !waiting.deleted.contains(fileName) {
+                    guard let objectId = SmallFileKind.managedModel.parseFileName(fileName) else { continue }
+                    var candidate = SubscriptionModelCandidate(fileName: fileName, objectId: objectId, displayName: refused.name ?? objectId)
+                    candidate.modificationDate = refused.modifiedMs.map { Date(timeIntervalSince1970: TimeInterval($0) / 1000) }
+                    candidates.append(candidate)
+                    logOnce(Self.reason(refused))
+                }
+
+                let names = MappedFilenameSanitizer.assignDisplayNames(
+                    items: candidates.map {
+                        (
+                            key: $0.fileName,
+                            title: $0.displayName,
+                            fallbackStem: $0.objectId,
+                            shortId: ConversationPackage.shortId($0.objectId),
+                        )
+                    },
+                    fileExtension: SmallFileKind.managedModel.fileExtension,
+                )
+                if isTraceable { listed = ListedNames(root: area.root, copy: area.copy, waiting: waiting, stamps: stamps, names: names) }
+
+                return withUnsavedReasons(candidates.map { model in
+                    let displayFileName = names[model.fileName] ?? model.fileName
+                    let isDownloadedFlag: Bool? = area.isUbiquitous ? model.isDownloaded : nil
+                    let isDownloadingFlag: Bool? = area.isUbiquitous ? false : nil
+                    return MappedFileProviderEntry(
+                        identifier: MappedItemID.subscriptionModel(model.fileName).rawIdentifier,
+                        parentIdentifier: MappedRootKind.subscriptionModels.rawValue,
+                        name: displayFileName,
+                        isDirectory: false,
+                        typeIdentifier: MappedFileProviderContract.subscriptionModelUTTypeIdentifier,
+                        size: model.size,
+                        creationDate: model.creationDate,
+                        modificationDate: model.modificationDate,
+                        childCount: nil,
+                        isDownloaded: isDownloadedFlag,
+                        isDownloading: isDownloadingFlag,
+                        capabilities: model.capabilities,
+                    )
+                })
+            }
+        }
+
+        private func materializeSubscriptionModel(fileName: String, to mirrorURL: URL) throws {
+            let area = resolveActiveArea()
+            let data: Data
+            do { data = try readSubscriptionModel(at: requireSubscriptionModel(fileName, in: area)).data } catch {
+                try? FileManager.default.removeItem(at: mirrorURL)
+                throw error
+            }
+            try FileManager.default.createDirectory(at: mirrorURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: mirrorURL, options: .atomic)
+        }
+
+        private func writeBackSubscriptionModelChange(fileName: String, mirrorURL: URL) throws {
+            let area = resolveActiveArea()
+            guard let expectedObjectId = SmallFileKind.managedModel.parseFileName(fileName) else {
+                throw SharedFilesError.noSuchItem(MappedItemID.subscriptionModel(fileName).rawIdentifier)
+            }
+            let editedData = try Data(contentsOf: mirrorURL)
+            let edited = try Self.checked { try FilesManagedModelFile.edited(editedData) }
+            let realURL = try area.folder(DataAreaLayout.managedModels).appendingPathComponent(fileName, isDirectory: false)
+            if area.copy?.refusedSubscriptionModels[fileName] != nil { _ = try requireSubscriptionModel(fileName, in: area) }
+            let existing: ManagedModelFile? = if area.copy == nil, DataAreaItems.status(of: realURL) != .missing {
+                try readSubscriptionModel(at: realURL).file
+            } else if DataAreaItems.status(of: realURL) == .downloaded {
+                try readSubscriptionModel(at: realURL).file
+            } else {
+                nil
+            }
+            if let existing, !FilesManagedModelFile.isKnownProvider(existing.provider) {
+                throw MappedFileProviderError.unsupportedOperation("Subscription models from unknown providers cannot be modified")
+            }
+            let atMs = time(ofChangeTo: existing)
+            let updated = FilesManagedModelFile.updating(edited, objectId: expectedObjectId, modifiedMs: atMs)
+            let updatedData = try updated.encode()
+            guard !FilesManagedModelFile.hasCredentialKeys(in: updatedData) else {
+                throw MappedFileProviderError.plaintextSecretsRejected
+            }
+            if let areaId = area.copy?.areaId {
+                try change(
+                    FilesRequest(areaId: areaId, createdMs: atMs, action: .editSubscriptionModel, path: fileName),
+                    payload: { try updatedData.write(to: $0) },
+                    inCopy: { _ in if existing != nil { try DataAreaFiles.writeSmallFile(updatedData, to: realURL) } },
+                )
+            } else {
+                try DataAreaFiles.writeSmallFile(updatedData, to: realURL)
+            }
+            if (try? Data(contentsOf: mirrorURL)) == editedData { try? updatedData.write(to: mirrorURL, options: .atomic) }
+        }
+
+        private func deleteSubscriptionModel(fileName: String) throws {
+            let area = resolveActiveArea()
+            let deletedURL = try area.folder(DataAreaLayout.deleted)
+            let realURL = try area.folder(DataAreaLayout.managedModels).appendingPathComponent(fileName, isDirectory: false)
+            guard let objectId = SmallFileKind.managedModel.parseFileName(fileName),
+                  DataAreaItems.status(of: realURL) != .missing || area.copy?.refusedSubscriptionModels[fileName] != nil
+            else {
+                throw SharedFilesError.noSuchItem(MappedItemID.subscriptionModel(fileName).rawIdentifier)
+            }
+
+            if let areaId = area.copy?.areaId {
+                let refusedMs = area.copy?.refusedSubscriptionModels[fileName]?.modifiedMs.map(ConversationTimestamp.after) ?? 0
+                let existing = DataAreaItems.status(of: realURL) == .downloaded ? (try? readSubscriptionModel(at: realURL).file) : nil
+                let atMs = max(time(ofChangeTo: existing), refusedMs)
+                try change(FilesRequest(areaId: areaId, createdMs: atMs, action: .deleteSubscriptionModel, path: fileName)) { _ in
+                    try Self.removeFromCopy(realURL)
+                }
+            } else {
+                try DataAreaFiles.writeSmallFile(Data(), to: deletedURL.appendingPathComponent(SmallFileKind.managedModel.fileName(for: objectId), isDirectory: false))
+                try DataAreaFiles.remove(realURL)
+            }
+
+            removeMirrorSlot(category: "smodel", key: fileName)
+            try? unsaved.set(nil, for: MappedItemID.subscriptionModel(fileName).rawIdentifier)
+        }
+
+        private func importSubscriptionModel(from sourceURL: URL) throws -> MappedFileProviderEntry {
+            guard sourceURL.pathExtension.lowercased() == SmallFileKind.managedModel.fileExtension else {
+                throw MappedFileProviderError.invalidDocument("Only .\(SmallFileKind.managedModel.fileExtension) files can be imported into Subscription Models")
+            }
+            let area = resolveActiveArea()
+            let managedModelsURL = try area.folder(DataAreaLayout.managedModels)
+            let deletedURL = try area.folder(DataAreaLayout.deleted)
+
+            let data = try DataAreaFiles.read(sourceURL)
+            let payload = try Self.checked { try FilesManagedModelFile.edited(data) }
+
+            if let areaId = area.copy?.areaId {
+                let fileName = SmallFileKind.managedModel.fileName(for: payload.objectId)
+                let realURL = managedModelsURL.appendingPathComponent(fileName, isDirectory: false)
+                if area.copy?.refusedSubscriptionModels[fileName] != nil { _ = try requireSubscriptionModel(fileName, in: area) }
+                let existing = DataAreaItems.status(of: realURL) == .downloaded ? try readSubscriptionModel(at: realURL).file : nil
+                let atMs = time(ofChangeTo: existing)
+                let imported = try FilesManagedModelFile.updating(payload, modifiedMs: atMs).encode()
+                guard !FilesManagedModelFile.hasCredentialKeys(in: imported) else {
+                    throw MappedFileProviderError.plaintextSecretsRejected
+                }
+                try change(
+                    FilesRequest(areaId: areaId, createdMs: atMs, action: .importSubscriptionModel, path: fileName),
+                    payload: { try imported.write(to: $0) },
+                    inCopy: { _ in
+                        guard DataAreaItems.status(of: realURL) != .notDownloaded else { return }
+                        try DataAreaFiles.writeSmallFile(imported, to: realURL)
+                    },
+                )
+                return try entry(for: .subscriptionModel(fileName))
+            }
+
+            // Small-file tombstones always win: if Deleted/<id>.fdmm exists, assign a fresh objectId so it isn't immediately purged.
+            var targetObjectId = payload.objectId
+            let existingDeletedMarker = deletedURL.appendingPathComponent(SmallFileKind.managedModel.fileName(for: targetObjectId), isDirectory: false)
+            let isDeleted = DataAreaItems.status(of: existingDeletedMarker) != .missing
+                || DataAreaItems.list(in: deletedURL).contains {
+                    guard let parsed = SmallFileKind.parseMarkerName($0.name) else { return false }
+                    return parsed.kind == .managedModel && parsed.id.lowercased() == targetObjectId.lowercased()
+                }
+            let finalFile: ManagedModelFile
+            if isDeleted {
+                targetObjectId = UUID().uuidString
+                finalFile = FilesManagedModelFile.updating(payload, objectId: targetObjectId, modifiedMs: time(ofChangeTo: payload))
+            } else {
+                finalFile = payload
+            }
+            let finalData = try finalFile.encode()
+            guard !FilesManagedModelFile.hasCredentialKeys(in: finalData) else {
+                throw MappedFileProviderError.plaintextSecretsRejected
+            }
+
+            let fileName = SmallFileKind.managedModel.fileName(for: targetObjectId)
+            let targetURL = managedModelsURL.appendingPathComponent(fileName, isDirectory: false)
+            if DataAreaItems.status(of: targetURL) != .missing { _ = try readSubscriptionModel(at: targetURL) }
+            try DataAreaFiles.writeSmallFile(finalData, to: targetURL)
+
+            return try entry(for: .subscriptionModel(fileName))
         }
 
         // MARK: - Local Models Implementation

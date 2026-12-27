@@ -32,9 +32,11 @@ final class FilesCopyKeeper: @unchecked Sendable {
         var generation = 0
         var paths: Set<String> = []
         var looksAtModels = false
+        var looksAtSubscriptionModels = false
         var looksAtEverything = false
         /// Items to look at again, and when. "" for the models.
         var later: [String: Date] = [:]
+        var subscriptionModelsAt: Date?
         var everythingAt: Date?
         /// When the next look is. Only the look with the last number is made: an earlier one takes the place of a later one.
         var due: DispatchTime?
@@ -129,8 +131,10 @@ final class FilesCopyKeeper: @unchecked Sendable {
     private static func forgetLooks(_ s: inout State) {
         s.paths = []
         s.looksAtModels = false
+        s.looksAtSubscriptionModels = false
         s.looksAtEverything = false
         s.later = [:]
+        s.subscriptionModelsAt = nil
         s.everythingAt = nil
         s.due = nil
         s.lookNumber += 1
@@ -179,6 +183,10 @@ final class FilesCopyKeeper: @unchecked Sendable {
         schedule { $0.looksAtModels = $0.looksAtModels || models }
     }
 
+    func changed(subscriptionModels: Bool) {
+        schedule { $0.looksAtSubscriptionModels = $0.looksAtSubscriptionModels || subscriptionModels }
+    }
+
     /// Looks at every item once, by size and time: after the list was made, and when the data area was opened.
     func changed(everything: Bool) {
         schedule { $0.looksAtEverything = $0.looksAtEverything || everything }
@@ -225,11 +233,15 @@ final class FilesCopyKeeper: @unchecked Sendable {
 
     /// `number` nil: now, whatever is scheduled.
     private func look(number: Int? = nil) {
-        let (target, paths, models, everything, listProvider) = state.withLockUnchecked { s -> (Target?, Set<String>, Bool, Bool, @Sendable (any DataArea) -> List?) in
-            guard number == nil || number == s.lookNumber, !s.isPaused else { return (nil, [], false, false, s.list) }
+        let (target, paths, models, subscriptionModels, everything, listProvider) = state.withLockUnchecked { s -> (Target?, Set<String>, Bool, Bool, Bool, @Sendable (any DataArea) -> List?) in
+            guard number == nil || number == s.lookNumber, !s.isPaused else { return (nil, [], false, false, false, s.list) }
             s.due = nil
             let now = Date()
             if let date = s.everythingAt, !(now < date) { s.looksAtEverything = true }
+            if let date = s.subscriptionModelsAt, !(now < date) || s.looksAtEverything {
+                s.subscriptionModelsAt = nil
+                s.looksAtSubscriptionModels = true
+            }
             for (path, date) in s.later where !(now < date) || s.looksAtEverything {
                 s.later[path] = nil
                 if path.isEmpty { s.looksAtModels = true } else { s.paths.insert(path) }
@@ -238,9 +250,10 @@ final class FilesCopyKeeper: @unchecked Sendable {
             defer {
                 s.paths = []
                 s.looksAtModels = false
+                s.looksAtSubscriptionModels = false
                 s.looksAtEverything = false
             }
-            return (s.target, s.paths, s.looksAtModels, s.looksAtEverything, s.list)
+            return (s.target, s.paths, s.looksAtModels, s.looksAtSubscriptionModels, s.looksAtEverything, s.list)
         }
         guard let target else { return }
         // Without a list nothing can be told. The next one that is adopted asks for everything.
@@ -250,6 +263,7 @@ final class FilesCopyKeeper: @unchecked Sendable {
             begin(&pass)
             lookAtConversations(list, named: paths, everything: everything, &pass)
             if models || everything { lookAtModels(&pass) }
+            if subscriptionModels || everything { lookAtSubscriptionModels(&pass) }
             guard isCurrent(target) else { return }
             if everything, !pass.isCutShort {
                 if list.isWhole {
@@ -276,8 +290,11 @@ final class FilesCopyKeeper: @unchecked Sendable {
         let next = state.withLockUnchecked { s -> Date? in
             guard s.generation == pass.target.generation else { return nil }
             s.later.merge(pass.later) { min($0, $1) }
+            if let date = pass.subscriptionModelsAgain.map({ Date().addingTimeInterval($0) }) {
+                s.subscriptionModelsAt = min(s.subscriptionModelsAt ?? date, date)
+            }
             if let date = again.map({ Date().addingTimeInterval($0) }) { s.everythingAt = min(s.everythingAt ?? date, date) }
-            return (Array(s.later.values) + [s.everythingAt].compactMap(\.self)).min()
+            return (Array(s.later.values) + [s.subscriptionModelsAt, s.everythingAt].compactMap(\.self)).min()
         }
         if let next { schedule(at: next) { _ in } }
     }
@@ -285,15 +302,17 @@ final class FilesCopyKeeper: @unchecked Sendable {
     private struct Pass {
         let target: Target
         /// The requests not carried out yet, by the item's path and by the model's file name.
-        let waiting: (conversations: [String: Bool], models: [String: Bool])
-        /// What Files has to list again: these conversations, the models, or everything.
+        let waiting: (conversations: [String: Bool], models: [String: Bool], subscriptionModels: [String: Bool])
+        /// What Files has to list again: these conversations, the models, subscription models, or everything.
         var paths: Set<String> = []
         var modelsChanged = false
+        var subscriptionModelsChanged = false
         var everythingChanged = false
         /// Something in the copy itself could not be written, so it does not say all there is.
         var isCutShort = false
         /// After how long to look at everything again.
         var again: TimeInterval?
+        var subscriptionModelsAgain: TimeInterval?
         var copied = 0
         /// Items to look at again, and when. "" for the models.
         var later: [String: Date] = [:]
@@ -302,17 +321,20 @@ final class FilesCopyKeeper: @unchecked Sendable {
     }
 
     /// The items with a request, and whether one of those deletes it. `done`: a request that is carried out.
-    private func waiting(in target: Target, done: String? = nil) -> (conversations: [String: Bool], models: [String: Bool]) {
+    private func waiting(in target: Target, done: String? = nil) -> (conversations: [String: Bool], models: [String: Bool], subscriptionModels: [String: Bool]) {
         var conversations: [String: Bool] = [:]
         var models: [String: Bool] = [:]
+        var subscriptionModels: [String: Bool] = [:]
         for request in target.requests.all() where request.areaId == target.areaId && request.id != done {
             if request.action.isModel {
                 models[request.path] = (models[request.path] ?? false) || request.action.isDelete
+            } else if request.action.isSubscriptionModel {
+                subscriptionModels[request.path] = (subscriptionModels[request.path] ?? false) || request.action.isDelete
             } else {
                 conversations[request.path] = (conversations[request.path] ?? false) || request.action.isDelete
             }
         }
-        return (conversations, models)
+        return (conversations, models, subscriptionModels)
     }
 
     /// Whether the item in the copy stays as the person sees it: they changed it in Files, maybe since the pass began. One
@@ -364,6 +386,7 @@ final class FilesCopyKeeper: @unchecked Sendable {
                 // What cannot be copied is signaled with its folder.
                 if copyState?.isComplete != writtenState?.isComplete { pass.everythingChanged = true }
                 if copyState?.refusedModels != writtenState?.refusedModels { pass.modelsChanged = true }
+                if copyState?.refusedSubscriptionModels != writtenState?.refusedSubscriptionModels { pass.subscriptionModelsChanged = true }
                 writtenState = copyState
             } catch { failed(error, "copy.json", &pass) }
         }
@@ -371,6 +394,7 @@ final class FilesCopyKeeper: @unchecked Sendable {
             if pass.everythingChanged { return SharedFilesDomain.signalChanges() }
             if !pass.paths.isEmpty { SharedFilesDomain.signalChanges(inConversations: pass.paths) }
             if pass.modelsChanged { SharedFilesDomain.signalCloudModelChanges() }
+            if pass.subscriptionModelsChanged { SharedFilesDomain.signalSubscriptionModelChanges() }
         #endif
     }
 
@@ -700,19 +724,135 @@ final class FilesCopyKeeper: @unchecked Sendable {
         } catch { failed(error, "a model", &pass) }
     }
 
+    // MARK: Subscription Models
+
+    private func lookAtSubscriptionModels(_ pass: inout Pass) {
+        let target = pass.target
+        let items: [DataAreaItem]
+        do { items = try DataAreaItems.contents(of: target.area.managedModelsURL) } catch {
+            guard Self.isMissing(target.area.managedModelsURL), Self.lstatError(target.area.conversationsURL) == 0 else {
+                log(error, "cannot list the subscription models")
+                pass.isCutShort = true
+                return
+            }
+            items = []
+        }
+        var deleted: Set<String> = []
+        for item in DataAreaItems.list(in: target.area.deletedURL) {
+            if let marker = SmallFileKind.parseMarkerName(item.name), marker.kind == .managedModel { deleted.insert(marker.id.lowercased()) }
+        }
+        let held = Set(DataAreaItems.list(in: FilesCopy.managedModelsURL(root: target.root)).map(\.name))
+        var here: Set<String> = []
+        for item in items where !item.isDirectory {
+            guard let id = SmallFileKind.managedModel.parseFileName(item.name), !deleted.contains(id.lowercased()) else { continue }
+            guard isCurrent(target), !pass.isCutShort else { return }
+            here.insert(item.name)
+            lookAt(subscriptionModel: item.name, isHeld: held.contains(item.name), &pass)
+        }
+        let known = held.union((catalog?.subscriptionModels ?? [:]).keys).union((copyState?.refusedSubscriptionModels ?? [:]).keys)
+        for name in known where !here.contains(name) && pass.waiting.subscriptionModels[name] == nil {
+            putSubscriptionModel(name, nil, .refused, stamp: nil, &pass)
+        }
+    }
+
+    private func lookAt(subscriptionModel name: String, isHeld: Bool, isForced: Bool = false, _ pass: inout Pass) {
+        let target = pass.target
+        if let isDeleted = pass.waiting.subscriptionModels[name], isDeleted || isHeld { return }
+        let source = target.area.managedModelsURL.appendingPathComponent(name, isDirectory: false)
+        let known = isForced ? nil : catalog?.subscriptionModels[name]
+        func refuse(_ reason: FilesCopyState.RefusedModel.Reason, name shown: String? = nil, error: NSError? = nil, modifiedMs: Int64? = nil, stamp: String) {
+            putSubscriptionModel(name, nil, .refused, stamp: stamp, &pass)
+            copyState?.refusedSubscriptionModels[name] = .init(
+                reason: reason, name: shown, errorDomain: error?.domain, errorCode: error?.code, modifiedMs: modifiedMs,
+            )
+        }
+        switch DataAreaItems.status(of: source) {
+        case .missing:
+            break
+        case .notDownloaded:
+            if known?.state != .notDownloaded || !isHeld { putSubscriptionModel(name, nil, .notDownloaded, stamp: "", &pass) }
+        case .downloaded:
+            let stamp = Self.stamp(ofFile: source)
+            if let known, known.stamp == stamp, known.state == .refused ? copyState?.refusedSubscriptionModels[name] != nil : isHeld { return }
+            let data: Data
+            do { data = try Data(contentsOf: source) } catch {
+                let error = error as NSError
+                let cause = error.userInfo[NSUnderlyingErrorKey] as? NSError ?? error
+                switch (cause.domain, cause.code) {
+                case (NSPOSIXErrorDomain, Int(ENOENT)): return
+                case (NSPOSIXErrorDomain, Int(EDEADLK)): return putSubscriptionModel(name, nil, .notDownloaded, stamp: "", &pass)
+                default:
+                    refuse(.unreadable, error: cause, stamp: "")
+                    pass.subscriptionModelsAgain = 60
+                    return
+                }
+            }
+            switch FilesManagedModelFile(data: data) {
+            case let .usable(_, safeData):
+                putSubscriptionModel(name, safeData, .copied, stamp: stamp, &pass)
+            case let .unusable(keepsKey, file, shown):
+                refuse(keepsKey ? .keepsKey : .damaged, name: shown, modifiedMs: file?.effectiveModifiedMs, stamp: stamp)
+            }
+        }
+    }
+
+    /// Puts a subscription model's validated contents into the copy, or its placeholder, or takes it out. `stamp` nil: gone.
+    private func putSubscriptionModel(_ name: String, _ data: Data?, _ itemState: FilesCopyCatalog.Item.State, stamp: String?, _ pass: inout Pass) {
+        let destination = FilesCopy.managedModelsURL(root: pass.target.root).appendingPathComponent(name, isDirectory: false)
+        do {
+            var isWaiting = false
+            let isIn = try inCopy(pass.target) {
+                isWaiting = isKept(destination, isDeleted: waiting(in: pass.target, done: pass.done).subscriptionModels[name])
+                guard !isWaiting else { return }
+                if let data {
+                    let staging = FilesCopy.stagingURL(root: pass.target.root)
+                    try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+                    let file = staging.appendingPathComponent(UUID().uuidString, isDirectory: false)
+                    defer { unlink(file.path) }
+                    try data.write(to: file)
+                    try FilesCopy.swap(file, into: destination)
+                    unlink(FilesCopy.placeholderURL(for: destination).path)
+                } else if itemState == .notDownloaded {
+                    try Self.replaceByPlaceholder(destination)
+                } else {
+                    unlink(destination.path)
+                    unlink(FilesCopy.placeholderURL(for: destination).path)
+                }
+            }
+            guard isIn, !isWaiting else { return }
+            catalog?.subscriptionModels[name] = stamp.map { .init(stamp: $0, state: itemState) }
+            copyState?.refusedSubscriptionModels[name] = nil
+            pass.subscriptionModelsChanged = true
+        } catch { failed(error, "a subscription model", &pass) }
+    }
+
     // MARK: After A Request
+
+    enum RefreshKind: Sendable { case conversation, cloudModel, subscriptionModel }
 
     /// Makes one item of the copy again, whatever the app's list says, after request `id` for it was carried out. Not on
     /// the main thread. An item with more requests waiting is left as the person sees it.
     func refresh(_ path: String, isModel: Bool, done id: String) {
+        refresh(path, kind: isModel ? .cloudModel : .conversation, done: id)
+    }
+
+    func refresh(_ path: String, kind: RefreshKind, done id: String) {
         queue.sync {
             guard let target else { return }
             DataAreaItems.withoutMaterializing {
                 var pass = Pass(target: target, waiting: waiting(in: target, done: id))
                 pass.done = id
-                guard pass.waiting.conversations[path] == nil || isModel, pass.waiting.models[path] == nil || !isModel else { return }
+                switch kind {
+                case .conversation:
+                    guard pass.waiting.conversations[path] == nil else { return }
+                case .cloudModel:
+                    guard pass.waiting.models[path] == nil else { return }
+                case .subscriptionModel:
+                    guard pass.waiting.subscriptionModels[path] == nil else { return }
+                }
                 begin(&pass)
-                if isModel {
+                switch kind {
+                case .cloudModel:
                     guard let modelId = SmallFileKind.model.parseFileName(path) else { return }
                     let source = target.area.modelsURL.appendingPathComponent(path, isDirectory: false)
                     if DataAreaItems.status(of: source) == .missing || SmallFileStore.hasDeletionMarker(id: modelId, kind: .model, in: target.area) {
@@ -720,10 +860,20 @@ final class FilesCopyKeeper: @unchecked Sendable {
                     } else {
                         lookAt(model: path, id: modelId, isHeld: false, isForced: true, &pass)
                     }
-                } else if isGone(path, in: target) {
-                    remove(path, &pass)
-                } else {
-                    lookAt(path, isHeld: false, isForced: true, &pass)
+                case .subscriptionModel:
+                    guard let modelId = SmallFileKind.managedModel.parseFileName(path) else { return }
+                    let source = target.area.managedModelsURL.appendingPathComponent(path, isDirectory: false)
+                    if DataAreaItems.status(of: source) == .missing || SmallFileStore.hasDeletionMarker(id: modelId, kind: .managedModel, in: target.area) {
+                        putSubscriptionModel(path, nil, .refused, stamp: nil, &pass)
+                    } else {
+                        lookAt(subscriptionModel: path, isHeld: false, isForced: true, &pass)
+                    }
+                case .conversation:
+                    if isGone(path, in: target) {
+                        remove(path, &pass)
+                    } else {
+                        lookAt(path, isHeld: false, isForced: true, &pass)
+                    }
                 }
                 finish(&pass, saves: false)
                 putOff(pass)
