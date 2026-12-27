@@ -521,7 +521,7 @@ final class ScriptChatFolderAPI: @unchecked Sendable {
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
         timer.schedule(deadline: .now() + .milliseconds(50), repeating: .milliseconds(50), leeway: .milliseconds(10))
         timer.setEventHandler {
-            if shouldStop() || Date() >= deadline {
+            if shouldStop() || !(Date() < deadline) {
                 canceller.cancel()
             }
         }
