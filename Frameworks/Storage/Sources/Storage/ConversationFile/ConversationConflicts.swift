@@ -31,12 +31,13 @@ public enum ConversationConflicts {
                 else { return }
                 for item in items where item.status == .downloaded && !ConversationPackage.isSymbolicLink(item.url) {
                     let rel = prefix.isEmpty ? item.name : "\(prefix)/\(item.name)"
+                    guard let normalized = ConversationPackage.normalizedConversationFileRelativePath(rel) else { continue }
                     if item.isDirectory {
-                        walk(item.url, prefix: rel)
+                        walk(item.url, prefix: normalized)
                     } else {
                         let conflicts = versions.conflictVersions(of: item.url)
                         if !conflicts.isEmpty {
-                            found.append((rel, item.url, conflicts))
+                            found.append((normalized, item.url, conflicts))
                         }
                     }
                 }
@@ -78,13 +79,14 @@ public enum ConversationConflicts {
                         if versionStatus == .notDownloaded {
                             throw DataAreaError.notDownloaded(path: version.url.path)
                         }
-                        try ConversationPackage.mergeSingleFile(
+                        if try ConversationPackage.mergeSingleFile(
                             from: version.url,
                             relativePath: entry.relativePath,
                             into: actual,
                             preserveConflicts: true,
-                        )
-                        resolvedForFile.append(version)
+                        ) {
+                            resolvedForFile.append(version)
+                        }
                     } catch {
                         (unread, unreadCount) = (unread ?? error, unreadCount + 1)
                     }

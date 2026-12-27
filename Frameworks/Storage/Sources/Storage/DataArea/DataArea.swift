@@ -275,7 +275,7 @@ public enum DataAreaItems {
     }
 
     /// `status(of:)`, throwing when the item is there but its resource values cannot be read.
-    static func readStatus(of url: URL) throws -> DataAreaItemStatus {
+    public static func readStatus(of url: URL) throws -> DataAreaItemStatus {
         let manager = FileManager.default
         if manager.fileExists(atPath: url.path) {
             // Read fresh: a URL kept between looks (a session's package) caches its resource values, and a cached

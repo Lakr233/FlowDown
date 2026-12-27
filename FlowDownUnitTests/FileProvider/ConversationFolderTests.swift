@@ -768,6 +768,37 @@
             }
             #expect(try Data(contentsOf: plainDir.appendingPathComponent("a.txt")) == Data("keep-me".utf8))
         }
+
+        @Test(arguments: Kind.allCases)
+        func `itemChanged ignores mirror metadata sidecars and mismatched filenames in convuser slots`(kind: Kind) throws {
+            let f = try Fixture(kind)
+            defer { f.cleanup() }
+            let chat = try f.add(title: "SidecarGuard")
+            try FileManager.default.createDirectory(at: chat.filesURL, withIntermediateDirectories: true)
+            let realFile = chat.filesURL.appendingPathComponent("report.txt")
+            try Data("precious-user-data".utf8).write(to: realFile)
+
+            let userID = chat.userFile("report.txt")
+            let mirrorFile = try f.open(userID)
+            let slotDir = mirrorFile.deletingLastPathComponent()
+
+            // Sidecars inside the convuser mirror slot must be complete no-ops on itemChanged / saveChange.
+            for sidecarName in [".fp-stamp", ".fp-id", ".stage-1234"] {
+                let sidecarURL = slotDir.appendingPathComponent(sidecarName, isDirectory: false)
+                try Data("sidecar-metadata".utf8).write(to: sidecarURL)
+                #expect(try f.store.itemChanged(at: sidecarURL).isEmpty)
+                #expect(f.store.saveChange(at: sidecarURL).isEmpty)
+            }
+
+            // A stray file with a mismatched filename in the same slot must also never overwrite report.txt.
+            let strayURL = slotDir.appendingPathComponent("other.txt", isDirectory: false)
+            try Data("stray-content".utf8).write(to: strayURL)
+            #expect(try f.store.itemChanged(at: strayURL).isEmpty)
+            #expect(f.store.saveChange(at: strayURL).isEmpty)
+
+            #expect(try Data(contentsOf: realFile) == Data("precious-user-data".utf8))
+            #expect(f.config.requests.all().isEmpty)
+        }
     }
 
     private extension MappedFileProviderStore {

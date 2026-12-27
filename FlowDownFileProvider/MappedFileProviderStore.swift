@@ -1484,6 +1484,12 @@
 
         private static let mirrorStampSidecarName = ".fp-stamp"
 
+        private static func isMirrorMetadataSidecarName(_ name: String) -> Bool {
+            name == mirrorStampSidecarName
+                || name == SharedFiles.mirrorIdentifierFileName
+                || name.hasPrefix(".stage-")
+        }
+
         private func mirrorSlotDirectory(category: String, key: String) -> URL {
             config.mirrorRootURL
                 .appendingPathComponent(category, isDirectory: true)
@@ -1519,6 +1525,7 @@
             let category = targetComponents[mirrorComponents.count]
             let hash = targetComponents[mirrorComponents.count + 1]
             let leaf = targetComponents[mirrorComponents.count + 2]
+            guard !Self.isMirrorMetadataSidecarName(leaf) else { return nil }
             let slotDir = config.mirrorRootURL
                 .appendingPathComponent(category, isDirectory: true)
                 .appendingPathComponent(hash, isDirectory: true)
@@ -1533,6 +1540,8 @@
             else {
                 return nil
             }
+            let leaf = targetComponents[mirrorComponents.count + 2]
+            guard !Self.isMirrorMetadataSidecarName(leaf) else { return nil }
             let category = targetComponents[mirrorComponents.count]
             let hash = targetComponents[mirrorComponents.count + 1]
             return (category, hash)
@@ -1860,7 +1869,9 @@
                 try? FileManager.default.removeItem(at: slot.appendingPathComponent(Self.mirrorStampSidecarName, isDirectory: false))
                 throw MappedFileProviderError.protectedItem(id.rawIdentifier)
             case let .conversationUserFile(package, subpath):
-                try writeBackConversationUserFileChange(packageRel: package, subpath: subpath, mirrorURL: url)
+                guard try writeBackConversationUserFileChange(packageRel: package, subpath: subpath, mirrorURL: url) else {
+                    return []
+                }
                 postDarwinDidChangeNotification()
                 return [
                     id.parent.itemIdentifier,
@@ -3155,13 +3166,31 @@
             return try conversationUserFileEntry(packageRel: packageRel, subpath: dest.subpath, area: area)
         }
 
-        private func writeBackConversationUserFileChange(packageRel: String, subpath: String, mirrorURL: URL) throws {
+        private func writeBackConversationUserFileChange(packageRel: String, subpath: String, mirrorURL: URL) throws -> Bool {
             let area = resolveActiveArea()
             let packageURL = try requireDownloadedConversationPackage(packageRel, in: area)
             let id = MappedItemID.conversationUserFile(package: packageRel, subpath: subpath)
             guard let realURL = ConversationPackage.conversationFileURL(package: packageURL, relativePath: subpath) else {
                 throw SharedFilesError.noSuchItem(id.rawIdentifier)
             }
+            let expectedSlotDir = mirrorSlotDirectory(category: "convuser", key: "\(packageRel)/\(subpath)")
+            let slotDir: URL
+            let mirrorRoot: URL
+            if let slotInfo = mirrorSlotRoot(for: mirrorURL),
+               SharedFilesFolder.normalizedComponents(of: slotInfo.slotDir) == SharedFilesFolder.normalizedComponents(of: expectedSlotDir)
+            {
+                slotDir = slotInfo.slotDir
+                mirrorRoot = slotInfo.rootItemURL
+            } else {
+                guard !Self.isMirrorMetadataSidecarName(mirrorURL.lastPathComponent) else { return false }
+                slotDir = expectedSlotDir
+                mirrorRoot = mirrorURL
+            }
+            guard !Self.isMirrorMetadataSidecarName(mirrorRoot.lastPathComponent),
+                  mirrorRoot.lastPathComponent.precomposedStringWithCanonicalMapping
+                  == realURL.lastPathComponent.precomposedStringWithCanonicalMapping
+            else { return false }
+
             let status = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: realURL) }
             switch status {
             case .missing:
@@ -3182,19 +3211,6 @@
             if realIsDir, !realIsPackage {
                 // Non-package directories cannot be overwritten via itemChanged; child edits belong to their own items.
                 throw MappedFileProviderError.invalidDocument("conversation folder cannot be overwritten directly")
-            }
-
-            let expectedSlotDir = mirrorSlotDirectory(category: "convuser", key: "\(packageRel)/\(subpath)")
-            let slotDir: URL
-            let mirrorRoot: URL
-            if let slotInfo = mirrorSlotRoot(for: mirrorURL),
-               SharedFilesFolder.normalizedComponents(of: slotInfo.slotDir) == SharedFilesFolder.normalizedComponents(of: expectedSlotDir)
-            {
-                slotDir = slotInfo.slotDir
-                mirrorRoot = slotInfo.rootItemURL
-            } else {
-                slotDir = expectedSlotDir
-                mirrorRoot = mirrorURL
             }
 
             if try Self.containsNonRegularOrDirectory(at: mirrorRoot) {
@@ -3251,6 +3267,7 @@
             let stamp = Self.recursiveStamp(of: realURL)
             let stampURL = slotDir.appendingPathComponent(Self.mirrorStampSidecarName, isDirectory: false)
             try? Data(stamp.utf8).write(to: stampURL, options: .atomic)
+            return true
         }
 
         private func moveConversationUserFile(

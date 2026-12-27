@@ -190,7 +190,7 @@ extension RichEditorView.Object.Attachment {
         self = built
     }
 
-    private static func sanitizedStorageExtension(from fileName: String, fallback: String = "txt") -> String {
+    static func validatedStorageExtension(from fileName: String) -> String? {
         let raw = (fileName as NSString).pathExtension
             .trimmingCharacters(in: CharacterSet(charactersIn: ".").union(.whitespacesAndNewlines))
         guard !raw.isEmpty,
@@ -200,8 +200,12 @@ extension RichEditorView.Object.Attachment {
                   $0 == "/" || $0 == "\\" || $0 == ":" || $0.properties.isWhitespace
                       || ConversationPackage.isForbiddenControlScalar($0)
               })
-        else { return fallback }
+        else { return nil }
         return raw
+    }
+
+    static func sanitizedStorageExtension(from fileName: String, fallback: String = "txt") -> String {
+        validatedStorageExtension(from: fileName) ?? fallback
     }
 
     static func makeTextAttachment(

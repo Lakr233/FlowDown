@@ -658,4 +658,101 @@ struct LargeTextAttachmentSessionTests {
             #expect(h.store.tree.entry(id: userRow.objectId) != nil)
         }
     }
+
+    @Test @MainActor
+    func `FDConvSession detects evicted files root and subdir placeholders without clearing conversationFile`() async throws {
+        let largeLog = Self.makeLog(lines: 260, tag: "evicted")
+        let truncated = LargeTextAttachmentProcessor.truncate(largeLog)
+        let script = Script([
+            .stream(Script.text("Initial reply.")),
+            .stream(Script.text("Resent while files evicted.")),
+            .stream(Script.text("Resent while subdir evicted.")),
+            .stream(Script.text("Resent when truly missing.")),
+        ])
+        try await S.run(tools: [MTFlowDownScriptTool()], script: script) { h in
+            let downloadCalls = DataAreaNotes<URL>()
+            let fakeArea = ICloudDataArea(
+                rootURL: h.store.packageURL,
+                identity: "test-evicted-ancestors",
+                download: { downloadCalls.add($0) },
+            )
+            DataAreaRegistry.register(fakeArea)
+            defer { DataAreaRegistry.unregister(fakeArea) }
+
+            let tempStorage = TemporaryStorage(id: h.conversation.id)
+            defer { try? FileManager.default.removeItem(at: tempStorage.storageDir) }
+
+            let att = try RichEditorView.Object.Attachment.makeTextAttachment(text: largeLog, name: "server.log", storage: tempStorage)
+            try await h.sendAndWait("Initial send", attachments: [att], tools: true)
+            try await h.settle()
+
+            let filesDir = ConversationPackage.filesURL(package: h.store.packageURL)
+            let storedFile = filesDir.appendingPathComponent("server.log")
+            try #require(FileManager.default.fileExists(atPath: storedFile.path))
+
+            // 1. Evicted `files/` root placeholder (`.files.icloud`): resolveConversationFile returns .notDownloaded(filesDir),
+            // triggers download on `filesDir`, and re-sending preserves `conversationFile` instead of clearing it to nil.
+            let backupDir = h.store.packageURL.deletingLastPathComponent().appendingPathComponent("files-backup-\(UUID().uuidString)")
+            try FileManager.default.moveItem(at: filesDir, to: backupDir)
+            defer { try? FileManager.default.removeItem(at: backupDir) }
+            let filesPlaceholder = try DataAreaFixtures.placeholder(for: filesDir)
+
+            let rootItem = AttachmentsBar.Item(
+                type: .text,
+                name: "server.log",
+                textRepresentation: truncated.excerpt,
+                isTruncated: true,
+                totalLines: truncated.totalLines,
+                totalCharacters: truncated.totalCharacters,
+                originalByteCount: Int64(largeLog.utf8.count),
+                conversationFile: "server.log",
+            )
+            let rootResolution = await h.engine.resolveConversationFile(for: rootItem, waitForDownload: 0)
+            #expect(rootResolution == .notDownloaded(filesDir))
+            #expect(downloadCalls.all.contains { $0.standardizedFileURL == filesDir.standardizedFileURL })
+
+            try await h.sendAndWait("Redo while files/ evicted", attachments: [rootItem], tools: true)
+            try await h.settle()
+            let afterRootRedoUser = try #require(h.session.messages.filter { $0.role == .user }.last)
+            let afterRootRedoAtt = try #require(h.session.attachments(for: afterRootRedoUser.objectId).first)
+            #expect(afterRootRedoAtt.conversationFile == "server.log", "evicted files/ must preserve conversationFile")
+
+            // 2. Restore `files/` and simulate an evicted intermediate subdirectory (`files/.sub.icloud`).
+            try FileManager.default.removeItem(at: filesPlaceholder)
+            try FileManager.default.moveItem(at: backupDir, to: filesDir)
+            let subDir = filesDir.appendingPathComponent("sub", isDirectory: true)
+            let subPlaceholder = try DataAreaFixtures.placeholder(for: subDir)
+
+            let nestedItem = AttachmentsBar.Item(
+                type: .text,
+                name: "nested.log",
+                textRepresentation: truncated.excerpt,
+                isTruncated: true,
+                totalLines: truncated.totalLines,
+                totalCharacters: truncated.totalCharacters,
+                originalByteCount: Int64(largeLog.utf8.count),
+                conversationFile: "sub/nested.log",
+            )
+            let subResolution = await h.engine.resolveConversationFile(for: nestedItem, waitForDownload: 0)
+            #expect(subResolution == .notDownloaded(subDir))
+            #expect(downloadCalls.all.contains { $0.standardizedFileURL == subDir.standardizedFileURL })
+
+            try await h.sendAndWait("Redo while sub/ evicted", attachments: [nestedItem], tools: true)
+            try await h.settle()
+            let afterSubRedoUser = try #require(h.session.messages.filter { $0.role == .user }.last)
+            let afterSubRedoAtt = try #require(h.session.attachments(for: afterSubRedoUser.objectId).first)
+            #expect(afterSubRedoAtt.conversationFile == "sub/nested.log", "evicted ancestor subdir must preserve conversationFile")
+
+            // 3. Once the subdir placeholder is gone (truly missing), resolve returns .missing and re-send clears conversationFile.
+            try FileManager.default.removeItem(at: subPlaceholder)
+            let missingResolution = await h.engine.resolveConversationFile(for: nestedItem, waitForDownload: 0)
+            #expect(missingResolution == .missing)
+
+            try await h.sendAndWait("Redo when truly missing", attachments: [nestedItem], tools: true)
+            try await h.settle()
+            let afterMissingUser = try #require(h.session.messages.filter { $0.role == .user }.last)
+            let afterMissingAtt = try #require(h.session.attachments(for: afterMissingUser.objectId).first)
+            #expect(afterMissingAtt.conversationFile == nil)
+        }
+    }
 }

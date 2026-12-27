@@ -262,6 +262,28 @@ public enum FilesRequestArchive {
         return a.st_dev == b.st_dev && a.st_ino == b.st_ino
     }
 
+    /// Checks whether a same-parent case-only rename collides with an undownloaded target placeholder or a distinct
+    /// file already occupying the target case (for example on case-sensitive iOS APFS).
+    static func caseOnlySameParentConflict(
+        srcURL: URL,
+        dstURL: URL,
+        dstStatus: DataAreaItemStatus,
+    ) -> Outcome? {
+        if dstStatus == .notDownloaded {
+            return .waiting(dstURL)
+        }
+        if dstStatus == .downloaded, !isSameInode(srcURL, dstURL) {
+            return .superseded("a file already exists at the move destination")
+        }
+        let dstPlaceholderName = DataAreaItems.placeholderName(for: dstURL.lastPathComponent)
+        if let entries = try? FileManager.default.contentsOfDirectory(atPath: dstURL.deletingLastPathComponent().path),
+           entries.contains(dstPlaceholderName)
+        {
+            return .waiting(dstURL)
+        }
+        return nil
+    }
+
     private static func changeConversationFile(
         _ request: FilesRequest, payload: URL, in area: any DataArea, _ mayWrite: () throws -> Void,
     ) throws -> Outcome {
@@ -388,6 +410,9 @@ public enum FilesRequestArchive {
                         break
                     }
                     if isCaseOnlySameParent {
+                        if let conflict = caseOnlySameParentConflict(srcURL: srcURL, dstURL: dstURL, dstStatus: dstStatus) {
+                            return conflict
+                        }
                         if manager.fileExists(atPath: deterministicTemp.path) {
                             try manager.removeItem(at: deterministicTemp)
                         }

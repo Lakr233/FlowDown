@@ -1,4 +1,5 @@
 import ChatClientKit
+import Darwin
 import Foundation
 import KWWKAgent
 import KWWKAI
@@ -1657,11 +1658,101 @@ final class FDConvSession: @unchecked Sendable {
         case missing
     }
 
+    /// Walks `files/` and each intermediate ancestor directory along `relativePath` before inspecting the leaf so
+    /// an evicted ancestor directory (`.files.icloud`, `files/.sub.icloud`, or dataless `EDEADLK`) returns
+    /// `.notDownloaded(ancestorURL)` instead of falsely appearing `.missing`.
+    nonisolated static func inspectConversationFile(
+        package: URL,
+        relativePath: String,
+    ) -> ConversationFileResolution {
+        guard let normalized = ConversationPackage.normalizedConversationFileRelativePath(relativePath),
+              let leafURL = ConversationPackage.conversationFileURL(package: package, relativePath: normalized)
+        else {
+            return .missing
+        }
+        let filesDir = ConversationPackage.filesURL(package: package)
+        let components = normalized.split(separator: "/").map(String.init)
+        var ancestorDirs: [URL] = [filesDir]
+        var cursor = filesDir
+        for part in components.dropLast() {
+            cursor = cursor.appendingPathComponent(part, isDirectory: true)
+            ancestorDirs.append(cursor)
+        }
+        return DataAreaItems.withoutMaterializing {
+            let manager = FileManager.default
+            for dir in ancestorDirs {
+                if ConversationPackage.isSymbolicLink(dir) {
+                    return .missing
+                }
+                let dirStatus: DataAreaItemStatus
+                do {
+                    dirStatus = try DataAreaItems.readStatus(of: dir)
+                } catch {
+                    if DataAreaItems.isEvicted(error) {
+                        return .notDownloaded(dir)
+                    }
+                    dirStatus = .downloaded
+                }
+                switch dirStatus {
+                case .notDownloaded:
+                    return .notDownloaded(dir)
+                case .missing:
+                    return .missing
+                case .downloaded:
+                    var isDir: ObjCBool = false
+                    if manager.fileExists(atPath: dir.path, isDirectory: &isDir), !isDir.boolValue {
+                        return .missing
+                    }
+                    if isDirectoryEvicted(dir) {
+                        return .notDownloaded(dir)
+                    }
+                }
+            }
+            if ConversationPackage.isSymbolicLink(leafURL) {
+                return .missing
+            }
+            let leafStatus: DataAreaItemStatus
+            do {
+                leafStatus = try DataAreaItems.readStatus(of: leafURL)
+            } catch {
+                if DataAreaItems.isEvicted(error) {
+                    return .notDownloaded(leafURL)
+                }
+                leafStatus = .downloaded
+            }
+            switch leafStatus {
+            case .downloaded:
+                return .available(leafURL)
+            case .notDownloaded:
+                return .notDownloaded(leafURL)
+            case .missing:
+                return .missing
+            }
+        }
+    }
+
+    private nonisolated static func isDirectoryEvicted(_ dir: URL) -> Bool {
+        if let stream = opendir(dir.path) {
+            defer { closedir(stream) }
+            errno = 0
+            _ = readdir(stream)
+            return errno == EDEADLK
+        }
+        return errno == EDEADLK
+    }
+
+    private nonisolated static func triggerConversationFileDownload(for url: URL) {
+        if let area = DataAreaRegistry.area(containing: url) {
+            try? area.startDownloading(url)
+        } else {
+            try? FileManager.default.startDownloadingUbiquitousItem(at: url)
+        }
+    }
+
     /// Resolves `<package>/files/<conversationFile>` for a truncated text attachment off the main thread after
     /// draining any pending File Provider edits (O(1) no-op when not in iCloud mode or when no requests wait).
-    /// When the file is an evicted iCloud placeholder, triggers `startDownloading` (falling back to `FileManager`
-    /// when unregistered), optionally waits briefly, and returns `.notDownloaded(url)` so callers never silently
-    /// strip `conversationFile` for an evicted file.
+    /// Walks `files/` and intermediate ancestor directories first so an evicted ancestor triggers `startDownloading`
+    /// on that evicted directory and returns `.notDownloaded(...)` rather than misclassifying the leaf as `.missing`.
     @MainActor
     func resolveConversationFile(
         for item: AttachmentsBar.Item,
@@ -1670,43 +1761,46 @@ final class FDConvSession: @unchecked Sendable {
         guard item.type == .text, let relativePath = item.conversationFile, !relativePath.isEmpty else { return .missing }
         await FilesRequestRunner.shared.drainPendingRequests(waitingAtMost: 2)
         guard !isOpening, openError == nil, !store.isClosed else { return .missing }
-        guard let url = ConversationPackage.conversationFileURL(package: store.packageURL, relativePath: relativePath) else {
+        let packageURL = store.packageURL
+        guard ConversationPackage.conversationFileURL(package: packageURL, relativePath: relativePath) != nil else {
             return .missing
         }
         return await Task.detached(priority: .userInitiated) {
-            let status = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: url) }
-            switch status {
-            case .downloaded:
-                return .available(url)
-            case .missing:
-                return .missing
-            case .notDownloaded:
-                if let area = DataAreaRegistry.area(containing: url) {
-                    try? area.startDownloading(url)
-                } else {
-                    try? FileManager.default.startDownloadingUbiquitousItem(at: url)
+            let initial = Self.inspectConversationFile(package: packageURL, relativePath: relativePath)
+            guard case var .notDownloaded(evictedURL) = initial else { return initial }
+
+            var triggered: Set<URL> = [evictedURL]
+            Self.triggerConversationFileDownload(for: evictedURL)
+
+            let afterTrigger = Self.inspectConversationFile(package: packageURL, relativePath: relativePath)
+            switch afterTrigger {
+            case .available, .missing:
+                return afterTrigger
+            case let .notDownloaded(nextURL):
+                evictedURL = nextURL
+                if triggered.insert(nextURL).inserted {
+                    Self.triggerConversationFileDownload(for: nextURL)
                 }
-                let afterTrigger = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: url) }
-                if afterTrigger == .downloaded { return .available(url) }
-                if afterTrigger == .missing { return .missing }
-                if waitForDownload > 0 {
-                    let deadline = Date().addingTimeInterval(waitForDownload)
-                    while Date() < deadline {
-                        if Task.isCancelled { break }
-                        try? await Task.sleep(for: .milliseconds(50))
-                        let current = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: url) }
-                        switch current {
-                        case .downloaded:
-                            return .available(url)
-                        case .missing:
-                            return .missing
-                        case .notDownloaded:
-                            continue
+            }
+
+            if waitForDownload > 0 {
+                let deadline = Date().addingTimeInterval(waitForDownload)
+                while Date() < deadline {
+                    if Task.isCancelled { break }
+                    try? await Task.sleep(for: .milliseconds(50))
+                    let current = Self.inspectConversationFile(package: packageURL, relativePath: relativePath)
+                    switch current {
+                    case .available, .missing:
+                        return current
+                    case let .notDownloaded(nextURL):
+                        evictedURL = nextURL
+                        if triggered.insert(nextURL).inserted {
+                            Self.triggerConversationFileDownload(for: nextURL)
                         }
                     }
                 }
-                return .notDownloaded(url)
             }
+            return .notDownloaded(evictedURL)
         }.value
     }
 
@@ -2374,27 +2468,29 @@ final class FDConvSession: @unchecked Sendable {
                         }
                     } else if let existing = updated.conversationFile, !existing.isEmpty {
                         let packageURL = store.packageURL
-                        let present = await Task.detached(priority: .userInitiated) {
-                            guard let url = ConversationPackage.conversationFileURL(package: packageURL, relativePath: existing) else {
-                                return false
+                        let resolution = await Task.detached(priority: .userInitiated) {
+                            let status = Self.inspectConversationFile(package: packageURL, relativePath: existing)
+                            if case let .notDownloaded(evictedURL) = status {
+                                Self.triggerConversationFileDownload(for: evictedURL)
                             }
-                            return DataAreaItems.withoutMaterializing { DataAreaItems.status(of: url) != .missing }
+                            return status
                         }.value
                         updated.stagedFileName = nil
-                        if !present { updated.conversationFile = nil }
+                        if case .missing = resolution { updated.conversationFile = nil }
                     } else {
                         updated.stagedFileName = nil
                         updated.conversationFile = nil
                     }
                 } else if let existing = updated.conversationFile, !existing.isEmpty {
                     let packageURL = store.packageURL
-                    let present = await Task.detached(priority: .userInitiated) {
-                        guard let url = ConversationPackage.conversationFileURL(package: packageURL, relativePath: existing) else {
-                            return false
+                    let resolution = await Task.detached(priority: .userInitiated) {
+                        let status = Self.inspectConversationFile(package: packageURL, relativePath: existing)
+                        if case let .notDownloaded(evictedURL) = status {
+                            Self.triggerConversationFileDownload(for: evictedURL)
                         }
-                        return DataAreaItems.withoutMaterializing { DataAreaItems.status(of: url) != .missing }
+                        return status
                     }.value
-                    if !present {
+                    if case .missing = resolution {
                         updated.conversationFile = nil
                     }
                 }

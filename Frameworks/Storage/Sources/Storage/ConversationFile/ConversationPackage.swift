@@ -237,7 +237,7 @@ public enum ConversationPackage {
         }
     }
 
-    static func isSymbolicLink(_ url: URL) -> Bool {
+    public static func isSymbolicLink(_ url: URL) -> Bool {
         var info = stat()
         return lstat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFLNK
     }
@@ -406,15 +406,18 @@ public enum ConversationPackage {
 
     /// Merges a single regular file (such as a per-file `NSFileVersion` conflict version inside `files/`)
     /// into `destinationPackage/files/<relativePath>`, preserving differing bytes alongside as `<stem> (conflict).<ext>`.
+    /// Returns `true` if `sourceFile` was resolved into `destinationPackage/files/`, or `false` when skipped
+    /// (such as for a symbolic link or invalid relative path) so unmerged conflict versions are never deleted.
+    @discardableResult
     static func mergeSingleFile(
         from sourceFile: URL,
         relativePath: String,
         into destinationPackage: URL,
         preserveConflicts: Bool = true,
-    ) throws {
+    ) throws -> Bool {
         guard !isSymbolicLink(sourceFile),
               let dstItem = conversationFileURL(package: destinationPackage, relativePath: relativePath)
-        else { return }
+        else { return false }
         let manager = FileManager.default
         let dstDir = dstItem.deletingLastPathComponent()
         try manager.createDirectory(at: dstDir, withIntermediateDirectories: true)
@@ -423,13 +426,18 @@ public enum ConversationPackage {
         let dstExists = dstStatus == .downloaded && manager.fileExists(atPath: dstItem.path, isDirectory: &dstIsDir)
         if dstStatus == .missing {
             try writeFileAtomically(from: sourceFile, to: dstItem)
+            return true
         } else if dstExists, !dstIsDir.boolValue {
-            if try !ConversationAttachmentFile.filesHaveEqualContent(sourceFile, dstItem), preserveConflicts {
+            if try !ConversationAttachmentFile.filesHaveEqualContent(sourceFile, dstItem) {
+                guard preserveConflicts else { return false }
                 try writeConflictFile(from: sourceFile, originalName: dstItem.lastPathComponent, into: dstDir)
             }
+            return true
         } else if preserveConflicts {
             try writeConflictFile(from: sourceFile, originalName: dstItem.lastPathComponent, into: dstDir)
+            return true
         }
+        return false
     }
 
     private static func writeConflictFile(from srcFile: URL, originalName: String, into dstDir: URL) throws {
@@ -592,44 +600,61 @@ public enum ConversationPackage {
         return skipped
     }
 
-    /// Returns true if every file and directory under `sourcePackage/files/` is downloaded and preserved inside
-    /// `destinationPackage/files/` (either at the same relative path with equal content or as a conflict sibling with
-    /// matching SHA-256).
+    /// Returns true if every valid, non-symlink file and directory under `sourcePackage/files/` is downloaded and
+    /// preserved inside `destinationPackage/files/` (either at the same relative path with equal content or as a
+    /// conflict sibling with matching SHA-256). Skips symbolic links and entries failing
+    /// `normalizedConversationFileRelativePath` to match `mergeFiles(validatePaths: true)`.
     static func filesAreContained(from sourcePackage: URL, in destinationPackage: URL) -> Bool {
         let manager = FileManager.default
         let sourceFiles = filesURL(package: sourcePackage)
         let destinationFiles = filesURL(package: destinationPackage)
         return DataAreaItems.withoutMaterializing {
+            if isSymbolicLink(sourceFiles) { return true }
             let sourceStatus = DataAreaItems.status(of: sourceFiles)
             if sourceStatus == .missing { return true }
             if sourceStatus == .notDownloaded { return false }
 
-            func checkFolder(_ srcDir: URL, in dstDir: URL) -> Bool {
+            func checkFolder(_ srcDir: URL, in dstDir: URL, prefix: String) -> Bool {
+                if isSymbolicLink(srcDir) { return true }
                 guard let items = try? DataAreaItems.contents(of: srcDir) else { return false }
+                let relevantItems = items.filter { item in
+                    let rel = prefix.isEmpty ? item.name : "\(prefix)/\(item.name)"
+                    guard normalizedConversationFileRelativePath(rel) != nil else { return false }
+                    return !isSymbolicLink(item.url)
+                }
+                if prefix.isEmpty, relevantItems.isEmpty { return true }
                 var dstDirExists: ObjCBool = false
-                guard manager.fileExists(atPath: dstDir.path, isDirectory: &dstDirExists), dstDirExists.boolValue else {
+                guard !isSymbolicLink(dstDir),
+                      manager.fileExists(atPath: dstDir.path, isDirectory: &dstDirExists),
+                      dstDirExists.boolValue
+                else {
                     return false
                 }
-                for item in items {
+                for item in relevantItems {
                     guard item.status == .downloaded else { return false }
+                    let rel = prefix.isEmpty ? item.name : "\(prefix)/\(item.name)"
                     let dstItem = dstDir.appendingPathComponent(item.name, isDirectory: item.isDirectory)
                     if item.isDirectory {
                         var isDir: ObjCBool = false
-                        if DataAreaItems.status(of: dstItem) == .downloaded,
+                        if !isSymbolicLink(dstItem),
+                           DataAreaItems.status(of: dstItem) == .downloaded,
                            manager.fileExists(atPath: dstItem.path, isDirectory: &isDir),
                            isDir.boolValue,
-                           checkFolder(item.url, in: dstItem)
+                           checkFolder(item.url, in: dstItem, prefix: rel)
                         {
                             continue
                         }
                         let siblings = (try? DataAreaItems.contents(of: dstDir)) ?? []
                         let matchedConflictDir = siblings.contains { sib in
-                            sib.isDirectory && sib.status == .downloaded && Self.isConflictSibling(sib.name, of: item.name) && checkFolder(item.url, in: sib.url)
+                            sib.isDirectory && sib.status == .downloaded && !isSymbolicLink(sib.url)
+                                && Self.isConflictSibling(sib.name, of: item.name)
+                                && checkFolder(item.url, in: sib.url, prefix: rel)
                         }
                         if !matchedConflictDir { return false }
                     } else {
                         var isDir: ObjCBool = false
-                        if DataAreaItems.status(of: dstItem) == .downloaded,
+                        if !isSymbolicLink(dstItem),
+                           DataAreaItems.status(of: dstItem) == .downloaded,
                            manager.fileExists(atPath: dstItem.path, isDirectory: &isDir),
                            !isDir.boolValue,
                            (try? ConversationAttachmentFile.filesHaveEqualContent(item.url, dstItem)) == true
@@ -639,7 +664,8 @@ public enum ConversationPackage {
                         guard let srcHash = try? ConversationAttachmentFile.sha256Hex(fileAt: item.url) else { return false }
                         let siblings = (try? DataAreaItems.contents(of: dstDir)) ?? []
                         let matchedConflictFile = siblings.contains { sib in
-                            !sib.isDirectory && sib.status == .downloaded && Self.isConflictSibling(sib.name, of: item.name)
+                            !sib.isDirectory && sib.status == .downloaded && !isSymbolicLink(sib.url)
+                                && Self.isConflictSibling(sib.name, of: item.name)
                                 && (try? ConversationAttachmentFile.sha256Hex(fileAt: sib.url)) == srcHash
                         }
                         if !matchedConflictFile { return false }
@@ -648,7 +674,7 @@ public enum ConversationPackage {
                 return true
             }
 
-            return checkFolder(sourceFiles, in: destinationFiles)
+            return checkFolder(sourceFiles, in: destinationFiles, prefix: "")
         }
     }
 

@@ -615,6 +615,7 @@ final class FilesCopyKeeper: @unchecked Sendable {
 
     private static func filesStamp(of package: URL) -> String {
         let filesURL = ConversationPackage.filesURL(package: package)
+        guard !ConversationPackage.isSymbolicLink(filesURL) else { return "" }
         switch DataAreaItems.status(of: filesURL) {
         case .missing:
             return ""
@@ -623,6 +624,7 @@ final class FilesCopyKeeper: @unchecked Sendable {
         case .downloaded:
             var lines: [String] = []
             func walk(_ dir: URL, prefix: String) {
+                guard !ConversationPackage.isSymbolicLink(dir) else { return }
                 let items: [DataAreaItem]
                 do {
                     items = try DataAreaItems.contents(of: dir)
@@ -633,6 +635,7 @@ final class FilesCopyKeeper: @unchecked Sendable {
                     return
                 }
                 for item in items {
+                    guard !ConversationPackage.isSymbolicLink(item.url) else { continue }
                     let rel = prefix.isEmpty ? item.name : "\(prefix)/\(item.name)"
                     if item.status == .notDownloaded {
                         lines.append("\(rel)|\(item.isDirectory ? "d" : "f")|0")

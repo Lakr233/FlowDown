@@ -56,11 +56,17 @@ public enum FilesCopy {
         guard reason == EXDEV || reason == ENOTSUP || reason == EPERM || reason == EACCES || reason == EINVAL else {
             throw POSIXError(POSIXErrorCode(rawValue: reason) ?? .EIO)
         }
-        if copyfile(source.path, destination.path, nil, copyfile_flags_t(COPYFILE_DATA | COPYFILE_NOFOLLOW_SRC)) == 0 {
+        try copyFileExclusive(source, to: destination)
+    }
+
+    static func copyFileExclusive(_ source: URL, to destination: URL) throws {
+        if copyfile(source.path, destination.path, nil, copyfile_flags_t(COPYFILE_DATA | COPYFILE_NOFOLLOW_SRC | COPYFILE_EXCL)) == 0 {
             return
         }
         let copyReason = errno
-        try? FileManager.default.removeItem(at: destination)
+        if copyReason != EEXIST {
+            try? FileManager.default.removeItem(at: destination)
+        }
         guard copyReason == EPERM || copyReason == EACCES || copyReason == EINVAL || copyReason == ENOTSUP else {
             throw POSIXError(POSIXErrorCode(rawValue: copyReason) ?? .EIO)
         }

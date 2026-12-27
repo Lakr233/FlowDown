@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 @testable import Storage
 import Testing
@@ -560,6 +561,181 @@ struct ConversationFilesStorageTests {
             let unsavedDir = stateDir.appendingPathComponent(FileProviderBridgeContract.unsavedFolderName, isDirectory: true)
             let kept = try FileManager.default.contentsOfDirectory(atPath: unsavedDir.path)
             #expect(kept.count == 1 && kept[0].hasSuffix("-custom.fdmodel"))
+        }
+    }
+
+    // MARK: 8. Final Review Edge Cases (Conflicts, Containment, Case-Only Collision, Exclusive Copy)
+
+    @Test
+    func `ConversationConflicts preserves invalid-path and symlink per-file conflict versions and mergeSingleFile reports resolution`() throws {
+        try Sandbox.with("invalid-conflict-preserved") { sandbox in
+            let versions = FakeVersionProvider()
+            let area = try ConvArea.area(sandbox, versions: versions)
+            let id = F.newId()
+            let pkg = try F.package(id: id, entries: ["m1"], root: area.conversationsURL)
+            let filesDir = ConversationPackage.filesURL(package: pkg)
+
+            // 1. Invalid top-level path (`files/conversation.jsonl`) conflict version must NEVER be deleted.
+            let invalidFile = filesDir.appendingPathComponent("conversation.jsonl")
+            try Self.writeFile("local-shadow", to: invalidFile)
+            let invalidConflictCopy = sandbox.folder.appendingPathComponent("invalid-conflict.jsonl")
+            try Self.writeFile("remote-shadow", to: invalidConflictCopy)
+            versions.add(
+                DataAreaConflictVersion(id: "v-invalid", url: invalidConflictCopy, modificationDate: nil, savingComputer: "Mac"),
+                of: invalidFile,
+            )
+
+            #expect(try ConversationConflicts.resolve(package: pkg, versions: versions) == false)
+            #expect(versions.conflictVersions(of: invalidFile).count == 1, "unmerged invalid-path conflict version must stay")
+            #expect(try ConversationPackage.mergeSingleFile(from: invalidConflictCopy, relativePath: "conversation.jsonl", into: pkg) == false)
+
+            // 2. Symlink conflict source on a valid file must NOT be marked resolved or removed.
+            let validFile = filesDir.appendingPathComponent("real.txt")
+            try Self.writeFile("local-real", to: validFile)
+            let outsideTarget = sandbox.folder.appendingPathComponent("outside.txt")
+            try Self.writeFile("outside-bytes", to: outsideTarget)
+            let symlinkConflict = sandbox.folder.appendingPathComponent("symlink-conflict.txt")
+            try FileManager.default.createSymbolicLink(at: symlinkConflict, withDestinationURL: outsideTarget)
+            versions.add(
+                DataAreaConflictVersion(id: "v-symlink", url: symlinkConflict, modificationDate: nil, savingComputer: "Mac"),
+                of: validFile,
+            )
+
+            #expect(try ConversationPackage.mergeSingleFile(from: symlinkConflict, relativePath: "real.txt", into: pkg) == false)
+            #expect(try ConversationConflicts.resolve(package: pkg, versions: versions) == false)
+            #expect(versions.conflictVersions(of: validFile).count == 1, "symlink conflict version must stay unremoved")
+            #expect(!F.exists(filesDir.appendingPathComponent("real (conflict).txt")))
+        }
+    }
+
+    @Test
+    func `filesAreContained skips symlinks and invalid-path names matching mergeFiles`() throws {
+        try Sandbox.with("contained-skips-invalid-and-symlinks") { sandbox in
+            let id = F.newId()
+            let src = try F.package(id: id, entries: ["m1"], root: sandbox.folder.appendingPathComponent("src"))
+            let dst = try F.package(id: id, entries: ["m1"], root: sandbox.folder.appendingPathComponent("dst"))
+            let srcFiles = ConversationPackage.filesURL(package: src)
+
+            let outsideDir = sandbox.folder.appendingPathComponent("outside-dir", isDirectory: true)
+            try Self.writeFile("secret", to: outsideDir.appendingPathComponent("secret.txt"))
+            try Self.writeFile("ok", to: srcFiles.appendingPathComponent("sub/ok.txt"))
+            try Self.writeFile("shadow-jsonl", to: srcFiles.appendingPathComponent("conversation.jsonl"))
+            try FileManager.default.createSymbolicLink(
+                at: srcFiles.appendingPathComponent("escape.txt"),
+                withDestinationURL: outsideDir.appendingPathComponent("secret.txt"),
+            )
+            try FileManager.default.createSymbolicLink(
+                at: srcFiles.appendingPathComponent("escape-dir"),
+                withDestinationURL: outsideDir,
+            )
+
+            try ConversationPackage.mergeFiles(from: src, into: dst, preserveConflicts: true, validatePaths: true)
+            #expect(F.exists(ConversationPackage.filesURL(package: dst).appendingPathComponent("sub/ok.txt")))
+            #expect(!F.exists(ConversationPackage.filesURL(package: dst).appendingPathComponent("conversation.jsonl")))
+            #expect(!F.exists(ConversationPackage.filesURL(package: dst).appendingPathComponent("escape.txt")))
+            #expect(!F.exists(ConversationPackage.filesURL(package: dst).appendingPathComponent("escape-dir")))
+            #expect(ConversationPackage.filesAreContained(from: src, in: dst))
+
+            // Symlinked `files/` root is also skipped cleanly by filesAreContained.
+            let symlinkRootPkg = try F.package(id: id, entries: ["m1"], root: sandbox.folder.appendingPathComponent("symroot"))
+            let emptyDst = try F.package(id: id, entries: ["m1"], root: sandbox.folder.appendingPathComponent("empty-dst"))
+            try FileManager.default.createSymbolicLink(at: ConversationPackage.filesURL(package: symlinkRootPkg), withDestinationURL: outsideDir)
+            #expect(ConversationPackage.filesAreContained(from: symlinkRootPkg, in: emptyDst))
+        }
+    }
+
+    @Test
+    func `FilesRequestArchive case-only same-parent rename guards notDownloaded placeholder and distinct-inode target`() throws {
+        try Sandbox.with("case-only-collision") { sandbox in
+            let area = try ConvArea.area(sandbox)
+            let id = F.newId()
+            let pkg = try F.package(id: id, entries: ["m1"], root: area.conversationsURL)
+            let relPkg = try #require(FDConvStore.relativePath(ofPackage: pkg, root: area.conversationsURL))
+            let filesDir = ConversationPackage.filesURL(package: pkg)
+            let secretStore = SecretStore(backend: FakeKeychainBackend())
+
+            let srcURL = filesDir.appendingPathComponent("notes.txt")
+            let dstURL = filesDir.appendingPathComponent("Notes.txt")
+            try Self.writeFile("source-body", to: srcURL)
+            let placeholderURL = try F.placeholder(for: dstURL)
+
+            // 1. Target `.Notes.txt.icloud` placeholder -> returns .waiting(dstURL) and leaves source untouched.
+            let renameReq = FilesRequest(
+                id: "req-case-collide-1",
+                areaId: "a1",
+                createdMs: F.creationMs + 10,
+                action: .moveConversationFile,
+                path: relPkg,
+                conversationId: id,
+                subpath: "notes.txt",
+                destinationSubpath: "Notes.txt",
+            )
+            let waiting = try FilesRequestArchive.carryOut(renameReq, payload: sandbox.folder, in: area, secretStore: secretStore)
+            #expect(waiting == .waiting(dstURL))
+            #expect(try String(contentsOf: srcURL, encoding: .utf8) == "source-body")
+            #expect(FilesRequestArchive.caseOnlySameParentConflict(srcURL: srcURL, dstURL: dstURL, dstStatus: .notDownloaded) == .waiting(dstURL))
+            try FileManager.default.removeItem(at: placeholderURL)
+
+            // 2. Distinct inode target occupying the destination -> returns .superseded instead of throwing fileWriteFileExists.
+            let otherFile = filesDir.appendingPathComponent("distinct.txt")
+            try Self.writeFile("existing-target", to: otherFile)
+            let distinctConflict = FilesRequestArchive.caseOnlySameParentConflict(srcURL: srcURL, dstURL: otherFile, dstStatus: .downloaded)
+            if case .superseded? = distinctConflict {} else {
+                Issue.record("expected .superseded for distinct inode target, got \(String(describing: distinctConflict))")
+            }
+            // Same inode (case-insensitive alias to self) has no conflict.
+            #expect(FilesRequestArchive.caseOnlySameParentConflict(srcURL: srcURL, dstURL: srcURL, dstStatus: .downloaded) == nil)
+
+            // On genuinely case-sensitive APFS where case-differing siblings can coexist with distinct inodes,
+            // verify carryOut itself returns .superseded end-to-end (iOS Simulator on a case-insensitive host
+            // simulates ENOENT on lstat("A") while rejecting open("A", O_CREAT) with EEXIST).
+            let probeDir = sandbox.folder.appendingPathComponent("case-probe", isDirectory: true)
+            let probeLower = probeDir.appendingPathComponent("a")
+            let probeUpper = probeDir.appendingPathComponent("A")
+            try Self.writeFile("a", to: probeLower)
+            let canCoexistDistinctCase: Bool = {
+                guard (try? Self.writeFile("A", to: probeUpper)) != nil else { return false }
+                var lowerStat = stat(), upperStat = stat()
+                guard lstat(probeLower.path, &lowerStat) == 0, lstat(probeUpper.path, &upperStat) == 0 else {
+                    return false
+                }
+                return lowerStat.st_ino != upperStat.st_ino
+            }()
+            if canCoexistDistinctCase {
+                try Self.writeFile("existing-upper", to: dstURL)
+                let outcome = try FilesRequestArchive.carryOut(renameReq, payload: sandbox.folder, in: area, secretStore: secretStore)
+                if case .superseded = outcome {} else {
+                    Issue.record("expected .superseded on case-sensitive distinct target, got \(outcome)")
+                }
+                #expect(try String(contentsOf: srcURL, encoding: .utf8) == "source-body")
+                #expect(try String(contentsOf: dstURL, encoding: .utf8) == "existing-upper")
+            }
+        }
+    }
+
+    @Test
+    func `FilesCopy clone and copyFileExclusive preserve existing destination on EEXIST`() throws {
+        try Sandbox.with("copyfile-excl") { sandbox in
+            let src = sandbox.folder.appendingPathComponent("src.txt")
+            let existingDst = sandbox.folder.appendingPathComponent("existing.txt")
+            let freshDst = sandbox.folder.appendingPathComponent("fresh.txt")
+            try Self.writeFile("new-bytes", to: src)
+            try Self.writeFile("keep-existing", to: existingDst)
+
+            let cloneErr = #expect(throws: POSIXError.self) {
+                try FilesCopy.clone(src, to: existingDst)
+            }
+            #expect(cloneErr?.code == .EEXIST)
+            #expect(try String(contentsOf: existingDst, encoding: .utf8) == "keep-existing")
+
+            let fallbackErr = #expect(throws: POSIXError.self) {
+                try FilesCopy.copyFileExclusive(src, to: existingDst)
+            }
+            #expect(fallbackErr?.code == .EEXIST)
+            #expect(try String(contentsOf: existingDst, encoding: .utf8) == "keep-existing", "copyFileExclusive must never unlink or overwrite existing destination on EEXIST")
+
+            try FilesCopy.copyFileExclusive(src, to: freshDst)
+            #expect(try String(contentsOf: freshDst, encoding: .utf8) == "new-bytes")
         }
     }
 }

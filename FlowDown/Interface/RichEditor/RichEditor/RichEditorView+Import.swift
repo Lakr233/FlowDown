@@ -237,9 +237,8 @@ extension RichEditorView {
 
         case .text:
             let rawData = Data(item.textRepresentation.utf8)
-            let nameExt = URL(fileURLWithPath: item.name).pathExtension
-            let suffixExt = URL(fileURLWithPath: item.storageSuffix).pathExtension
-            let ext = !nameExt.isEmpty ? nameExt : (!suffixExt.isEmpty ? suffixExt : "txt")
+            let ext = Object.Attachment.validatedStorageExtension(from: item.name)
+                ?? Object.Attachment.sanitizedStorageExtension(from: item.storageSuffix, fallback: "txt")
             guard let newSuffix = try? storage.write(rawData, fileExtension: ext) else {
                 delegate?.onRichEditorError(NSLocalizedString("Failed to save text.", comment: ""))
                 return nil

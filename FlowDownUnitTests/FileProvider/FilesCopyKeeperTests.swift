@@ -710,5 +710,42 @@
                 #expect(!FileManager.default.fileExists(atPath: copiedURL.path))
             }
         }
+
+        @Test
+        func `stamp ofPackage skips symlinks on files root and children including circular directory links`() async throws {
+            try await with("copy-stamp-symlinks") { f in
+                let item = try f.add()
+                let filesDir = ConversationPackage.filesURL(package: item.url)
+                let outsideDir = f.sandbox.folder.appendingPathComponent("outside", isDirectory: true)
+                try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+                let outsideFile = outsideDir.appendingPathComponent("external.txt")
+                try Data("v1".utf8).write(to: outsideFile)
+
+                // 1. Symlinked `files/` root produces the same stamp as a package without `files/`.
+                let baselineStamp = FilesCopyKeeper.stamp(ofPackage: item.url)
+                try FileManager.default.createSymbolicLink(at: filesDir, withDestinationURL: outsideDir)
+                #expect(FilesCopyKeeper.stamp(ofPackage: item.url) == baselineStamp)
+                try Data("v2-longer".utf8).write(to: outsideFile)
+                #expect(FilesCopyKeeper.stamp(ofPackage: item.url) == baselineStamp)
+
+                // 2. Real `files/` dir with a child file symlink and circular directory symlink ignores both without looping.
+                try FileManager.default.removeItem(at: filesDir)
+                try FileManager.default.createDirectory(at: filesDir, withIntermediateDirectories: true)
+                try Data("real-file".utf8).write(to: filesDir.appendingPathComponent("real.txt"))
+                let realOnlyStamp = FilesCopyKeeper.stamp(ofPackage: item.url)
+
+                try FileManager.default.createSymbolicLink(
+                    at: filesDir.appendingPathComponent("link.txt"),
+                    withDestinationURL: outsideFile,
+                )
+                try FileManager.default.createSymbolicLink(
+                    at: filesDir.appendingPathComponent("loop-dir"),
+                    withDestinationURL: filesDir,
+                )
+                #expect(FilesCopyKeeper.stamp(ofPackage: item.url) == realOnlyStamp)
+                try Data("v3-modified-outside".utf8).write(to: outsideFile)
+                #expect(FilesCopyKeeper.stamp(ofPackage: item.url) == realOnlyStamp)
+            }
+        }
     }
 #endif

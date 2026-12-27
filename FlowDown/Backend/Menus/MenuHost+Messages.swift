@@ -665,10 +665,15 @@ enum MessageMenuExecutor {
 
         case .text:
             let data = Data(item.textRepresentation.utf8)
-            let nameExt = URL(fileURLWithPath: item.name).pathExtension
-            let suffixExt = URL(fileURLWithPath: item.storageSuffix).pathExtension
-            // A file the model wrote (no suffix of its own) keeps its name, such as Makefile.
-            let ext = !nameExt.isEmpty || item.storageSuffix.isEmpty ? nameExt : (!suffixExt.isEmpty ? suffixExt : "txt")
+            let rawNameExt = (item.name as NSString).pathExtension
+            let ext: String
+            if rawNameExt.isEmpty, item.storageSuffix.isEmpty {
+                // A file the model wrote (no suffix of its own) keeps its name, such as Makefile.
+                ext = ""
+            } else {
+                ext = RichEditorView.Object.Attachment.validatedStorageExtension(from: item.name)
+                    ?? RichEditorView.Object.Attachment.sanitizedStorageExtension(from: item.storageSuffix, fallback: "txt")
+            }
             let name = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
             return (data, name.isEmpty ? "Attachment" : name, ext)
         }
