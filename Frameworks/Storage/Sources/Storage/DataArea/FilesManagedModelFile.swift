@@ -29,6 +29,7 @@ public enum FilesManagedModelFile {
         "idtoken",
         "access",
         "refresh",
+        "key",
     ]
 
     public static func isKnownProvider(_ provider: String) -> Bool {
@@ -105,6 +106,7 @@ public enum FilesManagedModelFile {
         }
         guard let file = decoded,
               file.formatVersion >= 1,
+              file.formatVersion <= ManagedModelFile.currentFormatVersion,
               SmallFileKind.isValidObjectId(file.objectId)
         else {
             self = .unusable(keepsKey: false, nil, name: nil)

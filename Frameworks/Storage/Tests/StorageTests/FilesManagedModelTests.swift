@@ -79,6 +79,127 @@ struct FilesManagedModelTests {
     }
 
     @Test
+    func `bare key is rejected as a credential key while keyHash remains allowed`() throws {
+        #expect(FilesManagedModelFile.isCredentialKey("key"))
+        #expect(FilesManagedModelFile.isCredentialKey("Key"))
+        #expect(FilesManagedModelFile.isCredentialKey("KEY"))
+        #expect(!FilesManagedModelFile.isCredentialKey("keyHash"))
+        #expect(!FilesManagedModelFile.isCredentialKey("key_hash"))
+
+        let valid = Self.sampleFile(provider: "openrouter", email: "FlowDown", keyHash: "0123456789abcdef")
+        let validData = try valid.encode()
+        #expect(!FilesManagedModelFile.hasCredentialKeys(in: validData))
+        if case let .usable(decoded, _) = FilesManagedModelFile(data: validData) {
+            #expect(decoded.account.keyHash == "0123456789abcdef")
+        } else {
+            Issue.record("valid .fdmm with keyHash should be usable")
+        }
+
+        var top = try #require(PropertyListSerialization.propertyList(from: validData, format: nil) as? [String: Any])
+        top["key"] = "sk-or-v1-secret"
+        let topData = try PropertyListSerialization.data(fromPropertyList: top, format: .xml, options: 0)
+        #expect(FilesManagedModelFile.hasCredentialKeys(in: topData))
+        if case .unusable(keepsKey: true, _, _) = FilesManagedModelFile(data: topData) {
+            // expected
+        } else {
+            Issue.record("expected .unusable(keepsKey: true) for bare key")
+        }
+        #expect(throws: FilesChangeError.plaintextSecrets) { _ = try FilesManagedModelFile.edited(topData) }
+
+        var nested = try #require(PropertyListSerialization.propertyList(from: validData, format: nil) as? [String: Any])
+        var account = try #require(nested["account"] as? [String: Any])
+        account["Key"] = "sk-or-v1-nested"
+        nested["account"] = account
+        let nestedData = try PropertyListSerialization.data(fromPropertyList: nested, format: .xml, options: 0)
+        #expect(FilesManagedModelFile.hasCredentialKeys(in: nestedData))
+        #expect(throws: FilesChangeError.plaintextSecrets) { _ = try FilesManagedModelFile.edited(nestedData) }
+    }
+
+    @Test
+    func `future formatVersion yields unusable in FilesManagedModelFile init`() throws {
+        let validData = try Self.sampleFile().encode()
+        var plist = try #require(PropertyListSerialization.propertyList(from: validData, format: nil) as? [String: Any])
+        plist["formatVersion"] = ManagedModelFile.currentFormatVersion + 1
+        let futureVersionData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+
+        if case .unusable(keepsKey: false, nil, name: nil) = FilesManagedModelFile(data: futureVersionData) {
+            // expected
+        } else {
+            Issue.record("expected .unusable(keepsKey: false, nil, name: nil) for future formatVersion")
+        }
+        #expect(FilesManagedModelFile.withoutCredentials(futureVersionData) == nil)
+        #expect(throws: FilesChangeError.self) { _ = try FilesManagedModelFile.edited(futureVersionData) }
+    }
+
+    @Test
+    func `FilesRequestArchive isHopeless classifies subscription model payloads accurately`() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("storage-fdmm-hopeless-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let id = "22222222-2222-4222-8222-222222222222"
+        let validData = try Self.sampleFile(id: id, provider: "openrouter", keyHash: "abcdef0123456789").encode()
+
+        var secretPlist = try #require(PropertyListSerialization.propertyList(from: validData, format: nil) as? [String: Any])
+        secretPlist["access_token"] = "secret"
+        let secretData = try PropertyListSerialization.data(fromPropertyList: secretPlist, format: .xml, options: 0)
+
+        let corruptData = Data("not a valid plist <<<".utf8)
+        let unknownProviderData = try Self.sampleFile(id: id, provider: "future-vendor").encode()
+
+        var futurePlist = try #require(PropertyListSerialization.propertyList(from: validData, format: nil) as? [String: Any])
+        futurePlist["formatVersion"] = ManagedModelFile.currentFormatVersion + 1
+        let futureVersionData = try PropertyListSerialization.data(fromPropertyList: futurePlist, format: .xml, options: 0)
+
+        let cases: [(name: String, data: Data, expectedHopeless: Bool)] = [
+            ("valid", validData, false),
+            ("credential-bearing", secretData, true),
+            ("corrupt", corruptData, true),
+            ("unknown-provider", unknownProviderData, true),
+            ("future-formatVersion", futureVersionData, true),
+        ]
+
+        for action in [FilesRequest.Action.editSubscriptionModel, .importSubscriptionModel] {
+            for testCase in cases {
+                let payloadURL = root.appendingPathComponent("\(action.rawValue)-\(testCase.name).fdmm")
+                try testCase.data.write(to: payloadURL)
+                let request = FilesRequest(areaId: "area-1", createdMs: 1_766_000_010_000, action: action, path: "\(id).fdmm")
+                #expect(
+                    FilesRequestArchive.isHopeless(request, payload: payloadURL) == testCase.expectedHopeless,
+                    "\(action.rawValue) / \(testCase.name)",
+                )
+            }
+        }
+    }
+
+    @Test
+    func `FilesRequestArchive refuses overwriting an existing unknown-provider subscription model`() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("storage-fdmm-unknown-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let area = LocalDataArea(rootURL: root.appendingPathComponent("Data", isDirectory: true))
+        let requests = FilesRequestStore(folderURL: root.appendingPathComponent("requests", isDirectory: true))
+        let secrets = SecretStore()
+
+        let id = "33333333-3333-4333-8333-333333333333"
+        let unknownExisting = Self.sampleFile(id: id, provider: "future-vendor", email: "keep@example.com", modifiedMs: 1_766_000_000_000)
+        try SmallFileStore.save(unknownExisting, in: area)
+
+        let replacement = Self.sampleFile(id: id, provider: "chatgpt", email: "overwrite@example.com", modifiedMs: 1_766_000_010_000)
+        for action in [FilesRequest.Action.editSubscriptionModel, .importSubscriptionModel] {
+            let req = try requests.add(
+                FilesRequest(areaId: "area-1", createdMs: 1_766_000_020_000, action: action, path: "\(id).fdmm"),
+                payload: { try replacement.encode().write(to: $0) },
+            )
+            #expect(throws: FilesChangeError.self) {
+                _ = try FilesRequestArchive.carryOut(req, payload: requests.payloadURL(of: req), in: area, secretStore: secrets)
+            }
+        }
+
+        let onDisk = try ManagedModelFile.decode(from: Data(contentsOf: SmallFileKind.managedModel.fileURL(in: area, id: id)))
+        #expect(onDisk == unknownExisting)
+    }
+
+    @Test
     func `FilesCopyState and FilesCopyCatalog decode legacy JSON without subscription fields`() throws {
         let legacyStateJSON = Data(#"{"version":1,"areaId":"area-1","isComplete":true,"refusedModels":{},"unreadableConversations":{}}"#.utf8)
         let state = try JSONDecoder().decode(FilesCopyState.self, from: legacyStateJSON)

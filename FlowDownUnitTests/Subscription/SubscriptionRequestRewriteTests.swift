@@ -129,20 +129,20 @@ struct SubscriptionRequestRewriteTests {
 
     /// Local validator mirroring OpenAI's strict JSON Schema rules so tests fail immediately on any schema OpenAI would reject.
     private static func validateOpenAIStrictSchema(_ schema: Object, path: String, isRoot: Bool = true) -> [String] {
-        let forbiddenKeywords: Set<String> = [
-            "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
-            "minLength", "maxLength", "pattern", "format", "default", "const",
-            "minItems", "maxItems", "uniqueItems", "minProperties", "maxProperties",
-            "propertyNames", "patternProperties", "unevaluatedProperties", "unevaluatedItems",
-            "contains", "minContains", "maxContains", "examples", "$schema", "$id",
-            "readOnly", "writeOnly", "deprecated", "not", "oneOf", "allOf", "if", "then", "else",
-            "dependentSchemas", "dependentRequired", "dependencies", "prefixItems",
+        let allowedKeys: Set<String> = [
+            "type", "properties", "required", "additionalProperties", "items",
+            "enum", "anyOf", "$ref", "$defs", "definitions", "description", "title",
         ]
         let allowedTypes: Set<String> = ["string", "number", "integer", "boolean", "object", "array", "null"]
         var errors: [String] = []
 
-        for key in schema.keys where forbiddenKeywords.contains(key) {
-            errors.append("\(path): forbidden strict keyword '\(key)'")
+        for key in schema.keys where !allowedKeys.contains(key) {
+            errors.append("\(path): disallowed strict key '\(key)'")
+        }
+        for metaKey in ["description", "title"] {
+            if let value = schema[metaKey], !(value is String) {
+                errors.append("\(path): '\(metaKey)' must be a String")
+            }
         }
 
         for defsKey in ["$defs", "definitions"] {
@@ -187,6 +187,9 @@ struct SubscriptionRequestRewriteTests {
         }
         for typeName in types where !allowedTypes.contains(typeName) {
             errors.append("\(path): unsupported type '\(typeName)'")
+        }
+        if types.filter({ $0 != "null" }).count > 1 {
+            errors.append("\(path): multi non-null type array \(types) is not allowed in strict mode")
         }
         if isRoot, types != ["object"] {
             errors.append("\(path): root type must be 'object', got \(types)")
@@ -454,5 +457,231 @@ struct SubscriptionRequestRewriteTests {
         #expect(valid["strict"] as? Bool == true)
         let validParams = try #require(valid["parameters"] as? Object)
         #expect(Self.validateOpenAIStrictSchema(validParams, path: "query_calendar_events", isRoot: true).isEmpty)
+    }
+
+    @Test
+    func `strict schema normalization handles patternProperties unevaluatedProperties const nullable whitelist multi-type and dirty enums`() throws {
+        // 1. patternProperties & non-false unevaluatedProperties -> strict: false; unevaluatedProperties: false -> strict: true
+        let patternPropsTool: Object = [
+            "type": "function", "name": "mcp_pattern_props", "description": "patternProperties.", "strict": true,
+            "parameters": [
+                "type": "object",
+                "properties": ["env": ["type": "object", "patternProperties": ["^[A-Z]+$": ["type": "string"]]]],
+                "required": ["env"],
+            ] as Object,
+        ]
+        let unevalTrueTool: Object = [
+            "type": "function", "name": "mcp_uneval_true", "description": "unevaluatedProperties true.", "strict": true,
+            "parameters": ["type": "object", "properties": ["a": ["type": "string"]], "unevaluatedProperties": true],
+        ]
+        let unevalSchemaTool: Object = [
+            "type": "function", "name": "mcp_uneval_schema", "description": "unevaluatedProperties schema.", "strict": true,
+            "parameters": ["type": "object", "properties": ["a": ["type": "string"]], "unevaluatedProperties": ["type": "string"]],
+        ]
+        let unevalFalseTool: Object = [
+            "type": "function", "name": "mcp_uneval_false", "description": "unevaluatedProperties false.", "strict": false,
+            "parameters": ["type": "object", "properties": ["a": ["type": "string"]], "required": ["a"], "unevaluatedProperties": false],
+        ]
+
+        // 2. const: primitive/null -> single-element enum & strict: true; object/array/conflicting enum -> strict: false
+        let constValidTool: Object = [
+            "type": "function", "name": "mcp_const_valid", "description": "Valid const.", "strict": false,
+            "parameters": [
+                "type": "object",
+                "properties": [
+                    "version": ["const": "v2"],
+                    "code": ["type": "integer", "const": 200],
+                    "flag": ["const": true],
+                    "empty": ["const": NSNull()],
+                    "optional_tag": ["const": "beta", "description": "Optional tag"],
+                ],
+                "required": ["version", "code", "flag", "empty"],
+            ] as Object,
+        ]
+        let constObjectTool: Object = [
+            "type": "function", "name": "mcp_const_object", "description": "Object const.", "strict": true,
+            "parameters": ["type": "object", "properties": ["cfg": ["const": ["a": 1]]], "required": ["cfg"]],
+        ]
+        let constArrayTool: Object = [
+            "type": "function", "name": "mcp_const_array", "description": "Array const.", "strict": true,
+            "parameters": ["type": "object", "properties": ["tags": ["const": ["a", "b"]]], "required": ["tags"]],
+        ]
+        let constConflictTool: Object = [
+            "type": "function", "name": "mcp_const_conflict", "description": "Conflicting const+enum.", "strict": true,
+            "parameters": ["type": "object", "properties": ["mode": ["type": "string", "const": "a", "enum": ["a", "b"]]], "required": ["mode"]],
+        ]
+
+        // 3. OpenAPI nullable + key whitelist + unsupported keywords (additionalItems, $dynamicRef, $recursiveRef, discriminator)
+        let nullableAndWhitelistTool: Object = [
+            "type": "function", "name": "mcp_nullable_whitelist", "description": "Nullable + unknown keys.", "strict": false,
+            "parameters": [
+                "type": "object",
+                "x-root-ext": "drop-me",
+                "example": ["req_str": "hi"],
+                "$comment": "root comment",
+                "contentEncoding": "utf-8",
+                "description": 123,
+                "title": true,
+                "properties": [
+                    "req_str": ["type": "string", "nullable": true, "x-custom": "drop", "example": "abc", "$comment": "c", "contentEncoding": "base64", "description": "Required nullable string"],
+                    "opt_int": ["type": "integer", "nullable": true, "x-int": 1],
+                    "req_enum": ["type": "string", "enum": ["low", "high"], "nullable": true, "description": "Nullable enum", "x-enum": true],
+                    "opt_enum": ["type": "string", "enum": ["a", "b"], "nullable": true, "title": "Choice"],
+                    "req_ref": ["$ref": "#/$defs/Item", "description": "Should be stripped on required ref", "title": "ItemTitle", "x-ref": 1],
+                    "nullable_ref": ["$ref": "#/$defs/Item", "nullable": true, "description": "Nullable ref", "x-ref": 2],
+                    "non_string_meta": ["type": "string", "description": ["bad": 1], "title": 99],
+                ],
+                "required": ["req_str", "req_enum", "req_ref", "nullable_ref", "non_string_meta"],
+                "$defs": [
+                    "Item": ["type": "object", "properties": ["id": ["type": "string", "x-field": 1]], "required": ["id"], "x-def": true],
+                ],
+            ] as Object,
+        ]
+        let nullableRootTool: Object = [
+            "type": "function", "name": "mcp_nullable_root", "description": "Nullable root.", "strict": true,
+            "parameters": ["type": "object", "properties": ["a": ["type": "string"]], "nullable": true],
+        ]
+        let nullableInvalidTool: Object = [
+            "type": "function", "name": "mcp_nullable_invalid", "description": "Non-bool nullable.", "strict": true,
+            "parameters": ["type": "object", "properties": ["a": ["type": "string", "nullable": "yes"]], "required": ["a"]],
+        ]
+        let additionalItemsTool: Object = [
+            "type": "function", "name": "mcp_additional_items", "description": "additionalItems.", "strict": true,
+            "parameters": ["type": "object", "properties": ["list": ["type": "array", "items": ["type": "string"], "additionalItems": false]], "required": ["list"]],
+        ]
+        let dynamicRefTool: Object = [
+            "type": "function", "name": "mcp_dynamic_ref", "description": "$dynamicRef.", "strict": true,
+            "parameters": ["type": "object", "properties": ["x": ["$dynamicRef": "#meta"]], "required": ["x"]],
+        ]
+        let recursiveRefTool: Object = [
+            "type": "function", "name": "mcp_recursive_ref", "description": "$recursiveRef.", "strict": true,
+            "parameters": ["type": "object", "properties": ["x": ["$recursiveRef": "#"]], "required": ["x"]],
+        ]
+        let discriminatorTool: Object = [
+            "type": "function", "name": "mcp_discriminator", "description": "discriminator.", "strict": true,
+            "parameters": ["type": "object", "properties": ["x": ["anyOf": [["type": "string"]], "discriminator": ["propertyName": "kind"]]], "required": ["x"]],
+        ]
+
+        // 4. Multi non-null type array -> strict: false
+        let multiTypeTool: Object = [
+            "type": "function", "name": "mcp_multi_type", "description": "Multi type.", "strict": true,
+            "parameters": ["type": "object", "properties": ["id": ["type": ["string", "integer"]]], "required": ["id"]],
+        ]
+        let multiTypeWithNullTool: Object = [
+            "type": "function", "name": "mcp_multi_type_null", "description": "Multi type with null.", "strict": true,
+            "parameters": ["type": "object", "properties": ["payload": ["type": ["object", "array", "null"]]], "required": ["payload"]],
+        ]
+
+        // 5. Dirty nullable enum with stray required: [] and additionalProperties -> stripped before nullableEnumSchema
+        let dirtyNullableEnumTool: Object = [
+            "type": "function", "name": "mcp_dirty_nullable_enum", "description": "Dirty nullable enum.", "strict": false,
+            "parameters": [
+                "type": "object",
+                "properties": [
+                    "status": [
+                        "type": ["string", "null"],
+                        "enum": ["open", "closed"],
+                        "required": [String](),
+                        "additionalProperties": true,
+                        "x-dirty": "remove",
+                        "description": "Ticket status",
+                    ],
+                ],
+                "required": ["status"],
+            ] as Object,
+        ]
+
+        let body = try Self.rewritten([
+            "input": [Self.message("user", [Self.text("Hi")])],
+            "tools": [
+                patternPropsTool, unevalTrueTool, unevalSchemaTool, unevalFalseTool,
+                constValidTool, constObjectTool, constArrayTool, constConflictTool,
+                nullableAndWhitelistTool, nullableRootTool, nullableInvalidTool,
+                additionalItemsTool, dynamicRefTool, recursiveRefTool, discriminatorTool,
+                multiTypeTool, multiTypeWithNullTool, dirtyNullableEnumTool,
+            ],
+        ])
+        let namespaceTools = try #require((body["tools"] as? [Object])?.first?["tools"] as? [Object])
+        let byName = Dictionary(uniqueKeysWithValues: namespaceTools.compactMap { fn in (fn["name"] as? String).map { ($0, fn) } })
+
+        // Verify all fallback-to-strict-false tools.
+        for fallbackName in [
+            "mcp_pattern_props", "mcp_uneval_true", "mcp_uneval_schema",
+            "mcp_const_object", "mcp_const_array", "mcp_const_conflict",
+            "mcp_nullable_root", "mcp_nullable_invalid",
+            "mcp_additional_items", "mcp_dynamic_ref", "mcp_recursive_ref", "mcp_discriminator",
+            "mcp_multi_type", "mcp_multi_type_null",
+        ] {
+            let fn = try #require(byName[fallbackName], "missing \(fallbackName)")
+            #expect(fn["strict"] as? Bool == false, "\(fallbackName) must fall back to strict: false")
+        }
+
+        // Verify all strictifiable tools pass strict: true AND our updated whitelist validator.
+        for strictName in ["mcp_uneval_false", "mcp_const_valid", "mcp_nullable_whitelist", "mcp_dirty_nullable_enum"] {
+            let fn = try #require(byName[strictName], "missing \(strictName)")
+            #expect(fn["strict"] as? Bool == true, "\(strictName) must be strict: true")
+            let params = try #require(fn["parameters"] as? Object)
+            let errors = Self.validateOpenAIStrictSchema(params, path: strictName, isRoot: true)
+            #expect(errors.isEmpty, "\(strictName) failed strict validation: \(errors.joined(separator: ", "))")
+        }
+
+        // Spot-check unevaluatedProperties: false was removed.
+        let unevalParams = try #require(byName["mcp_uneval_false"]?["parameters"] as? Object)
+        #expect(unevalParams["unevaluatedProperties"] == nil && unevalParams["additionalProperties"] as? Bool == false)
+
+        // Spot-check const conversions.
+        let constProps = try #require((byName["mcp_const_valid"]?["parameters"] as? Object)?["properties"] as? Object)
+        #expect((constProps["version"] as? Object)?["type"] as? String == "string")
+        #expect((constProps["version"] as? Object)?["enum"] as? [String] == ["v2"])
+        #expect((constProps["version"] as? Object)?["const"] == nil)
+        #expect((constProps["code"] as? Object)?["type"] as? String == "integer")
+        #expect((constProps["code"] as? Object)?["enum"] as? [Int] == [200])
+        #expect((constProps["flag"] as? Object)?["type"] as? String == "boolean")
+        #expect((constProps["flag"] as? Object)?["enum"] as? [Bool] == [true])
+        #expect((constProps["empty"] as? Object)?["type"] as? String == "null")
+        let optionalTag = try #require(constProps["optional_tag"] as? Object)
+        #expect(optionalTag["description"] as? String == "Optional tag" && (optionalTag["anyOf"] as? [Object])?.count == 2)
+
+        // Spot-check nullable + whitelist.
+        let nwParams = try #require(byName["mcp_nullable_whitelist"]?["parameters"] as? Object)
+        #expect(nwParams["x-root-ext"] == nil && nwParams["example"] == nil && nwParams["$comment"] == nil && nwParams["contentEncoding"] == nil)
+        #expect(nwParams["description"] == nil && nwParams["title"] == nil)
+        let nwProps = try #require(nwParams["properties"] as? Object)
+        #expect((nwProps["req_str"] as? Object)?["type"] as? [String] == ["string", "null"])
+        #expect((nwProps["req_str"] as? Object)?["x-custom"] == nil && (nwProps["req_str"] as? Object)?["description"] as? String == "Required nullable string")
+        #expect((nwProps["opt_int"] as? Object)?["type"] as? [String] == ["integer", "null"])
+        let reqEnum = try #require(nwProps["req_enum"] as? Object)
+        #expect(reqEnum["description"] as? String == "Nullable enum" && (reqEnum["anyOf"] as? [Object])?.count == 2)
+        let optEnum = try #require(nwProps["opt_enum"] as? Object)
+        #expect(optEnum["title"] as? String == "Choice" && (optEnum["anyOf"] as? [Object])?.count == 2)
+        let reqRef = try #require(nwProps["req_ref"] as? Object)
+        #expect(Set(reqRef.keys) == ["$ref"] && reqRef["$ref"] as? String == "#/$defs/Item")
+        let nullableRef = try #require(nwProps["nullable_ref"] as? Object)
+        #expect(nullableRef["description"] as? String == "Nullable ref" && (nullableRef["anyOf"] as? [Object])?.count == 2)
+        let nonStringMeta = try #require(nwProps["non_string_meta"] as? Object)
+        #expect(nonStringMeta["description"] == nil && nonStringMeta["title"] == nil)
+
+        // Spot-check dirty nullable enum: required/additionalProperties/x-dirty stripped before anyOf[0].
+        let dirtyProps = try #require((byName["mcp_dirty_nullable_enum"]?["parameters"] as? Object)?["properties"] as? Object)
+        let status = try #require(dirtyProps["status"] as? Object)
+        #expect(status["description"] as? String == "Ticket status" && status["required"] == nil)
+        let statusBranches = try #require(status["anyOf"] as? [Object])
+        #expect(statusBranches.count == 2)
+        #expect(Set(statusBranches[0].keys) == ["type", "enum"])
+        #expect(statusBranches[0]["type"] as? String == "string" && statusBranches[0]["enum"] as? [String] == ["open", "closed"])
+        #expect(statusBranches[1]["type"] as? String == "null")
+
+        // Confirm validateOpenAIStrictSchema itself rejects disallowed keys, non-String meta, and multi non-null types.
+        let validatorErrors = Self.validateOpenAIStrictSchema([
+            "type": "object",
+            "x-leak": true,
+            "description": 42,
+            "properties": ["multi": ["type": ["string", "integer"]]],
+            "required": ["multi"],
+            "additionalProperties": false,
+        ], path: "synthetic", isRoot: true)
+        #expect(validatorErrors.contains { $0.contains("disallowed strict key 'x-leak'") })
+        #expect(validatorErrors.contains { $0.contains("'description' must be a String") })
+        #expect(validatorErrors.contains { $0.contains("multi non-null type array") })
     }
 }

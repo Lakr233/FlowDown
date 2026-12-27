@@ -493,6 +493,23 @@
             #expect(imported.entry.name == "OpenCode Go (Imported Team).fdmm")
             if mode == .local {
                 #expect(imported.entry.identifier != "smodel:\(tombstonedID).fdmm", "tombstone collision must assign a fresh objectId")
+
+                // Overwriting an existing non-tombstoned .fdmm in local mode advances modifiedMs past the existing file.
+                let overwriteID = "aaaaaaaa-9999-4999-8999-999999999999"
+                var existing = Self.makeAccount(id: overwriteID, provider: "chatgpt", email: "old@example.com")
+                existing.modifiedMs = 1_766_900_000_000
+                existing.modified = Date(timeIntervalSince1970: 1_766_900_000)
+                try f.writeSubscriptionModel(existing)
+
+                var olderImport = Self.makeAccount(id: overwriteID, provider: "chatgpt", email: "new@example.com")
+                olderImport.modifiedMs = 1_766_000_000_000
+                olderImport.modified = Date(timeIntervalSince1970: 1_766_000_000)
+                let overwriteURL = externalDir.appendingPathComponent("overwrite.fdmm")
+                try olderImport.encode().write(to: overwriteURL)
+                _ = try f.store.importDocument(at: overwriteURL, toParentItemIdentifier: MappedRootKind.subscriptionModels.itemIdentifier)
+                let overwritten = try ManagedModelFile.decode(from: Data(contentsOf: f.areaURL.appendingPathComponent("ManagedModels/\(overwriteID).fdmm")))
+                #expect(overwritten.account.email == "new@example.com")
+                #expect(overwritten.effectiveModifiedMs > existing.effectiveModifiedMs)
             } else {
                 #expect(imported.entry.identifier == "smodel:\(tombstonedID).fdmm")
                 #expect(f.requests.all().last?.action == .importSubscriptionModel)

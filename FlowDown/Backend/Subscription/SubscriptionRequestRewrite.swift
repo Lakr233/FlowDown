@@ -51,10 +51,10 @@ enum SubscriptionRequestRewrite {
     private static let strippedSchemaKeywords: Set<String> = [
         "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
         "minLength", "maxLength", "pattern", "format",
-        "default", "const",
+        "default",
         "minItems", "maxItems", "uniqueItems",
-        "minProperties", "maxProperties", "propertyNames", "patternProperties",
-        "unevaluatedProperties", "unevaluatedItems",
+        "minProperties", "maxProperties", "propertyNames",
+        "unevaluatedItems",
         "contains", "minContains", "maxContains",
         "examples", "$schema", "$id", "readOnly", "writeOnly", "deprecated",
     ]
@@ -62,13 +62,30 @@ enum SubscriptionRequestRewrite {
     private static let unsupportedStrictKeywords: Set<String> = [
         "not", "oneOf", "if", "then", "else",
         "dependentSchemas", "dependentRequired", "dependencies", "prefixItems",
+        "patternProperties", "additionalItems", "$dynamicRef", "$recursiveRef", "discriminator",
     ]
 
     private static let structuralKeywords: Set<String> = [
         "type", "properties", "required", "additionalProperties", "items", "enum", "anyOf", "$ref",
     ]
 
+    private static let allowedStrictSchemaKeys: Set<String> = [
+        "type", "properties", "required", "additionalProperties", "items",
+        "enum", "anyOf", "$ref", "$defs", "definitions", "description", "title",
+    ]
+
     private static let nullSchema: [String: Any] = ["type": "null"]
+
+    private static func sanitizedSchemaKeys(_ schema: [String: Any]) -> [String: Any] {
+        var result: [String: Any] = [:]
+        for (key, value) in schema where allowedStrictSchemaKeys.contains(key) {
+            if key == "description" || key == "title" {
+                guard value is String else { continue }
+            }
+            result[key] = value
+        }
+        return result
+    }
 
     /// Normalizes a function tool's `parameters` into OpenAI's strict JSON Schema subset and sets `"strict": true`.
     /// If a third-party schema cannot be losslessly made strict, preserves the original parameters with `"strict": false`.
@@ -97,6 +114,40 @@ enum SubscriptionRequestRewrite {
         var schema = raw
         for key in strippedSchemaKeywords { schema.removeValue(forKey: key) }
 
+        if let unevaluated = schema.removeValue(forKey: "unevaluatedProperties") {
+            guard let number = unevaluated as? NSNumber, number.isBool, !number.boolValue else { return nil }
+        }
+
+        if let constValue = schema.removeValue(forKey: "const") {
+            guard schema["enum"] == nil,
+                  constValue is String || constValue is NSNumber || constValue is NSNull
+            else { return nil }
+            schema["enum"] = [constValue]
+        }
+
+        var wantsNullable = false
+        if let nullableVal = schema.removeValue(forKey: "nullable") {
+            guard let num = nullableVal as? NSNumber, num.isBool else { return nil }
+            if num.boolValue {
+                guard !isRoot else { return nil }
+                wantsNullable = true
+            }
+        }
+
+        func finalize(_ node: [String: Any], fallbackDescription: String? = nil, fallbackTitle: String? = nil) -> [String: Any]? {
+            if wantsNullable {
+                guard let nullable = makeNullable(node, fallbackDescription: fallbackDescription, fallbackTitle: fallbackTitle) else {
+                    return nil
+                }
+                return sanitizedSchemaKeys(nullable)
+            }
+            if node["$ref"] != nil {
+                guard let ref = node["$ref"] as? String, !ref.isEmpty else { return nil }
+                return ["$ref": ref]
+            }
+            return sanitizedSchemaKeys(node)
+        }
+
         if let allOfValue = schema.removeValue(forKey: "allOf") {
             guard !isRoot,
                   let branches = allOfValue as? [[String: Any]], branches.count == 1,
@@ -104,11 +155,18 @@ enum SubscriptionRequestRewrite {
             else { return nil }
             var merged = branches[0]
             if merged["$ref"] == nil {
-                if merged["description"] == nil, let description = schema["description"] { merged["description"] = description }
-                if merged["title"] == nil, let title = schema["title"] { merged["title"] = title }
+                if merged["description"] == nil, let description = schema["description"] as? String { merged["description"] = description }
+                if merged["title"] == nil, let title = schema["title"] as? String { merged["title"] = title }
             }
-            return normalizeSchemaNode(merged, isRoot: false)
+            guard let normalized = normalizeSchemaNode(merged, isRoot: false) else { return nil }
+            return finalize(
+                normalized,
+                fallbackDescription: (schema["description"] as? String) ?? (merged["description"] as? String),
+                fallbackTitle: (schema["title"] as? String) ?? (merged["title"] as? String),
+            )
         }
+
+        schema = sanitizedSchemaKeys(schema)
 
         for defsKey in ["$defs", "definitions"] where schema[defsKey] != nil {
             guard let defs = schema[defsKey] as? [String: Any] else { return nil }
@@ -125,9 +183,14 @@ enum SubscriptionRequestRewrite {
         if schema["$ref"] != nil {
             guard !isRoot,
                   let ref = schema["$ref"] as? String, !ref.isEmpty,
+                  schema["$defs"] == nil, schema["definitions"] == nil,
                   structuralKeywords.subtracting(["$ref"]).allSatisfy({ schema[$0] == nil })
             else { return nil }
-            return ["$ref": ref]
+            return finalize(
+                ["$ref": ref],
+                fallbackDescription: schema["description"] as? String,
+                fallbackTitle: schema["title"] as? String,
+            )
         }
 
         if schema["anyOf"] != nil {
@@ -154,11 +217,16 @@ enum SubscriptionRequestRewrite {
                 }
             }
             schema["anyOf"] = normalizedBranches
-            return schema
+            return finalize(schema)
         }
 
         guard let types = resolvedTypes(for: &schema, isRoot: isRoot) else { return nil }
         if isRoot { guard types == ["object"] else { return nil } }
+
+        if !types.contains("object") {
+            schema.removeValue(forKey: "required")
+            schema.removeValue(forKey: "additionalProperties")
+        }
 
         if schema["enum"] != nil {
             guard let enumValues = schema["enum"] as? [Any], !enumValues.isEmpty,
@@ -168,7 +236,8 @@ enum SubscriptionRequestRewrite {
             let typeHasNull = types.contains("null")
             if enumHasNull || typeHasNull {
                 guard !isRoot else { return nil }
-                return nullableEnumSchema(from: schema, enumValues: enumValues, types: types)
+                guard let nullableEnum = nullableEnumSchema(from: schema, enumValues: enumValues, types: types) else { return nil }
+                return finalize(nullableEnum)
             }
             guard enumValues.allSatisfy({ matchesSchemaTypes($0, types: types) }) else { return nil }
         }
@@ -201,8 +270,8 @@ enum SubscriptionRequestRewrite {
                 var normalizedProperties: [String: Any] = [:]
                 for (key, rawPropValue) in rawProperties {
                     guard let rawProp = rawPropValue as? [String: Any] else { return nil }
-                    let rawDescription = rawProp["description"]
-                    let rawTitle = rawProp["title"]
+                    let rawDescription = rawProp["description"] as? String
+                    let rawTitle = rawProp["title"] as? String
                     guard let normalizedProp = normalizeSchemaNode(rawProp, isRoot: false) else { return nil }
                     if originalRequired.contains(key) {
                         normalizedProperties[key] = normalizedProp
@@ -210,15 +279,12 @@ enum SubscriptionRequestRewrite {
                         guard let nullableProp = makeNullable(normalizedProp, fallbackDescription: rawDescription, fallbackTitle: rawTitle) else {
                             return nil
                         }
-                        normalizedProperties[key] = nullableProp
+                        normalizedProperties[key] = sanitizedSchemaKeys(nullableProp)
                     }
                 }
                 schema["properties"] = normalizedProperties
                 schema["required"] = normalizedProperties.keys.sorted()
             }
-        } else {
-            schema.removeValue(forKey: "required")
-            schema.removeValue(forKey: "additionalProperties")
         }
 
         if types.contains("array") {
@@ -228,7 +294,7 @@ enum SubscriptionRequestRewrite {
             schema["items"] = normalizedItems
         }
 
-        return schema
+        return finalize(schema)
     }
 
     private static func resolvedTypes(for schema: inout [String: Any], isRoot: Bool) -> [String]? {
@@ -243,6 +309,7 @@ enum SubscriptionRequestRewrite {
                 guard let name = item as? String, allowedSchemaTypes.contains(name) else { return nil }
                 if !unique.contains(name) { unique.append(name) }
             }
+            guard unique.filter({ $0 != "null" }).count <= 1 else { return nil }
             schema["type"] = unique.count == 1 ? unique[0] : unique
             return unique
         }
@@ -299,27 +366,28 @@ enum SubscriptionRequestRewrite {
     }
 
     private static func nullableEnumSchema(from schema: [String: Any], enumValues: [Any], types: [String]) -> [String: Any]? {
-        var inner = schema
-        let description = inner.removeValue(forKey: "description")
-        let title = inner.removeValue(forKey: "title")
+        var inner = sanitizedSchemaKeys(schema)
+        let description = inner.removeValue(forKey: "description") as? String
+        let title = inner.removeValue(forKey: "title") as? String
         var wrapper: [String: Any] = [:]
         if let description { wrapper["description"] = description }
         if let title { wrapper["title"] = title }
 
         let nonNullValues = enumValues.filter { !($0 is NSNull) }
         if nonNullValues.isEmpty {
+            guard types.contains("null") else { return nil }
             wrapper["type"] = "null"
-            return wrapper
+            return sanitizedSchemaKeys(wrapper)
         }
         let nonNullTypes = types.filter { $0 != "null" }
         guard !nonNullTypes.isEmpty, nonNullValues.allSatisfy({ matchesSchemaTypes($0, types: nonNullTypes) }) else { return nil }
         inner["enum"] = nonNullValues
         inner["type"] = nonNullTypes.count == 1 ? nonNullTypes[0] : nonNullTypes
-        wrapper["anyOf"] = [inner, nullSchema]
-        return wrapper
+        wrapper["anyOf"] = [sanitizedSchemaKeys(inner), nullSchema]
+        return sanitizedSchemaKeys(wrapper)
     }
 
-    private static func makeNullable(_ schema: [String: Any], fallbackDescription: Any?, fallbackTitle: Any?) -> [String: Any]? {
+    private static func makeNullable(_ schema: [String: Any], fallbackDescription: String?, fallbackTitle: String?) -> [String: Any]? {
         if let enumValues = schema["enum"] as? [Any] {
             let types: [String] = if let single = schema["type"] as? String {
                 [single]
@@ -336,8 +404,8 @@ enum SubscriptionRequestRewrite {
         if schemaAllowsNull(schema) { return schema }
         if schema["$ref"] != nil {
             var wrapper: [String: Any] = ["anyOf": [schema, nullSchema]]
-            if let description = fallbackDescription as? String { wrapper["description"] = description }
-            if let title = fallbackTitle as? String { wrapper["title"] = title }
+            if let fallbackDescription { wrapper["description"] = fallbackDescription }
+            if let fallbackTitle { wrapper["title"] = fallbackTitle }
             return wrapper
         }
         var updated = schema
@@ -354,8 +422,8 @@ enum SubscriptionRequestRewrite {
             return updated
         }
         var inner = updated
-        let description = inner.removeValue(forKey: "description") ?? fallbackDescription
-        let title = inner.removeValue(forKey: "title") ?? fallbackTitle
+        let description = (inner.removeValue(forKey: "description") as? String) ?? fallbackDescription
+        let title = (inner.removeValue(forKey: "title") as? String) ?? fallbackTitle
         var wrapper: [String: Any] = ["anyOf": [inner, nullSchema]]
         if let description { wrapper["description"] = description }
         if let title { wrapper["title"] = title }

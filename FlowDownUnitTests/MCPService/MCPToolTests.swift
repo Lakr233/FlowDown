@@ -152,6 +152,30 @@ struct MCPToolStrictSchemaTests {
         #expect(filterBranches[1] == .object(["type": .string("null")]))
     }
 
+    @Test
+    func strictSchemaNormalization_stripsRequiredRefSiblingsAndResetsEmptyObjectRequired() async throws {
+        let params = try await strictParameters(for: [
+            "type": "object",
+            "properties": [
+                "item": ["$ref": "#/$defs/Item", "description": "Required item ref", "title": "Item"],
+                "empty_obj": ["type": "object", "required": ["ghost"]],
+            ],
+            "required": ["item", "empty_obj"],
+            "$defs": [
+                "Item": ["type": "object", "properties": ["id": ["type": "string"]], "required": ["id"]],
+            ],
+        ])
+
+        let item = try object(in: params, path: ["properties", "item"])
+        #expect(Set(item.keys) == ["$ref"])
+        #expect(item["$ref"] == .string("#/$defs/Item"))
+
+        let emptyObj = try object(in: params, path: ["properties", "empty_obj"])
+        #expect(emptyObj["properties"] == .object([:]))
+        #expect(emptyObj["required"] == .array([]))
+        #expect(emptyObj["additionalProperties"] == strictFalse)
+    }
+
     private func tool(for inputSchema: Value) async throws -> MCPTool {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
         return MCPTool(toolInfo: MCPToolInfo(name: "search", inputSchema: inputSchema, serverID: "strict-schema-server", serverName: "strict.example.com"), mcpService: .shared)

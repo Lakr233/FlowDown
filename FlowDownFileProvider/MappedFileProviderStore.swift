@@ -3384,6 +3384,9 @@
                 let realURL = managedModelsURL.appendingPathComponent(fileName, isDirectory: false)
                 if area.copy?.refusedSubscriptionModels[fileName] != nil { _ = try requireSubscriptionModel(fileName, in: area) }
                 let existing = DataAreaItems.status(of: realURL) == .downloaded ? try readSubscriptionModel(at: realURL).file : nil
+                if let existing, !FilesManagedModelFile.isKnownProvider(existing.provider) {
+                    throw MappedFileProviderError.unsupportedOperation("Subscription models from unknown providers cannot be modified")
+                }
                 let atMs = time(ofChangeTo: existing)
                 let imported = try FilesManagedModelFile.updating(payload, modifiedMs: atMs).encode()
                 guard !FilesManagedModelFile.hasCredentialKeys(in: imported) else {
@@ -3408,21 +3411,32 @@
                     guard let parsed = SmallFileKind.parseMarkerName($0.name) else { return false }
                     return parsed.kind == .managedModel && parsed.id.lowercased() == targetObjectId.lowercased()
                 }
+            let fileName: String
+            let targetURL: URL
             let finalFile: ManagedModelFile
             if isDeleted {
                 targetObjectId = UUID().uuidString
+                fileName = SmallFileKind.managedModel.fileName(for: targetObjectId)
+                targetURL = managedModelsURL.appendingPathComponent(fileName, isDirectory: false)
                 finalFile = FilesManagedModelFile.updating(payload, objectId: targetObjectId, modifiedMs: time(ofChangeTo: payload))
             } else {
-                finalFile = payload
+                fileName = SmallFileKind.managedModel.fileName(for: targetObjectId)
+                targetURL = managedModelsURL.appendingPathComponent(fileName, isDirectory: false)
+                if DataAreaItems.status(of: targetURL) != .missing {
+                    let existing = try readSubscriptionModel(at: targetURL).file
+                    if !FilesManagedModelFile.isKnownProvider(existing.provider) {
+                        throw MappedFileProviderError.unsupportedOperation("Subscription models from unknown providers cannot be modified")
+                    }
+                    finalFile = FilesManagedModelFile.updating(payload, modifiedMs: time(ofChangeTo: existing))
+                } else {
+                    finalFile = payload
+                }
             }
             let finalData = try finalFile.encode()
             guard !FilesManagedModelFile.hasCredentialKeys(in: finalData) else {
                 throw MappedFileProviderError.plaintextSecretsRejected
             }
 
-            let fileName = SmallFileKind.managedModel.fileName(for: targetObjectId)
-            let targetURL = managedModelsURL.appendingPathComponent(fileName, isDirectory: false)
-            if DataAreaItems.status(of: targetURL) != .missing { _ = try readSubscriptionModel(at: targetURL) }
             try DataAreaFiles.writeSmallFile(finalData, to: targetURL)
 
             return try entry(for: .subscriptionModel(fileName))

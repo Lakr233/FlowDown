@@ -73,6 +73,12 @@ final class MCPTool: ModelTool, @unchecked Sendable {
 
     private func normalizeStrictJSONSchema(_ schema: [String: AnyCodingValue]) -> [String: AnyCodingValue] {
         var schema = schema
+        if let ref = schema["$ref"],
+           ["type", "properties", "items", "enum", "anyOf", "oneOf", "allOf", "$defs", "definitions"]
+               .allSatisfy({ schema[$0] == nil })
+        {
+            return ["$ref": ref]
+        }
         if case let .array(enumValues)? = schema["enum"] {
             let enumHasNull = enumValues.contains { if case .null = $0 { true } else { false } }
             let typeHasNull: Bool = switch schema["type"] {
@@ -99,7 +105,7 @@ final class MCPTool: ModelTool, @unchecked Sendable {
             schema["required"] = .array(properties.keys.sorted().map(AnyCodingValue.string))
         } else if isObjectSchema(schema) {
             schema["properties"] = .object([:])
-            if schema["required"] == nil { schema["required"] = .array([]) }
+            schema["required"] = .array([])
         }
         if let items = schema["items"] { schema["items"] = normalizeStrictValue(items) }
         for key in ["anyOf", "oneOf", "allOf"] {

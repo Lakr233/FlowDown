@@ -62,8 +62,7 @@ public enum FilesRequestArchive {
                 return CloudModelSecretSanitizer.hasPlaintextSecrets(in: data) || (try? FilesModelPayload(data: data)) == nil
             case .editSubscriptionModel, .importSubscriptionModel:
                 let data = try Data(contentsOf: payload)
-                _ = try FilesManagedModelFile.edited(data)
-                return false
+                return (try? FilesManagedModelFile.edited(data)) == nil
             }
         } catch {
             // One that cannot be read now may be readable later.
@@ -305,8 +304,13 @@ public enum FilesRequestArchive {
             }
             if area.status(of: newURL) == .notDownloaded { return .waiting(newURL) }
             let path = SmallFileKind.managedModel.fileName(for: newId)
-            if let here = try existingSubscriptionModel(at: newURL), here.effectiveModifiedMs >= request.createdMs {
-                return .done(path: path, conversationId: nil)
+            if let here = try existingSubscriptionModel(at: newURL) {
+                guard FilesManagedModelFile.isKnownProvider(here.provider) else {
+                    throw FilesChangeError.invalidDocument("unknown subscription provider")
+                }
+                if here.effectiveModifiedMs >= request.createdMs {
+                    return .done(path: path, conversationId: nil)
+                }
             }
             let edited = try FilesManagedModelFile.edited(Data(contentsOf: payload))
             let updated = FilesManagedModelFile.updating(edited, objectId: newId, modifiedMs: request.createdMs)
@@ -335,6 +339,9 @@ public enum FilesRequestArchive {
         if area.status(of: url) == .notDownloaded { return .waiting(url) }
 
         if let existing = try existingSubscriptionModel(at: url) {
+            guard FilesManagedModelFile.isKnownProvider(existing.provider) else {
+                throw FilesChangeError.invalidDocument("unknown subscription provider")
+            }
             guard existing.effectiveModifiedMs < request.createdMs || request.createdMs == .max else {
                 return .superseded("the subscription model here is as new, or newer")
             }
