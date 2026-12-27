@@ -226,7 +226,9 @@ public enum FDConvDisplayRows {
     /// An attachment row in memory, never saved.
     public static func makeAttachment(
         id: String, messageId: String, type: String, name: String, previewImageData: Data, imageRepresentation: Data,
-        representedDocument: String, storageSuffix: String, creation: Date
+        representedDocument: String, storageSuffix: String, creation: Date,
+        conversationFile: String? = nil, isTruncated: Bool = false, totalLines: Int? = nil,
+        totalCharacters: Int? = nil, originalByteCount: Int64? = nil
     ) -> Attachment {
         let attachment = Attachment(deviceId: Storage.deviceId)
         attachment.objectId = id
@@ -239,6 +241,11 @@ public enum FDConvDisplayRows {
         attachment.storageSuffix = storageSuffix
         attachment.creation = creation
         attachment.modified = creation
+        attachment.conversationFile = conversationFile
+        attachment.isTruncated = isTruncated
+        attachment.totalLines = totalLines
+        attachment.totalCharacters = totalCharacters
+        attachment.originalByteCount = originalByteCount
         return attachment
     }
 
@@ -364,7 +371,12 @@ public enum FDConvDisplayRows {
                 previewImageData: fd.preview.flatMap(data) ?? Data(),
                 imageRepresentation: type == "text" ? Data() : file,
                 representedDocument: type == "text" ? String(decoding: file, as: UTF8.self) : (fd.description ?? ""),
-                storageSuffix: fd.storageSuffix ?? "", creation: creation
+                storageSuffix: fd.storageSuffix ?? "", creation: creation,
+                conversationFile: fd.conversationFile.flatMap { $0.isEmpty ? nil : $0 },
+                isTruncated: fd.truncated ?? false,
+                totalLines: fd.totalLines,
+                totalCharacters: fd.totalCharacters,
+                originalByteCount: fd.bytes
             )
         }
     }

@@ -302,12 +302,20 @@ final class FileProviderExtension: NSFileProviderExtension {
     }
 
     private static func signalChanges(in identifiers: [NSFileProviderItemIdentifier], manager: NSFileProviderManager) {
-        for identifier in Set(identifiers) {
-            manager.signalEnumerator(for: identifier) { _ in }
-            // The folder that shows what is in the conversation.
-            if case let .conversationPackage(path) = MappedItemID.parse(identifier) {
-                manager.signalEnumerator(for: MappedItemID.conversationFolder(path).itemIdentifier) { _ in }
+        var signaled = Set(identifiers)
+        for identifier in identifiers {
+            switch MappedItemID.parse(identifier) {
+            case let .conversationPackage(path):
+                signaled.insert(MappedItemID.conversationFolder(path).itemIdentifier)
+            case let .conversationUserFile(package, _):
+                signaled.insert(MappedItemID.conversationFolder(package).itemIdentifier)
+                signaled.insert(MappedItemID.conversationPackage(package).itemIdentifier)
+            default:
+                break
             }
+        }
+        for identifier in signaled {
+            manager.signalEnumerator(for: identifier) { _ in }
         }
         manager.signalEnumerator(for: .workingSet) { _ in }
     }

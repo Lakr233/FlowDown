@@ -11,13 +11,16 @@ public struct ConversationAttachmentReference: Equatable, Sendable {
     public let bytes: Int64?
     /// When its message was made.
     public let timestampMs: Int64?
+    /// Relative path in `files/` when the full original is stored in the conversation folder.
+    public let conversationFile: String?
 
-    public init(file: String, name: String? = nil, isPicture: Bool = false, bytes: Int64? = nil, timestampMs: Int64? = nil) {
+    public init(file: String, name: String? = nil, isPicture: Bool = false, bytes: Int64? = nil, timestampMs: Int64? = nil, conversationFile: String? = nil) {
         self.file = file
         self.name = name
         self.isPicture = isPicture
         self.bytes = bytes
         self.timestampMs = timestampMs
+        self.conversationFile = conversationFile
     }
 
     /// The pictures and files of all messages in a conversation file, in the file's order, each once. Not those of a
@@ -41,7 +44,7 @@ public struct ConversationAttachmentReference: Equatable, Sendable {
             }
         }
         var known: Set<[String?]> = []
-        return order.flatMap { byRecord[$0] ?? [] }.filter { known.insert([$0.file, $0.name]).inserted }
+        return order.flatMap { byRecord[$0] ?? [] }.filter { known.insert([$0.file, $0.name, $0.conversationFile]).inserted }
     }
 
     private static func references(in line: ConversationLine) -> [ConversationAttachmentReference] {
@@ -53,6 +56,7 @@ public struct ConversationAttachmentReference: Equatable, Sendable {
             return ConversationAttachmentReference(
                 file: file, name: fd["name"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }, isPicture: block["type"]?.stringValue == "image",
                 bytes: fd["bytes"]?.int64Value, timestampMs: line.timestampMilliseconds,
+                conversationFile: fd["conversationFile"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 },
             )
         }
     }

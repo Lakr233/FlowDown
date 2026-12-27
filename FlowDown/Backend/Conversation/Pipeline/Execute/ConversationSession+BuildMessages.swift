@@ -180,6 +180,7 @@ extension ConversationSession {
         rows: [Message]? = nil,
         contextPlacement: ConversationSystemPromptBuilder.ContextPlacement = .finalUserMessage,
         includeDynamicSystemInfo: Bool = ModelManager.shared.includeDynamicSystemInfo,
+        hasScriptTool: Bool = false,
     ) async {
         let stored = rows ?? messages
         let groups = toolCallGroups(in: stored)
@@ -193,7 +194,13 @@ extension ConversationSession {
             case .system:
                 if !message.document.isEmpty { requestMessages.append(.system(content: .text(message.document))) }
             case .user:
-                requestMessages.append(contentsOf: await makeMessageFromAttachments(attachments(for: message.objectId).compactMap(\.editorAttachment), modelCapabilities: modelCapabilities))
+                requestMessages.append(
+                    contentsOf: await makeMessageFromAttachments(
+                        attachments(for: message.objectId).compactMap(\.editorAttachment),
+                        modelCapabilities: modelCapabilities,
+                        hasScriptTool: hasScriptTool,
+                    ),
+                )
                 if !message.document.isEmpty {
                     let timestamp = (includeDynamicSystemInfo && contextPlacement == .finalUserMessage) ? promptTimestamp(of: message) : nil
                     requestMessages.append(.user(content: .text(ConversationSystemPromptBuilder.userMessageText(message.document, timestamp: timestamp))))
@@ -443,28 +450,75 @@ extension ConversationSession {
         return ToolCallArgumentRepair.normalize(request: request, using: definition.map { [$0] })
     }
 
-    func makeMessageFromAttachments(_ attachments: [RichEditorView.Object.Attachment], modelCapabilities: Set<ModelCapabilities>) async -> [ChatRequestBody.Message] {
-        await ConversationAttachmentRenderer.messages(for: attachments, modelCapabilities: modelCapabilities)
+    func makeMessageFromAttachments(
+        _ attachments: [RichEditorView.Object.Attachment],
+        modelCapabilities: Set<ModelCapabilities>,
+        hasScriptTool: Bool = false,
+    ) async -> [ChatRequestBody.Message] {
+        await ConversationAttachmentRenderer.messages(
+            for: attachments,
+            modelCapabilities: modelCapabilities,
+            hasScriptTool: hasScriptTool,
+        )
     }
 }
 
 /// How each attachment goes into a request: one user message per attachment, or nothing. Shared by the session and the
 /// kwwk bridge (`KWWKProjectionBridge`), so both send the same bytes.
 enum ConversationAttachmentRenderer {
-    static func messages(for attachments: [RichEditorView.Object.Attachment], modelCapabilities: Set<ModelCapabilities>) async -> [ChatRequestBody.Message] {
+    static func messages(
+        for attachments: [RichEditorView.Object.Attachment],
+        modelCapabilities: Set<ModelCapabilities>,
+        hasScriptTool: Bool = false,
+    ) async -> [ChatRequestBody.Message] {
         let supportsVision = modelCapabilities.contains(.visual)
         let supportsAudio = modelCapabilities.contains(.auditory)
         var result: [ChatRequestBody.Message] = []
         for attach in attachments {
-            if let rendered = await message(for: attach, supportsVision: supportsVision, supportsAudio: supportsAudio) { result.append(rendered) }
+            if let rendered = await message(
+                for: attach,
+                supportsVision: supportsVision,
+                supportsAudio: supportsAudio,
+                hasScriptTool: hasScriptTool,
+            ) {
+                result.append(rendered)
+            }
         }
         return result
     }
 
-    static func message(for attachment: RichEditorView.Object.Attachment, supportsVision: Bool, supportsAudio: Bool) async -> ChatRequestBody.Message? {
+    static func formattedTextAttachment(_ attachment: RichEditorView.Object.Attachment, hasScriptTool: Bool) -> String {
+        guard attachment.isTruncated else {
+            return "[\(attachment.name)]\n\(attachment.textRepresentation)"
+        }
+        let totalLines = attachment.totalLines ?? LargeTextAttachmentProcessor.countLines(in: attachment.textRepresentation)
+        let totalCharacters = attachment.totalCharacters ?? attachment.textRepresentation.count
+        let prefix = "This text attachment exceeds the inline limit (200 lines or 65,535 characters): total \(totalLines) lines, \(totalCharacters) characters. Only the beginning and end are shown below."
+        let header: String
+        if let file = attachment.conversationFile, !file.isEmpty {
+            if hasScriptTool {
+                let escapedFile = file
+                    .replacingOccurrences(of: "\\", with: "\\\\")
+                    .replacingOccurrences(of: "\"", with: "\\\"")
+                header = "[\(prefix) The full file is saved in the current conversation folder as \"\(file)\". Use flowdown_script with Chat.readFile(\"\(escapedFile)\", {startLine, lineCount}) or Chat.listFiles() to read or search the rest of the file.]"
+            } else {
+                header = "[\(prefix) The full file is saved in the current conversation folder as \"\(file)\", but Advanced Features is not enabled for this request, so the rest of the file cannot be read.]"
+            }
+        } else {
+            header = "[\(prefix) The full file is not available in the conversation folder, so the rest of the file cannot be read.]"
+        }
+        return "[\(attachment.name)]\n\(header)\n\n\(attachment.textRepresentation)"
+    }
+
+    static func message(
+        for attachment: RichEditorView.Object.Attachment,
+        supportsVision: Bool,
+        supportsAudio: Bool,
+        hasScriptTool: Bool = false,
+    ) async -> ChatRequestBody.Message? {
         func namedText(_ body: String) -> String { "[\(attachment.name)]\n\(body)" }
         switch attachment.type {
-        case .text: return .user(content: .text(namedText(attachment.textRepresentation)))
+        case .text: return .user(content: .text(formattedTextAttachment(attachment, hasScriptTool: hasScriptTool)))
         case .image:
             guard supportsVision else {
                 guard !attachment.textRepresentation.isEmpty else {

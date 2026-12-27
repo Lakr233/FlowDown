@@ -14,6 +14,7 @@ struct MessageAttachmentMenuContext {
     /// Without it the menu does not offer it.
     var onAddToInput: (@MainActor (AttachmentsBar.Item) -> Void)?
     var findFile: (@MainActor (AttachmentsBar.Item) async -> FDConvSession.LateAttachment)?
+    var resolveConversationFile: (@MainActor (AttachmentsBar.Item) async -> FDConvSession.ConversationFileResolution)? = nil
     var viewControllerProvider: @MainActor () -> UIViewController?
 
     /// Gives `body` the attachment with its file. One the rows show without its file is looked for first; while that is in
@@ -246,16 +247,116 @@ enum MessageMenuExecutor {
     // MARK: - Message Row Actions
 
     /// Takes a sent message back into the composer, in place of what is there.
-    private static func redoEditing(_ messageID: Message.ID, of session: ConversationSession, in editor: RichEditorView) {
+    private static func redoEditing(
+        _ messageID: Message.ID,
+        of session: ConversationSession,
+        in editor: RichEditorView,
+        presenter: (@MainActor () -> UIViewController?)? = nil,
+    ) {
         guard !isSessionReadOnly(session), let message = session.message(for: messageID) else { return }
-        let attachments = session.attachments(for: messageID).compactMap(\.editorAttachment).map {
-            RichEditorView.Object.Attachment(
-                type: $0.type,
-                name: $0.name,
-                previewImage: $0.previewImage,
-                imageRepresentation: $0.imageRepresentation,
-                textRepresentation: $0.textRepresentation,
-                storageSuffix: $0.storageSuffix,
+        let rawAttachments = session.attachments(for: messageID).compactMap(\.editorAttachment)
+        let hasTruncated = rawAttachments.contains { $0.type == .text && $0.isTruncated }
+        if hasTruncated {
+            let composerID = editor.storage.id
+            Task { @MainActor [weak editor] in
+                var resolvedStaged: [RichEditorView.Object.Attachment.ID: String?] = [:]
+                var hasUndownloaded = false
+                for item in rawAttachments where item.type == .text && item.isTruncated {
+                    let resolution: FDConvSession.ConversationFileResolution = if let engine = session.engine {
+                        await engine.resolveConversationFile(for: item)
+                    } else {
+                        .missing
+                    }
+                    switch resolution {
+                    case let .available(url):
+                        let staged = await Task.detached(priority: .userInitiated) {
+                            try? LargeTextAttachmentStaging.stageCopy(of: url, preferredName: item.name)
+                        }.value
+                        resolvedStaged[item.id] = staged
+                    case .notDownloaded:
+                        hasUndownloaded = true
+                    case .missing:
+                        let staged = await Task.detached(priority: .userInitiated) { () -> String? in
+                            guard let existing = LargeTextAttachmentStaging.existingFileURL(for: item.stagedFileName) else { return nil }
+                            return try? LargeTextAttachmentStaging.stageCopy(of: existing, preferredName: item.name)
+                        }.value
+                        resolvedStaged[item.id] = staged
+                    }
+                }
+                let cleanupStaged = {
+                    LargeTextAttachmentStaging.removeIfUnreferenced(resolvedStaged.values.compactMap { $0 })
+                }
+                guard !hasUndownloaded else {
+                    cleanupStaged()
+                    (presenter?() ?? editor?.parentViewController)?.presentSimpleAlert(
+                        title: "Downloading Conversation",
+                        message: "This conversation is downloading from iCloud. Please try again shortly.",
+                    )
+                    return
+                }
+                guard let editor, editor.storage.id == composerID,
+                      !isSessionReadOnly(session),
+                      session.message(for: messageID) != nil
+                else {
+                    cleanupStaged()
+                    return
+                }
+                finishRedoEditing(
+                    messageID: messageID,
+                    message: message,
+                    rawAttachments: rawAttachments,
+                    resolvedStaged: resolvedStaged,
+                    of: session,
+                    in: editor,
+                )
+            }
+            return
+        }
+        finishRedoEditing(
+            messageID: messageID,
+            message: message,
+            rawAttachments: rawAttachments,
+            resolvedStaged: [:],
+            of: session,
+            in: editor,
+        )
+    }
+
+    private static func finishRedoEditing(
+        messageID: Message.ID,
+        message: Message,
+        rawAttachments: [RichEditorView.Object.Attachment],
+        resolvedStaged: [RichEditorView.Object.Attachment.ID: String?],
+        of session: ConversationSession,
+        in editor: RichEditorView,
+    ) {
+        guard !isSessionReadOnly(session) else { return }
+        let attachments = rawAttachments.map { item -> RichEditorView.Object.Attachment in
+            if item.type == .text, item.isTruncated {
+                let stagedName = resolvedStaged[item.id] ?? nil
+                let preservedConversationFile: String? = stagedName != nil ? item.conversationFile : nil
+                return RichEditorView.Object.Attachment(
+                    type: .text,
+                    name: item.name,
+                    previewImage: item.previewImage,
+                    imageRepresentation: Data(),
+                    textRepresentation: item.textRepresentation,
+                    storageSuffix: item.storageSuffix,
+                    isTruncated: true,
+                    totalLines: item.totalLines,
+                    totalCharacters: item.totalCharacters,
+                    originalByteCount: item.originalByteCount,
+                    stagedFileName: stagedName,
+                    conversationFile: preservedConversationFile,
+                )
+            }
+            return RichEditorView.Object.Attachment(
+                type: item.type,
+                name: item.name,
+                previewImage: item.previewImage,
+                imageRepresentation: item.imageRepresentation,
+                textRepresentation: item.textRepresentation,
+                storageSuffix: item.storageSuffix,
             )
         }
         // A send that waits for those photos was for the draft that goes now.
@@ -264,6 +365,9 @@ enum MessageMenuExecutor {
         editor.refill(withText: message.document, attachments: attachments)
         session.noteResending(messageID)
         session.deleteCurrentAndAfter(messageIdentifier: messageID)
+        if attachments.contains(where: \.hasReadableFullTextOriginal) {
+            editor.scheduleLargeTextToolAlertIfNeeded()
+        }
         Task { @MainActor in editor.focus() }
     }
 
@@ -288,7 +392,8 @@ enum MessageMenuExecutor {
                   session.message(for: ref.id) != nil,
                   let editor = listView.findRichEditor()
             else { return }
-            guard editor.hasUnsentContent else { return redoEditing(ref.id, of: session, in: editor) }
+            let presenter: @MainActor () -> UIViewController? = { [weak listView] in listView?.parentViewController }
+            guard editor.hasUnsentContent else { return redoEditing(ref.id, of: session, in: editor, presenter: presenter) }
             let composer = editor.storage.id
             listView.messageMenuHost.presentConfirmation(
                 MenuConfirmation(
@@ -299,7 +404,7 @@ enum MessageMenuExecutor {
             ) { [weak editor] in
                 // A link or a Shortcut may have opened another conversation behind the question.
                 guard let editor, editor.storage.id == composer else { return }
-                redoEditing(ref.id, of: session, in: editor)
+                redoEditing(ref.id, of: session, in: editor, presenter: presenter)
             }
 
         case .copyMessage:
@@ -427,15 +532,50 @@ enum MessageMenuExecutor {
             Indicator.present(title: "Copied", preset: .done, referencingView: anchorView)
 
         case .shareAttachment:
-            guard let anchor = anchorView ?? context.viewControllerProvider()?.view,
-                  let file = exportFile(for: attachment)
-            else { return }
-            DisposableExporter.make(files: [file], title: "Share")?
+            guard let anchor = anchorView ?? context.viewControllerProvider()?.view else { return }
+            if attachment.type == .text, attachment.isTruncated, let resolve = context.resolveConversationFile {
+                Task { @MainActor [weak anchor] in
+                    guard let anchor else { return }
+                    switch await resolve(attachment) {
+                    case let .available(url):
+                        Self.shareExporter(for: attachment, fullFileURL: url)?.run(anchor: anchor, mode: .text)
+                    case .notDownloaded:
+                        context.viewControllerProvider()?.presentSimpleAlert(
+                            title: "Downloading Conversation",
+                            message: "This conversation is downloading from iCloud. Please try again shortly.",
+                        )
+                    case .missing:
+                        let fallback = LargeTextAttachmentStaging.existingFileURL(for: attachment.stagedFileName)
+                        Self.shareExporter(for: attachment, fullFileURL: fallback)?.run(anchor: anchor, mode: .text)
+                    }
+                }
+                return
+            }
+            Self.shareExporter(for: attachment, fullFileURL: LargeTextAttachmentStaging.existingFileURL(for: attachment.stagedFileName))?
                 .run(anchor: anchor, mode: .text)
 
         case .exportAttachment:
             guard let anchor = anchorView ?? context.viewControllerProvider()?.view else { return }
-            exporter(for: attachment)?.run(anchor: anchor, mode: .file)
+            if attachment.type == .text, attachment.isTruncated, let resolve = context.resolveConversationFile {
+                Task { @MainActor [weak anchor] in
+                    guard let anchor else { return }
+                    switch await resolve(attachment) {
+                    case let .available(url):
+                        Self.exporter(for: attachment, fullFileURL: url)?.run(anchor: anchor, mode: .file)
+                    case .notDownloaded:
+                        context.viewControllerProvider()?.presentSimpleAlert(
+                            title: "Downloading Conversation",
+                            message: "This conversation is downloading from iCloud. Please try again shortly.",
+                        )
+                    case .missing:
+                        let fallback = LargeTextAttachmentStaging.existingFileURL(for: attachment.stagedFileName)
+                        Self.exporter(for: attachment, fullFileURL: fallback)?.run(anchor: anchor, mode: .file)
+                    }
+                }
+                return
+            }
+            exporter(for: attachment, fullFileURL: LargeTextAttachmentStaging.existingFileURL(for: attachment.stagedFileName))?
+                .run(anchor: anchor, mode: .file)
 
         case .addAttachmentToInput:
             guard !context.isFailedMigrationReadOnly else { return }
@@ -447,8 +587,31 @@ enum MessageMenuExecutor {
     }
 
     /// Saves the file where the user picks, and nowhere else: no copy in Exports.
-    static func exporter(for attachment: AttachmentsBar.Item) -> DisposableExporter? {
-        exportFile(for: attachment).flatMap { DisposableExporter.make(files: [$0], title: "Export Document", keepsPublicCopy: false) }
+    static func exporter(for attachment: AttachmentsBar.Item, fullFileURL: URL? = nil) -> DisposableExporter? {
+        if attachment.type == .text, attachment.isTruncated, let fullFileURL,
+           let streaming = DisposableExporter.make(
+               copyingFileAt: fullFileURL,
+               displayName: attachment.name,
+               title: "Export Document",
+               keepsPublicCopy: false,
+           )
+        {
+            return streaming
+        }
+        return exportFile(for: attachment).flatMap { DisposableExporter.make(files: [$0], title: "Export Document", keepsPublicCopy: false) }
+    }
+
+    static func shareExporter(for attachment: AttachmentsBar.Item, fullFileURL: URL? = nil) -> DisposableExporter? {
+        if attachment.type == .text, attachment.isTruncated, let fullFileURL,
+           let streaming = DisposableExporter.make(
+               copyingFileAt: fullFileURL,
+               displayName: attachment.name,
+               title: "Share",
+           )
+        {
+            return streaming
+        }
+        return exportFile(for: attachment).flatMap { DisposableExporter.make(files: [$0], title: "Share") }
     }
 
     // MARK: - Trace Search Source Actions
@@ -502,10 +665,15 @@ enum MessageMenuExecutor {
 
         case .text:
             let data = Data(item.textRepresentation.utf8)
-            let nameExt = URL(fileURLWithPath: item.name).pathExtension
-            let suffixExt = URL(fileURLWithPath: item.storageSuffix).pathExtension
-            // A file the model wrote (no suffix of its own) keeps its name, such as Makefile.
-            let ext = !nameExt.isEmpty || item.storageSuffix.isEmpty ? nameExt : (!suffixExt.isEmpty ? suffixExt : "txt")
+            let rawNameExt = (item.name as NSString).pathExtension
+            let ext: String
+            if rawNameExt.isEmpty, item.storageSuffix.isEmpty {
+                // A file the model wrote (no suffix of its own) keeps its name, such as Makefile.
+                ext = ""
+            } else {
+                ext = RichEditorView.Object.Attachment.validatedStorageExtension(from: item.name)
+                    ?? RichEditorView.Object.Attachment.sanitizedStorageExtension(from: item.storageSuffix, fallback: "txt")
+            }
             let name = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
             return (data, name.isEmpty ? "Attachment" : name, ext)
         }

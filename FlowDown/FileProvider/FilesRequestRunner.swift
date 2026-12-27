@@ -98,6 +98,16 @@ final class FilesRequestRunner: @unchecked Sendable {
         state.withLockUnchecked { $0.permit }?.takeBack()
     }
 
+    /// Drains any pending File Provider requests (O(1) no-op when not in iCloud mode or when no requests wait).
+    /// Returns true if all pending requests were processed within `limit`, false if timed out.
+    @discardableResult
+    func drainPendingRequests(waitingAtMost limit: TimeInterval = 5) async -> Bool {
+        guard let target = FilesCopyKeeper.shared.target else { return true }
+        guard !target.requests.names().isEmpty else { return true }
+        let permit = Permit()
+        return await Self.wait(atMost: limit) { [self] in await run(whileSwitching: false, permit) }
+    }
+
     /// Another account may be coming. What is under way writes nothing any more; the rest goes on once that is settled.
     func stop() {
         state.withLockUnchecked { $0.permit }?.takeBack()
@@ -311,10 +321,26 @@ final class FilesRequestRunner: @unchecked Sendable {
     private static func keepAside(_ payload: URL, of request: FilesRequest) -> Bool {
         guard FileManager.default.fileExists(atPath: payload.path) else { return true }
         guard let containerURL = FDConvDataArea.fileProviderContainerURLProvider() else { return false }
+        let leafName: String = if request.action.isConversationFile, let subpath = request.subpath, !subpath.isEmpty {
+            {
+                let raw = (subpath as NSString).lastPathComponent
+                return (raw.isEmpty || raw == "." || raw == ".." || raw == "/") ? "file" : raw
+            }()
+        } else {
+            (request.path as NSString).lastPathComponent
+        }
+        let secretStripping: FilesUnsavedFolder.SecretStrippingMode = if request.action.isModel {
+            .model
+        } else if request.action.isSubscriptionModel {
+            .subscriptionModel
+        } else {
+            .none
+        }
         do {
             try FilesUnsavedFolder.keep(
-                payload, as: (request.path as NSString).lastPathComponent, atMs: request.createdMs,
+                payload, as: leafName, atMs: request.createdMs,
                 stateFolder: FileProviderBridgeContract.stateDirectoryURL(containerURL: containerURL),
+                secretStripping: secretStripping,
             )
             return true
         } catch {

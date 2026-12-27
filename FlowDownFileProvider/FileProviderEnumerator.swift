@@ -45,7 +45,14 @@
         private let watcherLock = NSLock()
         private var onChange: (() -> Void)?
         private let kept = OSAllocatedUnfairLock(uncheckedState: Kept())
-        private var watcher: (url: URL, source: DispatchSourceFileSystemObject)?
+        private struct Watcher {
+            let url: URL
+            let dev: dev_t
+            let ino: ino_t
+            let source: DispatchSourceFileSystemObject
+        }
+
+        private var watcher: Watcher?
 
         init(
             scope: Scope,
@@ -211,20 +218,52 @@
             }
             let url = mappedStore.watchableURL(for: identifier)
             watcherLock.withLock {
-                guard let onChange, watcher?.url != url else { return }
-                watcher?.source.cancel()
-                watcher = nil
-                guard let url else { return }
+                guard let onChange else { return }
+                var info = stat()
+                let hasIdentity = url.map { stat($0.path, &info) == 0 } ?? false
+                if let current = watcher {
+                    if let url, hasIdentity, current.url == url, current.dev == info.st_dev, current.ino == info.st_ino {
+                        return
+                    }
+                    if url == nil {
+                        current.source.cancel()
+                        watcher = nil
+                        return
+                    }
+                    current.source.cancel()
+                    watcher = nil
+                }
+                guard let url, hasIdentity else { return }
                 let descriptor = open(url.path, O_EVTONLY)
                 guard descriptor >= 0 else { return }
+                var fdInfo = stat()
+                let dev: dev_t
+                let ino: ino_t
+                if fstat(descriptor, &fdInfo) == 0 {
+                    dev = fdInfo.st_dev
+                    ino = fdInfo.st_ino
+                } else {
+                    dev = info.st_dev
+                    ino = info.st_ino
+                }
                 let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: descriptor, eventMask: mask, queue: .global(qos: .utility))
-                source.setEventHandler { [kept] in
+                source.setEventHandler { [weak self, kept] in
                     kept.withLockUnchecked { $0.dropShared() }
+                    let events = source.data
+                    if events.contains(.delete) || events.contains(.rename), let self {
+                        self.watcherLock.withLock {
+                            if self.watcher?.source === source {
+                                self.watcher?.source.cancel()
+                                self.watcher = nil
+                            }
+                        }
+                        self.updateWatcher()
+                    }
                     onChange()
                 }
                 source.setCancelHandler { close(descriptor) }
                 source.resume()
-                watcher = (url, source)
+                watcher = Watcher(url: url, dev: dev, ino: ino, source: source)
             }
         }
 

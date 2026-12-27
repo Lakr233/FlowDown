@@ -719,6 +719,29 @@ struct AttachmentCleanupTests {
         }
     }
 
+    @Test
+    func `cleanup still removes expired attachments when files directory exists and never touches files`() throws {
+        try Self.withLocal("cleanup-with-files") { place in
+            try place.write([Self.message("a", [Self.block(Self.one)]), Self.message("b", ms: 2, [Self.block(Self.two)])], [Self.one, Self.two])
+            let filesDir = ConversationPackage.filesURL(package: place.package)
+            try FileManager.default.createDirectory(at: filesDir.appendingPathComponent("sub", isDirectory: true), withIntermediateDirectories: true)
+            let userDoc = filesDir.appendingPathComponent("user-notes.txt")
+            let hexNamedUserFile = filesDir.appendingPathComponent(Self.name(Self.one))
+            let nestedDoc = filesDir.appendingPathComponent("sub/report.csv")
+            try Data("keep-me".utf8).write(to: userDoc)
+            try Data("keep-hex-named".utf8).write(to: hexNamedUserFile)
+            try Data("keep-nested".utf8).write(to: nestedDoc)
+
+            try place.erase(["a"], at: Self.now())
+            try place.index(at: Self.now())
+
+            #expect(place.files == [Self.name(Self.two)], "expired attachment in attachments/ must still be cleaned")
+            #expect(try Data(contentsOf: userDoc) == Data("keep-me".utf8))
+            #expect(try Data(contentsOf: hexNamedUserFile) == Data("keep-hex-named".utf8))
+            #expect(try Data(contentsOf: nestedDoc) == Data("keep-nested".utf8))
+        }
+    }
+
     // MARK: The App
 
     @Test

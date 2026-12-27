@@ -828,4 +828,64 @@ struct MenuStage3MessagesTests {
         editor.handleDroppedText(String(repeating: "x", count: 600))
         #expect(editor.attachmentsBar.attachments.count == 2)
     }
+
+    @Test
+    func textExportAndReImportSanitizePDFAndOverlongDottedExtensions() throws {
+        // 1. Non-truncated PDF text extracts export as `.txt` (never `.pdf`), regardless of storageSuffix.
+        let pdfWithTxtSuffix = AttachmentsBar.Item(
+            type: .text,
+            name: "manual.pdf",
+            textRepresentation: "Extracted PDF text",
+            storageSuffix: "stored.txt",
+        )
+        let pdfWithLegacySuffix = AttachmentsBar.Item(
+            type: .text,
+            name: "manual.pdf",
+            textRepresentation: "Extracted PDF text",
+            storageSuffix: "legacy.pdf",
+        )
+        let pdfWithoutSuffix = AttachmentsBar.Item(
+            type: .text,
+            name: "manual.pdf",
+            textRepresentation: "Extracted PDF text",
+            storageSuffix: "",
+        )
+        for item in [pdfWithTxtSuffix, pdfWithLegacySuffix, pdfWithoutSuffix] {
+            let exported = try #require(MessageMenuExecutor.exportFile(for: item))
+            #expect(exported.pathExtension == "txt")
+            #expect(DisposableExporter.make(files: [exported], title: "Export Document", keepsPublicCopy: false) != nil)
+        }
+
+        // Model-written extensionless file (e.g. Makefile) still preserves empty extension, and long dotted title exports as `.txt`.
+        let makefile = AttachmentsBar.Item(type: .text, name: "Makefile", textRepresentation: "all:", storageSuffix: "")
+        #expect(MessageMenuExecutor.exportFile(for: makefile)?.pathExtension == "")
+
+        let longDottedTitle = "FlowDown 6.0.5 Release Notes - " + String(repeating: "details", count: 40)
+        let webAttachment = AttachmentsBar.Item(
+            type: .text,
+            name: longDottedTitle,
+            textRepresentation: "Scrubbed web article text",
+            storageSuffix: "web.txt",
+        )
+        let exportedWeb = try #require(MessageMenuExecutor.exportFile(for: webAttachment))
+        #expect(exportedWeb.pathExtension == "txt")
+        #expect(DisposableExporter.make(files: [exportedWeb], title: "Share") != nil)
+
+        // 2. Re-adding a long dotted-title web-scrubbed text attachment (or PDF text extract) to input succeeds without ENAMETOOLONG.
+        try withTemporaryStorage { storage in
+            let spy = Stage3EditorDelegateSpy()
+            let editor = RichEditorView()
+            editor.delegate = spy
+            editor.storage = storage
+
+            let importedWeb = try #require(editor.importMessageAttachment(webAttachment))
+            #expect(importedWeb.storageSuffix.hasSuffix(".txt"))
+            #expect(importedWeb.storageSuffix.utf8.count <= 255)
+            #expect(FileManager.default.fileExists(atPath: storage.absoluteURL(importedWeb.storageSuffix).path))
+
+            let importedPDF = try #require(editor.importMessageAttachment(pdfWithLegacySuffix))
+            #expect(importedPDF.storageSuffix.hasSuffix(".txt"))
+            #expect(FileManager.default.fileExists(atPath: storage.absoluteURL(importedPDF.storageSuffix).path))
+        }
+    }
 }

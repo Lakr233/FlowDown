@@ -88712,6 +88712,474 @@
           }
         }
       }
+    },
+    "Cannot Read Full File" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cannot Read Full File"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vollständige Datei kann nicht gelesen werden"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se puede leer el archivo completo"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Impossible de lire le fichier complet"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ファイル全体を読み取れません"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "전체 파일을 읽을 수 없습니다"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法读取完整文件"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法讀取完整檔案"
+          }
+        }
+      }
+    },
+    "Tools and Advanced Features are off, so the model cannot read the full file. Inline text attachments are limited to 200 lines or 65,535 characters. Only the beginning and end will be sent, and the full file will be saved in this conversation's folder." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tools and Advanced Features are off, so the model cannot read the full file. Inline text attachments are limited to 200 lines or 65,535 characters. Only the beginning and end will be sent, and the full file will be saved in this conversation's folder."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "„Tools“ und „Erweiterte Funktionen“ sind deaktiviert, daher kann das Modell die vollständige Datei nicht lesen. Direkt angehängter Text ist auf 200 Zeilen oder 65.535 Zeichen begrenzt. Es werden nur Anfang und Ende gesendet, und die vollständige Datei wird im Ordner dieser Unterhaltung gespeichert."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "«Herramientas» y «Funciones avanzadas» están desactivadas, por lo que el modelo no puede leer el archivo completo. Los archivos de texto adjuntos directamente tienen un límite de 200 líneas o 65.535 caracteres. Solo se enviarán el principio y el final, y el archivo completo se guardará en la carpeta de esta conversación."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "« Outils » et « Fonctionnalités avancées » sont désactivés, le modèle ne peut donc pas lire le fichier complet. Les pièces jointes texte intégrées sont limitées à 200 lignes ou 65\u00a0535 caractères. Seuls le début et la fin seront envoyés, et le fichier complet sera enregistré dans le dossier de cette conversation."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "「ツール」と「高度な機能」がオフになっているため、モデルはファイル全体を読み取れません。直接添付できるテキストの上限は 200 行または 65,535 文字です。送信時には先頭と末尾のみが含まれ、元のファイル全体はこの会話のフォルダに保存されます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "“도구”와 “고급 기능”이 꺼져 있어 모델이 전체 파일을 읽을 수 없습니다. 직접 첨부하는 텍스트는 최대 200줄 또는 65,535자로 제한됩니다. 전송 시 시작과 끝부분만 포함되며, 전체 파일은 이 대화 폴더에 저장됩니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "当前未开启「工具」和「复杂功能」，模型无法读取完整文件。直接附加的文本上限为 200 行或 65,535 字，发送时仅会包含开头与结尾部分，完整文件将保存在当前对话文件夹中。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "目前未開啟「工具」與「進階功能」，模型無法讀取完整檔案。直接附加的文字上限為 200 行或 65,535 字，傳送時僅會包含開頭與結尾部分，完整檔案將儲存在目前對話資料夾中。"
+          }
+        }
+      }
+    },
+    "Tools are off, so the model cannot read the full file. Inline text attachments are limited to 200 lines or 65,535 characters. Only the beginning and end will be sent, and the full file will be saved in this conversation's folder." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tools are off, so the model cannot read the full file. Inline text attachments are limited to 200 lines or 65,535 characters. Only the beginning and end will be sent, and the full file will be saved in this conversation's folder."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "„Tools“ ist deaktiviert, daher kann das Modell die vollständige Datei nicht lesen. Direkt angehängter Text ist auf 200 Zeilen oder 65.535 Zeichen begrenzt. Es werden nur Anfang und Ende gesendet, und die vollständige Datei wird im Ordner dieser Unterhaltung gespeichert."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La opción «Herramientas» está desactivada, por lo que el modelo no puede leer el archivo completo. Los archivos de texto adjuntos directamente tienen un límite de 200 líneas o 65.535 caracteres. Solo se enviarán el principio y el final, y el archivo completo se guardará en la carpeta de esta conversación."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L’option « Outils » est désactivée, le modèle ne peut donc pas lire le fichier complet. Les pièces jointes texte intégrées sont limitées à 200 lignes ou 65\u00a0535 caractères. Seuls le début et la fin seront envoyés, et le fichier complet sera enregistré dans le dossier de cette conversation."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "「ツール」がオフになっているため、モデルはファイル全体を読み取れません。直接添付できるテキストの上限は 200 行または 65,535 文字です。送信時には先頭と末尾のみが含まれ、元のファイル全体はこの会話のフォルダに保存されます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "“도구”가 꺼져 있어 모델이 전체 파일을 읽을 수 없습니다. 직접 첨부하는 텍스트는 최대 200줄 또는 65,535자로 제한됩니다. 전송 시 시작과 끝부분만 포함되며, 전체 파일은 이 대화 폴더에 저장됩니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "当前未开启「工具」，模型无法读取完整文件。直接附加的文本上限为 200 行或 65,535 字，发送时仅会包含开头与结尾部分，完整文件将保存在当前对话文件夹中。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "目前未開啟「工具」，模型無法讀取完整檔案。直接附加的文字上限為 200 行或 65,535 字，傳送時僅會包含開頭與結尾部分，完整檔案將儲存在目前對話資料夾中。"
+          }
+        }
+      }
+    },
+    "Advanced Features is off, so the model cannot read the full file. Inline text attachments are limited to 200 lines or 65,535 characters. Only the beginning and end will be sent, and the full file will be saved in this conversation's folder." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Advanced Features is off, so the model cannot read the full file. Inline text attachments are limited to 200 lines or 65,535 characters. Only the beginning and end will be sent, and the full file will be saved in this conversation's folder."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "„Erweiterte Funktionen“ ist deaktiviert, daher kann das Modell die vollständige Datei nicht lesen. Direkt angehängter Text ist auf 200 Zeilen oder 65.535 Zeichen begrenzt. Es werden nur Anfang und Ende gesendet, und die vollständige Datei wird im Ordner dieser Unterhaltung gespeichert."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La opción «Funciones avanzadas» está desactivada, por lo que el modelo no puede leer el archivo completo. Los archivos de texto adjuntos directamente tienen un límite de 200 líneas o 65.535 caracteres. Solo se enviarán el principio y el final, y el archivo completo se guardará en la carpeta de esta conversación."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L’option « Fonctionnalités avancées » est désactivée, le modèle ne peut donc pas lire le fichier complet. Les pièces jointes texte intégrées sont limitées à 200 lignes ou 65\u00a0535 caractères. Seuls le début et la fin seront envoyés, et le fichier complet sera enregistré dans le dossier de cette conversation."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "「高度な機能」がオフになっているため、モデルはファイル全体を読み取れません。直接添付できるテキストの上限は 200 行または 65,535 文字です。送信時には先頭と末尾のみが含まれ、元のファイル全体はこの会話のフォルダに保存されます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "“고급 기능”이 꺼져 있어 모델이 전체 파일을 읽을 수 없습니다. 직접 첨부하는 텍스트는 최대 200줄 또는 65,535자로 제한됩니다. 전송 시 시작과 끝부분만 포함되며, 전체 파일은 이 대화 폴더에 저장됩니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "当前未开启「复杂功能」，模型无法读取完整文件。直接附加的文本上限为 200 行或 65,535 字，发送时仅会包含开头与结尾部分，完整文件将保存在当前对话文件夹中。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "目前未開啟「進階功能」，模型無法讀取完整檔案。直接附加的文字上限為 200 行或 65,535 字，傳送時僅會包含開頭與結尾部分，完整檔案將儲存在目前對話資料夾中。"
+          }
+        }
+      }
+    },
+    "The selected model does not support tools, so it cannot read the full file. Inline text attachments are limited to 200 lines or 65,535 characters. Only the beginning and end will be sent, and the full file will be saved in this conversation's folder." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The selected model does not support tools, so it cannot read the full file. Inline text attachments are limited to 200 lines or 65,535 characters. Only the beginning and end will be sent, and the full file will be saved in this conversation's folder."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Das ausgewählte Modell unterstützt keine Tools und kann daher die vollständige Datei nicht lesen. Direkt angehängter Text ist auf 200 Zeilen oder 65.535 Zeichen begrenzt. Es werden nur Anfang und Ende gesendet, und die vollständige Datei wird im Ordner dieser Unterhaltung gespeichert."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El modelo seleccionado no admite herramientas, por lo que no puede leer el archivo completo. Los archivos de texto adjuntos directamente tienen un límite de 200 líneas o 65.535 caracteres. Solo se enviarán el principio y el final, y el archivo completo se guardará en la carpeta de esta conversación."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le modèle sélectionné ne prend pas en charge les outils et ne peut donc pas lire le fichier complet. Les pièces jointes texte intégrées sont limitées à 200 lignes ou 65\u00a0535 caractères. Seuls le début et la fin seront envoyés, et le fichier complet sera enregistré dans le dossier de cette conversation."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "選択中のモデルはツール呼び出しに対応していないため、ファイル全体を読み取れません。直接添付できるテキストの上限は 200 行または 65,535 文字です。送信時には先頭と末尾のみが含まれ、元のファイル全体はこの会話のフォルダに保存されます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "선택한 모델은 도구 호출을 지원하지 않아 전체 파일을 읽을 수 없습니다. 직접 첨부하는 텍스트는 최대 200줄 또는 65,535자로 제한됩니다. 전송 시 시작과 끝부분만 포함되며, 전체 파일은 이 대화 폴더에 저장됩니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "当前模型不支持工具调用，无法读取完整文件。直接附加的文本上限为 200 行或 65,535 字，发送时仅会包含开头与结尾部分，完整文件将保存在当前对话文件夹中。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "目前模型不支援工具呼叫，無法讀取完整檔案。直接附加的文字上限為 200 行或 65,535 字，傳送時僅會包含開頭與結尾部分，完整檔案將儲存在目前對話資料夾中。"
+          }
+        }
+      }
+    },
+    "Turn On and Continue" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Turn On and Continue"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aktivieren und fortfahren"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Activar y continuar"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Activer et continuer"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "オンにして続行"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "켜고 계속하기"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "开启并继续"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "開啟並繼續"
+          }
+        }
+      }
+    },
+    "Turn On Tools" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Turn On Tools"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tools aktivieren"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Activar herramientas"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Activer les outils"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ツールをオンにする"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "도구 켜기"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "开启工具"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "開啟工具"
+          }
+        }
+      }
+    },
+    "Turn On Advanced Features" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Turn On Advanced Features"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erweiterte Funktionen aktivieren"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Activar funciones avanzadas"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Activer les fonctionnalités avancées"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "高度な機能をオンにする"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "고급 기능 켜기"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "开启复杂功能"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "開啟進階功能"
+          }
+        }
+      }
+    },
+    "Send Excerpt Only" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Send Excerpt Only"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nur Auszug senden"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enviar solo extracto"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Envoyer l’extrait uniquement"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "抜粋のみ送信"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "일부만 전송"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仅发送首尾"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "僅傳送首尾"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

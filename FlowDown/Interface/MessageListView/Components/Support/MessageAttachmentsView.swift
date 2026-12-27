@@ -308,7 +308,9 @@ final class MessageAttachmentsView: UIView {
         return height
     }
 
-    private static func signature(_ item: Item) -> [String] { [item.id.uuidString, item.name, item.textRepresentation] }
+    private static func signature(_ item: Item) -> [String] {
+        [item.id.uuidString, item.name, item.textRepresentation, item.isTruncated ? "1" : "0", item.conversationFile ?? ""]
+    }
     private static func partition(_ items: [Item]) -> (images: [Item], files: [Item]) {
         var images: [Item] = []
         var files: [Item] = []

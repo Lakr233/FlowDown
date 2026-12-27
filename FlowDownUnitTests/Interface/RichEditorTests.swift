@@ -64,7 +64,7 @@ struct RichEditorViewTests {
     }
 
     @Test
-    func richEditor_draftsRestoreModelChipAndRejectedFiles() throws {
+    func richEditor_draftsRestoreModelChipAndRejectedFiles() async throws {
         withUserDefaultsKey(QuickSettingBar.toolsEnabledKey) { _ in
             QuickSettingBar.toolsEnabledValue = true
             let (editor, spy) = makeEditor(model: "tool-capable-model", supportsTools: true, stored: .init(text: "hello"))
@@ -103,16 +103,20 @@ struct RichEditorViewTests {
                 #expect(files.isEmpty)
             }
         }
-        try withTemporaryStorage { storage in
-            let (e, s) = makeEditor()
-            e.storage = storage
-            try withTempFile(ext: "txt", data: Data(String(repeating: "a", count: 1_000_001).utf8)) { txt in
-                e.process(file: txt)
-                #expect(s.errors.count == 1 && e.collectObject().attachments.isEmpty)
-                let files = try FileManager.default.contentsOfDirectory(at: storage.storageDir, includingPropertiesForKeys: nil)
-                #expect(files.isEmpty)
-            }
-        }
+        let oversizedStorage = TemporaryStorage(id: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: oversizedStorage.storageDir) }
+        let (e, s) = makeEditor()
+        e.storage = oversizedStorage
+        let oversizedURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("txt")
+        FileManager.default.createFile(atPath: oversizedURL.path, contents: Data())
+        defer { try? FileManager.default.removeItem(at: oversizedURL) }
+        let handle = try FileHandle(forWritingTo: oversizedURL)
+        try handle.truncate(atOffset: UInt64(RichEditorView.Object.Attachment.maxTextBytes) + 1)
+        try handle.close()
+        await e.processFileSerialized(oversizedURL, cleanupDir: nil, into: oversizedStorage)
+        #expect(s.errors == [String(localized: "Text too long.")] && e.collectObject().attachments.isEmpty)
+        let files = try FileManager.default.contentsOfDirectory(at: oversizedStorage.storageDir, includingPropertiesForKeys: nil)
+        #expect(files.isEmpty)
     }
 
     @Test

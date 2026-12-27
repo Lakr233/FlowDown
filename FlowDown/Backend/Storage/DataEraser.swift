@@ -413,6 +413,11 @@ final class DataEraser: @unchecked Sendable {
     private func eraseWithoutListOnQueue(notNewerThan time: Int64? = nil, models: Set<String> = []) {
         try? DataMaintenance.evaluationDeleteHandler(time)
         HubModelDownloader.removeUnfinishedDownloads(in: DataMaintenance.localModelDownloadTempDirProvider(), notNewerThan: time)
+        if let time {
+            DataMaintenance.removeContents(of: LargeTextAttachmentStaging.directory, notNewerThan: time)
+        } else {
+            LargeTextAttachmentStaging.removeAll()
+        }
         guard let appGroupModels = DataMaintenance.appGroupCloudModelsURL() else { return }
         DataMaintenance.removeContents(of: appGroupModels, notNewerThan: time)
         for file in (try? FileManager.default.contentsOfDirectory(at: appGroupModels, includingPropertiesForKeys: nil)) ?? []

@@ -55,7 +55,7 @@ final class ShortcutPendingSendCoordinator {
 }
 
 enum ShortcutFileReader {
-    static let maxTextAttachmentLength = 1_000_000
+    static let maxTextAttachmentBytes = RichEditorView.Object.Attachment.maxTextBytes
 
     static func readData(from file: IntentFile) throws -> Data {
         if !file.data.isEmpty { return file.data }
@@ -83,23 +83,67 @@ enum ShortcutFileReader {
         }
     }
 
-    static func readTextAttachment(from file: IntentFile) throws -> RichEditorView.Object.Attachment {
-        let data = try readNonEmptyData(from: file, invalidError: .invalidAttachment)
+    static func readTextAttachment(
+        from file: IntentFile,
+        stageOriginal: Bool = true,
+        stagingDirectory: URL = LargeTextAttachmentStaging.directory,
+    ) throws -> RichEditorView.Object.Attachment {
         let name = file.filename.nilIfEmpty ?? file.fileURL?.lastPathComponent.nilIfEmpty ?? String(localized: "Attachment")
         let ext = inferredFileExtension(from: file)?.lowercased()
         let isPDF = ext == "pdf" || file.type?.conforms(to: .pdf) == true
+        if !isPDF, let url = file.fileURL {
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+            if let size = LargeTextAttachmentProcessor.regularFileByteSize(at: url),
+               size > Int64(maxTextAttachmentBytes)
+            {
+                throw ShortcutError.invalidAttachment
+            }
+        }
+        let data = try readNonEmptyData(from: file, invalidError: .invalidAttachment)
+        if !isPDF, data.count > maxTextAttachmentBytes {
+            throw ShortcutError.invalidAttachment
+        }
         let decodedText = isPDF
             ? PDFDocument(data: data)?.string
-            : [String.Encoding.utf8, .utf16, .isoLatin1].lazy.compactMap { String(data: data, encoding: $0) }.first
-        guard let text = decodedText?.nilIfEmpty, text.count <= maxTextAttachmentLength else { throw ShortcutError.invalidAttachment }
+            : decodePlainText(from: data)
+        guard let text = decodedText?.nilIfEmpty else { throw ShortcutError.invalidAttachment }
+        let prepared: LargeTextAttachmentProcessor.Prepared
+        do {
+            prepared = try LargeTextAttachmentProcessor.prepare(
+                text: text,
+                preferredName: name,
+                stageOriginal: stageOriginal,
+                stagingDirectory: stagingDirectory,
+            )
+        } catch {
+            throw ShortcutError.invalidAttachment
+        }
+        let safeExt = ext.flatMap { $0 == "pdf" ? "txt" : $0 }
         return RichEditorView.Object.Attachment(
             type: .text,
             name: name,
             previewImage: Data(),
             imageRepresentation: Data(),
-            textRepresentation: text,
-            storageSuffix: UUID().uuidString + (ext.map { ".\($0)" } ?? ".txt"),
+            textRepresentation: prepared.textRepresentation,
+            storageSuffix: UUID().uuidString + (safeExt.map { ".\($0)" } ?? ".txt"),
+            isTruncated: prepared.isTruncated,
+            totalLines: prepared.isTruncated ? prepared.totalLines : nil,
+            totalCharacters: prepared.isTruncated ? prepared.totalCharacters : nil,
+            originalByteCount: prepared.isTruncated ? prepared.originalByteCount : nil,
+            stagedFileName: prepared.stagedFileName,
         )
+    }
+
+    private static func decodePlainText(from data: Data) -> String? {
+        if data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF]) {
+            return String(data: data, encoding: .utf16)
+        }
+        guard !data.contains(0) else { return nil }
+        if data.starts(with: [0xEF, 0xBB, 0xBF]) {
+            return String(data: data.dropFirst(3), encoding: .utf8)
+        }
+        return String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1)
     }
 }
 

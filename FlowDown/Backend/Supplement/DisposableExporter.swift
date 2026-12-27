@@ -1,4 +1,5 @@
 import Foundation
+import Storage
 import UIKit
 
 final class DisposableExporter: NSObject {
@@ -79,6 +80,36 @@ final class DisposableExporter: NSObject {
             return nil
         }
         return DisposableExporter(deletableItems: stagedURLs, cleanupURLs: [stagingDir], title: title, keepsPublicCopy: keepsPublicCopy)
+    }
+
+    /// Streams a copy of an existing file on disk into a disposable staging directory without loading
+    /// the entire file into RAM, preserving `displayName` for sharing or exporting.
+    static func make(
+        copyingFileAt sourceURL: URL,
+        displayName: String,
+        title: String.LocalizationValue? = nil,
+        keepsPublicCopy: Bool = true,
+    ) -> DisposableExporter? {
+        let stagingDir = disposableResourcesDir.appendingPathComponent(UUID().uuidString)
+        guard (try? FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)) != nil else {
+            return nil
+        }
+        let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        var candidate = trimmed.isEmpty ? sourceURL.lastPathComponent : trimmed
+        let ns = candidate as NSString
+        if ns.pathExtension.lowercased() == "pdf", sourceURL.pathExtension.lowercased() != "pdf" {
+            let stem = ns.deletingPathExtension.trimmingCharacters(in: .whitespacesAndNewlines)
+            candidate = stem.isEmpty ? "Attachment.txt" : "\(stem).txt"
+        }
+        let fileName = ConversationPackage.sanitizedConversationFileName(candidate, fallback: "Attachment.txt")
+        let destination = stagingDir.appendingPathComponent(fileName)
+        do {
+            try FileManager.default.copyItem(at: sourceURL, to: destination)
+        } catch {
+            try? FileManager.default.removeItem(at: stagingDir)
+            return nil
+        }
+        return DisposableExporter(deletableItems: [destination], cleanupURLs: [stagingDir], title: title, keepsPublicCopy: keepsPublicCopy)
     }
 
     private enum Anchor {

@@ -382,6 +382,11 @@ final class ConversationSession: Identifiable {
         attachment.update(\.representedDocument, to: object.textRepresentation)
         attachment.update(\.storageSuffix, to: object.storageSuffix)
         attachment.update(\.imageRepresentation, to: object.imageRepresentation)
+        attachment.conversationFile = object.conversationFile
+        attachment.isTruncated = object.isTruncated
+        attachment.totalLines = object.totalLines
+        attachment.totalCharacters = object.totalCharacters
+        attachment.originalByteCount = object.originalByteCount
     }
 
     func addAttachments(_ attachments: [RichEditorView.Object.Attachment], to message: Message) {
@@ -544,6 +549,19 @@ final class ConversationSession: Identifiable {
 extension Attachment {
     var editorAttachment: RichEditorView.Object.Attachment? {
         guard let type = RichEditorView.Object.Attachment.AttachmentType(rawValue: type) else { return nil }
-        return .init(id: UUID(uuidString: id) ?? UUID(), type: type, name: name, previewImage: previewImageData, imageRepresentation: imageRepresentation, textRepresentation: representedDocument, storageSuffix: storageSuffix)
+        return .init(
+            id: UUID(uuidString: id) ?? UUID(),
+            type: type,
+            name: name,
+            previewImage: previewImageData,
+            imageRepresentation: imageRepresentation,
+            textRepresentation: representedDocument,
+            storageSuffix: storageSuffix,
+            isTruncated: isTruncated,
+            totalLines: totalLines,
+            totalCharacters: totalCharacters,
+            originalByteCount: originalByteCount,
+            conversationFile: conversationFile,
+        )
     }
 }

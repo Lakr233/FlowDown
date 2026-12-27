@@ -37,6 +37,14 @@ class RichEditorView: EditorSectionView {
     let spacing: CGFloat = 10
     weak var delegate: Delegate?
     var objectTransactionInProgress = false
+    /// Tracks the last non-ready tool state alerted for the current draft so Send only re-alerts if state changes.
+    var lastAlertedLargeTextToolState: LargeTextAttachmentToolState?
+    /// Test hook overriding `AlertViewController` presentation for deterministic unit tests.
+    var largeTextToolAlertPresenter: (@MainActor (LargeTextAttachmentToolState) async -> LargeTextToolAlertOutcome)?
+    /// Shared lock preventing import-time and send-time `"Cannot Read Full File"` alerts from stacking or
+    /// letting Send bypass an active/queued import alert.
+    var isPresentingLargeTextToolAlert = false
+    var isLargeTextSendPending = false
     private lazy var editorHeightConstraint: NSLayoutConstraint = {
         let constraint = heightAnchor.constraint(equalToConstant: 0)
         constraint.priority = .defaultHigh
@@ -223,6 +231,7 @@ class RichEditorView: EditorSectionView {
     func prepareForReuse() {
         quickSettingBar.setTerminateVisible(false, animated: false)
         storage = TemporaryStorage(id: "-1")
+        lastAlertedLargeTextToolState = nil
         resetValues()
         showLoadingPhotos()
         updateModelinfoFile()
@@ -230,6 +239,7 @@ class RichEditorView: EditorSectionView {
 
     func use(identifier: String) {
         storage = TemporaryStorage(id: identifier)
+        lastAlertedLargeTextToolState = nil
         objectTransactionInProgress = true
         // The menus switch without `prepareForReuse()`: what is still here belongs to the conversation that was left.
         resetValues()
@@ -256,6 +266,7 @@ class RichEditorView: EditorSectionView {
     var hasUnsentContent: Bool { !collectObject().hasEmptyContent || !attachmentsBar.loadingIDs.isEmpty }
 
     func resetValues() {
+        lastAlertedLargeTextToolState = nil
         inputEditor.set(text: "")
         #if !targetEnvironment(macCatalyst)
             inputEditor.endEditing(true)
@@ -269,6 +280,7 @@ class RichEditorView: EditorSectionView {
     }
 
     func submitValues() {
+        guard !isLargeTextSendPending, !isPresentingLargeTextToolAlert else { return }
         updateVisualInputHint()
         guard !visualInputHint.isActive, attachmentsBar.loadingIDs.isEmpty else { return }
         var object = collectObject()
@@ -276,6 +288,37 @@ class RichEditorView: EditorSectionView {
             object.text = String(localized: "Attached \(object.attachments.count) Documents")
         }
         guard !object.hasEmptyContent else { return }
+
+        let hasTruncatedText = object.attachments.contains(where: \.hasReadableFullTextOriginal)
+        let toolState = currentLargeTextToolState
+        if hasTruncatedText, toolState.needsAlert, toolState != lastAlertedLargeTextToolState {
+            let expectedStorageID = storage.id
+            isLargeTextSendPending = true
+            isUserInteractionEnabled = false
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer { self.isLargeTextSendPending = false }
+                let outcome = await self.presentLargeTextToolAlert(for: toolState)
+                guard self.storage.id == expectedStorageID else {
+                    self.isUserInteractionEnabled = true
+                    return
+                }
+                switch outcome {
+                case .enabledTools:
+                    self.applyLargeTextToolEnablement(for: toolState)
+                    self.lastAlertedLargeTextToolState = nil
+                    object.options[.tools] = .bool(self.quickSettingBar.toolsToggle.isOn)
+                case .sendExcerptOnly, .acknowledged:
+                    self.lastAlertedLargeTextToolState = toolState
+                }
+                self.completeSubmit(object: object)
+            }
+            return
+        }
+        completeSubmit(object: object)
+    }
+
+    private func completeSubmit(object: Object) {
         // What a Shortcut asked to send goes out with this.
         ShortcutPendingSendCoordinator.shared.consumePendingSend(for: storage.id)
         endEditing(true)
@@ -289,6 +332,30 @@ class RichEditorView: EditorSectionView {
                 }
             }
         }
+    }
+
+    static func scriptTool() -> (any ConfigurableModelTool)? {
+        ModelToolsManager.shared.tools.first(where: { $0 is MTFlowDownScriptTool })
+    }
+
+    var currentLargeTextToolState: LargeTextAttachmentToolState {
+        LargeTextAttachmentToolState.evaluate(
+            modelSupportsTools: currentModelSupportsToolCall,
+            toolsToggleIsOn: quickSettingBar.toolsToggle.isOn,
+            advancedFeaturesEnabled: Self.scriptTool()?.isEnabled ?? false,
+        )
+    }
+
+    func applyLargeTextToolEnablement(for state: LargeTextAttachmentToolState) {
+        if state.enablesAdvancedFeatures {
+            Self.scriptTool()?.isEnabled = true
+        }
+        if state.enablesToolsToggle {
+            quickSettingBar.reloadToolsState(true)
+        } else if state.enablesAdvancedFeatures {
+            quickSettingBar.reloadToolsState(quickSettingBar.toolsToggle.isOn)
+        }
+        publishNewEditorStatus()
     }
 
     func publishNewEditorStatus() {
@@ -355,7 +422,7 @@ class RichEditorView: EditorSectionView {
         parentViewController?.presentOKAlert(title: "Error", message: "This model does not support tool call or no model is selected.")
     }
 
-    private var currentModelSupportsToolCall: Bool {
+    var currentModelSupportsToolCall: Bool {
         delegate?.onRichEditorRequestCurrentModelIdentifier().flatMap { delegate?.onRichEditorCheckIfModelSupportsToolCall($0) } ?? false
     }
 

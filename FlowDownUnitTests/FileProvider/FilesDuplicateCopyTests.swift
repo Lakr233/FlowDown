@@ -704,6 +704,43 @@
             }
         }
 
+        @Test
+        func `removing an extra copy merges its files directory and refuses removal while a user file is undownloaded`() throws {
+            try DataAreaSandbox.with("duplicate-extra-files") { sandbox in
+                let root = try ConvArea.area(sandbox).conversationsURL
+                let (original, extra) = try Self.twoFiles(root)
+                let origFiles = ConversationPackage.filesURL(package: original.url)
+                let extraFiles = ConversationPackage.filesURL(package: extra.url)
+                try FileManager.default.createDirectory(at: origFiles, withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(at: extraFiles.appendingPathComponent("sub", isDirectory: true), withIntermediateDirectories: true)
+                try Data("orig-shared".utf8).write(to: origFiles.appendingPathComponent("shared.txt"))
+                try Data("extra-shared".utf8).write(to: extraFiles.appendingPathComponent("shared.txt"))
+                try Data("only-in-extra".utf8).write(to: extraFiles.appendingPathComponent("sub/extra.csv"))
+                let placeholder = try F.placeholder(for: extraFiles.appendingPathComponent("waiting.bin"))
+
+                let others = try FilesExtraCopy.others(of: original.id, besides: extra.path, root: root)
+                // Refuses to remove extra copy while waiting.bin in extra/files/ is undownloaded.
+                let firstOutcome = try FilesExtraCopy.remove(extra.url, others: others)
+                if case .notDownloaded = firstOutcome {
+                    // expected
+                } else {
+                    Issue.record("expected .notDownloaded, got \(firstOutcome)")
+                }
+                #expect(F.exists(extra.url))
+
+                // Once downloaded, merges files/ (preserving differing shared.txt as conflict copy) and removes extra.
+                try FileManager.default.removeItem(at: placeholder)
+                try Data("arrived-bin".utf8).write(to: extraFiles.appendingPathComponent("waiting.bin"))
+                let outcome = try FilesExtraCopy.remove(extra.url, others: others)
+                #expect(outcome == .merged(into: original.url))
+                #expect(!F.exists(extra.url))
+                #expect(try Data(contentsOf: origFiles.appendingPathComponent("shared.txt")) == Data("orig-shared".utf8))
+                #expect(try Data(contentsOf: origFiles.appendingPathComponent("shared (conflict).txt")) == Data("extra-shared".utf8))
+                #expect(try Data(contentsOf: origFiles.appendingPathComponent("sub/extra.csv")) == Data("only-in-extra".utf8))
+                #expect(try Data(contentsOf: origFiles.appendingPathComponent("waiting.bin")) == Data("arrived-bin".utf8))
+            }
+        }
+
         private static func twoFiles(_ root: URL) throws -> (original: Item, extra: Item) {
             let id = F.newId()
             let url = try F.package(id: id, entries: ["a"], root: root, creationMs: FilesRequestTests.base)

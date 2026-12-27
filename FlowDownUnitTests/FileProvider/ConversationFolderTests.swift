@@ -26,6 +26,8 @@
             var package: NSFileProviderItemIdentifier { .init("convpkg:\(path)") }
             var folder: NSFileProviderItemIdentifier { .init("convfold:\(path)") }
             func file(_ name: String) -> NSFileProviderItemIdentifier { .init("convfile:\(path)/\(name)") }
+            func userFile(_ subpath: String) -> NSFileProviderItemIdentifier { .init("convuser:\(path)/\(subpath)") }
+            var filesURL: URL { ConversationPackage.filesURL(package: url) }
             var jsonl: URL { ConversationPackage.jsonlURL(package: url) }
         }
 
@@ -159,7 +161,7 @@
             #expect(try f.store.entry(for: Self.dayId).childCount == rows.count)
             let folder = try f.store.entry(for: chat.folder)
             #expect(folder.isDirectory && folder.typeIdentifier == UTType.folder.identifier && folder.childCount == nil)
-            #expect(folder.capabilities == .allowsContentEnumerating && folder.parentItemIdentifier == Self.dayId)
+            #expect(folder.capabilities == [.allowsContentEnumerating, .allowsAddingSubItems] && folder.parentItemIdentifier == Self.dayId)
             #expect(try f.store.isContainer(chat.folder) && !f.store.isContainer(chat.package))
             // It cannot be read, which is not the same as empty.
             #expect(throws: MappedFileProviderError.self) { try f.store.children(of: chat.folder) }
@@ -277,26 +279,22 @@
             func finishEnumeratingWithError(_ error: any Error) { Issue.record(error) }
         }
 
-        // MARK: Only To Be Looked At
+        // MARK: Virtual Items Stay Protected While User Files Are Writable
 
         @Test(arguments: Kind.allCases)
-        func `nothing in the folder can be changed`(kind: Kind) throws {
+        func `virtual files and the folder itself stay protected while user files can be added`(kind: Kind) throws {
             let f = try Fixture(kind)
             defer { f.cleanup() }
             let chat = try f.add(title: "Safe", records: [Self.message("m", [Self.document("a.txt", "a.md")])], attachments: ["a.txt": Data("original".utf8)])
             let before = try ConversationPackage.read(package: chat.url)
-            let other = f.temporary.appendingPathComponent("other.txt")
-            try Data("other".utf8).write(to: other)
             for id in [chat.folder, chat.file("a.md"), chat.file("conversation.jsonl")] {
                 Self.expectProtected("rename \(id.rawValue)") { try f.store.renameItem(withIdentifier: id, toName: "New") }
                 Self.expectProtected("delete \(id.rawValue)") { try f.store.deleteItem(withIdentifier: id) }
                 Self.expectProtected("trash \(id.rawValue)") { try f.store.trashItem(withIdentifier: id) }
                 Self.expectProtected("move \(id.rawValue)") { try f.store.reparentItem(withIdentifier: id, toParentItemWithIdentifier: .rootContainer, newName: nil) }
             }
-            Self.expectProtected("a file put into it") { try f.store.importDocument(at: other, toParentItemIdentifier: chat.folder) }
-            Self.expectProtected("a folder made in it") { try f.store.createDirectory(withName: "New", inParentItemIdentifier: chat.folder) }
 
-            // An app that writes into what it was given all the same.
+            // An app that writes into virtual items all the same.
             for name in ["a.md", "conversation.jsonl"] {
                 let given = try f.open(chat.file(name))
                 let original = try Data(contentsOf: given)
@@ -315,6 +313,223 @@
             #expect(try FileManager.default.contentsOfDirectory(atPath: kept.path).count == 3)
             let after = try ConversationPackage.read(package: chat.url)
             #expect(after.jsonl == before.jsonl && after.attachments == before.attachments && f.config.requests.all().isEmpty)
+
+            // Cannot shadow conversation.jsonl or virtual attachment names at the top level.
+            let jsonlSpoof = f.temporary.appendingPathComponent("CONVERSATION.JSONL")
+            try Data("spoof".utf8).write(to: jsonlSpoof)
+            Self.expectProtected("import conversation.jsonl") { try f.store.importDocument(at: jsonlSpoof, toParentItemIdentifier: chat.folder) }
+            Self.expectProtected("mkdir conversation.jsonl") { try f.store.createDirectory(withName: "conversation.jsonl", inParentItemIdentifier: chat.folder) }
+
+            let attSpoof = f.temporary.appendingPathComponent("A.MD")
+            try Data("spoof".utf8).write(to: attSpoof)
+            Self.expectProtected("import colliding with virtual attachment") { try f.store.importDocument(at: attSpoof, toParentItemIdentifier: chat.folder) }
+            Self.expectProtected("mkdir colliding with virtual attachment") { try f.store.createDirectory(withName: "a.md", inParentItemIdentifier: chat.folder) }
+
+            // Hidden and invalid names are rejected.
+            for badName in [".hidden", "..", "a/b", "bad\u{0007}name"] {
+                #expect(throws: SharedFilesError.self) {
+                    _ = try f.store.createDirectory(withName: badName, inParentItemIdentifier: chat.folder)
+                }
+            }
+        }
+
+        @Test(arguments: Kind.allCases)
+        func `writable conversation folder supports full CRUD, nested folders, reparenting, and materialize`(kind: Kind) throws {
+            let f = try Fixture(kind)
+            defer { f.cleanup() }
+            let chat = try f.add(1, title: "Workspace", records: [Self.message("m", [Self.document("a.txt", "a.md")])], attachments: ["a.txt": Data("att".utf8)])
+            let otherChat = try f.add(2, title: "Other")
+
+            // 1. Import a file into the conversation folder.
+            let srcFile = f.temporary.appendingPathComponent("report.csv")
+            try Data("col1,col2\n1,2\n".utf8).write(to: srcFile)
+            let imported = try f.store.importDocument(at: srcFile, toParentItemIdentifier: chat.folder).entry
+            #expect(imported.itemIdentifier == chat.userFile("report.csv"))
+            #expect(imported.parentItemIdentifier == chat.folder)
+            #expect(!imported.isDirectory)
+            #expect(imported.capabilities == [.allowsReading, .allowsWriting, .allowsRenaming, .allowsReparenting, .allowsDeleting])
+            #expect(try Data(contentsOf: chat.filesURL.appendingPathComponent("report.csv")) == Data("col1,col2\n1,2\n".utf8))
+
+            // Collision on duplicate import throws SharedFilesError.collision(existing: convuser:...).
+            let collision = #expect(throws: SharedFilesError.self) {
+                _ = try f.store.importDocument(at: srcFile, toParentItemIdentifier: chat.folder)
+            }
+            #expect(collision == .collision(existing: chat.userFile("report.csv").rawValue))
+
+            // 2. Create nested subdirectories and import a folder tree + nested conversation.jsonl (allowed inside subdir!).
+            let docsDir = try f.store.createDirectory(withName: "Docs", inParentItemIdentifier: chat.folder).entry
+            #expect(docsDir.itemIdentifier == chat.userFile("Docs"))
+            #expect(docsDir.isDirectory && docsDir.capabilities == [.allowsContentEnumerating, .allowsAddingSubItems, .allowsRenaming, .allowsReparenting, .allowsDeleting])
+            let subDir = try f.store.createDirectory(withName: "Sub", inParentItemIdentifier: docsDir.itemIdentifier).entry
+            #expect(subDir.itemIdentifier == chat.userFile("Docs/Sub"))
+
+            let nestedJsonl = f.temporary.appendingPathComponent("conversation.jsonl")
+            try Data("user nested jsonl".utf8).write(to: nestedJsonl)
+            let nestedEntry = try f.store.importDocument(at: nestedJsonl, toParentItemIdentifier: subDir.itemIdentifier).entry
+            #expect(nestedEntry.itemIdentifier == chat.userFile("Docs/Sub/conversation.jsonl"))
+
+            let importDir = f.temporary.appendingPathComponent("BundleDir", isDirectory: true)
+            try FileManager.default.createDirectory(at: importDir.appendingPathComponent("Inner", isDirectory: true), withIntermediateDirectories: true)
+            try Data("inner-bytes".utf8).write(to: importDir.appendingPathComponent("Inner/data.bin"))
+            let importedDir = try f.store.importDocument(at: importDir, toParentItemIdentifier: chat.folder).entry
+            #expect(importedDir.itemIdentifier == chat.userFile("BundleDir") && importedDir.isDirectory)
+            #expect(try Data(contentsOf: chat.filesURL.appendingPathComponent("BundleDir/Inner/data.bin")) == Data("inner-bytes".utf8))
+
+            // 3. Edit in place (open mirror -> modify -> saveChange).
+            let mirrorFile = try f.open(chat.userFile("report.csv"))
+            try Data("col1,col2\n3,4\n".utf8).write(to: mirrorFile)
+            let changedContainers = f.store.saveChange(at: mirrorFile)
+            #expect(changedContainers.contains(chat.folder))
+            #expect(try Data(contentsOf: chat.filesURL.appendingPathComponent("report.csv")) == Data("col1,col2\n3,4\n".utf8))
+
+            // 4. Case-only rename & regular rename.
+            let caseRenamed = try f.store.renameItem(withIdentifier: chat.userFile("report.csv"), toName: "Report.CSV").entry
+            #expect(caseRenamed.itemIdentifier == chat.userFile("Report.CSV"))
+            let renamed = try f.store.renameItem(withIdentifier: chat.userFile("Report.CSV"), toName: "summary.csv").entry
+            #expect(renamed.itemIdentifier == chat.userFile("summary.csv"))
+
+            // Cannot rename to conversation.jsonl or virtual attachment at top level.
+            Self.expectProtected("rename to conversation.jsonl") {
+                try f.store.renameItem(withIdentifier: chat.userFile("summary.csv"), toName: "conversation.jsonl")
+            }
+            Self.expectProtected("rename to virtual attachment") {
+                try f.store.renameItem(withIdentifier: chat.userFile("summary.csv"), toName: "a.md")
+            }
+
+            // 5. Reparent within conversation folder, cannot move dir into itself/descendant.
+            let movedIn = try f.store.reparentItem(
+                withIdentifier: chat.userFile("summary.csv"),
+                toParentItemWithIdentifier: docsDir.itemIdentifier,
+                newName: "moved.csv",
+            ).entry
+            #expect(movedIn.itemIdentifier == chat.userFile("Docs/moved.csv"))
+            #expect(throws: SharedFilesError.self) {
+                _ = try f.store.reparentItem(
+                    withIdentifier: docsDir.itemIdentifier,
+                    toParentItemWithIdentifier: subDir.itemIdentifier,
+                    newName: nil,
+                )
+            }
+
+            // 6. Reparent from shared root (.local) into conversation folder, and back out to shared root.
+            let localSrc = f.temporary.appendingPathComponent("shared-note.txt")
+            try Data("from-shared".utf8).write(to: localSrc)
+            let localEntry = try f.store.importDocument(at: localSrc, toParentItemIdentifier: .rootContainer).entry
+            let movedIntoConv = try f.store.reparentItem(
+                withIdentifier: localEntry.itemIdentifier,
+                toParentItemWithIdentifier: chat.folder,
+                newName: nil,
+            ).entry
+            #expect(movedIntoConv.itemIdentifier == chat.userFile("shared-note.txt"))
+            #expect(throws: SharedFilesError.self) { _ = try f.store.entry(for: localEntry.itemIdentifier) }
+
+            let movedBackToLocal = try f.store.reparentItem(
+                withIdentifier: movedIntoConv.itemIdentifier,
+                toParentItemWithIdentifier: .rootContainer,
+                newName: "returned-note.txt",
+            ).entry
+            #expect(movedBackToLocal.itemIdentifier == NSFileProviderItemIdentifier("/returned-note.txt"))
+            #expect(throws: SharedFilesError.self) { _ = try f.store.entry(for: chat.userFile("shared-note.txt")) }
+
+            // 7. Reparent across two conversations.
+            let movedAcross = try f.store.reparentItem(
+                withIdentifier: chat.userFile("Docs/moved.csv"),
+                toParentItemWithIdentifier: otherChat.folder,
+                newName: "transferred.csv",
+            ).entry
+            #expect(movedAcross.itemIdentifier == otherChat.userFile("transferred.csv"))
+            #expect(try Data(contentsOf: otherChat.filesURL.appendingPathComponent("transferred.csv")) == Data("col1,col2\n3,4\n".utf8))
+            #expect(!F.exists(chat.filesURL.appendingPathComponent("Docs/moved.csv")))
+
+            // 8. Materialize whole conversation folder includes recursive files/.
+            let wholeFolder = try f.open(chat.folder)
+            #expect(F.exists(wholeFolder.appendingPathComponent("conversation.jsonl")))
+            #expect(F.exists(wholeFolder.appendingPathComponent("a.md")))
+            #expect(try Data(contentsOf: wholeFolder.appendingPathComponent("Docs/Sub/conversation.jsonl")) == Data("user nested jsonl".utf8))
+            #expect(try Data(contentsOf: wholeFolder.appendingPathComponent("BundleDir/Inner/data.bin")) == Data("inner-bytes".utf8))
+
+            // 9. Delete and trash user files/directories.
+            _ = try f.store.deleteItem(withIdentifier: chat.userFile("BundleDir"))
+            #expect(!F.exists(chat.filesURL.appendingPathComponent("BundleDir")))
+            _ = try f.store.trashItem(withIdentifier: chat.userFile("Docs"))
+            #expect(!F.exists(chat.filesURL.appendingPathComponent("Docs")))
+
+            if kind == .copy {
+                // Verify iCloud mode recorded requests for mutations (and none marked isDelete!).
+                let requests = f.config.requests.all()
+                #expect(!requests.isEmpty)
+                #expect(requests.allSatisfy { $0.action.isConversationFile && !$0.action.isDelete })
+            }
+        }
+
+        @Test(arguments: Kind.allCases)
+        func `large attachment with conversationFile is deduplicated and real files disambiguate virtual names`(kind: Kind) throws {
+            let f = try Fixture(kind)
+            defer { f.cleanup() }
+            let bigBlock = PIContentBlock.text(PITextContent(
+                text: "",
+                fd: BlockFD(
+                    kind: "document",
+                    file: "excerpt.txt",
+                    name: "big.log",
+                    bytes: 200_000,
+                    conversationFile: "big.log",
+                    truncated: true,
+                    totalLines: 5000,
+                    totalCharacters: 200_000,
+                ),
+            ))
+            let normalBlock = Self.document("normal.txt", "notes.txt")
+            let chat = try f.add(
+                title: "Dedup",
+                records: [Self.message("m1", [bigBlock, normalBlock])],
+                attachments: ["excerpt.txt": Data("head...tail".utf8), "normal.txt": Data("virtual-note".utf8)],
+            )
+            try FileManager.default.createDirectory(at: chat.filesURL, withIntermediateDirectories: true)
+            try Data("full-big-log".utf8).write(to: chat.filesURL.appendingPathComponent("big.log"))
+            try Data("user-real-note".utf8).write(to: chat.filesURL.appendingPathComponent("notes.txt"))
+
+            let rows = try f.store.children(of: chat.folder)
+            let byName = Dictionary(uniqueKeysWithValues: rows.map { ($0.name, $0) })
+            // big.log appears ONLY ONCE as a writable convuser item, never duplicated as convfile.
+            #expect(rows.count { $0.name.lowercased().hasPrefix("big") } == 1)
+            #expect(byName["big.log"]?.itemIdentifier == chat.userFile("big.log"))
+            #expect(byName["big.log"]?.capabilities.contains(.allowsWriting) == true)
+
+            // Real files/notes.txt reserves "notes.txt" so the virtual attachment disambiguates to "notes 2.txt".
+            #expect(byName["notes.txt"]?.itemIdentifier == chat.userFile("notes.txt"))
+            #expect(byName["notes 2.txt"]?.itemIdentifier == chat.file("notes 2.txt"))
+            #expect(byName["notes 2.txt"]?.capabilities == .allowsReading)
+        }
+
+        @Test
+        func `undownloaded conversation package or user file refuses mutation and materialization`() throws {
+            let f = try Fixture(.copy)
+            defer { f.cleanup() }
+            let chat = try f.add(title: "Cloud")
+            let whole = f.temporary.appendingPathComponent("cloud-whole.fdconv")
+            try FileManager.default.moveItem(at: chat.url, to: whole)
+            let pkgPlaceholder = FilesCopy.placeholderURL(for: chat.url)
+            try Data().write(to: pkgPlaceholder)
+
+            let sample = f.temporary.appendingPathComponent("sample.txt")
+            try Data("hi".utf8).write(to: sample)
+            Self.expectAway { try f.store.importDocument(at: sample, toParentItemIdentifier: chat.folder) }
+            Self.expectAway { try f.store.createDirectory(withName: "Sub", inParentItemIdentifier: chat.folder) }
+            #expect(f.config.requests.all().isEmpty)
+
+            // Restore package, add an undownloaded placeholder inside files/.
+            try FileManager.default.moveItem(at: whole, to: chat.url)
+            try FileManager.default.removeItem(at: pkgPlaceholder)
+            try FileManager.default.createDirectory(at: chat.filesURL, withIntermediateDirectories: true)
+            let remoteFile = chat.filesURL.appendingPathComponent("huge.pdf")
+            try Data().write(to: FilesCopy.placeholderURL(for: remoteFile))
+
+            let rows = try Dictionary(uniqueKeysWithValues: f.store.children(of: chat.folder).map { ($0.name, $0) })
+            #expect(rows["huge.pdf"]?.itemIdentifier == chat.userFile("huge.pdf"))
+            #expect(rows["huge.pdf"]?.isDownloaded == false)
+            Self.expectAway { try f.open(chat.userFile("huge.pdf")) }
+            Self.expectAway { try f.open(chat.folder) }
         }
 
         /// Its pictures and files have other names than in the `.fdconv`, and none of them would be found.
@@ -497,6 +712,92 @@
                 print("MEASURE folder of \(data.count / 1_000_000) MB, \(name): \(time), \(rows.count) entries")
                 #expect(rows.count == 41 && rows.contains { $0.name == "file 40.md" })
             }
+        }
+
+        @Test(arguments: Kind.allCases)
+        func `listConversationUserDirectory filters invalid subdirectory names and permits ZWJ emoji names`(kind: Kind) throws {
+            let f = try Fixture(kind)
+            defer { f.cleanup() }
+            let chat = try f.add(title: "SubdirFilter")
+            let subDir = chat.filesURL.appendingPathComponent("sub", isDirectory: true)
+            try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+            let zwjName = "\u{1F469}\u{200D}\u{1F4BB} Notes.md"
+            try Data("ok".utf8).write(to: subDir.appendingPathComponent(zwjName))
+            try Data("bad-ctrl".utf8).write(to: subDir.appendingPathComponent("Icon\r"))
+            try Data("bad-slash".utf8).write(to: subDir.appendingPathComponent("bad\\name.txt"))
+
+            let subID = chat.userFile("sub")
+            let children = try f.store.children(of: subID)
+            #expect(children.map(\.name) == [zwjName])
+            #expect(try f.store.entry(for: subID).childCount == 1)
+            #expect(MappedItemID.parse(children[0].itemIdentifier) == .conversationUserFile(package: chat.path, subpath: "sub/\(zwjName)"))
+        }
+
+        @Test(arguments: Kind.allCases)
+        func `itemChanged on materialized package subfile writes back whole package and refuses non-package directory`(kind: Kind) throws {
+            let f = try Fixture(kind)
+            defer { f.cleanup() }
+            let chat = try f.add(title: "PackageWriteBack")
+
+            // 1. Package (.rtfd) inside files/ containing two files.
+            let rtfdDir = chat.filesURL.appendingPathComponent("Doc.rtfd", isDirectory: true)
+            try FileManager.default.createDirectory(at: rtfdDir, withIntermediateDirectories: true)
+            try Data("original-rtf".utf8).write(to: rtfdDir.appendingPathComponent("TXT.rtf"))
+            try Data("embedded-image".utf8).write(to: rtfdDir.appendingPathComponent("photo.png"))
+
+            let rtfdID = chat.userFile("Doc.rtfd")
+            let mirrorPkg = try f.open(rtfdID)
+            let mirrorSubfile = mirrorPkg.appendingPathComponent("TXT.rtf")
+            try Data("updated-rtf".utf8).write(to: mirrorSubfile)
+
+            // iOS reports itemChanged on a child URL inside the materialized package!
+            _ = try f.store.itemChanged(at: mirrorSubfile)
+            #expect(try Data(contentsOf: rtfdDir.appendingPathComponent("TXT.rtf")) == Data("updated-rtf".utf8))
+            #expect(try Data(contentsOf: rtfdDir.appendingPathComponent("photo.png")) == Data("embedded-image".utf8))
+            #expect(!F.exists(rtfdDir.appendingPathComponent(".fp-stamp")))
+            #expect(F.exists(mirrorPkg.deletingLastPathComponent().appendingPathComponent(".fp-stamp")))
+
+            // 2. Non-package regular directory refuses itemChanged instead of overwriting.
+            let plainDir = chat.filesURL.appendingPathComponent("PlainFolder", isDirectory: true)
+            try FileManager.default.createDirectory(at: plainDir, withIntermediateDirectories: true)
+            try Data("keep-me".utf8).write(to: plainDir.appendingPathComponent("a.txt"))
+            let plainID = chat.userFile("PlainFolder")
+            let mirrorPlain = try f.open(plainID)
+            #expect(throws: MappedFileProviderError.self) {
+                _ = try f.store.itemChanged(at: mirrorPlain.appendingPathComponent("a.txt"))
+            }
+            #expect(try Data(contentsOf: plainDir.appendingPathComponent("a.txt")) == Data("keep-me".utf8))
+        }
+
+        @Test(arguments: Kind.allCases)
+        func `itemChanged ignores mirror metadata sidecars and mismatched filenames in convuser slots`(kind: Kind) throws {
+            let f = try Fixture(kind)
+            defer { f.cleanup() }
+            let chat = try f.add(title: "SidecarGuard")
+            try FileManager.default.createDirectory(at: chat.filesURL, withIntermediateDirectories: true)
+            let realFile = chat.filesURL.appendingPathComponent("report.txt")
+            try Data("precious-user-data".utf8).write(to: realFile)
+
+            let userID = chat.userFile("report.txt")
+            let mirrorFile = try f.open(userID)
+            let slotDir = mirrorFile.deletingLastPathComponent()
+
+            // Sidecars inside the convuser mirror slot must be complete no-ops on itemChanged / saveChange.
+            for sidecarName in [".fp-stamp", ".fp-id", ".stage-1234"] {
+                let sidecarURL = slotDir.appendingPathComponent(sidecarName, isDirectory: false)
+                try Data("sidecar-metadata".utf8).write(to: sidecarURL)
+                #expect(try f.store.itemChanged(at: sidecarURL).isEmpty)
+                #expect(f.store.saveChange(at: sidecarURL).isEmpty)
+            }
+
+            // A stray file with a mismatched filename in the same slot must also never overwrite report.txt.
+            let strayURL = slotDir.appendingPathComponent("other.txt", isDirectory: false)
+            try Data("stray-content".utf8).write(to: strayURL)
+            #expect(try f.store.itemChanged(at: strayURL).isEmpty)
+            #expect(f.store.saveChange(at: strayURL).isEmpty)
+
+            #expect(try Data(contentsOf: realFile) == Data("precious-user-data".utf8))
+            #expect(f.config.requests.all().isEmpty)
         }
     }
 

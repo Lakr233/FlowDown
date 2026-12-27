@@ -695,6 +695,7 @@ public enum SharedLocalStorageMigrator {
         {
             do {
                 try ConversationPackage.write(jsonl: sourceContents.jsonl, attachments: sourceContents.attachments, to: dest)
+                try ConversationPackage.mergeFiles(from: source, into: dest, preserveConflicts: true)
                 try fileManager.removeItem(at: source)
                 report.packagesMerged += 1
                 return
@@ -835,8 +836,13 @@ public enum SharedLocalStorageMigrator {
 
     private static func packageHasExtraFiles(_ package: URL, fileManager: FileManager) -> Bool {
         guard let names = try? fileManager.contentsOfDirectory(atPath: package.path) else { return true }
+        let allowed = [
+            ConversationFileFormat.jsonlFileName,
+            ConversationFileFormat.attachmentsDirectoryName,
+            ConversationFileFormat.filesDirectoryName,
+        ]
         for name in names where !name.hasPrefix(".") {
-            if name != ConversationFileFormat.jsonlFileName && name != ConversationFileFormat.attachmentsDirectoryName {
+            if !allowed.contains(name) {
                 return true
             }
         }
@@ -844,31 +850,37 @@ public enum SharedLocalStorageMigrator {
     }
 
     private static func directoriesAreByteIdentical(_ lhs: URL, _ rhs: URL, fileManager: FileManager) -> Bool {
-        let lhsFiles = relativeFileMap(in: lhs, fileManager: fileManager)
-        let rhsFiles = relativeFileMap(in: rhs, fileManager: fileManager)
-        guard let lhsFiles, let rhsFiles, lhsFiles.count == rhsFiles.count else { return false }
-        for (rel, lhsURL) in lhsFiles {
-            guard let rhsURL = rhsFiles[rel],
-                  let lData = try? Data(contentsOf: lhsURL),
-                  let rData = try? Data(contentsOf: rhsURL),
-                  lData == rData
+        guard let lhsEntries = relativeDirectoryEntries(in: lhs, fileManager: fileManager),
+              let rhsEntries = relativeDirectoryEntries(in: rhs, fileManager: fileManager),
+              lhsEntries.directories == rhsEntries.directories,
+              lhsEntries.files.count == rhsEntries.files.count
+        else { return false }
+        for (rel, lhsURL) in lhsEntries.files {
+            guard let rhsURL = rhsEntries.files[rel],
+                  (try? ConversationAttachmentFile.filesHaveEqualContent(lhsURL, rhsURL)) == true
             else { return false }
         }
         return true
     }
 
-    private static func relativeFileMap(in directory: URL, fileManager: FileManager) -> [String: URL]? {
+    private static func relativeDirectoryEntries(
+        in directory: URL,
+        fileManager: FileManager,
+    ) -> (files: [String: URL], directories: Set<String>)? {
         guard let subpaths = try? fileManager.subpathsOfDirectory(atPath: directory.path) else { return nil }
-        var map: [String: URL] = [:]
+        var files: [String: URL] = [:]
+        var directories: Set<String> = []
         for sub in subpaths {
             let url = directory.appendingPathComponent(sub)
             var isDir: ObjCBool = false
             guard fileManager.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
-            if !isDir.boolValue {
-                map[sub] = url
+            if isDir.boolValue {
+                directories.insert(sub)
+            } else {
+                files[sub] = url
             }
         }
-        return map
+        return (files, directories)
     }
 
     /// Moves `source` to `destination` atomically. Falls back to copy-to-volume-staging -> verify -> move -> remove
@@ -908,12 +920,13 @@ public enum SharedLocalStorageMigrator {
             let dstSize = (try? fileManager.attributesOfItem(atPath: copy.path)[.size] as? NSNumber)?.int64Value
             return srcSize != nil && srcSize == dstSize
         }
-        guard let srcMap = relativeFileMap(in: source, fileManager: fileManager),
-              let dstMap = relativeFileMap(in: copy, fileManager: fileManager),
-              srcMap.count == dstMap.count
+        guard let srcEntries = relativeDirectoryEntries(in: source, fileManager: fileManager),
+              let dstEntries = relativeDirectoryEntries(in: copy, fileManager: fileManager),
+              srcEntries.directories == dstEntries.directories,
+              srcEntries.files.count == dstEntries.files.count
         else { return false }
-        for (rel, srcFile) in srcMap {
-            guard let dstFile = dstMap[rel] else { return false }
+        for (rel, srcFile) in srcEntries.files {
+            guard let dstFile = dstEntries.files[rel] else { return false }
             let srcSize = (try? fileManager.attributesOfItem(atPath: srcFile.path)[.size] as? NSNumber)?.int64Value
             let dstSize = (try? fileManager.attributesOfItem(atPath: dstFile.path)[.size] as? NSNumber)?.int64Value
             if srcSize == nil || srcSize != dstSize { return false }

@@ -522,7 +522,7 @@ final class FilesCopyKeeper: @unchecked Sendable {
         } catch {
             let status = FDConvStore.packageStatus(of: source)
             if status == .missing { return }
-            if status == .notDownloaded || (error as? POSIXError)?.code == .EDEADLK { return putPlaceholder(path, .notDownloaded, &pass) }
+            if status == .notDownloaded || DataAreaItems.isEvicted(error) { return putPlaceholder(path, .notDownloaded, &pass) }
             refuse(path, error as NSError, &pass)
         }
     }
@@ -603,13 +603,55 @@ final class FilesCopyKeeper: @unchecked Sendable {
         return result
     }
 
-    /// Changes whenever the package does. Taken before the package is copied, so one that changes meanwhile is copied again.
+    /// Changes whenever the package does (including `attachments/` and recursive `files/`). Taken before the package is
+    /// copied, so one that changes meanwhile is copied again.
     static func stamp(ofPackage package: URL) -> String {
         let attachments = DataAreaItems.list(in: package.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true))
             .map { "\($0.name)|\($0.status == .downloaded)" }.sorted()
-        let names = attachments.isEmpty ? "" : SHA256.hash(data: Data(attachments.joined(separator: "\n").utf8))
+        let attachmentDigest = attachments.isEmpty ? "" : SHA256.hash(data: Data(attachments.joined(separator: "\n").utf8))
             .prefix(8).map { String(format: "%02x", $0) }.joined()
-        return stamp(ofFile: ConversationPackage.jsonlURL(package: package)) + "|" + names
+        return stamp(ofFile: ConversationPackage.jsonlURL(package: package)) + "|" + attachmentDigest + "|" + filesStamp(of: package)
+    }
+
+    private static func filesStamp(of package: URL) -> String {
+        let filesURL = ConversationPackage.filesURL(package: package)
+        guard !ConversationPackage.isSymbolicLink(filesURL) else { return "" }
+        switch DataAreaItems.status(of: filesURL) {
+        case .missing:
+            return ""
+        case .notDownloaded:
+            return "nd"
+        case .downloaded:
+            var lines: [String] = []
+            func walk(_ dir: URL, prefix: String) {
+                guard !ConversationPackage.isSymbolicLink(dir) else { return }
+                let items: [DataAreaItem]
+                do {
+                    items = try DataAreaItems.contents(of: dir)
+                } catch {
+                    if DataAreaItems.isEvicted(error) {
+                        lines.append("\(prefix.isEmpty ? "files" : prefix)|d|0")
+                    }
+                    return
+                }
+                for item in items {
+                    guard !ConversationPackage.isSymbolicLink(item.url) else { continue }
+                    let rel = prefix.isEmpty ? item.name : "\(prefix)/\(item.name)"
+                    if item.status == .notDownloaded {
+                        lines.append("\(rel)|\(item.isDirectory ? "d" : "f")|0")
+                    } else if item.isDirectory {
+                        lines.append("\(rel)|d|1")
+                        walk(item.url, prefix: rel)
+                    } else {
+                        lines.append("\(rel)|f|1|\(stamp(ofFile: item.url))")
+                    }
+                }
+            }
+            walk(filesURL, prefix: "")
+            lines.sort()
+            return SHA256.hash(data: Data((["files"] + lines).joined(separator: "\n").utf8))
+                .prefix(8).map { String(format: "%02x", $0) }.joined()
+        }
     }
 
     static func stamp(ofFile url: URL) -> String {

@@ -45,7 +45,10 @@ final class AiMessageView: MessageListRowView, AttachmentRowView {
 
     override func setup() {
         attachmentsView.onPreview = { [weak self] item in
-            if let self { previewDataSource = AttachmentsBar.presentReadOnlyPreview(for: item, from: self) }
+            guard let self else { return }
+            AttachmentsBar.presentMessageAttachmentPreview(for: item, context: attachmentMenuContext, from: self) { [weak self] in
+                if let ds = $0 { self?.previewDataSource = ds }
+            }
         }
         contentView.addSubview(markdownView)
         contentView.addSubview(attachmentsView)
@@ -308,7 +311,10 @@ final class ToolAttachmentsView: MessageListRowView, AttachmentRowView {
 
     override func setup() {
         attachmentsView.onPreview = { [weak self] item in
-            if let self { previewDataSource = AttachmentsBar.presentReadOnlyPreview(for: item, from: self, runsPage: true) }
+            guard let self else { return }
+            AttachmentsBar.presentMessageAttachmentPreview(for: item, context: attachmentMenuContext, from: self, runsPage: true) { [weak self] in
+                if let ds = $0 { self?.previewDataSource = ds }
+            }
         }
         contentView.addSubview(attachmentsView)
     }

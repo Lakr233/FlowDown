@@ -1,4 +1,5 @@
 import ChatClientKit
+import Darwin
 import Foundation
 import KWWKAgent
 import KWWKAI
@@ -249,6 +250,10 @@ final class FDConvSession: @unchecked Sendable {
     var unwrittenNoticeId: Row.ID { "\(conversationId).unwritten" }
     /// Rows other features added that are not in the file yet (see `save()`).
     private var pending: [Row.ID: Pending] = [:]
+    /// Serial FIFO chain for `write(_:files:)` calls that must persist large-text originals into `files/` before appending JSONL.
+    private var pendingAsyncRowWrites: (id: UUID, task: Task<Void, Never>)?
+    /// Rows currently queued in `pendingAsyncRowWrites` so an intervening `rebuild()` keeps them in `tail` without flicker.
+    private var inFlightAsyncRowIDs: Set<Row.ID> = []
     /// The send in progress: set while `perform` runs. Sends never overlap (`send`); the agent's events go to the turn
     /// they were sent for, never to this.
     private var turn: Turn?
@@ -952,6 +957,17 @@ final class FDConvSession: @unchecked Sendable {
         }
     }
 
+    /// Notifies the File Provider copy keeper and Files app after the app writes into this conversation's `files/`.
+    func notifyConversationFilesChanged() {
+        let packageURL = store.packageURL
+        let root = DataAreaRegistry.area(containing: packageURL)?.conversationsURL ?? store.root
+        guard let path = FDConvStore.relativePath(ofPackage: packageURL, root: root) else { return }
+        FilesCopyKeeper.shared.changed(conversations: [path])
+        #if !targetEnvironment(macCatalyst)
+            SharedFilesDomain.signalChanges(inConversations: [path])
+        #endif
+    }
+
     /// Hooks `store` so a persistent async write failure reloads UI + list from disk (Ato 5738 item 1) and a successful
     /// async write keeps the index row and full-text table fresh.
     private func installStoreCallbacks() {
@@ -1519,7 +1535,11 @@ final class FDConvSession: @unchecked Sendable {
         // progress not written yet (the reply being received, a tool running), which a rebuild mid-send must not drop
         // (review item 13).
         let running = turn.map { !$0.ended } ?? false
-        tail.removeAll { row in pending[row.objectId] == nil && !(running && tree.entry(id: row.objectId) == nil) }
+        tail.removeAll { row in
+            pending[row.objectId] == nil
+                && !inFlightAsyncRowIDs.contains(row.objectId)
+                && !(running && tree.entry(id: row.objectId) == nil)
+        }
         let kept = Set(tail.map(\.objectId))
         tailAttachments = tailAttachments.filter { kept.contains($0.key) }
         show()
@@ -1630,6 +1650,176 @@ final class FDConvSession: @unchecked Sendable {
         missingAttachments.remove(name)
         rebuild()
         return .here(session?.attachments(for: messageID).lazy.compactMap(\.editorAttachment).first { $0.id == item.id })
+    }
+
+    enum ConversationFileResolution: Equatable, Sendable {
+        case available(URL)
+        case notDownloaded(URL)
+        case missing
+    }
+
+    /// Walks `files/` and each intermediate ancestor directory along `relativePath` before inspecting the leaf so
+    /// an evicted ancestor directory (`.files.icloud`, `files/.sub.icloud`, or dataless `EDEADLK`) returns
+    /// `.notDownloaded(ancestorURL)` instead of falsely appearing `.missing`.
+    nonisolated static func inspectConversationFile(
+        package: URL,
+        relativePath: String,
+    ) -> ConversationFileResolution {
+        guard let normalized = ConversationPackage.normalizedConversationFileRelativePath(relativePath),
+              let leafURL = ConversationPackage.conversationFileURL(package: package, relativePath: normalized)
+        else {
+            return .missing
+        }
+        let filesDir = ConversationPackage.filesURL(package: package)
+        let components = normalized.split(separator: "/").map(String.init)
+        var ancestorDirs: [URL] = [filesDir]
+        var cursor = filesDir
+        for part in components.dropLast() {
+            cursor = cursor.appendingPathComponent(part, isDirectory: true)
+            ancestorDirs.append(cursor)
+        }
+        return DataAreaItems.withoutMaterializing {
+            let manager = FileManager.default
+            for dir in ancestorDirs {
+                if ConversationPackage.isSymbolicLink(dir) {
+                    return .missing
+                }
+                let dirStatus: DataAreaItemStatus
+                do {
+                    dirStatus = try DataAreaItems.readStatus(of: dir)
+                } catch {
+                    if DataAreaItems.isEvicted(error) {
+                        return .notDownloaded(dir)
+                    }
+                    dirStatus = .downloaded
+                }
+                switch dirStatus {
+                case .notDownloaded:
+                    return .notDownloaded(dir)
+                case .missing:
+                    return .missing
+                case .downloaded:
+                    var isDir: ObjCBool = false
+                    if manager.fileExists(atPath: dir.path, isDirectory: &isDir), !isDir.boolValue {
+                        return .missing
+                    }
+                    if isDirectoryEvicted(dir) {
+                        return .notDownloaded(dir)
+                    }
+                }
+            }
+            if ConversationPackage.isSymbolicLink(leafURL) {
+                return .missing
+            }
+            let leafStatus: DataAreaItemStatus
+            do {
+                leafStatus = try DataAreaItems.readStatus(of: leafURL)
+            } catch {
+                if DataAreaItems.isEvicted(error) {
+                    return .notDownloaded(leafURL)
+                }
+                leafStatus = .downloaded
+            }
+            switch leafStatus {
+            case .downloaded:
+                return .available(leafURL)
+            case .notDownloaded:
+                return .notDownloaded(leafURL)
+            case .missing:
+                return .missing
+            }
+        }
+    }
+
+    private nonisolated static func isDirectoryEvicted(_ dir: URL) -> Bool {
+        if let stream = opendir(dir.path) {
+            defer { closedir(stream) }
+            errno = 0
+            _ = readdir(stream)
+            return errno == EDEADLK
+        }
+        return errno == EDEADLK
+    }
+
+    private nonisolated static func triggerConversationFileDownload(for url: URL) {
+        if let area = DataAreaRegistry.area(containing: url) {
+            try? area.startDownloading(url)
+        } else {
+            try? FileManager.default.startDownloadingUbiquitousItem(at: url)
+        }
+    }
+
+    /// Resolves `<package>/files/<conversationFile>` for a truncated text attachment off the main thread after
+    /// draining any pending File Provider edits (O(1) no-op when not in iCloud mode or when no requests wait).
+    /// Walks `files/` and intermediate ancestor directories first so an evicted ancestor triggers `startDownloading`
+    /// on that evicted directory and returns `.notDownloaded(...)` rather than misclassifying the leaf as `.missing`.
+    @MainActor
+    func resolveConversationFile(
+        for item: AttachmentsBar.Item,
+        waitForDownload: TimeInterval = 0.25,
+    ) async -> ConversationFileResolution {
+        guard item.type == .text, let relativePath = item.conversationFile, !relativePath.isEmpty else { return .missing }
+        await FilesRequestRunner.shared.drainPendingRequests(waitingAtMost: 2)
+        guard !isOpening, openError == nil, !store.isClosed else { return .missing }
+        let packageURL = store.packageURL
+        guard ConversationPackage.conversationFileURL(package: packageURL, relativePath: relativePath) != nil else {
+            return .missing
+        }
+        return await Task.detached(priority: .userInitiated) {
+            let initial = Self.inspectConversationFile(package: packageURL, relativePath: relativePath)
+            guard case var .notDownloaded(evictedURL) = initial else { return initial }
+
+            var triggered: Set<URL> = [evictedURL]
+            Self.triggerConversationFileDownload(for: evictedURL)
+
+            let afterTrigger = Self.inspectConversationFile(package: packageURL, relativePath: relativePath)
+            switch afterTrigger {
+            case .available, .missing:
+                return afterTrigger
+            case let .notDownloaded(nextURL):
+                evictedURL = nextURL
+                if triggered.insert(nextURL).inserted {
+                    Self.triggerConversationFileDownload(for: nextURL)
+                }
+            }
+
+            if waitForDownload > 0 {
+                let deadline = Date().addingTimeInterval(waitForDownload)
+                while Date() < deadline {
+                    if Task.isCancelled { break }
+                    try? await Task.sleep(for: .milliseconds(50))
+                    let current = Self.inspectConversationFile(package: packageURL, relativePath: relativePath)
+                    switch current {
+                    case .available, .missing:
+                        return current
+                    case let .notDownloaded(nextURL):
+                        evictedURL = nextURL
+                        if triggered.insert(nextURL).inserted {
+                            Self.triggerConversationFileDownload(for: nextURL)
+                        }
+                    }
+                }
+            }
+            return .notDownloaded(evictedURL)
+        }.value
+    }
+
+    @MainActor
+    func resolveConversationFileURL(for item: AttachmentsBar.Item) async -> URL? {
+        if case let .available(url) = await resolveConversationFile(for: item) {
+            return url
+        }
+        return nil
+    }
+
+    /// Waits for any queued asynchronous `write(_:files:)` calls (such as Shortcut persistence of large attachments)
+    /// to finish writing their files and appending their JSONL records.
+    @MainActor
+    func waitForPendingRowWrites() async {
+        while let current = pendingAsyncRowWrites {
+            await current.task.value
+            if pendingAsyncRowWrites?.id == current.id { break }
+        }
     }
 
     /// The same for a file of a previous version of `messageID` (`versionAttachments`), whose records have no rows.
@@ -2182,6 +2372,45 @@ final class FDConvSession: @unchecked Sendable {
             afterOpening.append(.writeRow(row, files))
             return
         }
+        let needsConversationFileWrite = row.role == .user && files.contains(where: \.hasReadableFullTextOriginal)
+        if pendingAsyncRowWrites != nil || needsConversationFileWrite {
+            let previous = pendingAsyncRowWrites?.task
+            let writeID = UUID()
+            inFlightAsyncRowIDs.insert(row.objectId)
+            let task = Task { @MainActor [weak self] in
+                await previous?.value
+                await self?.writeRowWithConversationFiles(row, files: files)
+                if let self, pendingAsyncRowWrites?.id == writeID {
+                    pendingAsyncRowWrites = nil
+                }
+            }
+            pendingAsyncRowWrites = (writeID, task)
+            return
+        }
+        appendRowRecord(row, files: files)
+    }
+
+    @MainActor
+    private func writeRowWithConversationFiles(_ row: Row, files: [RichEditorView.Object.Attachment]) async {
+        defer { inFlightAsyncRowIDs.remove(row.objectId) }
+        if isOpening { await waitUntilOpen() }
+        guard !isDeleted, !store.isClosed else { return }
+        guard row.role == .user, !files.isEmpty else {
+            appendRowRecord(row, files: files)
+            inFlightAsyncRowIDs.remove(row.objectId)
+            rebuild()
+            return
+        }
+        let prepared = (try? await storeLargeTextConversationFiles(in: files, throwsOnError: false))
+            ?? (attachments: files, wroteConversationFile: false, stagedFileNames: [])
+        appendRowRecord(row, files: prepared.attachments)
+        if prepared.wroteConversationFile { notifyConversationFilesChanged() }
+        LargeTextAttachmentStaging.removeIfUnreferenced(prepared.stagedFileNames)
+        inFlightAsyncRowIDs.remove(row.objectId)
+        rebuild()
+    }
+
+    private func appendRowRecord(_ row: Row, files: [RichEditorView.Object.Attachment]) {
         let ms = Self.now()
         let body: ConversationEntryBody
         switch row.role {
@@ -2205,6 +2434,70 @@ final class FDConvSession: @unchecked Sendable {
             return
         }
         append(FDConvStore.Record(id: row.objectId, parentId: nextParent, body: body), in: turn)
+    }
+
+    @MainActor
+    private func storeLargeTextConversationFiles(
+        in attachments: [RichEditorView.Object.Attachment],
+        throwsOnError: Bool,
+    ) async throws -> (attachments: [RichEditorView.Object.Attachment], wroteConversationFile: Bool, stagedFileNames: [String]) {
+        if attachments.contains(where: \.hasReadableFullTextOriginal) {
+            await FilesRequestRunner.shared.drainPendingRequests(waitingAtMost: 2)
+        }
+        var updatedAttachments: [RichEditorView.Object.Attachment] = []
+        updatedAttachments.reserveCapacity(attachments.count)
+        var wroteConversationFile = false
+        var stagedFileNames: [String] = []
+        for attachment in attachments {
+            var updated = attachment
+            if updated.type == .text, updated.isTruncated {
+                if let stagedName = updated.stagedFileName, !stagedName.isEmpty {
+                    stagedFileNames.append(stagedName)
+                    if let stagedURL = LargeTextAttachmentStaging.existingFileURL(for: stagedName) {
+                        let preferred = LargeTextAttachmentProcessor.preferredConversationFileName(for: updated)
+                        do {
+                            let storedName = try await store.storeConversationFileWaitingForFile(from: stagedURL, preferredName: preferred)
+                            updated.conversationFile = storedName
+                            updated.stagedFileName = nil
+                            wroteConversationFile = true
+                        } catch {
+                            if throwsOnError { throw error }
+                            Logger.app.errorFile("[KWWK] cannot store large text attachment into files/: \(error.logCode)")
+                            updated.conversationFile = nil
+                            updated.stagedFileName = nil
+                        }
+                    } else if let existing = updated.conversationFile, !existing.isEmpty {
+                        let packageURL = store.packageURL
+                        let resolution = await Task.detached(priority: .userInitiated) {
+                            let status = Self.inspectConversationFile(package: packageURL, relativePath: existing)
+                            if case let .notDownloaded(evictedURL) = status {
+                                Self.triggerConversationFileDownload(for: evictedURL)
+                            }
+                            return status
+                        }.value
+                        updated.stagedFileName = nil
+                        if case .missing = resolution { updated.conversationFile = nil }
+                    } else {
+                        updated.stagedFileName = nil
+                        updated.conversationFile = nil
+                    }
+                } else if let existing = updated.conversationFile, !existing.isEmpty {
+                    let packageURL = store.packageURL
+                    let resolution = await Task.detached(priority: .userInitiated) {
+                        let status = Self.inspectConversationFile(package: packageURL, relativePath: existing)
+                        if case let .notDownloaded(evictedURL) = status {
+                            Self.triggerConversationFileDownload(for: evictedURL)
+                        }
+                        return status
+                    }.value
+                    if case .missing = resolution {
+                        updated.conversationFile = nil
+                    }
+                }
+            }
+            updatedAttachments.append(updated)
+        }
+        return (updatedAttachments, wroteConversationFile, stagedFileNames)
     }
 
     // MARK: Writing
@@ -2317,9 +2610,16 @@ final class FDConvSession: @unchecked Sendable {
             )
             return .text(PITextContent(text: "", fd: fd))
         case .text:
+            let textBytes = Data(attachment.textRepresentation.utf8)
             let fd = BlockFD(
-                kind: "document", file: fileName(Data(attachment.textRepresentation.utf8), ConversationAttachmentFile.text),
-                preview: preview, name: attachment.name, id: id, storageSuffix: suffix,
+                kind: "document", file: fileName(textBytes, ConversationAttachmentFile.text),
+                preview: preview, name: attachment.name,
+                bytes: attachment.isTruncated ? (attachment.originalByteCount ?? Int64(textBytes.count)) : nil,
+                id: id, storageSuffix: suffix,
+                conversationFile: attachment.conversationFile,
+                truncated: attachment.isTruncated ? true : nil,
+                totalLines: attachment.isTruncated ? attachment.totalLines : nil,
+                totalCharacters: attachment.isTruncated ? attachment.totalCharacters : nil,
             )
             return .text(PITextContent(text: "", fd: fd))
         }
@@ -2332,6 +2632,8 @@ final class FDConvSession: @unchecked Sendable {
                 id: object.id.uuidString, messageId: rowId, type: object.type.rawValue, name: object.name, previewImageData: object.previewImage,
                 imageRepresentation: object.imageRepresentation, representedDocument: object.textRepresentation, storageSuffix: object.storageSuffix,
                 creation: creation,
+                conversationFile: object.conversationFile, isTruncated: object.isTruncated,
+                totalLines: object.totalLines, totalCharacters: object.totalCharacters, originalByteCount: object.originalByteCount,
             )
         }
     }
@@ -2488,6 +2790,7 @@ final class FDConvSession: @unchecked Sendable {
 
     @MainActor
     private func perform(modelID: ModelManager.ModelIdentifier, object: RichEditorView.Object, message: UUID?, retrying: String?) async {
+        await waitForPendingRowWrites()
         guard let session else { return }
         let turn = Turn(modelID: modelID)
         turn.unwrittenMessage = message
@@ -2670,7 +2973,9 @@ final class FDConvSession: @unchecked Sendable {
         let modelID = turn.modelID
         let manager = ModelManager.shared
         let capabilities = manager.modelCapabilities(identifier: modelID)
-        let modelWillExecuteTools = if case let .bool(value) = object.options[.tools] { value } else { false }
+        let modelWillExecuteTools = capabilities.contains(.tool) && {
+            if case let .bool(value) = object.options[.tools] { value } else { false }
+        }()
         let placement = ConversationSystemPromptBuilder.contextPlacement(for: modelID)
         let dependencies = ConversationSystemPromptBuilder.Dependencies.live()
 
@@ -2833,9 +3138,11 @@ final class FDConvSession: @unchecked Sendable {
         _ text: String, attachments: [RichEditorView.Object.Attachment], timestamp: String, placement: ConversationSystemPromptBuilder.ContextPlacement,
         dependencies: ConversationSystemPromptBuilder.Dependencies, turn: Turn,
     ) async throws {
+        let prepared: (attachments: [RichEditorView.Object.Attachment], wroteConversationFile: Bool, stagedFileNames: [String])
         var blocks: [PIContentBlock] = []
         do {
-            for attachment in attachments {
+            prepared = try await storeLargeTextConversationFiles(in: attachments, throwsOnError: true)
+            for attachment in prepared.attachments {
                 blocks.append(try await storedAttachmentBlockWaitingForFile(attachment))
             }
         } catch { throw UnsavedMessage(underlying: error) }
@@ -2852,11 +3159,13 @@ final class FDConvSession: @unchecked Sendable {
         do { try await store.appendWaitingForFile([record], keepingLastLineOnActiveBranch: false) } catch {
             throw UnsavedMessage(underlying: error)
         }
+        if prepared.wroteConversationFile { notifyConversationFilesChanged() }
         ConversationManager.shared.forgetUnwrittenMessage(turn.unwrittenMessage)
+        LargeTextAttachmentStaging.removeIfUnreferenced(prepared.stagedFileNames)
         turn.parentId = record.id
         turn.written.append(record.id)
         tail.append(row)
-        if !attachments.isEmpty { tailAttachments[row.objectId] = displayAttachments(attachments, rowId: row.objectId, creation: row.creation) }
+        if !prepared.attachments.isEmpty { tailAttachments[row.objectId] = displayAttachments(prepared.attachments, rowId: row.objectId, creation: row.creation) }
         show(sent: row)
     }
 
@@ -3263,6 +3572,7 @@ final class FDConvSession: @unchecked Sendable {
             turn.live = nil
             turn.ended = true
         }
+        await waitForPendingRowWrites()
         try await store.writeUnwritten()
     }
 

@@ -10,7 +10,7 @@ import ScriptRuntime
 final class ScriptChatFiles: @unchecked Sendable {
     static let globalName = "Chat"
     static let maxFilesPerRun = 10
-    static let maxCharacters = RichEditorView.Object.Attachment.maxTextCharacters
+    static let maxCharacters = 1_000_000
     /// Shorter than a file system takes: a copy saved elsewhere may get an ending or a number added.
     static let maxNameBytes = 200
     static let nameMessage = "Use a plain file name, such as page.html: not empty, without slashes, line breaks, text direction marks or a dot at the start, and at most \(maxNameBytes) bytes long."

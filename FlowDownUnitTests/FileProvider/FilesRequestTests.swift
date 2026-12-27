@@ -1727,5 +1727,148 @@
                 #expect(DataAreaFixtures.exists(item.url))
             }
         }
+
+        @Test @MainActor
+        func `conversation files requests carry out CRUD in iCloud, protect FilesCopy while pending, and drain cleanly`() async throws {
+            try await with("files-conv-user-files") { d in
+                try await d.launch()
+                let item = try d.add(["a"])
+                await d.quit()
+                try await d.launch()
+                #expect(FilesCopyState.read(root: d.copy)?.isComplete == true)
+
+                let files = d.files()
+                let folderID = MappedItemID.conversationFolder(item.path).itemIdentifier
+                let srcFile = d.sandbox.folder.appendingPathComponent("notes.txt")
+                try Data("first-version".utf8).write(to: srcFile)
+
+                // Import file + create subdir + move + edit in Files while copy keeper is active.
+                let imported = try files.importDocument(at: srcFile, toParentItemIdentifier: folderID).entry
+                #expect(imported.itemIdentifier == MappedItemID.conversationUserFile(package: item.path, subpath: "notes.txt").itemIdentifier)
+                let subDir = try files.createDirectory(withName: "Reports", inParentItemIdentifier: folderID).entry
+                let moved = try files.reparentItem(
+                    withIdentifier: imported.itemIdentifier,
+                    toParentItemWithIdentifier: subDir.itemIdentifier,
+                    newName: "Notes.TXT",
+                ).entry
+                #expect(moved.itemIdentifier == MappedItemID.conversationUserFile(package: item.path, subpath: "Reports/Notes.TXT").itemIdentifier)
+
+                // While requests are still pending, FilesCopyKeeper MUST NOT wipe the newly written user files from FilesCopy!
+                let copyUserFile = ConversationPackage.filesURL(
+                    package: FilesCopy.conversationsURL(root: d.copy).appendingPathComponent(item.path, isDirectory: true),
+                ).appendingPathComponent("Reports/Notes.TXT")
+                #expect(try Data(contentsOf: copyUserFile) == Data("first-version".utf8))
+                FilesCopyKeeper.shared.changed(everything: true)
+                await FilesCopyKeeper.shared.drainForTesting()
+                #expect(try Data(contentsOf: copyUserFile) == Data("first-version".utf8), "FilesCopyKeeper must protect pending conversation file mutations")
+
+                // Drain pending requests into the iCloud archive.
+                let drained = await FilesRequestRunner.shared.drainPendingRequests(waitingAtMost: 5)
+                #expect(drained == true)
+                #expect(d.requests.all().isEmpty)
+                let archiveFile = ConversationPackage.filesURL(package: item.url).appendingPathComponent("Reports/Notes.TXT")
+                #expect(try Data(contentsOf: archiveFile) == Data("first-version".utf8))
+
+                // Case-only rename + in-place edit + delete in Files -> carried out in archive.
+                let mirrorURL = try #require(files.urlForItem(withPersistentIdentifier: moved.itemIdentifier))
+                try files.startProvidingItem(at: mirrorURL)
+                try Data("edited-version".utf8).write(to: mirrorURL)
+                try files.itemChanged(at: mirrorURL)
+                let caseRenamed = try files.renameItem(withIdentifier: moved.itemIdentifier, toName: "notes.txt").entry
+                #expect(caseRenamed.itemIdentifier == MappedItemID.conversationUserFile(package: item.path, subpath: "Reports/notes.txt").itemIdentifier)
+                await FilesRequestRunner.shared.drainPendingRequests(waitingAtMost: 5)
+                let reportsDir = ConversationPackage.filesURL(package: item.url).appendingPathComponent("Reports", isDirectory: true)
+                let reportNames = try FileManager.default.contentsOfDirectory(atPath: reportsDir.path)
+                #expect(reportNames == ["notes.txt"])
+                let renamedArchiveFile = reportsDir.appendingPathComponent("notes.txt")
+                #expect(try Data(contentsOf: renamedArchiveFile) == Data("edited-version".utf8))
+
+                // An in-place archive update inside `files/` changes the package stamp so FilesCopyKeeper refreshes FilesCopy.
+                try Data("remote-in-place-update".utf8).write(to: renamedArchiveFile, options: .atomic)
+                FilesCopyKeeper.shared.changed(everything: true)
+                await FilesCopyKeeper.shared.finishNow()
+                let renamedCopyFile = ConversationPackage.filesURL(
+                    package: FilesCopy.conversationsURL(root: d.copy).appendingPathComponent(item.path, isDirectory: true),
+                ).appendingPathComponent("Reports/notes.txt")
+                #expect(try Data(contentsOf: renamedCopyFile) == Data("remote-in-place-update".utf8))
+
+                // Deleting a subfile must NOT delete the conversation and keeps FilesCopy protected until carried out!
+                _ = try files.deleteItem(withIdentifier: caseRenamed.itemIdentifier)
+                #expect(d.requests.all().count == 1)
+                #expect(d.requests.all()[0].action == .deleteConversationFile && !d.requests.all()[0].action.isDelete)
+                FilesCopyKeeper.shared.changed(conversations: [item.path])
+                await FilesCopyKeeper.shared.drainForTesting()
+                #expect(!DataAreaFixtures.exists(ConversationPackage.filesURL(
+                    package: FilesCopy.conversationsURL(root: d.copy).appendingPathComponent(item.path, isDirectory: true),
+                ).appendingPathComponent("Reports/notes.txt")))
+
+                await FilesRequestRunner.shared.drainPendingRequests(waitingAtMost: 5)
+                #expect(d.requests.all().isEmpty)
+                #expect(DataAreaFixtures.exists(item.url), "conversation package stays intact after deleting user subfile")
+                #expect(!DataAreaFixtures.exists(renamedArchiveFile))
+            }
+        }
+
+        @Test @MainActor
+        func `conversation file requests survive crash replay, reject account mismatch, and keepAside uses subfile leaf name`() async throws {
+            try await with("files-conv-user-crash-and-hopeless") { d in
+                try await d.launch()
+                let item = try d.add(["a"])
+                await d.quit()
+                try await d.launch()
+                #expect(FilesCopyState.read(root: d.copy)?.isComplete == true)
+                let areaId = try #require(FilesCopyState.read(root: d.copy)?.areaId)
+
+                // Crash at every FilesRequestRunner.Step and verify idempotent completion.
+                for stopStep in FilesRequestRunner.Step.allCases {
+                    let fileName = "step-\(stopStep).txt"
+                    let src = d.sandbox.folder.appendingPathComponent(fileName)
+                    try Data("payload-\(stopStep)".utf8).write(to: src)
+                    _ = try d.files().importDocument(at: src, toParentItemIdentifier: MappedItemID.conversationFolder(item.path).itemIdentifier)
+                    FilesRequestRunner.shared.setStepHookForTesting { step, _ in
+                        if step == stopStep { throw CancellationError() }
+                    }
+                    await FilesRequestRunner.shared.run()
+                    FilesRequestRunner.shared.setStepHookForTesting(nil)
+                    await FilesRequestRunner.shared.run()
+                    #expect(d.requests.all().isEmpty)
+                    #expect(try Data(contentsOf: ConversationPackage.filesURL(package: item.url).appendingPathComponent(fileName)) == Data("payload-\(stopStep)".utf8))
+                }
+
+                // Stale request for another account's areaId is ignored and never writes to current archive.
+                let wrongAccountReq = try d.requests.add(FilesRequest(
+                    areaId: "other-account-area",
+                    createdMs: Self.nowMs,
+                    action: .createConversationDirectory,
+                    path: item.path,
+                    conversationId: item.id,
+                    subpath: "ShouldNotExist",
+                ))
+                await FilesRequestRunner.shared.run()
+                #expect(!DataAreaFixtures.exists(ConversationPackage.filesURL(package: item.url).appendingPathComponent("ShouldNotExist")))
+                try? d.requests.remove(wrongAccountReq)
+
+                // Hopeless writeConversationFile (invalid top-level conversation.jsonl subpath) is kept aside under leaf name, NOT .fdconv!
+                let hopeless = try d.requests.add(FilesRequest(
+                    areaId: areaId,
+                    createdMs: Self.nowMs,
+                    action: .writeConversationFile,
+                    path: item.path,
+                    conversationId: item.id,
+                    subpath: "sub/bad-symlink-or-invalid/../../conversation.jsonl",
+                    payloadIsDirectory: false,
+                )) { payloadURL in
+                    try Data("kept-aside-bytes".utf8).write(to: payloadURL)
+                }
+                _ = hopeless
+                await FilesRequestRunner.shared.run()
+                #expect(d.requests.all().isEmpty)
+                let unsavedDir = FileProviderBridgeContract.stateDirectoryURL(containerURL: d.group)
+                    .appendingPathComponent(FileProviderBridgeContract.unsavedFolderName, isDirectory: true)
+                let unsavedNames = (try? FileManager.default.contentsOfDirectory(atPath: unsavedDir.path)) ?? []
+                #expect(unsavedNames.contains { $0.hasSuffix("-conversation.jsonl") })
+                #expect(unsavedNames.allSatisfy { !$0.hasSuffix(".fdconv") })
+            }
+        }
     }
 #endif

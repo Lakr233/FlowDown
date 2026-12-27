@@ -2132,6 +2132,82 @@
             try f.writeTitles(titles)
             #expect(try f.store.entry(for: conversation.itemIdentifier).name == "Changed.fdconv")
         }
+
+        @Test
+        func `MappedItemID conversationUserFile round-trips nested paths and filenames containing fdconv`() {
+            let pkg = "2025-12/2025-12-22/08-04-27-a1b2c3d4.fdconv"
+            for subpath in [
+                "notes.txt",
+                "sub/dir/report.pdf",
+                "backup.fdconv",
+                "nested.fdconv/inside.fdconv/leaf.txt",
+                "sub/conversation.jsonl",
+                "a..b.txt",
+            ] {
+                let id = MappedItemID.conversationUserFile(package: pkg, subpath: subpath)
+                let parsed = MappedItemID.parse(raw: id.rawIdentifier)
+                #expect(parsed == id, "round-trip failed for \(subpath)")
+                let expectedParent: MappedItemID = if let slash = subpath.lastIndex(of: "/") {
+                    .conversationUserFile(package: pkg, subpath: String(subpath[..<slash]))
+                } else {
+                    .conversationFolder(pkg)
+                }
+                #expect(id.parent == expectedParent)
+            }
+
+            // Invalid conversationUserFile identifiers are rejected.
+            for badRaw in [
+                "convuser:\(pkg)/",
+                "convuser:\(pkg)/conversation.jsonl",
+                "convuser:\(pkg)/CONVERSATION.JSONL",
+                "convuser:\(pkg)/Conversation.Jsonl/sub.txt",
+                "convuser:\(pkg)/.hidden",
+                "convuser:\(pkg)/sub/.hidden",
+                "convuser:\(pkg)/../escape.txt",
+                "convuser:\(pkg)/a//b.txt",
+                "convuser:\(pkg)/sub/",
+                "convuser:not-a-package/a.txt",
+            ] {
+                #expect(MappedItemID.parse(raw: badRaw) == nil, "should reject \(badRaw)")
+            }
+        }
+
+        @Test
+        func `conversation user file mirror recovers across cold restart, updates package size and stamp, and cleans up on delete`() throws {
+            let f = try Fixture()
+            defer { f.cleanup() }
+            let (_, rel, _) = try makeCopy(f)
+            let pkgURL = f.copyURL.appendingPathComponent("Conversations/\(rel)", isDirectory: true)
+            let filesDir = ConversationPackage.filesURL(package: pkgURL)
+            try FileManager.default.createDirectory(at: filesDir.appendingPathComponent("sub", isDirectory: true), withIntermediateDirectories: true)
+            let payload = Data(repeating: 0x41, count: 4096)
+            try payload.write(to: filesDir.appendingPathComponent("sub/data.bin"))
+
+            // Package size includes files/ and updates when files/ has an undownloaded placeholder.
+            let pkgID = MappedItemID.conversationPackage(rel).itemIdentifier
+            let sizeWithFile = try f.store.entry(for: pkgID).size
+            #expect(sizeWithFile >= 4096)
+            #expect(try f.store.entry(for: pkgID).isDownloaded == true)
+
+            // Cold-start recovery of convuser: URL without sidecars written.
+            let userID = MappedItemID.conversationUserFile(package: rel, subpath: "sub/data.bin").itemIdentifier
+            let mirrorURL = try #require(f.store.urlForItem(withPersistentIdentifier: userID))
+            let fresh = MappedFileProviderStore(config: f.store.config)
+            defer { fresh.unregisterLocalStateRegistrations() }
+            #expect(fresh.persistentIdentifierForItem(at: mirrorURL) == userID)
+            try f.store.startProvidingItem(at: mirrorURL)
+            #expect(try Data(contentsOf: mirrorURL) == payload)
+
+            // Undownloaded placeholder inside files/ marks package isDownloaded == false.
+            let remotePlaceholder = FilesCopy.placeholderURL(for: filesDir.appendingPathComponent("sub/remote.pdf"))
+            try Data().write(to: remotePlaceholder)
+            #expect(try f.store.entry(for: pkgID).isDownloaded == false)
+            try FileManager.default.removeItem(at: remotePlaceholder)
+
+            // Deleting the conversation cleans up convuser mirror slots.
+            _ = try f.store.deleteItem(withIdentifier: pkgID)
+            #expect(!FileManager.default.fileExists(atPath: mirrorURL.path))
+        }
     }
 
 #endif

@@ -37,7 +37,10 @@ final class UserMessageView: MessageListRowView, AttachmentRowView, TextLabelVie
     override func setup() {
         textView.delegate = self
         attachmentsView.onPreview = { [weak self] item in
-            if let self { previewDataSource = AttachmentsBar.presentReadOnlyPreview(for: item, from: self) }
+            guard let self else { return }
+            AttachmentsBar.presentMessageAttachmentPreview(for: item, context: attachmentMenuContext, from: self) { [weak self] in
+                if let ds = $0 { self?.previewDataSource = ds }
+            }
         }
         [bubble, textView, attachmentsView].forEach(contentView.addSubview)
     }

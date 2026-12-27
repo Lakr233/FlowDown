@@ -5,6 +5,104 @@ import PDFKit
 import ScriptRuntime
 import UniformTypeIdentifiers
 
+/// Thread-safe per-run collector for pictures and notes shared across `FlowDown.*` (shared folder)
+/// and `Chat.*` (conversation folder) file APIs so both enforce one combined picture limit and
+/// keep images and notes in call order.
+final class ScriptFileRunState: @unchecked Sendable {
+    /// Pictures one run attaches, those of `readImage` and the pages of PDFs without text together.
+    static let maxPicturesPerRun = 10
+    static let pictureLimitMessage = "At most \(maxPicturesPerRun) pictures can be attached per run. Read the others in another run."
+
+    private struct CachedLinesEntry {
+        let key: TextFileCacheKey
+        let lines: [String]
+    }
+
+    private struct TextFileCacheKey: Equatable, Sendable {
+        let path: String
+        let dev: dev_t
+        let ino: ino_t
+        let size: off_t
+        let mtimeSec: Int
+        let mtimeNsec: Int
+
+        init?(url: URL) {
+            var info = stat()
+            guard stat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
+            path = url.standardizedFileURL.path
+            dev = info.st_dev
+            ino = info.st_ino
+            size = info.st_size
+            mtimeSec = info.st_mtimespec.tv_sec
+            mtimeNsec = info.st_mtimespec.tv_nsec
+        }
+    }
+
+    private let lock = NSLock()
+    private var collectedImages: [ModelToolOutput.Attachment] = []
+    private var collectedNotes: [String] = []
+    private var cachedTextFiles: [CachedLinesEntry] = []
+
+    func cachedLines(for url: URL) -> [String]? {
+        guard let key = TextFileCacheKey(url: url) else { return nil }
+        return lock.withLock {
+            cachedTextFiles.first(where: { $0.key == key })?.lines
+        }
+    }
+
+    func storeCachedLines(_ lines: [String], for url: URL) {
+        guard let key = TextFileCacheKey(url: url) else { return }
+        lock.withLock {
+            cachedTextFiles.removeAll { $0.key.path == key.path }
+            cachedTextFiles.append(CachedLinesEntry(key: key, lines: lines))
+            if cachedTextFiles.count > 4 {
+                cachedTextFiles.removeFirst(cachedTextFiles.count - 4)
+            }
+        }
+    }
+
+    func invalidateCachedLines(for url: URL) {
+        let normalized = url.standardizedFileURL.path
+        lock.withLock {
+            cachedTextFiles.removeAll { $0.key.path == normalized }
+        }
+    }
+
+    /// The pictures this run read, in order.
+    var images: [ModelToolOutput.Attachment] { lock.withLock { collectedImages } }
+
+    /// What the model should know about this run's reads beyond what the script returns, in order, each once.
+    var notes: [String] { lock.withLock { collectedNotes } }
+
+    func attach(_ attachments: [ModelToolOutput.Attachment]) {
+        lock.withLock { collectedImages.append(contentsOf: attachments) }
+    }
+
+    /// How many more pictures this run may attach; throws, and notes it, when it may attach none.
+    @discardableResult
+    func reservePictureRoom(forPath path: String) throws -> Int {
+        let room = Self.maxPicturesPerRun - lock.withLock { collectedImages.count }
+        guard room > 0 else {
+            addNote("\(path) was not attached. \(Self.pictureLimitMessage)")
+            throw ScriptFileAPI.failure(Self.pictureLimitMessage)
+        }
+        return room
+    }
+
+    func addNote(_ note: String) {
+        lock.withLock {
+            if !collectedNotes.contains(note) { collectedNotes.append(note) }
+        }
+    }
+
+    /// Keeps the note of a read's result for the output's text, then hands the result back.
+    @discardableResult
+    func remember(_ result: [String: Any]) -> [String: Any] {
+        if let note = result["note"] as? String { addNote(note) }
+        return result
+    }
+}
+
 /// The file functions of the `FlowDown` global a `flowdown_script` run gets: list a folder, read, write and change
 /// text files, move, delete and create, read a picture and read a document, all inside the shared folder (FlowDown in
 /// the Files app). Paths are relative to that folder; absolute paths, `..` parts and anything that resolves outside it,
@@ -12,20 +110,22 @@ import UniformTypeIdentifiers
 /// Mac, every function throws `noFolderMessage` and does nothing else.
 ///
 /// Every message is fixed English, like everything else only the model reads. Pictures a run reads (`readImage`, and the
-/// pages of a PDF without text) collect in `images`, at most `maxPicturesPerRun` of them; they go out with the call's
-/// output, where the conversation compresses them once and stores them as tool images, so later turns send the stored
-/// bytes. What the model should know about them, such as pages left for another run, collects in `notes`, which go into
-/// the output's text. The folders a run changed collect in `changedFolders`, so Files is told once per folder afterwards.
+/// pages of a PDF without text) collect in `runState.images`, at most `maxPicturesPerRun` of them; they go out with the
+/// call's output, where the conversation compresses them once and stores them as tool images, so later turns send the
+/// stored bytes. What the model should know about them, such as pages left for another run, collects in `runState.notes`,
+/// which go into the output's text. The folders a run changed collect in `changedFolders`, so Files is told once per
+/// folder afterwards.
 final class ScriptFileAPI: @unchecked Sendable {
+    static let errorDomain = "FlowDownFiles"
     static let noFolderMessage = "No shared folder is available on this device."
     static let unsupportedFormatMessage = "This file format is not supported yet."
-    static let relativePathMessage = "Use a path relative to the shared folder, such as notes/a.txt, without a leading / or .. parts."
-    static let outsideMessage = "This path leads outside the shared folder."
-    static let hiddenNameMessage = "Names that start with a dot are hidden in the Files app, so they cannot be used in the shared folder."
+    static let relativePathMessage = Scope.sharedFolder.relativePathMessage
+    static let outsideMessage = Scope.sharedFolder.outsideMessage
+    static let hiddenNameMessage = Scope.sharedFolder.hiddenNameMessage
     static let rootChangeMessage = "The shared folder itself cannot be moved or deleted."
     /// Pictures one run attaches, those of `readImage` and the pages of PDFs without text together.
-    static let maxPicturesPerRun = 10
-    static let pictureLimitMessage = "At most \(maxPicturesPerRun) pictures can be attached per run. Read the others in another run."
+    static let maxPicturesPerRun = ScriptFileRunState.maxPicturesPerRun
+    static let pictureLimitMessage = ScriptFileRunState.pictureLimitMessage
     /// The largest file the text functions read; a larger one is refused before anything of it is read.
     static let maxTextBytes = 32 * 1024 * 1024
     /// The largest file `readImage` attaches.
@@ -36,14 +136,65 @@ final class ScriptFileAPI: @unchecked Sendable {
     /// Room for the text of one read, measured as JSON writes it, so the result stays within the 64K characters a tool's output keeps.
     static let textBudget = ConversationReader.maxBodyBytes
 
-    /// One path inside the shared folder: `path` as the script sees it ("" for the folder itself), `url` where it is.
+    /// Wording scope shared between the shared folder (`FlowDown.*`) and the conversation folder (`Chat.*`).
+    struct Scope: Sendable, Equatable {
+        let folderLabel: String
+        let apiPrefix: String
+        let noFolderMessage: String
+
+        static let sharedFolder = Scope(
+            folderLabel: "shared folder",
+            apiPrefix: "FlowDown",
+            noFolderMessage: ScriptFileAPI.noFolderMessage,
+        )
+
+        static let conversationFolder = Scope(
+            folderLabel: "conversation folder",
+            apiPrefix: "Chat",
+            noFolderMessage: "No conversation folder is available.",
+        )
+
+        var relativePathMessage: String {
+            "Use a path relative to the \(folderLabel), such as notes/a.txt, without a leading / or .. parts."
+        }
+
+        var outsideMessage: String {
+            "This path leads outside the \(folderLabel)."
+        }
+
+        var hiddenNameMessage: String {
+            "Names that start with a dot are hidden in the Files app, so they cannot be used in the \(folderLabel)."
+        }
+
+        func emptyFilePathMessage(name: String) -> String {
+            "\(name) must name a file inside the \(folderLabel), such as 'notes/a.txt'."
+        }
+
+        func describe(_ location: Location) -> String {
+            location.isRoot ? "the \(folderLabel)" : location.path
+        }
+
+        func notFound(_ location: Location) -> NSError {
+            ScriptFileAPI.failure("Nothing exists at \(describe(location)) in the \(folderLabel).")
+        }
+
+        func notPlainText(_ location: Location) -> NSError {
+            ScriptFileAPI.failure("\(location.path) is not a plain text file. Read a PDF with \(apiPrefix).readDocument and a picture with \(apiPrefix).readImage.")
+        }
+
+        func isPictureUseReadImage(_ location: Location) -> NSError {
+            ScriptFileAPI.failure("\(location.path) is a picture. Read it with \(apiPrefix).readImage.")
+        }
+    }
+
+    /// One path inside a root folder: `path` as the script sees it ("" for the folder itself), `url` where it is.
     struct Location {
         let path: String
         let components: [String]
         let url: URL
         var isRoot: Bool { components.isEmpty }
         var name: String { components.last ?? "" }
-        /// The folder the item is in, as a path ("" for the shared folder).
+        /// The folder the item is in, as a path ("" for the root folder).
         var parentPath: String { components.dropLast().joined(separator: "/") }
         func child(_ name: String) -> String { path.isEmpty ? name : "\(path)/\(name)" }
     }
@@ -60,27 +211,27 @@ final class ScriptFileAPI: @unchecked Sendable {
         let byteOrderMark: Bool
     }
 
-    private enum Kind { case file, folder }
+    enum Kind { case file, folder }
 
     private let resolveRoot: @Sendable () -> URL?
+    let runState: ScriptFileRunState
     private let lock = NSLock()
     private var resolvedRoot: URL??
-    private var collected: [ModelToolOutput.Attachment] = []
-    private var collectedNotes: [String] = []
     private var changed: Set<String> = []
     /// Moves one item; tests replace it to make a move fail.
     var moveItemAt: (URL, URL) throws -> Void = { try FileManager.default.moveItem(at: $0, to: $1) }
 
     /// `root` is asked once, at the first call that needs it; nil means there is no shared folder.
-    init(root: @escaping @Sendable () -> URL?) {
+    init(root: @escaping @Sendable () -> URL?, runState: ScriptFileRunState = ScriptFileRunState()) {
         resolveRoot = root
+        self.runState = runState
     }
 
     /// The pictures this run read, in order.
-    var images: [ModelToolOutput.Attachment] { lock.withLock { collected } }
+    var images: [ModelToolOutput.Attachment] { runState.images }
 
     /// What the model should know about this run's reads beyond what the script returns, in order, each once.
-    var notes: [String] { lock.withLock { collectedNotes } }
+    var notes: [String] { runState.notes }
 
     /// The folders whose contents this run changed, as paths ("" for the shared folder), sorted.
     var changedFolders: [String] { lock.withLock { changed.sorted() } }
@@ -118,7 +269,7 @@ final class ScriptFileAPI: @unchecked Sendable {
     }
 
     static func failure(_ message: String) -> NSError {
-        NSError(domain: "FlowDownFiles", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+        NSError(domain: errorDomain, code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
     // MARK: Functions
@@ -128,7 +279,7 @@ final class ScriptFileAPI: @unchecked Sendable {
     func listFolder(_ arguments: [Any]) throws -> [[String: Any]] {
         let root = try requireRoot()
         let location = try locate(arguments.first, in: root, allowsRoot: true)
-        switch kind(of: location.url) {
+        switch Self.kind(of: location.url) {
         case nil: throw Self.notFound(location)
         case .file: throw Self.failure("\(location.path) is a file, not a folder.")
         case .folder: break
@@ -174,8 +325,8 @@ final class ScriptFileAPI: @unchecked Sendable {
         let location = try locate(arguments.first, in: root, allowsRoot: false)
         let options = try Options(arguments, at: 1, of: "readText", allowing: ["startLine", "lineCount"])
         let window = try options.lineWindow()
-        let file = try readTextFile(location)
-        return remember(try Self.lines(of: file.text, path: location.path, window: window))
+        let lines = try Self.readLinesAt(location.url, location: location, scope: .sharedFolder, runState: runState)
+        return runState.remember(try Self.lines(ofLines: lines, path: location.path, window: window))
     }
 
     /// `FlowDown.writeText(path, text)`: creates or overwrites a UTF-8 text file, and the folders above it when missing.
@@ -186,7 +337,7 @@ final class ScriptFileAPI: @unchecked Sendable {
             throw Self.failure("writeText needs the text to write as a string, such as writeText('notes/a.txt', 'Hello').")
         }
         try refuseCaseClash(location, in: root)
-        let existing = kind(of: location.url)
+        let existing = Self.kind(of: location.url)
         if existing == .folder { throw Self.failure("\(location.path) is a folder, not a file.") }
         try createParent(of: location)
         let data = Data(text.utf8)
@@ -195,6 +346,7 @@ final class ScriptFileAPI: @unchecked Sendable {
         } catch {
             throw Self.failure("Could not write \(location.path).")
         }
+        runState.invalidateCachedLines(for: location.url)
         markChanged(location.parentPath)
         return ["path": location.path, "created": existing == nil, "size": data.count]
     }
@@ -212,7 +364,7 @@ final class ScriptFileAPI: @unchecked Sendable {
         guard arguments.count > 2, let newText = arguments[2] as? String else {
             throw Self.failure("replaceText needs the new text as a string; pass '' to remove the old text.")
         }
-        let file = try readTextFile(location)
+        let file = try Self.readTextFileAt(location.url, location: location, scope: .sharedFolder)
         var forms = [(target: oldText, replacement: newText)]
         if oldText.contains("\n"), file.text.contains("\r\n") {
             let windows = (target: Self.windowsLineBreaks(oldText), replacement: Self.windowsLineBreaks(newText))
@@ -234,6 +386,7 @@ final class ScriptFileAPI: @unchecked Sendable {
         var updated = file.text
         updated.replaceSubrange(match.range, with: match.replacement)
         let size = try write(updated, like: file, to: location)
+        runState.invalidateCachedLines(for: location.url)
         markChanged(location.parentPath)
         return ["path": location.path, "line": line, "size": size]
     }
@@ -259,7 +412,7 @@ final class ScriptFileAPI: @unchecked Sendable {
         guard !destination.isRoot else { throw Self.failure("newPath must name the new file or folder, such as notes/b.txt.") }
         guard Self.exists(source.url) else { throw Self.notFound(source) }
         if destination.components.count > source.components.count, destination.components.starts(with: source.components) {
-            throw Self.failure(kind(of: source.url) == .folder ? "A folder cannot be moved into itself." : "\(source.path) is a file, not a folder.")
+            throw Self.failure(Self.kind(of: source.url) == .folder ? "A folder cannot be moved into itself." : "\(source.path) is a file, not a folder.")
         }
         guard destination.path != source.path else { return ["path": source.path, "newPath": destination.path] }
         try refuseCaseClash(destination, in: root, except: source.path)
@@ -313,7 +466,7 @@ final class ScriptFileAPI: @unchecked Sendable {
         let root = try requireRoot()
         let location = try locate(arguments.first, in: root, allowsRoot: true)
         try refuseCaseClash(location, in: root)
-        switch kind(of: location.url) {
+        switch Self.kind(of: location.url) {
         case .folder:
             return ["path": location.path, "created": false]
         case .file:
@@ -329,22 +482,31 @@ final class ScriptFileAPI: @unchecked Sendable {
     func readImage(_ arguments: [Any]) throws -> [String: Any] {
         let root = try requireRoot()
         let location = try locate(arguments.first, in: root, allowsRoot: false)
-        let size = try regularFileSize(location)
-        let notPicture = Self.failure("\(location.path) is not a picture that can be read.")
+        return try Self.readImageAt(location.url, location: location, scope: .sharedFolder, runState: runState)
+    }
+
+    static func readImageAt(
+        _ url: URL,
+        location: Location,
+        scope: Scope,
+        runState: ScriptFileRunState,
+    ) throws -> [String: Any] {
+        let size = try regularFileSize(at: url, location: location, scope: scope)
+        let notPicture = failure("\(location.path) is not a picture that can be read.")
         if let type = UTType(filenameExtension: location.url.pathExtension), !type.isDynamic, !type.conforms(to: .image) { throw notPicture }
-        try refuseOverPictureLimit(location)
-        guard size <= Self.maxPictureBytes else {
-            throw Self.failure("\(location.path) is larger than \(Self.megabytes(Self.maxPictureBytes)), too large to attach as a picture.")
+        try runState.reservePictureRoom(forPath: location.path)
+        guard size <= maxPictureBytes else {
+            throw failure("\(location.path) is larger than \(megabytes(maxPictureBytes)), too large to attach as a picture.")
         }
-        let data = try readData(location, mapped: false)
-        guard let picture = Self.picture(in: data) else { throw notPicture }
-        guard picture.width * picture.height <= Self.maxPicturePixels else {
-            throw Self.failure("\(location.path) is \(picture.width) by \(picture.height) pixels, too large to attach as a picture.")
+        let data = try readData(at: url, location: location, mapped: false)
+        guard let picture = picture(in: data) else { throw notPicture }
+        guard picture.width * picture.height <= maxPicturePixels else {
+            throw failure("\(location.path) is \(picture.width) by \(picture.height) pixels, too large to attach as a picture.")
         }
-        guard Self.decodes(data) else {
-            throw Self.failure("\(location.path) could not be decoded as a picture. The file may be damaged or incomplete.")
+        guard decodes(data) else {
+            throw failure("\(location.path) could not be decoded as a picture. The file may be damaged or incomplete.")
         }
-        attach([.init(name: location.name, data: data, mimeType: picture.mimeType)])
+        runState.attach([.init(name: location.name, data: data, mimeType: picture.mimeType)])
         return ["path": location.path, "width": picture.width, "height": picture.height]
     }
 
@@ -358,29 +520,61 @@ final class ScriptFileAPI: @unchecked Sendable {
         let options = try Options(arguments, at: 1, of: "readDocument", allowing: ["startLine", "lineCount", "startPage"])
         let window = try options.lineWindow()
         let startPage = try options.positiveInt("startPage") ?? 1
-        let type = UTType(filenameExtension: location.url.pathExtension)
-        if kind(of: location.url) == .folder, type?.conforms(to: .package) == true { throw Self.failure(Self.unsupportedFormatMessage) }
-        let size = try regularFileSize(location)
-        if type?.conforms(to: .pdf) == true || Self.starts(location.url, with: Array("%PDF-".utf8)) {
-            return try readPDF(location, window: window, startPage: startPage, shouldStop: shouldStop)
-        }
-        if let type, Self.isRefusedDocument(type) { throw Self.failure(Self.unsupportedFormatMessage) }
-        let isPicture = Self.failure("\(location.path) is a picture. Read it with FlowDown.readImage.")
-        guard size <= Self.maxTextBytes else {
-            if type?.conforms(to: .image) == true { throw isPicture }
-            throw Self.readsAsText(type) ? Self.textTooLarge(location) : Self.failure(Self.unsupportedFormatMessage)
-        }
-        let data = try readData(location, mapped: true)
-        if let file = Self.decodeText(data) {
-            return remember(try Self.lines(of: file.text, path: location.path, window: window))
-        }
-        if Self.picture(in: data) != nil { throw isPicture }
-        throw Self.readsAsText(type) && !Self.containsNUL(data) ? Self.notTextEncoding(location) : Self.failure(Self.unsupportedFormatMessage)
+        return try Self.readDocumentAt(
+            location.url,
+            location: location,
+            window: window,
+            startPage: startPage,
+            scope: .sharedFolder,
+            runState: runState,
+            shouldStop: shouldStop,
+        )
     }
 
-    private func readPDF(_ location: Location, window: LineWindow, startPage: Int, shouldStop: () -> Bool) throws -> [String: Any] {
-        guard let document = PDFDocument(url: location.url) else { throw Self.failure("\(location.path) could not be opened as a PDF.") }
-        guard !document.isLocked else { throw Self.failure("\(location.path) is protected with a password.") }
+    static func readDocumentAt(
+        _ url: URL,
+        location: Location,
+        window: LineWindow,
+        startPage: Int,
+        scope: Scope,
+        runState: ScriptFileRunState,
+        shouldStop: () -> Bool = { false },
+    ) throws -> [String: Any] {
+        let type = UTType(filenameExtension: location.url.pathExtension)
+        if kind(of: url) == .folder, type?.conforms(to: .package) == true { throw failure(unsupportedFormatMessage) }
+        let size = try regularFileSize(at: url, location: location, scope: scope)
+        if type?.conforms(to: .pdf) == true || starts(url, with: Array("%PDF-".utf8)) {
+            return try readPDFAt(url, location: location, window: window, startPage: startPage, runState: runState, shouldStop: shouldStop)
+        }
+        if let type, isRefusedDocument(type) { throw failure(unsupportedFormatMessage) }
+        let isPicture = scope.isPictureUseReadImage(location)
+        guard size <= maxTextBytes else {
+            if type?.conforms(to: .image) == true { throw isPicture }
+            throw readsAsText(type) ? textTooLarge(location) : failure(unsupportedFormatMessage)
+        }
+        if let cached = runState.cachedLines(for: url) {
+            return runState.remember(try lines(ofLines: cached, path: location.path, window: window))
+        }
+        let data = try readData(at: url, location: location, mapped: true)
+        if let file = decodeText(data) {
+            let split = splitLines(of: file.text)
+            runState.storeCachedLines(split, for: url)
+            return runState.remember(try lines(ofLines: split, path: location.path, window: window))
+        }
+        if picture(in: data) != nil { throw isPicture }
+        throw readsAsText(type) && !containsNUL(data) ? notTextEncoding(location) : failure(unsupportedFormatMessage)
+    }
+
+    private static func readPDFAt(
+        _ url: URL,
+        location: Location,
+        window: LineWindow,
+        startPage: Int,
+        runState: ScriptFileRunState,
+        shouldStop: () -> Bool,
+    ) throws -> [String: Any] {
+        guard let document = PDFDocument(url: url) else { throw failure("\(location.path) could not be opened as a PDF.") }
+        guard !document.isLocked else { throw failure("\(location.path) is protected with a password.") }
         let pageCount = document.pageCount
         var texts: [String] = []
         var textless: [Int] = []
@@ -394,31 +588,31 @@ final class ScriptFileAPI: @unchecked Sendable {
             }
         }
         if !texts.isEmpty {
-            var result = try Self.lines(of: texts.joined(separator: "\n"), path: location.path, window: window)
+            var result = try lines(of: texts.joined(separator: "\n"), path: location.path, window: window)
             result["pages"] = pageCount
             if !textless.isEmpty {
-                let note = Self.textlessPagesNote(path: location.path, pages: textless, of: pageCount)
+                let note = textlessPagesNote(path: location.path, pages: textless, of: pageCount)
                 result["note"] = [result["note"] as? String, note].compactMap(\.self).joined(separator: " ")
             }
-            return remember(result)
+            return runState.remember(result)
         }
-        guard pageCount > 0 else { throw Self.failure("\(location.path) has no pages.") }
+        guard pageCount > 0 else { throw failure("\(location.path) has no pages.") }
         guard startPage <= pageCount else {
-            throw Self.failure("startPage \(startPage) is past the end of \(location.path), which has \(pageCount) pages.")
+            throw failure("startPage \(startPage) is past the end of \(location.path), which has \(pageCount) pages.")
         }
-        let room = try refuseOverPictureLimit(location)
+        let room = try runState.reservePictureRoom(forPath: location.path)
         let lastPage = min(pageCount, startPage + room - 1)
         var pages: [ModelToolOutput.Attachment] = []
         for number in startPage ... lastPage {
             if shouldStop() { throw ScriptConversationAPI.stoppedError }
-            guard let page = document.page(at: number - 1)?.pageRef, let png = Self.render(page) else {
-                throw Self.failure("Page \(number) of \(location.path) could not be drawn.")
+            guard let page = document.page(at: number - 1)?.pageRef, let png = render(page) else {
+                throw failure("Page \(number) of \(location.path) could not be drawn.")
             }
             pages.append(.init(name: "\(location.name) page \(number).png", data: png, mimeType: "image/png"))
         }
-        attach(pages)
-        let note = Self.scannedNote(path: location.path, first: startPage, last: lastPage, of: pageCount)
-        addNote(note)
+        runState.attach(pages)
+        let note = scannedNote(path: location.path, first: startPage, last: lastPage, of: pageCount)
+        runState.addNote(note)
         return ["path": location.path, "pages": pageCount, "attachedPages": Array(startPage ... lastPage), "note": note]
     }
 
@@ -451,33 +645,6 @@ final class ScriptFileAPI: @unchecked Sendable {
 
     // MARK: Run state
 
-    private func attach(_ attachments: [ModelToolOutput.Attachment]) {
-        lock.withLock { collected.append(contentsOf: attachments) }
-    }
-
-    /// How many more pictures this run may attach; throws, and notes it, when it may attach none.
-    @discardableResult
-    private func refuseOverPictureLimit(_ location: Location) throws -> Int {
-        let room = Self.maxPicturesPerRun - lock.withLock { collected.count }
-        guard room > 0 else {
-            addNote("\(location.path) was not attached. \(Self.pictureLimitMessage)")
-            throw Self.failure(Self.pictureLimitMessage)
-        }
-        return room
-    }
-
-    private func addNote(_ note: String) {
-        lock.withLock {
-            if !collectedNotes.contains(note) { collectedNotes.append(note) }
-        }
-    }
-
-    /// Keeps the note of a read's result for the output's text, then hands the result back.
-    private func remember(_ result: [String: Any]) -> [String: Any] {
-        if let note = result["note"] as? String { addNote(note) }
-        return result
-    }
-
     private func markChanged(_ folder: String) {
         lock.withLock { _ = changed.insert(folder) }
     }
@@ -489,6 +656,39 @@ final class ScriptFileAPI: @unchecked Sendable {
         return root
     }
 
+    /// Validates a script-supplied relative path at the unicode-scalar/byte level (rejecting leading `/`, `~`, `\0`,
+    /// `..`, and dot-prefixed hidden components) without touching the filesystem.
+    static func parseRelativeComponents(
+        _ value: Any?,
+        allowsRoot: Bool,
+        name: String = "path",
+        scope: Scope = .sharedFolder,
+    ) throws -> [String] {
+        let raw: String
+        switch value {
+        case nil, is NSNull: raw = ""
+        case let text as String: raw = text
+        default: throw failure("\(name) must be a string, such as 'notes/a.txt'.")
+        }
+        let scalars = raw.unicodeScalars
+        guard scalars.first != "/", raw != "~", !scalars.starts(with: "~/".unicodeScalars), !scalars.contains("\0") else {
+            throw failure(scope.relativePathMessage)
+        }
+        let components = scalars.split(separator: "/", omittingEmptySubsequences: true)
+            .map { String(String.UnicodeScalarView($0)) }
+            .filter { !$0.utf8.elementsEqual(".".utf8) }
+        guard !components.contains(where: { $0.utf8.elementsEqual("..".utf8) }) else {
+            throw failure(scope.relativePathMessage)
+        }
+        guard !components.contains(where: isHidden) else {
+            throw failure(scope.hiddenNameMessage)
+        }
+        guard allowsRoot || !components.isEmpty else {
+            throw failure(scope.emptyFilePathMessage(name: name))
+        }
+        return components
+    }
+
     /// Checks a path the script passed and finds it inside `root`. The path is split on the "/" byte itself, as the
     /// system reads it: split by characters, a "/" followed by a combining mark or a joiner would stay inside one part
     /// and hide a `..` from the check. Every part of it that exists is resolved, links included, and must stay inside
@@ -496,24 +696,7 @@ final class ScriptFileAPI: @unchecked Sendable {
     /// worked out, must still be inside the folder. Without `followsLeaf`, a link as the last part is taken as itself,
     /// so it can be moved or deleted wherever it leads.
     func locate(_ value: Any?, in root: URL, allowsRoot: Bool, name: String = "path", followsLeaf: Bool = true) throws -> Location {
-        let raw: String
-        switch value {
-        case nil, is NSNull: raw = ""
-        case let text as String: raw = text
-        default: throw Self.failure("\(name) must be a string, such as 'notes/a.txt'.")
-        }
-        let scalars = raw.unicodeScalars
-        guard scalars.first != "/", raw != "~", !scalars.starts(with: "~/".unicodeScalars), !scalars.contains("\0") else {
-            throw Self.failure(Self.relativePathMessage)
-        }
-        let components = scalars.split(separator: "/", omittingEmptySubsequences: true)
-            .map { String(String.UnicodeScalarView($0)) }
-            .filter { !$0.utf8.elementsEqual(".".utf8) }
-        guard !components.contains(where: { $0.utf8.elementsEqual("..".utf8) }) else { throw Self.failure(Self.relativePathMessage) }
-        guard !components.contains(where: Self.isHidden) else { throw Self.failure(Self.hiddenNameMessage) }
-        guard allowsRoot || !components.isEmpty else {
-            throw Self.failure("\(name) must name a file inside the shared folder, such as 'notes/a.txt'.")
-        }
+        let components = try Self.parseRelativeComponents(value, allowsRoot: allowsRoot, name: name, scope: .sharedFolder)
         guard let realRoot = Self.realPath(root.path) else { throw Self.failure(Self.noFolderMessage) }
         var current = realRoot
         for (index, component) in components.enumerated() {
@@ -550,7 +733,7 @@ final class ScriptFileAPI: @unchecked Sendable {
     }
 
     /// Byte by byte: compared as text, a "/" followed by a combining mark is a different character from "/".
-    private static func isInside(_ path: String, _ root: String) -> Bool {
+    static func isInside(_ path: String, _ root: String) -> Bool {
         let path = Array(path.utf8)
         var prefix = Array(root.utf8)
         if path == prefix { return true }
@@ -602,7 +785,7 @@ final class ScriptFileAPI: @unchecked Sendable {
         return lstat(url.path, &info) == 0
     }
 
-    private static func isLink(_ url: URL) -> Bool {
+    static func isLink(_ url: URL) -> Bool {
         var info = stat()
         return lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFLNK
     }
@@ -615,7 +798,7 @@ final class ScriptFileAPI: @unchecked Sendable {
         return a.isEqual(b)
     }
 
-    private func kind(of url: URL) -> Kind? {
+    static func kind(of url: URL) -> Kind? {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else { return nil }
         return isDirectory.boolValue ? .folder : .file
@@ -640,7 +823,7 @@ final class ScriptFileAPI: @unchecked Sendable {
             existing -= 1
         }
         let base = components.prefix(existing).joined(separator: "/")
-        if existing > 0, kind(of: probe) != .folder { throw Self.failure("\(base) is a file, not a folder.") }
+        if existing > 0, Self.kind(of: probe) != .folder { throw Self.failure("\(base) is a file, not a folder.") }
         guard !missing.isEmpty else { return [] }
         do {
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
@@ -653,35 +836,35 @@ final class ScriptFileAPI: @unchecked Sendable {
 
     // MARK: Reading and writing
 
-    /// The size of the file at `location`, which must be a regular file, read through a link inside the folder.
+    /// The size of the file at `url`, which must be a regular file, read through a link inside the folder.
     /// Nothing of the file is read, so a folder, a pipe or a device is refused without waiting on it.
-    private func regularFileSize(_ location: Location) throws -> Int {
+    static func regularFileSize(at url: URL, location: Location, scope: Scope = .sharedFolder) throws -> Int {
         var info = stat()
-        guard stat(location.url.path, &info) == 0 else { throw Self.notFound(location) }
+        guard stat(url.path, &info) == 0 else { throw scope.notFound(location) }
         switch info.st_mode & S_IFMT {
         case S_IFREG: return Int(info.st_size)
-        case S_IFDIR: throw Self.failure("\(location.path) is a folder, not a file.")
-        default: throw Self.failure("\(location.path) is not a regular file.")
+        case S_IFDIR: throw failure("\(location.path) is a folder, not a file.")
+        default: throw failure("\(location.path) is not a regular file.")
         }
     }
 
     /// Mapped data is read from the file as it is used, so a large file is never loaded whole for nothing.
-    private func readData(_ location: Location, mapped: Bool) throws -> Data {
+    static func readData(at url: URL, location: Location, mapped: Bool) throws -> Data {
         do {
-            return try Data(contentsOf: location.url, options: mapped ? .mappedIfSafe : [])
+            return try Data(contentsOf: url, options: mapped ? .mappedIfSafe : [])
         } catch {
-            throw Self.failure("Could not read \(location.path).")
+            throw failure("Could not read \(location.path).")
         }
     }
 
-    private func readTextFile(_ location: Location) throws -> TextFile {
-        guard try regularFileSize(location) <= Self.maxTextBytes else { throw Self.textTooLarge(location) }
-        let data = try readData(location, mapped: true)
-        if let file = Self.decodeText(data) { return file }
-        if Self.containsNUL(data) || Self.picture(in: data) != nil {
-            throw Self.failure("\(location.path) is not a plain text file. Read a PDF with FlowDown.readDocument and a picture with FlowDown.readImage.")
+    static func readTextFileAt(_ url: URL, location: Location, scope: Scope = .sharedFolder) throws -> TextFile {
+        guard try regularFileSize(at: url, location: location, scope: scope) <= maxTextBytes else { throw textTooLarge(location) }
+        let data = try readData(at: url, location: location, mapped: true)
+        if let file = decodeText(data) { return file }
+        if containsNUL(data) || picture(in: data) != nil {
+            throw scope.notPlainText(location)
         }
-        throw Self.notTextEncoding(location)
+        throw notTextEncoding(location)
     }
 
     private static func textTooLarge(_ location: Location) -> NSError {
@@ -769,11 +952,34 @@ final class ScriptFileAPI: @unchecked Sendable {
         text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\n", with: "\r\n")
     }
 
+    static func readLinesAt(
+        _ url: URL,
+        location: Location,
+        scope: Scope = .sharedFolder,
+        runState: ScriptFileRunState,
+    ) throws -> [String] {
+        if let cached = runState.cachedLines(for: url) {
+            return cached
+        }
+        let file = try readTextFileAt(url, location: location, scope: scope)
+        let split = splitLines(of: file.text)
+        runState.storeCachedLines(split, for: url)
+        return split
+    }
+
+    static func splitLines(of text: String) -> [String] {
+        var parts = text.split(omittingEmptySubsequences: false) { $0 == "\n" || $0 == "\r\n" || $0 == "\r" }
+        if parts.last?.isEmpty == true { parts.removeLast() }
+        return parts.map(String.init)
+    }
+
     /// Lines `[startLine, startLine + lineCount)` of `text`, counted from 1 and joined with plain line breaks, cut short
     /// before they would take more than `textBudget` as JSON. A line too long on its own comes back cut, with a note.
     static func lines(of text: String, path: String, window: LineWindow) throws -> [String: Any] {
-        var lines = text.split(omittingEmptySubsequences: false) { $0 == "\n" || $0 == "\r\n" }
-        if lines.last?.isEmpty == true { lines.removeLast() }
+        try lines(ofLines: splitLines(of: text), path: path, window: window)
+    }
+
+    static func lines(ofLines lines: [String], path: String, window: LineWindow) throws -> [String: Any] {
         let total = lines.count
         guard total > 0 else {
             return ["path": path, "text": "", "startLine": 1, "endLine": 0, "totalLines": 0, "nextStartLine": NSNull()]
@@ -783,7 +989,7 @@ final class ScriptFileAPI: @unchecked Sendable {
         }
         let first = window.startLine - 1
         let end = window.lineCount.map { first + min($0, total - first) } ?? total
-        var kept: [Substring] = []
+        var kept: [String] = []
         var bytes = 0
         var note: String?
         for index in first ..< end {
@@ -791,7 +997,7 @@ final class ScriptFileAPI: @unchecked Sendable {
             let size = line.reduce(kept.isEmpty ? 0 : 2) { $0 + ConversationReader.jsonSize(of: $1) }
             if bytes + size > textBudget {
                 if kept.isEmpty {
-                    kept.append(Substring(ConversationReader.slice(String(line), offset: 0, maxCharacters: .max, maxBytes: textBudget).text))
+                    kept.append(ConversationReader.slice(line, offset: 0, maxCharacters: .max, maxBytes: textBudget).text)
                     note = "Line \(index + 1) of \(path) is too long to show whole, so only its start is included."
                 }
                 break

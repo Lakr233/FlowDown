@@ -178,6 +178,7 @@ final class SmallFilesCoordinator: @unchecked Sendable {
     /// OS notification observers pass `coalesce: true` so back-to-back `willEnterForeground` + `didBecomeActive`
     /// notifications never trigger duplicate full small-file + Keychain reloads.
     func handleForeground(coalesce: Bool = false) {
+        FilesRequestRunner.shared.wake()
         let shouldRun = state.withLockUnchecked { s -> Bool in
             let now = Date()
             if coalesce, let last = s.lastForegroundRefreshAt, now.timeIntervalSince(last) < 1.0 {
@@ -187,7 +188,6 @@ final class SmallFilesCoordinator: @unchecked Sendable {
             return true
         }
         guard shouldRun else { return }
-        FilesRequestRunner.shared.wake()
         let (area, token) = state.withLockUnchecked { ($0.activeArea, $0.generation) }
         guard let area else {
             DispatchQueue.main.async {

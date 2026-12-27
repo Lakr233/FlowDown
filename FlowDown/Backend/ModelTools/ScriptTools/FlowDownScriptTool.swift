@@ -2,6 +2,7 @@ import ChatClientKit
 import ConfigurableKit
 import Foundation
 import ScriptRuntime
+import Storage
 
 /// A function a script can call, as the Objective-C block `ScriptRunner` stores.
 /// Host dictionaries are built with this type, not `ScriptHostFunction`: Swift does not
@@ -13,6 +14,7 @@ typealias ScriptHostBlock = @convention(block) @Sendable (ScriptHostCall) -> Any
 /// Each run asks the user first while Require Confirmation is on, like the other tools that are not `.general`.
 /// Nothing the user sees calls it a script; the model-facing description still does.
 final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
+    static let name = "flowdown_script"
     static let defaultTimeout = 10
     static let timeoutRange = 1 ... 60
 
@@ -22,10 +24,10 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
     }
 
     var access: ModelToolAccess { .code }
-    var toolName: String { "flowdown_script" }
+    var toolName: String { Self.name }
     var toolDescription: String {
         """
-        Run a short JavaScript snippet inside this app and get back the value of its last expression (a top-level return also works) plus anything it printed. Use it to look through the user's other conversations in this app, to give the user a file in this chat, to read and change files in the user's shared folder, or to read or change device and app state through Objective-C when no other tool can. Every run is shown to the user, who may be asked to approve it, so do what you need in one run.
+        Run a short JavaScript snippet inside this app and get back the value of its last expression (a top-level return also works) plus anything it printed. Use it to look through the user's other conversations in this app, to read files in the current conversation folder, to give the user a file in this chat, to read and change files in the user's shared folder, or to read or change device and app state through Objective-C when no other tool can. Every run is shown to the user, who may be asked to approve it, so do what you need in one run.
         Globals: FlowDown, Chat, ObjC, console.log, print. JavaScript itself has no file, network, process or timer API, but Objective-C calls reach whatever the app can, including its files, settings and the network.
         \(Self.sharedFolderSentence)
 
@@ -41,6 +43,21 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
         return next.link + ' (last active ' + next.lastActive + ')\\n' + chat.text;
 
         Files for the user: Chat.addFile(name, text) puts a text file such as page.html in this chat, where the user can open, share and save it. Use it whenever the user wants a file. A web page opens on its own, so put its CSS and JavaScript inside the .html file. It works on every device, returns {name, size}, and takes text only: up to \(ScriptChatFiles.maxCharacters) characters per file and \(ScriptChatFiles.maxFilesPerRun) files per run. It cannot make a PDF, an Office document or an archive, so say so when the user asks for one. To change a file you added before, add the whole new text again; the earlier card stays as it is.
+
+        Conversation folder: these read-only Chat functions work on every device (iPhone, iPad and Mac) inside the current conversation folder, which holds files the user copied into this conversation in the Files app as well as the full original copies of truncated large text attachments. Paths are relative to the conversation folder ('' is the folder itself); absolute paths, .. parts, hidden dot-prefixed names and links outside the folder are refused. They return plain objects right away and throw on failure.
+        - Chat.listFiles(path) returns [{name, path, type, size, modified}] for the files and folders in path (default ''), type being "file", "folder" or "link"; returns [] when the conversation folder has no files yet.
+        - Chat.readFile(path, {startLine, lineCount}) returns {path, text, startLine, endLine, totalLines, nextStartLine}: lineCount lines (default all) from startLine (default 1). A long file comes back in parts; loop with while (nextStartLine) in a single run to search or scan large files without extra turns. It reads UTF-8 and UTF-16 text up to \(ScriptFileAPI.maxTextBytes / 1024 / 1024) MB.
+        - Chat.readDocument(path, {startLine, lineCount, startPage}) returns the text of a PDF or of any text file, such as Markdown, CSV or source code, like readFile. A PDF without text is attached to this tool result as pictures instead, one per page from startPage (default 1). Word, Excel, PowerPoint, Pages, Numbers and Keynote files, rich text and archives are not supported yet.
+        - Chat.readImage(path) attaches the picture to this tool result, so you see it after the run, and returns {path, width, height}.
+        Pictures attached by Chat.readImage, Chat.readDocument, FlowDown.readImage and FlowDown.readDocument share the same limit of \(ScriptFileAPI.maxPicturesPerRun) pictures per run.
+        Example, scanning a large log file in one run:
+        var matches = [], start = 1;
+        while (start) {
+          var part = Chat.readFile('server.log', {startLine: start});
+          part.text.split('\\n').forEach(function (line, i) { if (line.indexOf('ERROR') >= 0) matches.push((part.startLine + i) + ': ' + line); });
+          start = part.nextStartLine;
+        }
+        return matches.slice(0, 50);
 
         Files: these FlowDown functions work in the shared folder only, with paths relative to it such as notes/a.txt ('' is the folder itself). Write there only when the user asks for it or the file is already there. Absolute paths, .. parts and links that lead out of the folder are refused, and so is a new name that differs from an existing one only in letter case. Like the conversation functions they return plain objects right away and throw on failure; on a Mac every one of them throws.
         - FlowDown.listFolder(path) returns [{name, path, type, size, modified}] for the files and folders in path, type being "file", "folder" or "link" (a link that leads out of the folder or nowhere); hidden files are left out.
@@ -71,6 +88,10 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
 
     /// The shared folder the file functions work in; nil when there is none.
     private let sharedFolder: @Sendable () -> URL?
+    /// Optional override for the current conversation's `files/` folder (used by tests); nil resolves from `context.session`.
+    private let conversationFolder: (@Sendable () -> URL?)?
+    /// Bounded wait for iCloud placeholders inside the conversation folder.
+    private let conversationDownloadTimeout: TimeInterval
     /// Runs once after a run that changed files, with the folders whose contents changed ("" for the shared folder).
     private let filesDidChange: @Sendable ([String]) -> Void
 
@@ -80,8 +101,15 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
     }
 
     /// Works in `sharedFolder` instead; tests pass a folder of their own, or nil for a device without one.
-    init(sharedFolder: @escaping @Sendable () -> URL?, filesDidChange: @escaping @Sendable ([String]) -> Void = { _ in }) {
+    init(
+        sharedFolder: @escaping @Sendable () -> URL?,
+        conversationFolder: (@Sendable () -> URL?)? = nil,
+        conversationDownloadTimeout: TimeInterval = ScriptChatFolderAPI.defaultDownloadTimeout,
+        filesDidChange: @escaping @Sendable ([String]) -> Void = { _ in },
+    ) {
         self.sharedFolder = sharedFolder
+        self.conversationFolder = conversationFolder
+        self.conversationDownloadTimeout = conversationDownloadTimeout
         self.filesDidChange = filesDidChange
     }
 
@@ -110,6 +138,11 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
         conversations.functions.merging(files.functions) { current, _ in current }
     }
 
+    /// The functions of the `Chat` global: `addFile` and the read-only conversation folder functions.
+    static func chatFunctions(_ chatFiles: ScriptChatFiles, folder: ScriptChatFolderAPI) -> [String: ScriptHostBlock] {
+        chatFiles.functions.merging(folder.functions) { current, _ in current }
+    }
+
     var parameters: [ModelToolParameter] {
         [
             .str("script", "JavaScript source to run.", required: true),
@@ -136,15 +169,38 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
         try? Self.parse(arguments).script
     }
 
+    private func resolveConversationFolder(for context: ModelToolContext) async -> @Sendable () -> URL? {
+        if let conversationFolder { return conversationFolder }
+        let store: FDConvStore? = await MainActor.run {
+            guard let engine = context.session?.engine,
+                  !engine.isOpening,
+                  engine.openError == nil,
+                  !engine.store.isClosed
+            else { return nil }
+            return engine.store
+        }
+        return {
+            guard let store, !store.isClosed else { return nil }
+            return ConversationPackage.filesURL(package: store.packageURL)
+        }
+    }
+
     func execute(_ arguments: ModelToolArguments, context: ModelToolContext) async throws -> ModelToolOutput {
         let request = try Self.parse(arguments)
         await ConversationManager.shared.conversationFilesListed()
+        await FilesRequestRunner.shared.drainPendingRequests(waitingAtMost: 5)
         let conversations = ScriptConversationAPI(currentID: ConversationToolsShared.currentConversationID(context))
-        let files = ScriptFileAPI(root: sharedFolder)
+        let runState = ScriptFileRunState()
+        let files = ScriptFileAPI(root: sharedFolder, runState: runState)
         let chatFiles = ScriptChatFiles()
+        let chatFolder = ScriptChatFolderAPI(
+            root: await resolveConversationFolder(for: context),
+            runState: runState,
+            downloadTimeout: conversationDownloadTimeout,
+        )
         let outcome = await Self.run(request, globals: [
             ScriptConversationAPI.globalName: Self.flowDownFunctions(conversations, files: files),
-            ScriptChatFiles.globalName: chatFiles.functions,
+            ScriptChatFiles.globalName: Self.chatFunctions(chatFiles, folder: chatFolder),
         ])
         // Whatever became of the run, Files hears once about each folder it changed.
         let changedFolders = files.changedFolders
@@ -155,10 +211,10 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
             try Task.checkCancellation()
             var output = try Self.output(
                 for: outcome, timeout: request.timeout, citesConversations: conversations.returnedConversations,
-                notes: files.notes + [writtenNote].compactMap(\.self),
+                notes: runState.notes + [writtenNote].compactMap(\.self),
             )
             // Pictures the run read go with its result; the conversation compresses and stores them once, as tool images.
-            output.images = files.images
+            output.images = runState.images
             output.files = written
             return output
         } catch {

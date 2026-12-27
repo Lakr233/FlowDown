@@ -43,18 +43,49 @@ public enum FilesCopy {
         return Set(text.split(separator: "\n").map(String.init))
     }
 
-    /// Clones a file, sharing its blocks. Copies the bytes where the file system cannot clone (another volume).
+    /// Clones a regular file without following symlinks, sharing its blocks on APFS. Falls back to constant-memory
+    /// streaming copies when `clonefile` fails across volumes, sandboxes, or Data Protection classes, while preserving
+    /// `ENOENT`, `EEXIST`, and `EDEADLK` errors directly for eviction/collision handling.
     public static func clone(_ source: URL, to destination: URL) throws {
-        if clonefile(source.path, destination.path, 0) == 0 { return }
+        var sourceInfo = stat()
+        if lstat(source.path, &sourceInfo) == 0, (sourceInfo.st_mode & S_IFMT) == S_IFLNK {
+            throw POSIXError(.ELOOP)
+        }
+        if clonefile(source.path, destination.path, UInt32(CLONE_NOFOLLOW)) == 0 { return }
         let reason = errno
-        guard reason == EXDEV || reason == ENOTSUP else { throw POSIXError(POSIXErrorCode(rawValue: reason) ?? .EIO) }
-        guard copyfile(source.path, destination.path, nil, copyfile_flags_t(COPYFILE_ALL)) == 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        guard reason == EXDEV || reason == ENOTSUP || reason == EPERM || reason == EACCES || reason == EINVAL else {
+            throw POSIXError(POSIXErrorCode(rawValue: reason) ?? .EIO)
+        }
+        try copyFileExclusive(source, to: destination)
+    }
+
+    static func copyFileExclusive(_ source: URL, to destination: URL) throws {
+        if copyfile(source.path, destination.path, nil, copyfile_flags_t(COPYFILE_DATA | COPYFILE_NOFOLLOW_SRC | COPYFILE_EXCL)) == 0 {
+            return
+        }
+        let copyReason = errno
+        if copyReason != EEXIST {
+            try? FileManager.default.removeItem(at: destination)
+        }
+        guard copyReason == EPERM || copyReason == EACCES || copyReason == EINVAL || copyReason == ENOTSUP else {
+            throw POSIXError(POSIXErrorCode(rawValue: copyReason) ?? .EIO)
+        }
+        do {
+            try FileManager.default.copyItem(at: source, to: destination)
+        } catch {
+            let code = DataAreaItems.posixErrorCode(of: error) ?? POSIXErrorCode(rawValue: copyReason) ?? .EIO
+            throw POSIXError(code)
         }
     }
 
-    /// Clones what is downloaded of a conversation package, file by file. An attachment that is not gets a placeholder, so
-    /// Files can tell that the package is not whole. Returns whether there are any.
+    private static func isSymbolicLink(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFLNK
+    }
+
+    /// Clones what is downloaded of a conversation package, file by file (including `attachments/` and `files/`).
+    /// An item that is not downloaded gets a placeholder, so Files can tell that the package is not whole.
+    /// Symbolic links are never followed. Returns whether there are any undownloaded items.
     public static func clonePackage(_ source: URL, to destination: URL) throws -> Bool {
         let manager = FileManager.default
         try manager.createDirectory(at: destination, withIntermediateDirectories: true)
@@ -62,9 +93,9 @@ public enum FilesCopy {
         let attachments = source.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
         var isIncomplete = false
         var made = false
-        func leaveOut(_ item: DataAreaItem, in folder: URL) throws {
+        func leaveOut(_ name: String, in folder: URL) throws {
             isIncomplete = true
-            try Data().write(to: placeholderURL(for: folder.appendingPathComponent(item.name, isDirectory: false)))
+            try Data().write(to: placeholderURL(for: folder.appendingPathComponent(name, isDirectory: false)))
         }
         for item in DataAreaItems.list(in: attachments) where !item.isDirectory {
             let folder = destination.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
@@ -73,13 +104,58 @@ public enum FilesCopy {
                 made = true
             }
             guard item.status == .downloaded else {
-                try leaveOut(item, in: folder)
+                try leaveOut(item.name, in: folder)
                 continue
             }
-            do { try clone(item.url, to: folder.appendingPathComponent(item.name, isDirectory: false)) } catch let error as POSIXError {
+            if isSymbolicLink(item.url) { continue }
+            do {
+                try clone(item.url, to: folder.appendingPathComponent(item.name, isDirectory: false))
+            } catch {
                 // Evicted since it was listed, or its download just replaced the placeholder.
-                guard [.EDEADLK, .ENOENT].contains(error.code) else { throw error }
-                try leaveOut(item, in: folder)
+                guard DataAreaItems.isEvictedOrMissing(error) else { throw error }
+                try leaveOut(item.name, in: folder)
+            }
+        }
+
+        let sourceFiles = ConversationPackage.filesURL(package: source)
+        let destFiles = ConversationPackage.filesURL(package: destination)
+        if !isSymbolicLink(sourceFiles) {
+            switch DataAreaItems.status(of: sourceFiles) {
+            case .missing:
+                break
+            case .notDownloaded:
+                try leaveOut(ConversationFileFormat.filesDirectoryName, in: destination)
+            case .downloaded:
+                func cloneDirectory(_ srcDir: URL, to dstDir: URL) throws {
+                    guard !isSymbolicLink(srcDir) else { return }
+                    let entries: [DataAreaItem]
+                    do {
+                        entries = try DataAreaItems.contents(of: srcDir)
+                    } catch {
+                        guard DataAreaItems.isEvictedOrMissing(error) else { throw error }
+                        try leaveOut(dstDir.lastPathComponent, in: dstDir.deletingLastPathComponent())
+                        return
+                    }
+                    try manager.createDirectory(at: dstDir, withIntermediateDirectories: true)
+                    for item in entries {
+                        guard item.status == .downloaded else {
+                            try leaveOut(item.name, in: dstDir)
+                            continue
+                        }
+                        if isSymbolicLink(item.url) { continue }
+                        if item.isDirectory {
+                            try cloneDirectory(item.url, to: dstDir.appendingPathComponent(item.name, isDirectory: true))
+                        } else {
+                            do {
+                                try clone(item.url, to: dstDir.appendingPathComponent(item.name, isDirectory: false))
+                            } catch {
+                                guard DataAreaItems.isEvictedOrMissing(error) else { throw error }
+                                try leaveOut(item.name, in: dstDir)
+                            }
+                        }
+                    }
+                }
+                try cloneDirectory(sourceFiles, to: destFiles)
             }
         }
         return isIncomplete

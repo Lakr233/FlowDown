@@ -75,15 +75,19 @@ public enum ConversationPackageExport {
         }
     }
 
-    /// What of a package is only in iCloud. A file that nothing in the conversation names may stay there.
+    /// What of a package is only in iCloud. An unused file in `attachments/` may stay there; user files in `files/` never do.
     private static func notDownloaded(in package: URL) -> [URL] {
         DataAreaItems.withoutMaterializing {
             let files = DataAreaPackageDownloads.filesNotDownloaded(in: package)
-            let jsonl = ConversationPackage.jsonlURL(package: package)
+            let jsonl = ConversationPackage.jsonlURL(package: package).standardizedFileURL
             guard !files.isEmpty else { return DataAreaItems.status(of: package) == .notDownloaded ? [package] : [] }
-            guard !files.contains(jsonl), let data = try? Data(contentsOf: jsonl) else { return files }
-            let unused = AttachmentCleanup.unused(files.map(\.lastPathComponent), in: .parse(data))
-            return files.filter { !unused.contains($0.lastPathComponent) }
+            guard !files.contains(where: { $0.standardizedFileURL == jsonl }), let data = try? Data(contentsOf: jsonl) else { return files }
+            let attachmentsDir = package.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true).standardizedFileURL
+            let attachmentFiles = files.filter { $0.deletingLastPathComponent().standardizedFileURL == attachmentsDir }
+            let unused = AttachmentCleanup.unused(attachmentFiles.map(\.lastPathComponent), in: .parse(data))
+            return files.filter { file in
+                file.deletingLastPathComponent().standardizedFileURL != attachmentsDir || !unused.contains(file.lastPathComponent)
+            }
         }
     }
 }

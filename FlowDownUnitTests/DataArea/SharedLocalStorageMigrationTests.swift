@@ -844,4 +844,79 @@ struct SharedLocalStorageMigrationTests {
         #expect(counts["p2"] == 1)
         #expect(counts["p3"] == 1)
     }
+
+    @Test
+    func `migrateLocalDataIfNeeded merges files directory losslessly when colliding packages merge`() throws {
+        let root = try makeTempDir("localdata-files-merge")
+        defer { try? fm.removeItem(at: root) }
+
+        let legacy = root.appendingPathComponent("Legacy", isDirectory: true)
+        let shared = root.appendingPathComponent("Shared", isDirectory: true)
+        try fm.createDirectory(at: legacy, withIntermediateDirectories: true)
+        try fm.createDirectory(at: shared, withIntermediateDirectories: true)
+
+        let convId = F.newId()
+        let legacyPkg = try F.package(
+            id: convId,
+            entries: ["base", "legacy-msg"],
+            root: legacy.appendingPathComponent("Conversations", isDirectory: true),
+            creationMs: F.creationMs,
+        )
+        let sharedPkg = try F.package(
+            id: convId,
+            entries: ["base", "shared-msg"],
+            root: shared.appendingPathComponent("Conversations", isDirectory: true),
+            creationMs: F.creationMs,
+        )
+        let legacyFiles = ConversationPackage.filesURL(package: legacyPkg)
+        let sharedFiles = ConversationPackage.filesURL(package: sharedPkg)
+        try fm.createDirectory(at: legacyFiles.appendingPathComponent("sub", isDirectory: true), withIntermediateDirectories: true)
+        try fm.createDirectory(at: sharedFiles, withIntermediateDirectories: true)
+        try Data("legacy-shared-bytes".utf8).write(to: legacyFiles.appendingPathComponent("notes.txt"))
+        try Data("only-in-legacy".utf8).write(to: legacyFiles.appendingPathComponent("sub/data.csv"))
+        try Data("shared-bytes".utf8).write(to: sharedFiles.appendingPathComponent("notes.txt"))
+
+        let report = SharedLocalStorageMigrator.migrateLocalDataIfNeeded(from: legacy, to: shared)
+        #expect(report.packagesMerged == 1)
+        #expect(report.errors == 0)
+        #expect(!F.exists(legacyPkg))
+        #expect(try Data(contentsOf: sharedFiles.appendingPathComponent("notes.txt")) == Data("shared-bytes".utf8))
+        #expect(try Data(contentsOf: sharedFiles.appendingPathComponent("notes (conflict).txt")) == Data("legacy-shared-bytes".utf8))
+        #expect(try Data(contentsOf: sharedFiles.appendingPathComponent("sub/data.csv")) == Data("only-in-legacy".utf8))
+    }
+
+    @Test
+    func `migrateLocalDataIfNeeded does not treat packages as identical when legacy holds an empty subdirectory missing from shared`() throws {
+        let root = try makeTempDir("localdata-empty-subdir")
+        defer { try? fm.removeItem(at: root) }
+
+        let legacy = root.appendingPathComponent("Legacy", isDirectory: true)
+        let shared = root.appendingPathComponent("Shared", isDirectory: true)
+        try fm.createDirectory(at: legacy, withIntermediateDirectories: true)
+        try fm.createDirectory(at: shared, withIntermediateDirectories: true)
+
+        let convId = F.newId()
+        let legacyPkg = try F.package(
+            id: convId,
+            entries: ["base"],
+            root: legacy.appendingPathComponent("Conversations", isDirectory: true),
+            creationMs: F.creationMs,
+        )
+        let sharedPkg = try F.package(
+            id: convId,
+            entries: ["base"],
+            root: shared.appendingPathComponent("Conversations", isDirectory: true),
+            creationMs: F.creationMs,
+        )
+        let legacyEmptySub = ConversationPackage.filesURL(package: legacyPkg).appendingPathComponent("empty-folder", isDirectory: true)
+        try fm.createDirectory(at: legacyEmptySub, withIntermediateDirectories: true)
+
+        let report = SharedLocalStorageMigrator.migrateLocalDataIfNeeded(from: legacy, to: shared)
+        #expect(report.packagesMerged == 1)
+        #expect(report.itemsSkipped == 0)
+        #expect(report.errors == 0)
+        var isDir: ObjCBool = false
+        let migratedEmptySub = ConversationPackage.filesURL(package: sharedPkg).appendingPathComponent("empty-folder", isDirectory: true)
+        #expect(fm.fileExists(atPath: migratedEmptySub.path, isDirectory: &isDir) && isDir.boolValue)
+    }
 }

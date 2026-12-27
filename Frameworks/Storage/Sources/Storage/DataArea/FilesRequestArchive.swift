@@ -26,6 +26,8 @@ public enum FilesRequestArchive {
         case .editConversation: return try edit(request, payload: payload, in: area, mayWrite)
         case .renameConversation: return try rename(request, in: area, mayWrite)
         case .importConversation: return try importConversation(request, payload: payload, in: area, mayWrite)
+        case .writeConversationFile, .createConversationDirectory, .moveConversationFile, .deleteConversationFile:
+            return try changeConversationFile(request, payload: payload, in: area, mayWrite)
         case .editModel, .renameModel, .importModel, .deleteModel:
             return try DataAreaQueue.smallFiles(.model).run("carry out a change from Files") {
                 try changeModel(request, payload: payload, in: area, secretStore: secretStore, mayWrite)
@@ -63,6 +65,22 @@ public enum FilesRequestArchive {
             case .editSubscriptionModel, .importSubscriptionModel:
                 let data = try Data(contentsOf: payload)
                 return (try? FilesManagedModelFile.edited(data)) == nil
+            case .writeConversationFile:
+                guard let subpath = request.subpath,
+                      ConversationPackage.normalizedConversationFileRelativePath(subpath) != nil
+                else { return true }
+                guard FileManager.default.fileExists(atPath: payload.path) else { return true }
+                return try !isSafeFileOrTree(at: payload)
+            case .createConversationDirectory, .deleteConversationFile:
+                guard let subpath = request.subpath,
+                      ConversationPackage.normalizedConversationFileRelativePath(subpath) != nil
+                else { return true }
+                return false
+            case .moveConversationFile:
+                guard let src = request.subpath.flatMap(ConversationPackage.normalizedConversationFileRelativePath),
+                      let dst = request.destinationSubpath.flatMap(ConversationPackage.normalizedConversationFileRelativePath)
+                else { return true }
+                return dst.lowercased().hasPrefix(src.lowercased() + "/")
             }
         } catch {
             // One that cannot be read now may be readable later.
@@ -181,6 +199,283 @@ public enum FilesRequestArchive {
     private static func done(_ package: URL, id: String, _ request: FilesRequest, in area: any DataArea) -> Outcome {
         let path = FDConvStore.relativePath(ofPackage: package, root: area.conversationsURL)
         return .done(path: path == request.path ? nil : path, conversationId: id)
+    }
+
+    // MARK: Conversation Files (`files/`)
+
+    private static func isSafeFileOrTree(at url: URL) throws -> Bool {
+        let manager = FileManager.default
+        let rootType = try manager.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType
+        guard rootType == .typeRegular || rootType == .typeDirectory else { return false }
+        guard rootType == .typeDirectory else { return true }
+        let subpaths = manager.enumerator(atPath: url.path)?.compactMap { $0 as? String } ?? []
+        for sub in subpaths {
+            let type = try manager.attributesOfItem(atPath: url.appendingPathComponent(sub).path)[.type] as? FileAttributeType
+            guard type == .typeRegular || type == .typeDirectory else { return false }
+        }
+        return true
+    }
+
+    private enum AncestorValidation {
+        case ok
+        case waiting(URL)
+        case conflict(String)
+    }
+
+    /// Walks `files/` and every ancestor directory component of `subpath` (excluding the leaf itself) so an evicted
+    /// ancestor returns `.waiting` instead of silently looking `.missing`, and a regular file or symlink along the
+    /// path returns `.conflict` instead of looping forever with `fileWriteFileExists`.
+    private static func validateConversationFileAncestors(for subpath: String, in package: URL) -> AncestorValidation {
+        let manager = FileManager.default
+        let filesDir = ConversationPackage.filesURL(package: package)
+        let components = subpath.split(separator: "/").map(String.init)
+        var dirsToCheck: [URL] = [filesDir]
+        var cursor = filesDir
+        for part in components.dropLast() {
+            cursor = cursor.appendingPathComponent(part, isDirectory: true)
+            dirsToCheck.append(cursor)
+        }
+        return DataAreaItems.withoutMaterializing {
+            for dir in dirsToCheck {
+                if ConversationPackage.isSymbolicLink(dir) {
+                    return .conflict("a symbolic link exists along the folder path")
+                }
+                switch DataAreaItems.status(of: dir) {
+                case .notDownloaded:
+                    return .waiting(dir)
+                case .missing:
+                    return .ok
+                case .downloaded:
+                    var isDir: ObjCBool = false
+                    if manager.fileExists(atPath: dir.path, isDirectory: &isDir), !isDir.boolValue {
+                        return .conflict("a file already exists along the folder path")
+                    }
+                }
+            }
+            return .ok
+        }
+    }
+
+    private static func isSameInode(_ lhs: URL, _ rhs: URL) -> Bool {
+        var a = stat(), b = stat()
+        guard lstat(lhs.path, &a) == 0, lstat(rhs.path, &b) == 0 else { return false }
+        return a.st_dev == b.st_dev && a.st_ino == b.st_ino
+    }
+
+    /// Checks whether a same-parent case-only rename collides with an undownloaded target placeholder or a distinct
+    /// file already occupying the target case (for example on case-sensitive iOS APFS).
+    static func caseOnlySameParentConflict(
+        srcURL: URL,
+        dstURL: URL,
+        dstStatus: DataAreaItemStatus,
+    ) -> Outcome? {
+        if dstStatus == .notDownloaded {
+            return .waiting(dstURL)
+        }
+        if dstStatus == .downloaded, !isSameInode(srcURL, dstURL) {
+            return .superseded("a file already exists at the move destination")
+        }
+        let dstPlaceholderName = DataAreaItems.placeholderName(for: dstURL.lastPathComponent)
+        if let entries = try? FileManager.default.contentsOfDirectory(atPath: dstURL.deletingLastPathComponent().path),
+           entries.contains(dstPlaceholderName)
+        {
+            return .waiting(dstURL)
+        }
+        return nil
+    }
+
+    private static func changeConversationFile(
+        _ request: FilesRequest, payload: URL, in area: any DataArea, _ mayWrite: () throws -> Void,
+    ) throws -> Outcome {
+        guard let rawSubpath = request.subpath,
+              let subpath = ConversationPackage.normalizedConversationFileRelativePath(rawSubpath)
+        else {
+            throw FilesChangeError.invalidDocument("invalid conversation file path")
+        }
+        let package: URL
+        switch try place(of: request, in: area) {
+        case let .notDownloaded(url): return .waiting(url)
+        case .missing(deletedAt: _?): return .superseded("the conversation was deleted")
+        case .missing(deletedAt: nil): return .missing
+        case let .here(url): package = url
+        }
+        guard let id = conversationId(of: request) ?? FDConvStore.conversationId(ofPackage: package) else {
+            throw FilesChangeError.invalidDocument("the conversation has no header")
+        }
+        return try DataAreaQueue.conversation(id).run("carry out a conversation file change from Files") {
+            let result: Outcome = try DataAreaFiles.writing(package, options: .forMerging) { actual in
+                try mayWrite()
+                let manager = FileManager.default
+                switch request.action {
+                case .writeConversationFile:
+                    guard let targetURL = ConversationPackage.conversationFileURL(package: actual, relativePath: subpath) else {
+                        throw FilesChangeError.invalidDocument("invalid conversation file path")
+                    }
+                    guard manager.fileExists(atPath: payload.path), try isSafeFileOrTree(at: payload) else {
+                        throw FilesChangeError.invalidDocument("conversation file payload is missing or invalid")
+                    }
+                    switch validateConversationFileAncestors(for: subpath, in: actual) {
+                    case .ok: break
+                    case let .waiting(url): return .waiting(url)
+                    case let .conflict(reason): return .superseded(reason)
+                    }
+                    let targetStatus = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: targetURL) }
+                    if targetStatus == .notDownloaded {
+                        return .waiting(targetURL)
+                    }
+                    var payloadIsDir: ObjCBool = false
+                    guard manager.fileExists(atPath: payload.path, isDirectory: &payloadIsDir) else {
+                        throw FilesChangeError.invalidDocument("conversation file payload is missing")
+                    }
+                    if targetStatus == .downloaded {
+                        var targetIsDir: ObjCBool = false
+                        if manager.fileExists(atPath: targetURL.path, isDirectory: &targetIsDir),
+                           targetIsDir.boolValue != payloadIsDir.boolValue
+                        {
+                            return .superseded("a different item type already exists at the destination")
+                        }
+                    }
+                    let parentDir = targetURL.deletingLastPathComponent()
+                    try manager.createDirectory(at: parentDir, withIntermediateDirectories: true)
+                    let stagingRoot = try manager.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: parentDir, create: true)
+                    defer { try? manager.removeItem(at: stagingRoot) }
+                    let staged = stagingRoot.appendingPathComponent(targetURL.lastPathComponent)
+                    try ConversationPackage.copyTreeStreaming(from: payload, to: staged)
+                    try FilesCopy.swap(staged, into: targetURL)
+                    return done(actual, id: id, request, in: area)
+
+                case .createConversationDirectory:
+                    guard let targetURL = ConversationPackage.conversationFileURL(package: actual, relativePath: subpath) else {
+                        throw FilesChangeError.invalidDocument("invalid conversation directory path")
+                    }
+                    switch validateConversationFileAncestors(for: subpath, in: actual) {
+                    case .ok: break
+                    case let .waiting(url): return .waiting(url)
+                    case let .conflict(reason): return .superseded(reason)
+                    }
+                    let status = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: targetURL) }
+                    if status == .notDownloaded { return .waiting(targetURL) }
+                    var isDir: ObjCBool = false
+                    if status == .downloaded, manager.fileExists(atPath: targetURL.path, isDirectory: &isDir) {
+                        if isDir.boolValue { return done(actual, id: id, request, in: area) }
+                        return .superseded("a file already exists at the folder path")
+                    }
+                    try manager.createDirectory(at: targetURL, withIntermediateDirectories: true)
+                    return done(actual, id: id, request, in: area)
+
+                case .moveConversationFile:
+                    guard let rawDest = request.destinationSubpath,
+                          let destSubpath = ConversationPackage.normalizedConversationFileRelativePath(rawDest),
+                          !destSubpath.lowercased().hasPrefix(subpath.lowercased() + "/"),
+                          let srcURL = ConversationPackage.conversationFileURL(package: actual, relativePath: subpath),
+                          let dstURL = ConversationPackage.conversationFileURL(package: actual, relativePath: destSubpath)
+                    else {
+                        throw FilesChangeError.invalidDocument("invalid conversation file move destination")
+                    }
+                    if destSubpath == subpath { return done(actual, id: id, request, in: area) }
+                    switch validateConversationFileAncestors(for: subpath, in: actual) {
+                    case .ok: break
+                    case let .waiting(url): return .waiting(url)
+                    case let .conflict(reason): return .superseded(reason)
+                    }
+                    switch validateConversationFileAncestors(for: destSubpath, in: actual) {
+                    case .ok: break
+                    case let .waiting(url): return .waiting(url)
+                    case let .conflict(reason): return .superseded(reason)
+                    }
+                    let srcParentRel = (subpath as NSString).deletingLastPathComponent
+                    let dstParentRel = (destSubpath as NSString).deletingLastPathComponent
+                    let isCaseOnlySameParent = srcParentRel == dstParentRel
+                        && srcURL.lastPathComponent.caseInsensitiveCompare(dstURL.lastPathComponent) == .orderedSame
+                    let deterministicTemp = srcURL.deletingLastPathComponent()
+                        .appendingPathComponent(".fd-rename-\(request.id)", isDirectory: false)
+                    let srcStatus = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: srcURL) }
+                    let dstStatus = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: dstURL) }
+                    if isCaseOnlySameParent,
+                       srcStatus == .missing,
+                       dstStatus == .missing,
+                       manager.fileExists(atPath: deterministicTemp.path)
+                    {
+                        // Crash recovery after step 1 of a same-parent case-only rename.
+                        try manager.moveItem(at: deterministicTemp, to: dstURL)
+                        return done(actual, id: id, request, in: area)
+                    }
+                    switch srcStatus {
+                    case .notDownloaded:
+                        return .waiting(srcURL)
+                    case .missing:
+                        if dstStatus != .missing { return done(actual, id: id, request, in: area) }
+                        return .superseded("the file was already removed or moved")
+                    case .downloaded:
+                        break
+                    }
+                    if isCaseOnlySameParent {
+                        if let conflict = caseOnlySameParentConflict(srcURL: srcURL, dstURL: dstURL, dstStatus: dstStatus) {
+                            return conflict
+                        }
+                        if manager.fileExists(atPath: deterministicTemp.path) {
+                            try manager.removeItem(at: deterministicTemp)
+                        }
+                        try manager.moveItem(at: srcURL, to: deterministicTemp)
+                        do {
+                            try manager.moveItem(at: deterministicTemp, to: dstURL)
+                        } catch {
+                            if manager.fileExists(atPath: deterministicTemp.path), !manager.fileExists(atPath: srcURL.path) {
+                                try? manager.moveItem(at: deterministicTemp, to: srcURL)
+                            }
+                            throw error
+                        }
+                        return done(actual, id: id, request, in: area)
+                    }
+                    let dstParent = dstURL.deletingLastPathComponent()
+                    let dstLeaf = dstURL.lastPathComponent
+                    if manager.fileExists(atPath: dstParent.path) {
+                        let siblings = DataAreaItems.withoutMaterializing { DataAreaItems.list(in: dstParent) }
+                        if let clash = siblings.first(where: { $0.name.caseInsensitiveCompare(dstLeaf) == .orderedSame }) {
+                            if isSameInode(srcURL, clash.url) {
+                                return done(actual, id: id, request, in: area)
+                            }
+                            if clash.status == .notDownloaded { return .waiting(clash.url) }
+                            return .superseded("a file already exists at the move destination")
+                        }
+                    }
+                    try manager.createDirectory(at: dstParent, withIntermediateDirectories: true)
+                    try manager.moveItem(at: srcURL, to: dstURL)
+                    return done(actual, id: id, request, in: area)
+
+                case .deleteConversationFile:
+                    guard let targetURL = ConversationPackage.conversationFileURL(package: actual, relativePath: subpath) else {
+                        throw FilesChangeError.invalidDocument("invalid conversation file delete path")
+                    }
+                    switch validateConversationFileAncestors(for: subpath, in: actual) {
+                    case .ok: break
+                    case let .waiting(url): return .waiting(url)
+                    case .conflict: return done(actual, id: id, request, in: area)
+                    }
+                    let status = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: targetURL) }
+                    switch status {
+                    case .missing:
+                        break
+                    case .downloaded:
+                        try manager.removeItem(at: targetURL)
+                    case .notDownloaded:
+                        if manager.fileExists(atPath: targetURL.path) {
+                            try manager.removeItem(at: targetURL)
+                        } else {
+                            let placeholder = FilesCopy.placeholderURL(for: targetURL)
+                            if manager.fileExists(atPath: placeholder.path) {
+                                try manager.removeItem(at: placeholder)
+                            }
+                        }
+                    }
+                    return done(actual, id: id, request, in: area)
+
+                default:
+                    throw FilesChangeError.invalidDocument("unexpected conversation file action")
+                }
+            }
+            return result
+        }
     }
 
     // MARK: Models

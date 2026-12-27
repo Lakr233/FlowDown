@@ -14,14 +14,52 @@ import os
 /// Whether iCloud gives versions of the package as a whole or of its jsonl alone is seen on devices only (mapping 八);
 /// both are handled.
 public enum ConversationConflicts {
-    /// Resolves the conflict versions of `package` (of the package, and of its jsonl): returns whether there were any.
-    /// Only the versions merged are removed. Throws, leaving the others as they are, when a version cannot be read whole
-    /// (its attachments too), and leaving all when they cannot be merged (another conversation's file).
+    /// Collects every downloaded regular file inside `package/files/` that currently has `NSFileVersion` conflicts.
+    static func userFileConflicts(
+        in package: URL,
+        versions: any DataAreaVersionProvider,
+    ) -> [(relativePath: String, fileURL: URL, conflicts: [DataAreaConflictVersion])] {
+        DataAreaItems.withoutMaterializing {
+            let filesRoot = ConversationPackage.filesURL(package: package)
+            guard !ConversationPackage.isSymbolicLink(filesRoot),
+                  DataAreaItems.status(of: filesRoot) == .downloaded
+            else { return [] }
+            var found: [(relativePath: String, fileURL: URL, conflicts: [DataAreaConflictVersion])] = []
+            func walk(_ dir: URL, prefix: String) {
+                guard !ConversationPackage.isSymbolicLink(dir),
+                      let items = try? DataAreaItems.contents(of: dir)
+                else { return }
+                for item in items where item.status == .downloaded && !ConversationPackage.isSymbolicLink(item.url) {
+                    let rel = prefix.isEmpty ? item.name : "\(prefix)/\(item.name)"
+                    guard let normalized = ConversationPackage.normalizedConversationFileRelativePath(rel) else { continue }
+                    if item.isDirectory {
+                        walk(item.url, prefix: normalized)
+                    } else {
+                        let conflicts = versions.conflictVersions(of: item.url)
+                        if !conflicts.isEmpty {
+                            found.append((normalized, item.url, conflicts))
+                        }
+                    }
+                }
+            }
+            walk(filesRoot, prefix: "")
+            return found
+        }
+    }
+
+    /// Resolves the conflict versions of `package` (of the package, its jsonl, and individual files inside `files/`):
+    /// returns whether there were any. Only the versions merged are removed. Throws, leaving the others as they are,
+    /// when a version cannot be read whole (its attachments too), and leaving all when they cannot be merged
+    /// (another conversation's file).
     /// Off the main thread, outside any coordinated access (the conversation's queue: `ConversationPackageWatcher`).
     @discardableResult
     public static func resolve(package: URL, versions: any DataAreaVersionProvider) throws -> Bool {
         let jsonl = ConversationPackage.jsonlURL(package: package)
-        guard !versions.conflictVersions(of: jsonl).isEmpty || !versions.conflictVersions(of: package).isEmpty else { return false }
+        let hasInitialUserFileConflicts = !userFileConflicts(in: package, versions: versions).isEmpty
+        guard !versions.conflictVersions(of: jsonl).isEmpty
+            || !versions.conflictVersions(of: package).isEmpty
+            || hasInitialUserFileConflicts
+        else { return false }
         var log: (inputs: [ConversationFileContents], result: ConversationMerge.Result)?
         var unreadCount = 0
         let (count, unread) = try DataAreaFiles.writing(package, options: .forMerging) { actual -> (Int, (any Error)?) in
@@ -29,12 +67,43 @@ public enum ConversationConflicts {
             // Listed again: the write may have waited long, and what came meanwhile is merged too.
             let fileVersions = versions.conflictVersions(of: current)
             let packageVersions = versions.conflictVersions(of: actual)
-            guard !fileVersions.isEmpty || !packageVersions.isEmpty else { return (0, nil) }
+            let perUserFileVersions = userFileConflicts(in: actual, versions: versions)
+            guard !fileVersions.isEmpty || !packageVersions.isEmpty || !perUserFileVersions.isEmpty else { return (0, nil) }
+            var unread: (any Error)?
+            var mergedUserFileCount = 0
+            for entry in perUserFileVersions {
+                var resolvedForFile: [DataAreaConflictVersion] = []
+                for version in entry.conflicts {
+                    do {
+                        let versionStatus = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: version.url) }
+                        if versionStatus == .notDownloaded {
+                            throw DataAreaError.notDownloaded(path: version.url.path)
+                        }
+                        if try ConversationPackage.mergeSingleFile(
+                            from: version.url,
+                            relativePath: entry.relativePath,
+                            into: actual,
+                            preserveConflicts: true,
+                        ) {
+                            resolvedForFile.append(version)
+                        }
+                    } catch {
+                        (unread, unreadCount) = (unread ?? error, unreadCount + 1)
+                    }
+                }
+                if !resolvedForFile.isEmpty {
+                    try versions.removeConflictVersions(resolvedForFile, of: entry.fileURL)
+                    mergedUserFileCount += resolvedForFile.count
+                }
+            }
+
+            guard !fileVersions.isEmpty || !packageVersions.isEmpty else {
+                return (mergedUserFileCount, unread)
+            }
             let existing = try Data(contentsOf: current)
             var files = [existing]
             var mergedFiles: [DataAreaConflictVersion] = []
             var mergedPackages: [DataAreaConflictVersion] = []
-            var unread: (any Error)?
             let jsonls = fileVersions.map(\.url) + packageVersions.map { ConversationPackage.jsonlURL(package: $0.url) }
             let expired = (try? jsonls.map { try Data(contentsOf: $0) }).map { AttachmentCleanup.expired(merging: files + $0, in: package) } ?? []
             for version in fileVersions {
@@ -46,21 +115,26 @@ public enum ConversationConflicts {
             for version in packageVersions {
                 do {
                     let theirs = try Data(contentsOf: ConversationPackage.jsonlURL(package: version.url))
+                    if let missingUserFile = try ConversationPackage.undownloadedFiles(in: version.url).first {
+                        throw DataAreaError.notDownloaded(path: missingUserFile.path)
+                    }
                     try copyMissingAttachments(from: version.url, into: actual, except: expired)
+                    try ConversationPackage.mergeFiles(from: version.url, into: actual, preserveConflicts: true, skipUndownloaded: false)
                     files.append(theirs)
                     mergedPackages.append(version)
                 } catch { (unread, unreadCount) = (unread ?? error, unreadCount + 1) }
             }
-            let count = mergedFiles.count + mergedPackages.count
-            guard count > 0 else { return (0, unread) }
-            let inputs = files.map(ConversationFileContents.parse)
-            let result = try ConversationMerge.merge(contents: inputs)
-            let merged = result.data
-            if merged != existing { try DataAreaFiles.replaceItem(at: current, with: merged) }
-            log = (inputs, result)
-            if !mergedFiles.isEmpty { try versions.removeConflictVersions(mergedFiles, of: current) }
-            if !mergedPackages.isEmpty { try versions.removeConflictVersions(mergedPackages, of: actual) }
-            return (count, unread)
+            let jsonlCount = mergedFiles.count + mergedPackages.count
+            if jsonlCount > 0 {
+                let inputs = files.map(ConversationFileContents.parse)
+                let result = try ConversationMerge.merge(contents: inputs)
+                let merged = result.data
+                if merged != existing { try DataAreaFiles.replaceItem(at: current, with: merged) }
+                log = (inputs, result)
+                if !mergedFiles.isEmpty { try versions.removeConflictVersions(mergedFiles, of: current) }
+                if !mergedPackages.isEmpty { try versions.removeConflictVersions(mergedPackages, of: actual) }
+            }
+            return (jsonlCount + mergedUserFileCount, unread)
         }
         if count > 0, let log { note(log.result, of: log.inputs, versions: count, unread: unreadCount, package: package) }
         if let unread { throw unread }
