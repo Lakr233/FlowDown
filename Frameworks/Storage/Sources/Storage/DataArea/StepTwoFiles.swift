@@ -134,7 +134,10 @@ public enum StepTwoFiles {
                     report.packagesLeft.append(path)
                 case .downloaded:
                     let old = try ConversationPackage.read(package: package)
-                    try DataAreaFiles.writing(target) { try ConversationPackage.write(jsonl: old.jsonl, attachments: old.attachments, to: $0) }
+                    try DataAreaFiles.writing(target) { actual in
+                        try ConversationPackage.write(jsonl: old.jsonl, attachments: old.attachments, to: actual)
+                        try ConversationPackage.mergeFiles(from: package, into: actual, preserveConflicts: true)
+                    }
                     try manager.removeItem(at: package)
                     report.packagesMerged += 1
                 }

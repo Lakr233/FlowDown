@@ -475,4 +475,32 @@ struct ConversationPackageExportTests {
             }
         }
     }
+
+    @Test
+    func `export includes files recursively and blocks on undownloaded files including hex-named and nested conversation.jsonl`() throws {
+        try Self.withPlace("export-files") { sandbox, place in
+            let filesDir = ConversationPackage.filesURL(package: place.package)
+            let subDir = filesDir.appendingPathComponent("sub", isDirectory: true)
+            try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+            let hexName = C.name(Data("unrelated-user-file".utf8))
+            let hexUserFile = filesDir.appendingPathComponent(hexName)
+            let nestedJsonl = subDir.appendingPathComponent(ConversationFileFormat.jsonlFileName)
+            let hexPlaceholder = try F.placeholder(for: hexUserFile)
+
+            // Undownloaded hex-named file in files/ must NEVER be filtered out by AttachmentCleanup.unused!
+            #expect(throws: DataAreaError.self) { try Self.export(place, to: sandbox, "blocked-hex") }
+            try FileManager.default.removeItem(at: hexPlaceholder)
+            try Data("user-hex-content".utf8).write(to: hexUserFile)
+
+            // Undownloaded files/sub/conversation.jsonl must NOT be skipped by DataAreaPackageDownloads.filesNotDownloaded!
+            let nestedPlaceholder = try F.placeholder(for: nestedJsonl)
+            #expect(throws: DataAreaError.self) { try Self.export(place, to: sandbox, "blocked-nested-jsonl") }
+            try FileManager.default.removeItem(at: nestedPlaceholder)
+            try Data("nested-user-jsonl".utf8).write(to: nestedJsonl)
+
+            let copy = try Self.export(place, to: sandbox, "complete-with-files")
+            #expect(try Data(contentsOf: ConversationPackage.filesURL(package: copy).appendingPathComponent(hexName)) == Data("user-hex-content".utf8))
+            #expect(try Data(contentsOf: ConversationPackage.filesURL(package: copy).appendingPathComponent("sub/conversation.jsonl")) == Data("nested-user-jsonl".utf8))
+        }
+    }
 }

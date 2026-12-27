@@ -9,6 +9,7 @@ public enum ConversationFileFormat {
     public static let sessionVersion = 3
     public static let jsonlFileName = "conversation.jsonl"
     public static let attachmentsDirectoryName = "attachments"
+    public static let filesDirectoryName = "files"
     public static let packageExtension = "fdconv"
 
     public enum CustomType {
@@ -106,10 +107,15 @@ public struct BlockFD: Codable, Hashable, Sendable {
     public var storageSuffix: String?
     public var argumentsText: String?
     public var extraFields: ConversationJSON?
+    public var conversationFile: String?
+    public var truncated: Bool?
+    public var totalLines: Int?
+    public var totalCharacters: Int?
 
     public init(
         kind: String? = nil, file: String? = nil, preview: String? = nil, name: String? = nil, bytes: Int64? = nil,
         description: String? = nil, id: String? = nil, storageSuffix: String? = nil, argumentsText: String? = nil, extraFields: ConversationJSON? = nil,
+        conversationFile: String? = nil, truncated: Bool? = nil, totalLines: Int? = nil, totalCharacters: Int? = nil,
     ) {
         self.kind = kind
         self.file = file
@@ -121,6 +127,10 @@ public struct BlockFD: Codable, Hashable, Sendable {
         self.storageSuffix = storageSuffix
         self.argumentsText = argumentsText
         self.extraFields = extraFields
+        self.conversationFile = conversationFile
+        self.truncated = truncated
+        self.totalLines = totalLines
+        self.totalCharacters = totalCharacters
     }
 }
 

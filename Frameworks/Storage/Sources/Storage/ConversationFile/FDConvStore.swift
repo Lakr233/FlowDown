@@ -1396,6 +1396,143 @@ public final class FDConvStore {
         return name
     }
 
+    /// Stores a file from `sourceURL` into `<package>/files/` on the conversation's serial queue without loading it into
+    /// memory. Sanitizes `preferredName` (avoiding `conversation.jsonl` case-insensitively), computes streaming SHA-256
+    /// to reuse an existing identical file when present, or auto-numbers `<stem> 2.<ext>`, `<stem> 3.<ext>` on content
+    /// collision. Returns the relative filename inside `files/`.
+    @MainActor
+    public func storeConversationFileWaitingForFile(from sourceURL: URL, preferredName: String) async throws -> String {
+        guard !isClosed else { throw StoreError.closed(conversationId) }
+        let location = location
+        try DataAreaRegistry.checkWritable(location.url)
+        let sanitized = ConversationPackage.sanitizedConversationFileName(preferredName)
+        let storeRef = StoreBox(self)
+        let storedName: String = try await queue.perform {
+            let sourceHash = try ConversationAttachmentFile.sha256Hex(fileAt: sourceURL)
+            return try location.withPackage { package in
+                try Self.writeConversationFile(
+                    sanitizedName: sanitized,
+                    contentHash: sourceHash,
+                    in: package,
+                    filePresenter: storeRef.store?.ownFilePresenter,
+                    writeTo: { destination in
+                        try ConversationPackage.writeFileAtomically(from: sourceURL, to: destination)
+                    },
+                )
+            }
+        }
+        guard !isClosed else { throw StoreError.closed(conversationId) }
+        return storedName
+    }
+
+    /// Stores `data` into `<package>/files/` on the conversation's serial queue. Sanitizes `preferredName` (avoiding
+    /// `conversation.jsonl` case-insensitively), reuses an existing identical file when present, or auto-numbers
+    /// `<stem> 2.<ext>`, `<stem> 3.<ext>` on content collision. Returns the relative filename inside `files/`.
+    @MainActor
+    public func storeConversationFileWaitingForFile(data: Data, preferredName: String) async throws -> String {
+        guard !isClosed else { throw StoreError.closed(conversationId) }
+        let location = location
+        try DataAreaRegistry.checkWritable(location.url)
+        let sanitized = ConversationPackage.sanitizedConversationFileName(preferredName)
+        let sourceHash = ConversationAttachmentFile.sha256Hex(data)
+        let storeRef = StoreBox(self)
+        let storedName: String = try await queue.perform {
+            try location.withPackage { package in
+                try Self.writeConversationFile(
+                    sanitizedName: sanitized,
+                    contentHash: sourceHash,
+                    in: package,
+                    filePresenter: storeRef.store?.ownFilePresenter,
+                    writeTo: { destination in
+                        try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        try DataAreaFiles.replaceItem(at: destination, with: data)
+                    },
+                )
+            }
+        }
+        guard !isClosed else { throw StoreError.closed(conversationId) }
+        return storedName
+    }
+
+    /// Resolves `<package>/files/<relativePath>` when valid and currently present (downloaded or iCloud placeholder).
+    public func conversationFileURLIfPresent(relativePath: String) -> URL? {
+        guard let url = ConversationPackage.conversationFileURL(package: packageURL, relativePath: relativePath) else { return nil }
+        return DataAreaItems.withoutMaterializing {
+            DataAreaItems.status(of: url) != .missing ? url : nil
+        }
+    }
+
+    private static func writeConversationFile(
+        sanitizedName: String,
+        contentHash: String,
+        in package: URL,
+        filePresenter: (any NSFilePresenter)?,
+        writeTo: (URL) throws -> Void,
+    ) throws -> String {
+        let filesDir = ConversationPackage.filesURL(package: package)
+        return try DataAreaFiles.writing(filesDir, filePresenter: filePresenter) { actualFilesDir in
+            let manager = FileManager.default
+            let packageDir = actualFilesDir.deletingLastPathComponent()
+            guard manager.fileExists(atPath: packageDir.path) else {
+                throw CocoaError(.fileNoSuchFile, userInfo: [NSFilePathErrorKey: packageDir.path])
+            }
+            try manager.createDirectory(at: actualFilesDir, withIntermediateDirectories: true)
+
+            let existingItems = DataAreaItems.withoutMaterializing { DataAreaItems.list(in: actualFilesDir) }
+            var byLower: [String: DataAreaItem] = [:]
+            for item in existingItems {
+                byLower[item.name.lowercased()] = item
+            }
+
+            let ns = sanitizedName as NSString
+            let ext = ns.pathExtension
+            let stem = ns.deletingPathExtension
+            let hasExt = !ext.isEmpty && ext.utf8.count <= 20 && !stem.isEmpty
+
+            func candidateName(index: Int) -> String {
+                guard index > 1 else { return sanitizedName }
+                let suffix = " \(index)"
+                let extPart = hasExt ? ".\(ext)" : ""
+                let baseStem = hasExt ? stem : sanitizedName
+                let budget = max(1, 200 - suffix.utf8.count - extPart.utf8.count)
+                var trimmed = ""
+                var used = 0
+                for ch in baseStem {
+                    let count = ch.utf8.count
+                    if used + count > budget { break }
+                    trimmed.append(ch)
+                    used += count
+                }
+                while let last = trimmed.last, last == "." || last.isWhitespace {
+                    trimmed.removeLast()
+                }
+                if trimmed.isEmpty { trimmed = "attachment" }
+                return trimmed + suffix + extPart
+            }
+
+            var index = 1
+            while true {
+                let candidate = candidateName(index: index)
+                if candidate.caseInsensitiveCompare(ConversationFileFormat.jsonlFileName) == .orderedSame {
+                    index += 1
+                    continue
+                }
+                if let existing = byLower[candidate.lowercased()] {
+                    if existing.status == .downloaded, !existing.isDirectory,
+                       (try? ConversationAttachmentFile.sha256Hex(fileAt: existing.url)) == contentHash
+                    {
+                        return existing.name
+                    }
+                    index += 1
+                    continue
+                }
+                let destination = actualFilesDir.appendingPathComponent(candidate, isDirectory: false)
+                try writeTo(destination)
+                return candidate
+            }
+        }
+    }
+
     /// An attachment file, in a coordinated write, unless a file of its name is there (names are content hashes). Never makes
     /// the package: one deleted or moved meanwhile throws.
     static func writeAttachment(_ data: Data, named name: String, in package: URL, filePresenter: (any NSFilePresenter)? = nil) throws {
@@ -1676,6 +1813,7 @@ public final class FDConvStore {
                         try manager.copyItem(at: folder.appendingPathComponent(file), to: copy.appendingPathComponent(file))
                     }
                 }
+                try ConversationPackage.copyFilesDirectory(from: source, to: package)
                 try DataAreaFiles.replaceItem(at: ConversationPackage.jsonlURL(package: package), with: data)
             } catch {
                 if !existed { try? manager.removeItem(at: package) }

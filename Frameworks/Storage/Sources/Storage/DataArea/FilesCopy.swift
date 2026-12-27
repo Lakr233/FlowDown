@@ -53,8 +53,9 @@ public enum FilesCopy {
         }
     }
 
-    /// Clones what is downloaded of a conversation package, file by file. An attachment that is not gets a placeholder, so
-    /// Files can tell that the package is not whole. Returns whether there are any.
+    /// Clones what is downloaded of a conversation package, file by file (including `attachments/` and `files/`).
+    /// An item that is not downloaded gets a placeholder, so Files can tell that the package is not whole.
+    /// Returns whether there are any undownloaded items.
     public static func clonePackage(_ source: URL, to destination: URL) throws -> Bool {
         let manager = FileManager.default
         try manager.createDirectory(at: destination, withIntermediateDirectories: true)
@@ -62,9 +63,9 @@ public enum FilesCopy {
         let attachments = source.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
         var isIncomplete = false
         var made = false
-        func leaveOut(_ item: DataAreaItem, in folder: URL) throws {
+        func leaveOut(_ name: String, in folder: URL) throws {
             isIncomplete = true
-            try Data().write(to: placeholderURL(for: folder.appendingPathComponent(item.name, isDirectory: false)))
+            try Data().write(to: placeholderURL(for: folder.appendingPathComponent(name, isDirectory: false)))
         }
         for item in DataAreaItems.list(in: attachments) where !item.isDirectory {
             let folder = destination.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
@@ -73,14 +74,51 @@ public enum FilesCopy {
                 made = true
             }
             guard item.status == .downloaded else {
-                try leaveOut(item, in: folder)
+                try leaveOut(item.name, in: folder)
                 continue
             }
             do { try clone(item.url, to: folder.appendingPathComponent(item.name, isDirectory: false)) } catch let error as POSIXError {
                 // Evicted since it was listed, or its download just replaced the placeholder.
                 guard [.EDEADLK, .ENOENT].contains(error.code) else { throw error }
-                try leaveOut(item, in: folder)
+                try leaveOut(item.name, in: folder)
             }
+        }
+
+        let sourceFiles = ConversationPackage.filesURL(package: source)
+        let destFiles = ConversationPackage.filesURL(package: destination)
+        switch DataAreaItems.status(of: sourceFiles) {
+        case .missing:
+            break
+        case .notDownloaded:
+            try leaveOut(ConversationFileFormat.filesDirectoryName, in: destination)
+        case .downloaded:
+            func cloneDirectory(_ srcDir: URL, to dstDir: URL) throws {
+                let entries: [DataAreaItem]
+                do {
+                    entries = try DataAreaItems.contents(of: srcDir)
+                } catch let error as POSIXError where [.EDEADLK, .ENOENT].contains(error.code) {
+                    try leaveOut(dstDir.lastPathComponent, in: dstDir.deletingLastPathComponent())
+                    return
+                }
+                try manager.createDirectory(at: dstDir, withIntermediateDirectories: true)
+                for item in entries {
+                    guard item.status == .downloaded else {
+                        try leaveOut(item.name, in: dstDir)
+                        continue
+                    }
+                    if item.isDirectory {
+                        try cloneDirectory(item.url, to: dstDir.appendingPathComponent(item.name, isDirectory: true))
+                    } else {
+                        do {
+                            try clone(item.url, to: dstDir.appendingPathComponent(item.name, isDirectory: false))
+                        } catch let error as POSIXError {
+                            guard [.EDEADLK, .ENOENT].contains(error.code) else { throw error }
+                            try leaveOut(item.name, in: dstDir)
+                        }
+                    }
+                }
+            }
+            try cloneDirectory(sourceFiles, to: destFiles)
         }
         return isIncomplete
     }

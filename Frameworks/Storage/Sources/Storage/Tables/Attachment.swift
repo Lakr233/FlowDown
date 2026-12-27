@@ -18,6 +18,13 @@ public final class Attachment: Identifiable, Codable, TableNamed, Updatable {
     public package(set) var creation: Date = .now
     public var modified: Date = .now
 
+    // In-memory metadata for large truncated text attachments (never encoded into SQLite).
+    public var conversationFile: String? = nil
+    public var isTruncated: Bool = false
+    public var totalLines: Int? = nil
+    public var totalCharacters: Int? = nil
+    public var originalByteCount: Int64? = nil
+
     public enum CodingKeys: String, CodingKey {
         case objectId, deviceId, messageId, data, previewImageData, imageRepresentation
         case representedDocument, type, name, storageSuffix, removed, creation, modified

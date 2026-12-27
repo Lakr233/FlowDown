@@ -111,6 +111,9 @@ public enum DataAreaMerger {
                 for missingAttachment in loaded.undownloadedAttachments {
                     report.waitingForDownload.append("\(relPath)/attachments/\(missingAttachment)")
                 }
+                for missingFile in loaded.undownloadedFiles {
+                    report.waitingForDownload.append("\(relPath)/files/\(missingFile)")
+                }
 
                 let localContents = ConversationFileContents.parse(loaded.jsonl)
                 if let realId = localContents.header?.id?.lowercased(),
@@ -134,7 +137,7 @@ public enum DataAreaMerger {
                             }
                             report.conversationsResurrected += 1
                         } else {
-                            if !local.access.isReadOnly, loaded.undownloadedAttachments.isEmpty {
+                            if !local.access.isReadOnly, loaded.undownloadedAttachments.isEmpty, loaded.undownloadedFiles.isEmpty {
                                 try? DataAreaFiles.remove(item.url)
                             }
                             report.conversationsSkippedDeleted += 1
@@ -149,21 +152,29 @@ public enum DataAreaMerger {
                         try? icloud.startDownloading(targetURL)
                         report.waitingForDownload.append(relPath)
                     case .missing:
-                        try DataAreaFiles.writing(targetURL) { actual in
+                        let skippedFiles = try DataAreaFiles.writing(targetURL) { actual -> [String] in
                             try ConversationPackage.write(jsonl: loaded.jsonl, attachments: loaded.attachments, to: actual)
+                            return try ConversationPackage.mergeFiles(from: item.url, into: actual, preserveConflicts: true, skipUndownloaded: true)
+                        }
+                        for skipped in skippedFiles {
+                            report.waitingForDownload.append("\(relPath)/files/\(skipped)")
                         }
                         report.conversationsCopied += 1
-                        if !local.access.isReadOnly, loaded.undownloadedAttachments.isEmpty {
-                            try DataAreaFiles.remove(item.url)
+                        if !local.access.isReadOnly, loaded.undownloadedAttachments.isEmpty, loaded.undownloadedFiles.isEmpty, skippedFiles.isEmpty {
+                            try? DataAreaFiles.remove(item.url)
                         }
                     case .downloaded:
                         try ConversationConflicts.resolve(package: targetURL, versions: icloud.versions)
-                        try DataAreaFiles.writing(targetURL, options: .forMerging) { actual in
+                        let skippedFiles = try DataAreaFiles.writing(targetURL, options: .forMerging) { actual -> [String] in
                             try ConversationPackage.write(jsonl: loaded.jsonl, attachments: loaded.attachments, to: actual)
+                            return try ConversationPackage.mergeFiles(from: item.url, into: actual, preserveConflicts: true, skipUndownloaded: true)
+                        }
+                        for skipped in skippedFiles {
+                            report.waitingForDownload.append("\(relPath)/files/\(skipped)")
                         }
                         report.conversationsMerged += 1
-                        if !local.access.isReadOnly, loaded.undownloadedAttachments.isEmpty {
-                            try DataAreaFiles.remove(item.url)
+                        if !local.access.isReadOnly, loaded.undownloadedAttachments.isEmpty, loaded.undownloadedFiles.isEmpty, skippedFiles.isEmpty {
+                            try? DataAreaFiles.remove(item.url)
                         }
                     }
                 } catch {
@@ -299,6 +310,9 @@ public enum DataAreaMerger {
                 for missingAttachment in loaded.undownloadedAttachments {
                     report.waitingForDownload.append("\(relPath)/attachments/\(missingAttachment)")
                 }
+                for missingFile in loaded.undownloadedFiles {
+                    report.waitingForDownload.append("\(relPath)/files/\(missingFile)")
+                }
 
                 let contents = ConversationFileContents.parse(loaded.jsonl)
                 if let realId = contents.header?.id?.lowercased(),
@@ -326,15 +340,31 @@ public enum DataAreaMerger {
                     case .notDownloaded:
                         report.waitingForDownload.append(relPath)
                     case .missing:
-                        try DataAreaFiles.writing(targetURL) { actual in
+                        let skippedFiles = try DataAreaFiles.writing(targetURL) { actual -> [String] in
                             // The file first: a package without it could not be moved back (`ICloudMoveStore.beginCopy`).
                             try ConversationPackage.write(jsonl: loaded.jsonl, attachments: [:], to: actual)
                             try ConversationPackage.writeAttachments(loaded.attachments, merging: [loaded.jsonl], to: actual)
+                            var skipped = try ConversationPackage.mergeFiles(from: item.url, into: actual, preserveConflicts: true, skipUndownloaded: true)
+                            for conflictURL in loaded.conflictPackageURLs {
+                                skipped += try ConversationPackage.mergeFiles(from: conflictURL, into: actual, preserveConflicts: true, skipUndownloaded: true)
+                            }
+                            return skipped
+                        }
+                        for skipped in skippedFiles {
+                            report.waitingForDownload.append("\(relPath)/files/\(skipped)")
                         }
                         report.conversationsCopied += 1
                     case .downloaded:
-                        try DataAreaFiles.writing(targetURL, options: .forMerging) { actual in
+                        let skippedFiles = try DataAreaFiles.writing(targetURL, options: .forMerging) { actual -> [String] in
                             try ConversationPackage.write(jsonl: loaded.jsonl, attachments: loaded.attachments, to: actual)
+                            var skipped = try ConversationPackage.mergeFiles(from: item.url, into: actual, preserveConflicts: true, skipUndownloaded: true)
+                            for conflictURL in loaded.conflictPackageURLs {
+                                skipped += try ConversationPackage.mergeFiles(from: conflictURL, into: actual, preserveConflicts: true, skipUndownloaded: true)
+                            }
+                            return skipped
+                        }
+                        for skipped in skippedFiles {
+                            report.waitingForDownload.append("\(relPath)/files/\(skipped)")
                         }
                         report.conversationsMerged += 1
                     }
@@ -394,18 +424,22 @@ public enum DataAreaMerger {
         var jsonl: Data
         var attachments: [String: Data]
         var undownloadedAttachments: [String]
+        var undownloadedFiles: [String]
+        var conflictPackageURLs: [URL]
     }
 
-    /// Whether every file in the folder `package` is in `other` too, with the same bytes.
+    /// Whether every file in the folder `package` is in `other` too, with the same bytes (streaming, never loading large
+    /// files into memory).
     private static func isContained(_ package: URL, in other: URL) -> Bool {
         guard let items = try? DataAreaItems.contents(of: package) else { return false }
         return items.allSatisfy { item in
+            if item.name == ConversationFileFormat.filesDirectoryName, item.isDirectory {
+                return ConversationPackage.filesAreContained(from: package, in: other)
+            }
             let there = other.appendingPathComponent(item.name, isDirectory: item.isDirectory)
             if item.isDirectory { return isContained(item.url, in: there) }
-            guard item.status == .downloaded, DataAreaItems.status(of: there) == .downloaded,
-                  let data = try? DataAreaFiles.read(item.url)
-            else { return false }
-            return (try? DataAreaFiles.read(there)) == data
+            guard item.status == .downloaded, DataAreaItems.status(of: there) == .downloaded else { return false }
+            return (try? ConversationAttachmentFile.filesHaveEqualContent(item.url, there)) == true
         }
     }
 
@@ -430,6 +464,7 @@ public enum DataAreaMerger {
 
     /// Reads a `.fdconv` package cleanly in a coordinated read. When `includeConflicts` is true (iCloud -> Local),
     /// also folds in any `NSFileVersion` conflict versions in memory without mutating the source area.
+    /// Never loads `files/` contents into memory: scans metadata only to record undownloaded entries and trigger downloads.
     private static func readPackageReadOnly(
         at packageURL: URL,
         in source: any DataArea,
@@ -443,6 +478,7 @@ public enum DataAreaMerger {
             let currentJsonl = try Data(contentsOf: currentJsonlURL)
             var attachments: [String: Data] = [:]
             var undownloaded: [String] = []
+            var undownloadedFiles: [String] = []
 
             let attachmentsDir = actual.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
             for attItem in DataAreaItems.list(in: attachmentsDir) where !attItem.isDirectory {
@@ -456,6 +492,23 @@ public enum DataAreaMerger {
                     break
                 }
             }
+
+            func scanUndownloadedFiles(in packageRoot: URL) {
+                let filesDir = ConversationPackage.filesURL(package: packageRoot)
+                let basePath = filesDir.standardizedFileURL.path + "/"
+                let missingURLs = (try? ConversationPackage.undownloadedFiles(in: packageRoot)) ?? []
+                for missingURL in missingURLs {
+                    try? source.startDownloading(missingURL)
+                    let fullPath = missingURL.standardizedFileURL.path
+                    if fullPath.hasPrefix(basePath) {
+                        undownloadedFiles.append(String(fullPath.dropFirst(basePath.count)))
+                    } else {
+                        undownloadedFiles.append(missingURL.lastPathComponent)
+                    }
+                }
+            }
+
+            scanUndownloadedFiles(in: actual)
 
             if !jsonlVersions.isEmpty || !packageVersions.isEmpty {
                 var files: [Data] = [currentJsonl]
@@ -474,12 +527,25 @@ public enum DataAreaMerger {
                             attachments[attItem.name] = data
                         }
                     }
+                    scanUndownloadedFiles(in: version.url)
                 }
                 let merged = (try? ConversationMerge.merge(files).data) ?? currentJsonl
-                return LoadedPackage(jsonl: merged, attachments: attachments, undownloadedAttachments: undownloaded)
+                return LoadedPackage(
+                    jsonl: merged,
+                    attachments: attachments,
+                    undownloadedAttachments: undownloaded,
+                    undownloadedFiles: undownloadedFiles,
+                    conflictPackageURLs: packageVersions.map(\.url),
+                )
             }
 
-            return LoadedPackage(jsonl: currentJsonl, attachments: attachments, undownloadedAttachments: undownloaded)
+            return LoadedPackage(
+                jsonl: currentJsonl,
+                attachments: attachments,
+                undownloadedAttachments: undownloaded,
+                undownloadedFiles: undownloadedFiles,
+                conflictPackageURLs: [],
+            )
         }
     }
 

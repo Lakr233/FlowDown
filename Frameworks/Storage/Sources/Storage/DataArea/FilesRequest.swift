@@ -8,9 +8,12 @@ public struct FilesRequest: Codable, Equatable, Sendable, Identifiable {
     /// Of a request for one file (`limitToOneFile()`). An app that knows version 1 only would delete the whole conversation,
     /// so it has to pass over it.
     private static let oneFileVersion = 2
+    /// Of a request operating on files inside a conversation's `files/` directory.
+    private static let conversationFilesVersion = 3
 
     public enum Action: String, Codable, Sendable {
         case editConversation, renameConversation, deleteConversation, importConversation
+        case writeConversationFile, createConversationDirectory, moveConversationFile, deleteConversationFile
         case editModel, renameModel, deleteModel, importModel
         case editSubscriptionModel, deleteSubscriptionModel, importSubscriptionModel
 
@@ -28,13 +31,21 @@ public struct FilesRequest: Codable, Equatable, Sendable, Identifiable {
             }
         }
 
+        public var isConversationFile: Bool {
+            switch self {
+            case .writeConversationFile, .createConversationDirectory, .moveConversationFile, .deleteConversationFile: true
+            default: false
+            }
+        }
+
         public var isDelete: Bool {
             self == .deleteConversation || self == .deleteModel || self == .deleteSubscriptionModel
         }
 
         public var hasPayload: Bool {
             switch self {
-            case .editConversation, .importConversation, .editModel, .importModel, .editSubscriptionModel, .importSubscriptionModel: true
+            case .editConversation, .importConversation, .writeConversationFile,
+                 .editModel, .importModel, .editSubscriptionModel, .importSubscriptionModel: true
             default: false
             }
         }
@@ -54,12 +65,29 @@ public struct FilesRequest: Codable, Equatable, Sendable, Identifiable {
     public var conversationId: String?
     /// The new title or model name.
     public var name: String?
+    /// Relative path inside `<package>/files/` for conversation-file actions.
+    public var subpath: String?
+    /// Destination relative path inside `<package>/files/` for `moveConversationFile`.
+    public var destinationSubpath: String?
+    /// Whether the payload of `writeConversationFile` is a directory (e.g. an imported folder).
+    public var payloadIsDirectory: Bool?
     /// The delete is only for the file at `path`: another one has the conversation too, and that one stays. Missing in what
     /// an earlier version wrote, and then what is there when it is carried out decides.
     private var onlyThisFile: Bool?
     public var isForOneFile: Bool { onlyThisFile == true }
 
-    public init(id: String = UUID().uuidString.lowercased(), areaId: String, createdMs: Int64, action: Action, path: String, conversationId: String? = nil, name: String? = nil) {
+    public init(
+        id: String = UUID().uuidString.lowercased(),
+        areaId: String,
+        createdMs: Int64,
+        action: Action,
+        path: String,
+        conversationId: String? = nil,
+        name: String? = nil,
+        subpath: String? = nil,
+        destinationSubpath: String? = nil,
+        payloadIsDirectory: Bool? = nil,
+    ) {
         self.id = id
         order = createdMs
         self.areaId = areaId
@@ -68,6 +96,10 @@ public struct FilesRequest: Codable, Equatable, Sendable, Identifiable {
         self.path = path
         self.conversationId = conversationId
         self.name = name
+        self.subpath = subpath
+        self.destinationSubpath = destinationSubpath
+        self.payloadIsDirectory = payloadIsDirectory
+        version = action.isConversationFile ? Self.conversationFilesVersion : Self.currentVersion
     }
 
     public mutating func limitToOneFile() {
@@ -75,7 +107,9 @@ public struct FilesRequest: Codable, Equatable, Sendable, Identifiable {
         version = Self.oneFileVersion
     }
 
-    fileprivate var isKnown: Bool { version == Self.currentVersion || version == Self.oneFileVersion }
+    fileprivate var isKnown: Bool {
+        version == Self.currentVersion || version == Self.oneFileVersion || version == Self.conversationFilesVersion
+    }
 
     /// What names the item, so that later requests for it wait for this one.
     public var itemKeys: Set<String> {
@@ -148,9 +182,16 @@ public struct FilesRequestStore: Sendable {
     }
 
     public func payloadURL(of request: FilesRequest) -> URL {
-        url(of: request).appendingPathComponent(
+        let isDirectory: Bool = if request.action.isModel || request.action.isSubscriptionModel {
+            false
+        } else if request.action == .writeConversationFile {
+            request.payloadIsDirectory == true
+        } else {
+            true
+        }
+        return url(of: request).appendingPathComponent(
             Self.payloadName(of: request),
-            isDirectory: !request.action.isModel && !request.action.isSubscriptionModel,
+            isDirectory: isDirectory,
         )
     }
 
@@ -203,6 +244,7 @@ public struct FilesRequestStore: Sendable {
     private static func payloadName(of request: FilesRequest) -> String {
         if request.action.isModel { return "model.\(SmallFileKind.model.fileExtension)" }
         if request.action.isSubscriptionModel { return "subscription.\(SmallFileKind.managedModel.fileExtension)" }
+        if request.action == .writeConversationFile { return "file" }
         return "conversation.\(ConversationFileFormat.packageExtension)"
     }
 }

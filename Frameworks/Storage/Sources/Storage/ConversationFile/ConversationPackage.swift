@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import os
 
@@ -88,6 +89,458 @@ public enum ConversationPackage {
     public static func attachmentURL(package: URL, fileName: String) -> URL {
         package.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
             .appendingPathComponent(fileName, isDirectory: false)
+    }
+
+    public static func filesURL(package: URL) -> URL {
+        package.appendingPathComponent(ConversationFileFormat.filesDirectoryName, isDirectory: true)
+    }
+
+    /// Validates and normalizes a relative path under a conversation package's `files/` folder.
+    /// Rejects empty paths, leading `/`, backslashes, NUL or control characters, `.` / `..`, hidden dot-prefixed
+    /// segments, overlong segments (> 255 UTF-8 bytes), and top-level `conversation.jsonl` (case-insensitive).
+    public static func normalizedConversationFileRelativePath(_ raw: String) -> String? {
+        guard !raw.isEmpty, !raw.hasPrefix("/"), !raw.contains("\\"), !raw.contains("\0") else { return nil }
+        guard !raw.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return nil }
+        let parts = raw.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard !parts.isEmpty else { return nil }
+        for part in parts {
+            guard !part.isEmpty, part != ".", part != "..", !part.hasPrefix("."), part.utf8.count <= 255 else {
+                return nil
+            }
+        }
+        if parts[0].caseInsensitiveCompare(ConversationFileFormat.jsonlFileName) == .orderedSame {
+            return nil
+        }
+        return parts.joined(separator: "/")
+    }
+
+    /// Resolves a validated relative path inside `<package>/files/`. Returns nil if the path is invalid.
+    public static func conversationFileURL(package: URL, relativePath: String) -> URL? {
+        guard let normalized = normalizedConversationFileRelativePath(relativePath) else { return nil }
+        let base = filesURL(package: package)
+        let parts = normalized.split(separator: "/").map(String.init)
+        var url = base
+        for (index, part) in parts.enumerated() {
+            url.appendPathComponent(part, isDirectory: index < parts.count - 1)
+        }
+        return url
+    }
+
+    /// Sanitizes a preferred filename for storage at the top level of `<package>/files/`.
+    /// Strips illegal path/control characters, trims leading/trailing dots and spaces, avoids `conversation.jsonl`
+    /// case-insensitively, and clamps the UTF-8 byte length to at most 200 bytes while preserving the file extension.
+    public static func sanitizedConversationFileName(_ preferredName: String?, fallback: String = "attachment.txt") -> String {
+        let maxUTF8Bytes = 200
+        func clean(_ input: String) -> String {
+            let nfc = input.precomposedStringWithCanonicalMapping
+            var scalars = String.UnicodeScalarView()
+            scalars.reserveCapacity(nfc.unicodeScalars.count)
+            for scalar in nfc.unicodeScalars {
+                if scalar == "/" || scalar == ":" || scalar == "\\" || scalar.value == 0 || CharacterSet.controlCharacters.contains(scalar) {
+                    scalars.append("-")
+                } else {
+                    scalars.append(scalar)
+                }
+            }
+            var result = String(scalars)
+            while let first = result.first, first == "." || first.isWhitespace {
+                result.removeFirst()
+            }
+            while let last = result.last, last == "." || last.isWhitespace {
+                result.removeLast()
+            }
+            return result
+        }
+        func truncateUTF8(_ text: String, limit: Int) -> String {
+            guard limit > 0 else { return "" }
+            if text.utf8.count <= limit { return text }
+            var out = ""
+            var used = 0
+            for ch in text {
+                let count = ch.utf8.count
+                if used + count > limit { break }
+                out.append(ch)
+                used += count
+            }
+            while let last = out.last, last == "." || last.isWhitespace {
+                out.removeLast()
+            }
+            return out
+        }
+        func clamp(_ name: String) -> String {
+            let ns = name as NSString
+            let ext = ns.pathExtension
+            let stem = ns.deletingPathExtension
+            let hasExt = !ext.isEmpty && ext.utf8.count <= 20 && !stem.isEmpty
+            if hasExt {
+                let suffix = ".\(ext)"
+                let budget = max(1, maxUTF8Bytes - suffix.utf8.count)
+                let trimmedStem = truncateUTF8(stem, limit: budget)
+                let safeStem = trimmedStem.isEmpty ? "attachment" : trimmedStem
+                return safeStem + suffix
+            }
+            let trimmed = truncateUTF8(name, limit: maxUTF8Bytes)
+            return trimmed.isEmpty ? "attachment.txt" : trimmed
+        }
+
+        let cleanedFallback = clean(fallback)
+        let safeFallback = cleanedFallback.isEmpty ? "attachment.txt" : clamp(cleanedFallback)
+        var candidate = clean(preferredName ?? "")
+        if candidate.isEmpty || candidate == "." || candidate == ".." {
+            candidate = safeFallback
+        } else {
+            candidate = clamp(candidate)
+        }
+        if candidate.caseInsensitiveCompare(ConversationFileFormat.jsonlFileName) == .orderedSame {
+            candidate = "conversation-file.jsonl"
+        }
+        if normalizedConversationFileRelativePath(candidate) == nil {
+            return "attachment.txt"
+        }
+        return candidate
+    }
+
+    // MARK: Streaming `files/` Operations
+
+    /// Copies a regular file into `destination` atomically via `itemReplacementDirectory` and `FilesCopy.clone`,
+    /// never loading the file into memory.
+    public static func writeFileAtomically(from source: URL, to destination: URL) throws {
+        let manager = FileManager.default
+        try manager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let folder = try manager.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: destination, create: true)
+        defer { try? manager.removeItem(at: folder) }
+        let temporary = folder.appendingPathComponent(destination.lastPathComponent, isDirectory: false)
+        try FilesCopy.clone(source, to: temporary)
+        let fd = open(temporary.path, O_RDONLY)
+        if fd >= 0 {
+            _ = fsync(fd)
+            close(fd)
+        }
+        guard rename(temporary.path, destination.path) == 0 else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: destination.path, NSUnderlyingErrorKey: POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)])
+        }
+    }
+
+    /// Copies a regular file or directory tree from `source` to non-existent `destination` streaming file by file.
+    public static func copyTreeStreaming(from source: URL, to destination: URL) throws {
+        let manager = FileManager.default
+        var isDir: ObjCBool = false
+        guard manager.fileExists(atPath: source.path, isDirectory: &isDir) else {
+            throw CocoaError(.fileReadNoSuchFile, userInfo: [NSFilePathErrorKey: source.path])
+        }
+        if !isDir.boolValue {
+            try manager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FilesCopy.clone(source, to: destination)
+            return
+        }
+        try manager.createDirectory(at: destination, withIntermediateDirectories: true)
+        let names = try manager.contentsOfDirectory(atPath: source.path).sorted()
+        for name in names where !name.hasPrefix(".") {
+            try copyTreeStreaming(from: source.appendingPathComponent(name), to: destination.appendingPathComponent(name))
+        }
+    }
+
+    /// Recursively copies `sourcePackage/files/` into `destinationPackage/files/` (preserving empty subdirectories,
+    /// streaming regular files via `FilesCopy.clone`, never filtering through `AttachmentCleanup`).
+    static func copyFilesDirectory(from sourcePackage: URL, to destinationPackage: URL) throws {
+        let manager = FileManager.default
+        let sourceFiles = filesURL(package: sourcePackage)
+        guard manager.fileExists(atPath: sourceFiles.path) else { return }
+        let destinationFiles = filesURL(package: destinationPackage)
+        func copyFolder(_ src: URL, to dst: URL) throws {
+            try manager.createDirectory(at: dst, withIntermediateDirectories: true)
+            let names = try manager.contentsOfDirectory(atPath: src.path).sorted()
+            for name in names {
+                if name.hasPrefix("."), DataAreaItems.placeholderTarget(name) == nil { continue }
+                let srcItem = src.appendingPathComponent(name)
+                let dstItem = dst.appendingPathComponent(name)
+                var isDir: ObjCBool = false
+                guard manager.fileExists(atPath: srcItem.path, isDirectory: &isDir) else { continue }
+                if isDir.boolValue {
+                    try copyFolder(srcItem, to: dstItem)
+                } else {
+                    try FilesCopy.clone(srcItem, to: dstItem)
+                }
+            }
+        }
+        try copyFolder(sourceFiles, to: destinationFiles)
+    }
+
+    /// Lists every entry inside `package/files/` that is not downloaded yet (recursive, without materializing).
+    static func undownloadedFiles(in package: URL) throws -> [URL] {
+        try DataAreaItems.withoutMaterializing {
+            let root = filesURL(package: package)
+            switch DataAreaItems.status(of: root) {
+            case .missing: return []
+            case .notDownloaded: return [root]
+            case .downloaded: break
+            }
+            var missing: [URL] = []
+            func walk(_ dir: URL) throws {
+                let items: [DataAreaItem]
+                do {
+                    items = try DataAreaItems.contents(of: dir)
+                } catch CocoaError.fileReadNoSuchFile {
+                    return
+                } catch let error as POSIXError where error.code == .EDEADLK {
+                    missing.append(dir)
+                    return
+                }
+                for item in items {
+                    if item.status == .notDownloaded {
+                        missing.append(item.url)
+                    } else if item.isDirectory {
+                        try walk(item.url)
+                    }
+                }
+            }
+            try walk(root)
+            return missing
+        }
+    }
+
+    /// Recursively merges `sourcePackage/files/` into `destinationPackage/files/` using streaming copies and SHA-256
+    /// comparisons (never loading large files into memory).
+    /// - When `skipUndownloaded` is false, throws `DataAreaError.notDownloaded` before mutating if any entry under
+    ///   `sourcePackage/files/` is undownloaded.
+    /// - When `skipUndownloaded` is true, records skipped relative paths and continues merging downloaded entries.
+    /// - When the same relative path exists in both with differing bytes and `preserveConflicts` is true, preserves BOTH
+    ///   files by writing the source copy alongside as `<stem> (conflict).<ext>` / `<stem> (conflict 2).<ext>` (skipping
+    ///   duplicates with matching SHA-256).
+    @discardableResult
+    static func mergeFiles(
+        from sourcePackage: URL,
+        into destinationPackage: URL,
+        preserveConflicts: Bool = true,
+        skipUndownloaded: Bool = false,
+    ) throws -> [String] {
+        let manager = FileManager.default
+        let sourceFiles = filesURL(package: sourcePackage)
+        let destinationFiles = filesURL(package: destinationPackage)
+
+        let sourceStatus = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: sourceFiles) }
+        switch sourceStatus {
+        case .missing:
+            return []
+        case .notDownloaded:
+            if skipUndownloaded { return [ConversationFileFormat.filesDirectoryName] }
+            throw DataAreaError.notDownloaded(path: sourceFiles.path)
+        case .downloaded:
+            break
+        }
+
+        if !skipUndownloaded {
+            let missing = try undownloadedFiles(in: sourcePackage)
+            if let first = missing.first {
+                throw DataAreaError.notDownloaded(path: first.path)
+            }
+        }
+
+        try manager.createDirectory(at: destinationFiles, withIntermediateDirectories: true)
+        var skipped: [String] = []
+
+        func splitName(_ name: String) -> (stem: String, ext: String) {
+            let ns = name as NSString
+            let ext = ns.pathExtension
+            let stem = ns.deletingPathExtension
+            if !ext.isEmpty, ext.utf8.count <= 20, !stem.isEmpty {
+                return (stem, ext)
+            }
+            return (name, "")
+        }
+
+        func conflictName(for originalName: String, index: Int) -> String {
+            let (stem, ext) = splitName(originalName)
+            let suffix = index == 1 ? " (conflict)" : " (conflict \(index))"
+            let extPart = ext.isEmpty ? "" : ".\(ext)"
+            let budget = max(1, 255 - suffix.utf8.count - extPart.utf8.count)
+            var trimmed = stem
+            if trimmed.utf8.count > budget {
+                var out = ""
+                var used = 0
+                for ch in trimmed {
+                    let count = ch.utf8.count
+                    if used + count > budget { break }
+                    out.append(ch)
+                    used += count
+                }
+                trimmed = out.isEmpty ? "file" : out
+            }
+            return trimmed + suffix + extPart
+        }
+
+        func copyConflictFile(from srcFile: URL, originalName: String, into dstDir: URL) throws {
+            let srcHash = try ConversationAttachmentFile.sha256Hex(fileAt: srcFile)
+            var index = 1
+            while true {
+                let candidateName = conflictName(for: originalName, index: index)
+                let candidateURL = dstDir.appendingPathComponent(candidateName, isDirectory: false)
+                let status = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: candidateURL) }
+                if status == .missing {
+                    try writeFileAtomically(from: srcFile, to: candidateURL)
+                    return
+                }
+                var isDir: ObjCBool = false
+                if status == .downloaded, manager.fileExists(atPath: candidateURL.path, isDirectory: &isDir), !isDir.boolValue {
+                    if (try? ConversationAttachmentFile.sha256Hex(fileAt: candidateURL)) == srcHash {
+                        return
+                    }
+                }
+                index += 1
+            }
+        }
+
+        func conflictDirectoryURL(for originalName: String, in dstDir: URL) throws -> URL {
+            var index = 1
+            while true {
+                let candidateName = conflictName(for: originalName, index: index)
+                let candidateURL = dstDir.appendingPathComponent(candidateName, isDirectory: true)
+                let status = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: candidateURL) }
+                if status == .missing {
+                    try manager.createDirectory(at: candidateURL, withIntermediateDirectories: true)
+                    return candidateURL
+                }
+                var isDir: ObjCBool = false
+                if status == .downloaded, manager.fileExists(atPath: candidateURL.path, isDirectory: &isDir), isDir.boolValue {
+                    return candidateURL
+                }
+                index += 1
+            }
+        }
+
+        func mergeFolder(_ srcDir: URL, into dstDir: URL, prefix: String) throws {
+            let items: [DataAreaItem]
+            do {
+                items = try DataAreaItems.withoutMaterializing { try DataAreaItems.contents(of: srcDir) }
+            } catch CocoaError.fileReadNoSuchFile {
+                return
+            } catch let error as POSIXError where skipUndownloaded && (error.code == .EDEADLK || error.code == .ENOENT) {
+                skipped.append(prefix.isEmpty ? ConversationFileFormat.filesDirectoryName : prefix)
+                return
+            }
+
+            for item in items {
+                let rel = prefix.isEmpty ? item.name : "\(prefix)/\(item.name)"
+                if item.status == .notDownloaded {
+                    if skipUndownloaded {
+                        skipped.append(rel)
+                        continue
+                    }
+                    throw DataAreaError.notDownloaded(path: item.url.path)
+                }
+                let dstItem = dstDir.appendingPathComponent(item.name, isDirectory: item.isDirectory)
+                let dstStatus = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: dstItem) }
+                if item.isDirectory {
+                    var dstIsDir: ObjCBool = false
+                    let dstExists = dstStatus == .downloaded && manager.fileExists(atPath: dstItem.path, isDirectory: &dstIsDir)
+                    if dstStatus == .missing {
+                        try manager.createDirectory(at: dstItem, withIntermediateDirectories: true)
+                        try mergeFolder(item.url, into: dstItem, prefix: rel)
+                    } else if dstExists, dstIsDir.boolValue {
+                        try mergeFolder(item.url, into: dstItem, prefix: rel)
+                    } else if preserveConflicts {
+                        let conflictDir = try conflictDirectoryURL(for: item.name, in: dstDir)
+                        try mergeFolder(item.url, into: conflictDir, prefix: rel)
+                    }
+                } else {
+                    do {
+                        var dstIsDir: ObjCBool = false
+                        let dstExists = dstStatus == .downloaded && manager.fileExists(atPath: dstItem.path, isDirectory: &dstIsDir)
+                        if dstStatus == .missing {
+                            try writeFileAtomically(from: item.url, to: dstItem)
+                        } else if dstExists, !dstIsDir.boolValue {
+                            if try !ConversationAttachmentFile.filesHaveEqualContent(item.url, dstItem), preserveConflicts {
+                                try copyConflictFile(from: item.url, originalName: item.name, into: dstDir)
+                            }
+                        } else if preserveConflicts {
+                            try copyConflictFile(from: item.url, originalName: item.name, into: dstDir)
+                        }
+                    } catch let error as POSIXError where skipUndownloaded && (error.code == .EDEADLK || error.code == .ENOENT) {
+                        skipped.append(rel)
+                    }
+                }
+            }
+        }
+
+        try mergeFolder(sourceFiles, into: destinationFiles, prefix: "")
+        return skipped
+    }
+
+    /// Returns true if every file and directory under `sourcePackage/files/` is downloaded and preserved inside
+    /// `destinationPackage/files/` (either at the same relative path with equal content or as a conflict sibling with
+    /// matching SHA-256).
+    static func filesAreContained(from sourcePackage: URL, in destinationPackage: URL) -> Bool {
+        let manager = FileManager.default
+        let sourceFiles = filesURL(package: sourcePackage)
+        let destinationFiles = filesURL(package: destinationPackage)
+        return DataAreaItems.withoutMaterializing {
+            let sourceStatus = DataAreaItems.status(of: sourceFiles)
+            if sourceStatus == .missing { return true }
+            if sourceStatus == .notDownloaded { return false }
+
+            func splitName(_ name: String) -> (stem: String, ext: String) {
+                let ns = name as NSString
+                let ext = ns.pathExtension
+                let stem = ns.deletingPathExtension
+                if !ext.isEmpty, ext.utf8.count <= 20, !stem.isEmpty {
+                    return (stem, ext)
+                }
+                return (name, "")
+            }
+
+            func isConflictPrefix(_ candidate: String, of original: String) -> Bool {
+                let (stem, ext) = splitName(original)
+                let (cStem, cExt) = splitName(candidate)
+                guard cExt.caseInsensitiveCompare(ext) == .orderedSame else { return false }
+                return cStem == "\(stem) (conflict)" || (cStem.hasPrefix("\(stem) (conflict ") && cStem.hasSuffix(")"))
+            }
+
+            func checkFolder(_ srcDir: URL, in dstDir: URL) -> Bool {
+                guard let items = try? DataAreaItems.contents(of: srcDir) else { return false }
+                var dstDirExists: ObjCBool = false
+                guard manager.fileExists(atPath: dstDir.path, isDirectory: &dstDirExists), dstDirExists.boolValue else {
+                    return false
+                }
+                for item in items {
+                    guard item.status == .downloaded else { return false }
+                    let dstItem = dstDir.appendingPathComponent(item.name, isDirectory: item.isDirectory)
+                    if item.isDirectory {
+                        var isDir: ObjCBool = false
+                        if DataAreaItems.status(of: dstItem) == .downloaded,
+                           manager.fileExists(atPath: dstItem.path, isDirectory: &isDir),
+                           isDir.boolValue,
+                           checkFolder(item.url, in: dstItem)
+                        {
+                            continue
+                        }
+                        let siblings = (try? DataAreaItems.contents(of: dstDir)) ?? []
+                        let matchedConflictDir = siblings.contains { sib in
+                            sib.isDirectory && sib.status == .downloaded && isConflictPrefix(sib.name, of: item.name) && checkFolder(item.url, in: sib.url)
+                        }
+                        if !matchedConflictDir { return false }
+                    } else {
+                        var isDir: ObjCBool = false
+                        if DataAreaItems.status(of: dstItem) == .downloaded,
+                           manager.fileExists(atPath: dstItem.path, isDirectory: &isDir),
+                           !isDir.boolValue,
+                           (try? ConversationAttachmentFile.filesHaveEqualContent(item.url, dstItem)) == true
+                        {
+                            continue
+                        }
+                        guard let srcHash = try? ConversationAttachmentFile.sha256Hex(fileAt: item.url) else { return false }
+                        let siblings = (try? DataAreaItems.contents(of: dstDir)) ?? []
+                        let matchedConflictFile = siblings.contains { sib in
+                            !sib.isDirectory && sib.status == .downloaded && isConflictPrefix(sib.name, of: item.name)
+                                && (try? ConversationAttachmentFile.sha256Hex(fileAt: sib.url)) == srcHash
+                        }
+                        if !matchedConflictFile { return false }
+                    }
+                }
+                return true
+            }
+
+            return checkFolder(sourceFiles, in: destinationFiles)
+        }
     }
 
     public enum WriteError: Error, Equatable, CustomStringConvertible {
@@ -193,6 +646,38 @@ public enum ConversationAttachmentFile {
             let hex = String(byte, radix: 16)
             return byte < 16 ? "0" + hex : hex
         }.joined()
+    }
+
+    /// Computes SHA-256 hex digest of a file on disk by streaming in 64 KB chunks without loading the file into memory.
+    public static func sha256Hex(fileAt url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while let chunk = try handle.read(upToCount: 64 * 1024), !chunk.isEmpty {
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { byte in
+            let hex = String(byte, radix: 16)
+            return byte < 16 ? "0" + hex : hex
+        }.joined()
+    }
+
+    /// Compares two regular files for byte equality using size check followed by streaming SHA-256 comparison.
+    public static func filesHaveEqualContent(_ lhs: URL, _ rhs: URL) throws -> Bool {
+        var leftInfo = stat()
+        var rightInfo = stat()
+        guard stat(lhs.path, &leftInfo) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ENOENT)
+        }
+        guard stat(rhs.path, &rightInfo) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ENOENT)
+        }
+        guard (leftInfo.st_mode & S_IFMT) == S_IFREG, (rightInfo.st_mode & S_IFMT) == S_IFREG else {
+            return false
+        }
+        guard leftInfo.st_size == rightInfo.st_size else { return false }
+        if leftInfo.st_size == 0 { return true }
+        return try sha256Hex(fileAt: lhs) == sha256Hex(fileAt: rhs)
     }
 
     public static func fileName(for data: Data, type: FileType) -> String { sha256Hex(data) + "." + type.fileExtension }

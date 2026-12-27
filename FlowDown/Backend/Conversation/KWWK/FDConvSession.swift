@@ -952,6 +952,17 @@ final class FDConvSession: @unchecked Sendable {
         }
     }
 
+    /// Notifies the File Provider copy keeper and Files app after the app writes into this conversation's `files/`.
+    func notifyConversationFilesChanged() {
+        let packageURL = store.packageURL
+        let root = DataAreaRegistry.area(containing: packageURL)?.conversationsURL ?? store.root
+        guard let path = FDConvStore.relativePath(ofPackage: packageURL, root: root) else { return }
+        FilesCopyKeeper.shared.changed(conversations: [path])
+        #if !targetEnvironment(macCatalyst)
+            SharedFilesDomain.signalChanges(inConversations: [path])
+        #endif
+    }
+
     /// Hooks `store` so a persistent async write failure reloads UI + list from disk (Ato 5738 item 1) and a successful
     /// async write keeps the index row and full-text table fresh.
     private func installStoreCallbacks() {

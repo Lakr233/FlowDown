@@ -699,4 +699,70 @@ struct DataAreaSwitchTests {
             await cleanup()
         }
     }
+
+    @Test
+    func `DataAreaMerger preserves and merges files directories in both directions and tracks undownloaded user files`() throws {
+        try Sandbox.with("merge-files-both-ways") { sandbox in
+            let localSetup = try sandbox.setup(sandbox.environment(iCloud: false, syncEnabled: false))
+            let local = localSetup.area
+            let versions = FakeVersionProvider()
+            let downloads = DataAreaNotes<String>()
+            let icloudRoot = sandbox.container.appendingPathComponent("FlowDown", isDirectory: true)
+            let icloud = ICloudDataArea(
+                rootURL: icloudRoot,
+                identity: DataAreaChooser.identity(token: Sandbox.tokenA),
+                versions: versions,
+                download: { downloads.add($0.lastPathComponent) },
+            )
+            sandbox.register(icloud)
+            _ = DataAreaFormat.prepare(icloud, downloadWait: 0)
+            try FileManager.default.createDirectory(at: icloud.conversationsURL, withIntermediateDirectories: true)
+
+            let convId = F.newId()
+            let ms = F.creationMs + 1000
+            let localPkg = try F.package(id: convId, entries: ["m1", "local"], root: local.conversationsURL, creationMs: ms)
+            let icloudPkg = try F.package(id: convId, entries: ["m1", "icloud"], root: icloud.conversationsURL, creationMs: ms)
+            let localFiles = ConversationPackage.filesURL(package: localPkg)
+            let icloudFiles = ConversationPackage.filesURL(package: icloudPkg)
+            try FileManager.default.createDirectory(at: localFiles.appendingPathComponent("sub", isDirectory: true), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: icloudFiles, withIntermediateDirectories: true)
+            try Data("from-local".utf8).write(to: localFiles.appendingPathComponent("shared.txt"))
+            try Data("only-local".utf8).write(to: localFiles.appendingPathComponent("sub/local.csv"))
+            try Data("from-icloud".utf8).write(to: icloudFiles.appendingPathComponent("shared.txt"))
+
+            // Also test that an undownloaded file in a local package prevents deleting that local source package.
+            let incompleteId = F.newId()
+            let incompleteLocalPkg = try F.package(id: incompleteId, entries: ["x1"], root: local.conversationsURL, creationMs: ms + 2000)
+            let incompleteFiles = ConversationPackage.filesURL(package: incompleteLocalPkg)
+            try FileManager.default.createDirectory(at: incompleteFiles, withIntermediateDirectories: true)
+            try Data("ready".utf8).write(to: incompleteFiles.appendingPathComponent("ready.txt"))
+            _ = try F.placeholder(for: incompleteFiles.appendingPathComponent("pending.pdf"))
+
+            // 1. Local -> iCloud
+            let upReport = try DataAreaMerger.mergeLocalIntoICloud(local: local, icloud: icloud)
+            #expect(upReport.waitingForDownload.contains { $0.hasSuffix("/files/pending.pdf") })
+            #expect(F.exists(incompleteLocalPkg), "local source package must stay while a file in files/ is undownloaded")
+            #expect(!F.exists(localPkg), "fully merged local package is removed")
+            #expect(try Data(contentsOf: icloudFiles.appendingPathComponent("shared.txt")) == Data("from-icloud".utf8))
+            #expect(try Data(contentsOf: icloudFiles.appendingPathComponent("shared (conflict).txt")) == Data("from-local".utf8))
+            #expect(try Data(contentsOf: icloudFiles.appendingPathComponent("sub/local.csv")) == Data("only-local".utf8))
+
+            // 2. iCloud -> Local (read-only on iCloud, including conflict version's files/ and undownloaded file tracking)
+            let conflictPkg = sandbox.folder.appendingPathComponent("icloud-conflict.fdconv", isDirectory: true)
+            try FileManager.default.copyItem(at: icloudPkg, to: conflictPkg)
+            try Data("from-conflict-version".utf8).write(to: ConversationPackage.filesURL(package: conflictPkg).appendingPathComponent("conflict-only.txt"))
+            versions.add(DataAreaConflictVersion(id: "cv1", url: conflictPkg, modificationDate: Date(), savingComputer: "Other"), of: icloudPkg)
+            _ = try F.placeholder(for: icloudFiles.appendingPathComponent("cloud-only.bin"))
+
+            let icloudBefore = Sandbox.snapshot(of: icloud.rootURL)
+            let downReport = try DataAreaMerger.copyICloudToLocal(icloud: icloud, local: local)
+            #expect(Sandbox.snapshot(of: icloud.rootURL) == icloudBefore, "copyICloudToLocal must never mutate iCloud")
+            #expect(downReport.waitingForDownload.contains { $0.hasSuffix("/files/cloud-only.bin") })
+            #expect(downloads.all.contains("cloud-only.bin"))
+            #expect(try Data(contentsOf: localFiles.appendingPathComponent("shared.txt")) == Data("from-icloud".utf8))
+            #expect(try Data(contentsOf: localFiles.appendingPathComponent("shared (conflict).txt")) == Data("from-local".utf8))
+            #expect(try Data(contentsOf: localFiles.appendingPathComponent("sub/local.csv")) == Data("only-local".utf8))
+            #expect(try Data(contentsOf: localFiles.appendingPathComponent("conflict-only.txt")) == Data("from-conflict-version".utf8))
+        }
+    }
 }

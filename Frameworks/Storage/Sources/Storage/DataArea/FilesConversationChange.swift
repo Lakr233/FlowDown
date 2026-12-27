@@ -47,10 +47,16 @@ public enum FilesConversationChange {
     /// files have other names there, and would be left out without a word.
     public static func contents(ofConversationFromOutside package: URL) throws -> (data: Data, contents: ConversationFileContents, id: String) {
         let found = try contents(ofPackageFromOutside: package)
-        let names = try FileManager.default.contentsOfDirectory(atPath: package.path), jsonl = ConversationFileFormat.jsonlFileName
+        let names = try FileManager.default.contentsOfDirectory(atPath: package.path)
+        let allowed = [
+            ConversationFileFormat.jsonlFileName,
+            ConversationFileFormat.attachmentsDirectoryName,
+            ConversationFileFormat.filesDirectoryName,
+        ]
         if !names.contains(ConversationFileFormat.attachmentsDirectoryName),
-           names.contains(where: { $0 != jsonl && !$0.hasPrefix(".") && !$0.contains(".corrupt-") }),
+           names.contains(where: { !allowed.contains($0) && !$0.hasPrefix(".") && !$0.contains(".corrupt-") }),
            !ConversationAttachmentReference.all(in: found.data).isEmpty
+           || package.pathExtension.lowercased() != ConversationFileFormat.packageExtension
         {
             throw FilesChangeError.invalidDocument("the folder of a conversation, not its .fdconv")
         }
@@ -79,6 +85,7 @@ public enum FilesConversationChange {
         try manager.createDirectory(at: package, withIntermediateDirectories: true)
         let expired = AttachmentCleanup.expired(merging: files, in: package)
         try addAttachments(attachmentNames(in: edited).filter { !expired.contains($0) }, of: edited, to: package)
+        try ConversationPackage.mergeFiles(from: edited, into: package, preserveConflicts: true, skipUndownloaded: false)
         if merged.data != current { try DataAreaFiles.replaceItem(at: url, with: merged.data) }
         return merged
     }
@@ -281,6 +288,8 @@ public enum FilesConversationChange {
                     return
                 case .nothingNew:
                     title = ConversationInfo(contents: here).title
+                    try ConversationPackage.mergeFiles(from: source, into: package, preserveConflicts: true, skipUndownloaded: false)
+                    isWritten = true
                     return
                 case let .merge(new):
                     title = ConversationInfo(lines: here.lines + new.lines).title
@@ -302,10 +311,11 @@ public enum FilesConversationChange {
                 // A folder is no attachment, whatever its name is. Reading it would fail each time.
                 let isFile = try FileManager.default.attributesOfItem(atPath: file.path)[.type] as? FileAttributeType == .typeRegular
                 let isGood = try isFile && (!AttachmentCleanup.isContentName(name)
-                    || ConversationAttachmentFile.sha256Hex(Data(contentsOf: file, options: .mappedIfSafe)) == name.prefix(64).lowercased())
+                    || ConversationAttachmentFile.sha256Hex(fileAt: file) == name.prefix(64).lowercased())
                 if !isGood { Logger.database.errorFile("[KWWK] an attachment of the opened conversation \(id) is not what its name says, left out") }
                 return isGood
             }
+            try ConversationPackage.mergeFiles(from: source, into: package, preserveConflicts: true, skipUndownloaded: false)
             try ConversationPackage.write(jsonl: jsonl, attachments: [:], to: package)
             isWritten = true
         }

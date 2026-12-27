@@ -46,7 +46,11 @@ public enum ConversationConflicts {
             for version in packageVersions {
                 do {
                     let theirs = try Data(contentsOf: ConversationPackage.jsonlURL(package: version.url))
+                    if let missingUserFile = try ConversationPackage.undownloadedFiles(in: version.url).first {
+                        throw DataAreaError.notDownloaded(path: missingUserFile.path)
+                    }
                     try copyMissingAttachments(from: version.url, into: actual, except: expired)
+                    try ConversationPackage.mergeFiles(from: version.url, into: actual, preserveConflicts: true, skipUndownloaded: false)
                     files.append(theirs)
                     mergedPackages.append(version)
                 } catch { (unread, unreadCount) = (unread ?? error, unreadCount + 1) }

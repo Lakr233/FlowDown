@@ -456,8 +456,9 @@ public enum AttachmentCleanup {
         init?(in package: URL, of conversationId: String, area: any DataArea) throws {
             let jsonl = ConversationPackage.jsonlURL(package: package)
             let folder = package.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
+            let allowed = [jsonl.lastPathComponent, folder.lastPathComponent, ConversationFileFormat.filesDirectoryName]
             // A damaged file kept beside the jsonl may be all that names a picture.
-            guard try DataAreaItems.contents(of: package).allSatisfy({ [jsonl.lastPathComponent, folder.lastPathComponent].contains($0.name) }),
+            guard try DataAreaItems.contents(of: package).allSatisfy({ allowed.contains($0.name) }),
                   try DataAreaItems.readStatus(of: jsonl) == .downloaded
             else { return nil }
             let contents = try ConversationFileContents.parse(Data(contentsOf: jsonl))

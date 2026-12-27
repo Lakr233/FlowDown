@@ -48,6 +48,7 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         if !RecoveryMode.isActivated {
             UIUserInterfaceStyle.reapplyConfiguredStyle()
             BackgroundSyncCoordinator.shared.handleWillEnterForeground()
+            FilesRequestRunner.shared.wake()
         }
     }
 

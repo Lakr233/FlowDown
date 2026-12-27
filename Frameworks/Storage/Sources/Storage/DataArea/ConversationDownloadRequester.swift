@@ -128,7 +128,7 @@ public struct DataAreaPackageDownloads: UbiquitousDownloading {
                     try area.startDownloading(file)
                     asked.append(file.lastPathComponent)
                 } catch {
-                    if file.lastPathComponent == jsonl.lastPathComponent { jsonlError = error }
+                    if file.standardizedFileURL == jsonl.standardizedFileURL { jsonlError = error }
                     Logger.database.errorFile("[Downloads] cannot request \(SyncLog.file(file.lastPathComponent)) in \(ConversationDownloadRequester.name(package)): \(error.logCode)")
                 }
             }
@@ -155,10 +155,11 @@ public struct DataAreaPackageDownloads: UbiquitousDownloading {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: package.path, isDirectory: &isDirectory), isDirectory.boolValue else { return [] }
         let jsonl = ConversationPackage.jsonlURL(package: package)
+        let jsonlStandardized = jsonl.standardizedFileURL
         var files: [URL] = DataAreaItems.status(of: jsonl) == .downloaded ? [] : [jsonl]
         func collect(_ folder: URL) {
             for item in DataAreaItems.list(in: folder) {
-                if item.status == .notDownloaded, item.name != jsonl.lastPathComponent { files.append(item.url) }
+                if item.status == .notDownloaded, item.url.standardizedFileURL != jsonlStandardized { files.append(item.url) }
                 if item.isDirectory { collect(item.url) }
             }
         }

@@ -695,6 +695,7 @@ public enum SharedLocalStorageMigrator {
         {
             do {
                 try ConversationPackage.write(jsonl: sourceContents.jsonl, attachments: sourceContents.attachments, to: dest)
+                try ConversationPackage.mergeFiles(from: source, into: dest, preserveConflicts: true)
                 try fileManager.removeItem(at: source)
                 report.packagesMerged += 1
                 return
@@ -835,8 +836,13 @@ public enum SharedLocalStorageMigrator {
 
     private static func packageHasExtraFiles(_ package: URL, fileManager: FileManager) -> Bool {
         guard let names = try? fileManager.contentsOfDirectory(atPath: package.path) else { return true }
+        let allowed = [
+            ConversationFileFormat.jsonlFileName,
+            ConversationFileFormat.attachmentsDirectoryName,
+            ConversationFileFormat.filesDirectoryName,
+        ]
         for name in names where !name.hasPrefix(".") {
-            if name != ConversationFileFormat.jsonlFileName && name != ConversationFileFormat.attachmentsDirectoryName {
+            if !allowed.contains(name) {
                 return true
             }
         }
@@ -849,9 +855,7 @@ public enum SharedLocalStorageMigrator {
         guard let lhsFiles, let rhsFiles, lhsFiles.count == rhsFiles.count else { return false }
         for (rel, lhsURL) in lhsFiles {
             guard let rhsURL = rhsFiles[rel],
-                  let lData = try? Data(contentsOf: lhsURL),
-                  let rData = try? Data(contentsOf: rhsURL),
-                  lData == rData
+                  (try? ConversationAttachmentFile.filesHaveEqualContent(lhsURL, rhsURL)) == true
             else { return false }
         }
         return true

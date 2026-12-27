@@ -109,6 +109,7 @@
         case conversationPackage(String) // relativePath under Conversations/ ending in .fdconv
         case conversationFolder(String) // relativePath of a package: what is in it, to look at
         case conversationFile(String, name: String) // relativePath of a package, and a name in its folder
+        case conversationUserFile(package: String, subpath: String) // relativePath of a package, and a relative path inside files/
         case cloudModel(String) // <objectId>.fdmodel under Models/
         case subscriptionModel(String) // <objectId>.fdmm under ManagedModels/
         case localModel(String) // relativePath under Models.Local/
@@ -117,6 +118,7 @@
         static let convPkgPrefix = FileProviderBridgeContract.conversationPackagePrefix
         static let convFolderPrefix = FileProviderBridgeContract.conversationContentsPrefix
         static let convFilePrefix = "convfile:"
+        static let convUserFilePrefix = "convuser:"
         static let cloudModelPrefix = "cmodel:"
         static let subscriptionModelPrefix = "smodel:"
         static let localModelPrefix = "lmodel:"
@@ -129,6 +131,7 @@
             case let .conversationPackage(rel): Self.convPkgPrefix + rel
             case let .conversationFolder(rel): Self.convFolderPrefix + rel
             case let .conversationFile(rel, name): Self.convFilePrefix + rel + "/" + name
+            case let .conversationUserFile(package, subpath): Self.convUserFilePrefix + package + "/" + subpath
             case let .cloudModel(name): Self.cloudModelPrefix + name
             case let .subscriptionModel(name): Self.subscriptionModelPrefix + name
             case let .localModel(rel): Self.localModelPrefix + rel
@@ -156,6 +159,12 @@
                 return .virtualRoot(.conversations)
             case let .conversationFile(rel, _):
                 return .conversationFolder(rel)
+            case let .conversationUserFile(package, subpath):
+                if let slash = subpath.lastIndex(of: "/") {
+                    let parentSub = String(subpath[..<slash])
+                    if !parentSub.isEmpty { return .conversationUserFile(package: package, subpath: parentSub) }
+                }
+                return .conversationFolder(package)
             case .cloudModel:
                 return .virtualRoot(.cloudModels)
             case .subscriptionModel:
@@ -208,6 +217,19 @@
                 guard let slash = path.lastIndex(of: "/") else { return nil }
                 let rel = String(path[..<slash]), name = String(path[path.index(after: slash)...])
                 return isPackagePath(rel) && !name.isEmpty && !name.hasPrefix(".") ? .conversationFile(rel, name: name) : nil
+            }
+            if raw.hasPrefix(convUserFilePrefix) {
+                let rest = String(raw.dropFirst(convUserFilePrefix.count))
+                let marker = ".\(ConversationFileFormat.packageExtension)/"
+                guard let range = rest.range(of: marker, options: .caseInsensitive) else { return nil }
+                let package = String(rest[..<rest.index(before: range.upperBound)])
+                let subpath = String(rest[range.upperBound...])
+                guard isPackagePath(package),
+                      !package.split(separator: "/").dropLast().contains(where: { $0.lowercased().hasSuffix(".\(ConversationFileFormat.packageExtension)") }),
+                      isValidRelativePath(subpath),
+                      ConversationPackage.normalizedConversationFileRelativePath(subpath) == subpath
+                else { return nil }
+                return .conversationUserFile(package: package, subpath: subpath)
             }
             if raw.hasPrefix(cloudModelPrefix) {
                 let fileName = String(raw.dropFirst(cloudModelPrefix.count))
@@ -604,9 +626,14 @@
         }
 
         /// The names of the pictures and files in a conversation's folder, in the order given: their own, a picture without
-        /// one its date and time, and a number when it is taken.
-        static func fileNames(of files: [ConversationAttachmentReference], timeZone: TimeZone = .current) -> [String] {
-            var used: Set<String> = [ConversationFileFormat.jsonlFileName]
+        /// one its date and time, and a number when it is taken. `reserved` holds lowercased top-level names already in `files/`.
+        static func fileNames(
+            of files: [ConversationAttachmentReference],
+            reserved: Set<String> = [],
+            timeZone: TimeZone = .current,
+        ) -> [String] {
+            var used = Set(reserved.map { $0.lowercased() })
+            used.insert(ConversationFileFormat.jsonlFileName)
             return files.map { file in
                 let name = fileName(of: file, timeZone: timeZone)
                 let ext = (name as NSString).pathExtension
@@ -787,8 +814,8 @@
             var slotLocks: [String: NSLock] = [:]
             var titles: (stamp: String, file: TitleBridgeFile?)?
             var scans: [String: (stamp: String, meta: ConversationScanMeta)] = [:]
-            /// What conversations hold, by the path of their file.
-            var contents: [String: (stamp: String, files: [(name: String, reference: ConversationAttachmentReference)])] = [:]
+            /// Virtual message attachment references per conversation jsonl (excluding large attachments stored in `files/`).
+            var contents: [String: (stamp: String, references: [ConversationAttachmentReference])] = [:]
             var registeredLocalStateRoots: Set<String> = []
             /// By the folder's identifier.
             var listedNames: [String: ListedNames] = [:]
@@ -1109,10 +1136,13 @@
                 }
 
             case let .conversationFile(rel, name):
-                guard let found = try conversationFolderEntries(rel, area: resolveActiveArea(), only: name).first else {
+                guard let found = try conversationFolderVirtualEntries(rel, area: resolveActiveArea(), only: name).first else {
                     throw SharedFilesError.noSuchItem(id.rawIdentifier)
                 }
                 return found
+
+            case let .conversationUserFile(package, subpath):
+                return try conversationUserFileEntry(packageRel: package, subpath: subpath, area: resolveActiveArea())
 
             case .conversationPackage, .conversationFolder:
                 let area = resolveActiveArea()
@@ -1196,6 +1226,9 @@
             case let .conversationFolder(rel):
                 return try conversationFolderEntries(rel, area: area)
 
+            case let .conversationUserFile(package, subpath):
+                return try listConversationUserDirectory(packageRel: package, subpath: subpath, area: area)
+
             case .conversationPackage, .conversationFile, .cloudModel, .subscriptionModel:
                 throw SharedFilesError.notADirectory(id.rawIdentifier)
 
@@ -1275,7 +1308,8 @@
             guard let id = MappedItemID.parse(identifier) else { return nil }
             switch id {
             case .virtualRoot(.conversations), .virtualRoot(.cloudModels), .virtualRoot(.subscriptionModels),
-                 .conversationDir, .conversationPackage, .conversationFolder, .conversationFile, .cloudModel, .subscriptionModel:
+                 .conversationDir, .conversationPackage, .conversationFolder, .conversationFile, .conversationUserFile,
+                 .cloudModel, .subscriptionModel:
                 if case .unavailable = resolveActiveArea().root { return config.bridgeStateURL }
             default: break
             }
@@ -1294,6 +1328,15 @@
                 return resolveActiveArea().conversationsURL?.appendingPathComponent(rel, isDirectory: true)
             case let .conversationPackage(rel), let .conversationFolder(rel), let .conversationFile(rel, _):
                 return resolveActiveArea().conversationsURL?.appendingPathComponent(rel, isDirectory: true)
+            case let .conversationUserFile(package, subpath):
+                guard let convRoot = resolveActiveArea().conversationsURL else { return nil }
+                let packageURL = convRoot.appendingPathComponent(package, isDirectory: true)
+                if let url = ConversationPackage.conversationFileURL(package: packageURL, relativePath: subpath),
+                   FileManager.default.fileExists(atPath: url.path)
+                {
+                    return url
+                }
+                return packageURL
             case let .cloudModel(fileName):
                 return resolveActiveArea().modelsURL?.appendingPathComponent(fileName, isDirectory: false)
             case let .subscriptionModel(fileName):
@@ -1361,6 +1404,24 @@
                 let slot = mirrorSlotDirectory(category: "convfile", key: rel)
                 rememberMirrorSlot(category: "convfile", hash: Self.sha256Hex(rel), identifier: id.parent.rawIdentifier, slotDirectory: slot, persistSidecar: false)
                 return slot.appendingPathComponent(name, isDirectory: false)
+
+            case let .conversationUserFile(package, subpath):
+                let key = "\(package)/\(subpath)"
+                let hash = Self.sha256Hex(key)
+                let slot = mirrorSlotDirectory(category: "convuser", key: key)
+                let leaf = (subpath as NSString).lastPathComponent
+                rememberMirrorSlot(category: "convuser", hash: hash, identifier: id.rawIdentifier, slotDirectory: slot, persistSidecar: false)
+                let isDir: Bool = {
+                    guard let convRoot = resolveActiveArea().conversationsURL,
+                          let fileURL = ConversationPackage.conversationFileURL(
+                              package: convRoot.appendingPathComponent(package, isDirectory: true),
+                              relativePath: subpath,
+                          )
+                    else { return false }
+                    var flag: ObjCBool = false
+                    return FileManager.default.fileExists(atPath: fileURL.path, isDirectory: &flag) && flag.boolValue
+                }()
+                return slot.appendingPathComponent(leaf, isDirectory: isDir)
 
             case let .cloudModel(fileName):
                 let hash = Self.sha256Hex(fileName)
@@ -1467,7 +1528,7 @@
                     return .virtualRoot(kind)
                 }
                 return nil
-            case "conv", "convdir", "convfold", "convfile":
+            case "conv", "convdir", "convfold", "convfile", "convuser":
                 let area = resolveActiveArea()
                 guard let convRoot = area.conversationsURL else { return nil }
                 return DataAreaItems.withoutMaterializing {
@@ -1478,7 +1539,24 @@
                         for item in DataAreaItems.list(in: dirURL) {
                             let childRel = parentRel.map { "\($0)/\(item.name)" } ?? item.name
                             if item.url.pathExtension.lowercased() == ConversationFileFormat.packageExtension {
-                                if category != "convdir", Self.sha256Hex(childRel) == hash {
+                                if category == "convuser" {
+                                    guard item.status == .downloaded else { continue }
+                                    let filesRoot = ConversationPackage.filesURL(package: item.url)
+                                    var subQueue: [String?] = [nil]
+                                    while !subQueue.isEmpty {
+                                        let subParent = subQueue.removeFirst()
+                                        let subDirURL = subParent.map { filesRoot.appendingPathComponent($0, isDirectory: true) } ?? filesRoot
+                                        for userItem in DataAreaItems.list(in: subDirURL) {
+                                            let subpath = subParent.map { "\($0)/\(userItem.name)" } ?? userItem.name
+                                            if Self.sha256Hex("\(childRel)/\(subpath)") == hash {
+                                                return .conversationUserFile(package: childRel, subpath: subpath)
+                                            }
+                                            if userItem.isDirectory, userItem.status == .downloaded {
+                                                subQueue.append(subpath)
+                                            }
+                                        }
+                                    }
+                                } else if category != "convdir", Self.sha256Hex(childRel) == hash {
                                     return category == "conv" ? .conversationPackage(childRel) : .conversationFolder(childRel)
                                 }
                             } else if item.isDirectory {
@@ -1621,6 +1699,8 @@
                 try materializeConversationFolder(rel, to: url)
             case let .conversationFile(rel, name):
                 try materializeConversationFile(rel, name: name, to: url)
+            case let .conversationUserFile(package, subpath):
+                try materializeConversationUserFile(packageRel: package, subpath: subpath, to: url)
             case let .cloudModel(fileName):
                 try materializeCloudModel(fileName: fileName, to: url)
             case let .subscriptionModel(fileName):
@@ -1748,6 +1828,15 @@
                 // Made again when it is opened next.
                 try? FileManager.default.removeItem(at: slot.appendingPathComponent(Self.mirrorStampSidecarName, isDirectory: false))
                 throw MappedFileProviderError.protectedItem(id.rawIdentifier)
+            case let .conversationUserFile(package, subpath):
+                try writeBackConversationUserFileChange(packageRel: package, subpath: subpath, mirrorURL: url)
+                postDarwinDidChangeNotification()
+                return [
+                    id.parent.itemIdentifier,
+                    id.itemIdentifier,
+                    MappedItemID.conversationFolder(package).itemIdentifier,
+                    MappedItemID.conversationPackage(package).itemIdentifier,
+                ]
             case let .cloudModel(fileName):
                 try writeBackCloudModelChange(fileName: fileName, mirrorURL: url)
                 postDarwinDidChangeNotification()
@@ -1813,8 +1902,29 @@
                 postDarwinDidChangeNotification()
                 return (entry, [parentIdentifier])
 
-            case .conversationFolder:
-                throw MappedFileProviderError.protectedItem(parentIdentifier.rawValue)
+            case let .conversationFolder(rel):
+                let entry = try importConversationUserItem(from: fileURL, packageRel: rel, intoSubpath: nil, preferredName: nil)
+                postDarwinDidChangeNotification()
+                return (
+                    entry,
+                    [
+                        parentIdentifier,
+                        MappedItemID.conversationFolder(rel).itemIdentifier,
+                        MappedItemID.conversationPackage(rel).itemIdentifier,
+                    ],
+                )
+
+            case let .conversationUserFile(package, parentSubpath):
+                let entry = try importConversationUserItem(from: fileURL, packageRel: package, intoSubpath: parentSubpath, preferredName: nil)
+                postDarwinDidChangeNotification()
+                return (
+                    entry,
+                    [
+                        parentIdentifier,
+                        MappedItemID.conversationFolder(package).itemIdentifier,
+                        MappedItemID.conversationPackage(package).itemIdentifier,
+                    ],
+                )
 
             case .conversationPackage, .conversationFile, .cloudModel, .subscriptionModel:
                 throw SharedFilesError.notADirectory(parentIdentifier.rawValue)
@@ -1850,8 +1960,29 @@
             case .virtualRoot(.conversations), .virtualRoot(.cloudModels), .virtualRoot(.subscriptionModels), .conversationDir:
                 throw MappedFileProviderError.unsupportedOperation("Cannot create custom directories inside \(parentID.rawIdentifier)")
 
-            case .conversationFolder:
-                throw MappedFileProviderError.protectedItem(parentIdentifier.rawValue)
+            case let .conversationFolder(rel):
+                let entry = try createConversationUserDirectory(named: directoryName, packageRel: rel, inSubpath: nil)
+                postDarwinDidChangeNotification()
+                return (
+                    entry,
+                    [
+                        parentIdentifier,
+                        MappedItemID.conversationFolder(rel).itemIdentifier,
+                        MappedItemID.conversationPackage(rel).itemIdentifier,
+                    ],
+                )
+
+            case let .conversationUserFile(package, parentSubpath):
+                let entry = try createConversationUserDirectory(named: directoryName, packageRel: package, inSubpath: parentSubpath)
+                postDarwinDidChangeNotification()
+                return (
+                    entry,
+                    [
+                        parentIdentifier,
+                        MappedItemID.conversationFolder(package).itemIdentifier,
+                        MappedItemID.conversationPackage(package).itemIdentifier,
+                    ],
+                )
 
             case .conversationPackage, .conversationFile, .cloudModel, .subscriptionModel:
                 throw SharedFilesError.notADirectory(parentIdentifier.rawValue)
@@ -1889,6 +2020,23 @@
                 let updated = try renameConversation(relativePath: rel, toName: itemName)
                 postDarwinDidChangeNotification()
                 return (updated, [id.parent.itemIdentifier, id.itemIdentifier])
+
+            case let .conversationUserFile(package, subpath):
+                let updated = try moveConversationUserFile(
+                    packageRel: package,
+                    fromSubpath: subpath,
+                    toParentSubpath: parentRelativePath(of: subpath),
+                    newName: itemName,
+                )
+                postDarwinDidChangeNotification()
+                return (
+                    updated,
+                    [
+                        id.parent.itemIdentifier,
+                        MappedItemID.conversationFolder(package).itemIdentifier,
+                        MappedItemID.conversationPackage(package).itemIdentifier,
+                    ],
+                )
 
             case let .cloudModel(fileName):
                 let updated = try renameCloudModel(fileName: fileName, toName: itemName)
@@ -1933,6 +2081,120 @@
                     [SharedFilesIdentifiers.itemIdentifier(for: oldParent), parentIdentifier],
                 )
 
+            case let (.local(path), .conversationFolder(destRel)):
+                let moved = try reparentLocalItemIntoConversation(localPath: path, destPackageRel: destRel, destSubpath: nil, newName: newName)
+                postDarwinDidChangeNotification()
+                let oldParent = SharedFilesIdentifiers.itemIdentifier(for: SharedFilesFolder.parentIdentifier(of: path))
+                return (
+                    moved,
+                    [
+                        oldParent,
+                        parentIdentifier,
+                        MappedItemID.conversationFolder(destRel).itemIdentifier,
+                        MappedItemID.conversationPackage(destRel).itemIdentifier,
+                    ],
+                )
+
+            case let (.local(path), .conversationUserFile(destRel, destSubpath)):
+                let moved = try reparentLocalItemIntoConversation(localPath: path, destPackageRel: destRel, destSubpath: destSubpath, newName: newName)
+                postDarwinDidChangeNotification()
+                let oldParent = SharedFilesIdentifiers.itemIdentifier(for: SharedFilesFolder.parentIdentifier(of: path))
+                return (
+                    moved,
+                    [
+                        oldParent,
+                        parentIdentifier,
+                        MappedItemID.conversationFolder(destRel).itemIdentifier,
+                        MappedItemID.conversationPackage(destRel).itemIdentifier,
+                    ],
+                )
+
+            case let (.conversationUserFile(srcRel, srcSubpath), .conversationFolder(destRel)) where srcRel == destRel:
+                let moved = try moveConversationUserFile(packageRel: srcRel, fromSubpath: srcSubpath, toParentSubpath: nil, newName: newName)
+                postDarwinDidChangeNotification()
+                return (
+                    moved,
+                    [
+                        id.parent.itemIdentifier,
+                        parentIdentifier,
+                        MappedItemID.conversationFolder(srcRel).itemIdentifier,
+                        MappedItemID.conversationPackage(srcRel).itemIdentifier,
+                    ],
+                )
+
+            case let (.conversationUserFile(srcRel, srcSubpath), .conversationUserFile(destRel, destSubpath)) where srcRel == destRel:
+                let moved = try moveConversationUserFile(packageRel: srcRel, fromSubpath: srcSubpath, toParentSubpath: destSubpath, newName: newName)
+                postDarwinDidChangeNotification()
+                return (
+                    moved,
+                    [
+                        id.parent.itemIdentifier,
+                        parentIdentifier,
+                        MappedItemID.conversationFolder(srcRel).itemIdentifier,
+                        MappedItemID.conversationPackage(srcRel).itemIdentifier,
+                    ],
+                )
+
+            case let (.conversationUserFile(srcRel, srcSubpath), .conversationFolder(destRel)):
+                let moved = try reparentConversationUserFileAcrossConversations(
+                    fromPackageRel: srcRel,
+                    subpath: srcSubpath,
+                    toPackageRel: destRel,
+                    destSubpath: nil,
+                    newName: newName,
+                )
+                postDarwinDidChangeNotification()
+                return (
+                    moved,
+                    [
+                        id.parent.itemIdentifier,
+                        parentIdentifier,
+                        MappedItemID.conversationFolder(srcRel).itemIdentifier,
+                        MappedItemID.conversationPackage(srcRel).itemIdentifier,
+                        MappedItemID.conversationFolder(destRel).itemIdentifier,
+                        MappedItemID.conversationPackage(destRel).itemIdentifier,
+                    ],
+                )
+
+            case let (.conversationUserFile(srcRel, srcSubpath), .conversationUserFile(destRel, destSubpath)):
+                let moved = try reparentConversationUserFileAcrossConversations(
+                    fromPackageRel: srcRel,
+                    subpath: srcSubpath,
+                    toPackageRel: destRel,
+                    destSubpath: destSubpath,
+                    newName: newName,
+                )
+                postDarwinDidChangeNotification()
+                return (
+                    moved,
+                    [
+                        id.parent.itemIdentifier,
+                        parentIdentifier,
+                        MappedItemID.conversationFolder(srcRel).itemIdentifier,
+                        MappedItemID.conversationPackage(srcRel).itemIdentifier,
+                        MappedItemID.conversationFolder(destRel).itemIdentifier,
+                        MappedItemID.conversationPackage(destRel).itemIdentifier,
+                    ],
+                )
+
+            case let (.conversationUserFile(srcRel, srcSubpath), .local(destLocalParent)):
+                let moved = try reparentConversationUserFileToLocal(
+                    fromPackageRel: srcRel,
+                    subpath: srcSubpath,
+                    toLocalParent: destLocalParent,
+                    newName: newName,
+                )
+                postDarwinDidChangeNotification()
+                return (
+                    moved,
+                    [
+                        id.parent.itemIdentifier,
+                        parentIdentifier,
+                        MappedItemID.conversationFolder(srcRel).itemIdentifier,
+                        MappedItemID.conversationPackage(srcRel).itemIdentifier,
+                    ],
+                )
+
             case let (.localModel(rel), .virtualRoot(.localModels)):
                 let moved = try moveLocalModel(relativePath: rel, toParent: nil, newName: newName)
                 postDarwinDidChangeNotification()
@@ -1972,6 +2234,15 @@
                 try deleteConversation(relativePath: rel)
                 postDarwinDidChangeNotification()
                 return [id.parent.itemIdentifier, MappedRootKind.conversations.itemIdentifier]
+
+            case let .conversationUserFile(package, subpath):
+                try deleteConversationUserFile(packageRel: package, subpath: subpath)
+                postDarwinDidChangeNotification()
+                return [
+                    id.parent.itemIdentifier,
+                    MappedItemID.conversationFolder(package).itemIdentifier,
+                    MappedItemID.conversationPackage(package).itemIdentifier,
+                ]
 
             case let .cloudModel(fileName):
                 try deleteCloudModel(fileName: fileName)
@@ -2256,7 +2527,7 @@
                         creationDate: pkg.creationDate,
                         modificationDate: pkg.modificationDate,
                         childCount: nil,
-                        capabilities: .allowsContentEnumerating,
+                        capabilities: [.allowsContentEnumerating, .allowsAddingSubItems],
                     )
                 }
 
@@ -2266,33 +2537,189 @@
 
         // MARK: A Conversation's Folder
 
-        /// What a conversation's folder shows, or only the item `name` of it: its file, then the pictures and files of its
-        /// messages.
-        private func conversationFolderEntries(_ rel: String, area: ResolvedDataArea, only name: String? = nil) throws -> [MappedFileProviderEntry] {
+        /// What a conversation's folder shows: `conversation.jsonl`, virtual message attachments (skipping any whose full
+        /// original lives in `files/`), and all real top-level files and folders inside `<package>/files/`.
+        private func conversationFolderEntries(_ rel: String, area: ResolvedDataArea) throws -> [MappedFileProviderEntry] {
             let packageURL = try requireConversation(rel, in: area)
-            let entries = try DataAreaItems.withoutMaterializing {
-                try conversationFiles(rel, of: packageURL).filter { name == nil || $0.name == name }.compactMap { file -> MappedFileProviderEntry? in
-                    let status = DataAreaItems.status(of: file.url)
-                    // One of iCloud's is still to come. One of this device's own that is not there never will.
-                    if status == .missing, !area.isUbiquitous { return nil }
-                    let values = status == .downloaded ? try? file.url.resourceValues(forKeys: [.fileSizeKey, .creationDateKey, .contentModificationDateKey]) : nil
-                    let made = file.reference?.timestampMs.map { Date(timeIntervalSince1970: TimeInterval($0) / 1000) }
-                    let isPlain = file.reference == nil || file.url.pathExtension == ConversationAttachmentFile.text.fileExtension
-                    let type = UTType(filenameExtension: (file.name as NSString).pathExtension)
-                    return MappedFileProviderEntry(
-                        identifier: MappedItemID.conversationFile(rel, name: file.name).rawIdentifier,
-                        parentIdentifier: MappedItemID.conversationFolder(rel).rawIdentifier,
-                        name: file.name,
-                        isDirectory: false,
-                        typeIdentifier: (isPlain && type?.conforms(to: .text) != true ? .plainText : type ?? .data).identifier,
-                        size: values?.fileSize.map(Int64.init) ?? file.reference?.bytes ?? 0,
-                        creationDate: made ?? values?.creationDate,
-                        modificationDate: made ?? values?.contentModificationDate,
-                        childCount: nil,
-                        isDownloaded: area.isUbiquitous ? status == .downloaded : nil,
-                        isDownloading: area.isUbiquitous ? false : nil,
-                        capabilities: .allowsReading,
-                    )
+            let (virtualEntries, userEntries) = try DataAreaItems.withoutMaterializing { () throws -> ([MappedFileProviderEntry], [MappedFileProviderEntry]) in
+                let realItems = try topLevelConversationUserItems(in: packageURL, rel: rel, area: area)
+                let reserved = Set(realItems.map { $0.name.lowercased() })
+                let virtualFiles = try conversationFiles(rel, of: packageURL, reserved: reserved)
+                let virtual = virtualFiles.compactMap { makeVirtualConversationFileEntry(rel: rel, file: $0, area: area) }
+                let real = realItems.map { makeConversationUserFileEntry(packageRel: rel, subpath: $0.name, item: $0, area: area) }
+                return (virtual, real)
+            }
+            return withUnsavedReasons(virtualEntries + userEntries)
+        }
+
+        private func conversationFolderVirtualEntries(_ rel: String, area: ResolvedDataArea, only name: String) throws -> [MappedFileProviderEntry] {
+            let packageURL = try requireConversation(rel, in: area)
+            let entries = try DataAreaItems.withoutMaterializing { () throws -> [MappedFileProviderEntry] in
+                let realItems = try topLevelConversationUserItems(in: packageURL, rel: rel, area: area)
+                let reserved = Set(realItems.map { $0.name.lowercased() })
+                return try conversationFiles(rel, of: packageURL, reserved: reserved)
+                    .filter { $0.name == name }
+                    .compactMap { makeVirtualConversationFileEntry(rel: rel, file: $0, area: area) }
+            }
+            return withUnsavedReasons(entries)
+        }
+
+        private func makeVirtualConversationFileEntry(rel: String, file: ConversationFolderFile, area: ResolvedDataArea) -> MappedFileProviderEntry? {
+            let status = DataAreaItems.status(of: file.url)
+            // One of iCloud's is still to come. One of this device's own that is not there never will.
+            if status == .missing, !area.isUbiquitous { return nil }
+            let values = status == .downloaded ? try? file.url.resourceValues(forKeys: [.fileSizeKey, .creationDateKey, .contentModificationDateKey]) : nil
+            let made = file.reference?.timestampMs.map { Date(timeIntervalSince1970: TimeInterval($0) / 1000) }
+            let isPlain = file.reference == nil || file.url.pathExtension == ConversationAttachmentFile.text.fileExtension
+            let type = UTType(filenameExtension: (file.name as NSString).pathExtension)
+            return MappedFileProviderEntry(
+                identifier: MappedItemID.conversationFile(rel, name: file.name).rawIdentifier,
+                parentIdentifier: MappedItemID.conversationFolder(rel).rawIdentifier,
+                name: file.name,
+                isDirectory: false,
+                typeIdentifier: (isPlain && type?.conforms(to: .text) != true ? .plainText : type ?? .data).identifier,
+                size: values?.fileSize.map(Int64.init) ?? file.reference?.bytes ?? 0,
+                creationDate: made ?? values?.creationDate,
+                modificationDate: made ?? values?.contentModificationDate,
+                childCount: nil,
+                isDownloaded: area.isUbiquitous ? status == .downloaded : nil,
+                isDownloading: area.isUbiquitous ? false : nil,
+                capabilities: .allowsReading,
+            )
+        }
+
+        private func topLevelConversationUserItems(in packageURL: URL, rel: String, area: ResolvedDataArea) throws -> [DataAreaItem] {
+            let filesDir = ConversationPackage.filesURL(package: packageURL)
+            switch DataAreaItems.status(of: filesDir) {
+            case .missing:
+                return []
+            case .notDownloaded:
+                if area.isUbiquitous { throw notDownloaded(filesDir, conversation: rel) }
+                return []
+            case .downloaded:
+                return try items(in: filesDir).filter {
+                    ConversationPackage.normalizedConversationFileRelativePath($0.name) != nil
+                }
+            }
+        }
+
+        private func makeConversationUserFileEntry(
+            packageRel: String,
+            subpath: String,
+            item: DataAreaItem,
+            area: ResolvedDataArea,
+        ) -> MappedFileProviderEntry {
+            let id = MappedItemID.conversationUserFile(package: packageRel, subpath: subpath)
+            if item.status == .notDownloaded {
+                let type = UTType(filenameExtension: (item.name as NSString).pathExtension) ?? .data
+                return MappedFileProviderEntry(
+                    identifier: id.rawIdentifier,
+                    parentIdentifier: id.parent.rawIdentifier,
+                    name: item.name,
+                    isDirectory: false,
+                    typeIdentifier: type.identifier,
+                    size: 0,
+                    creationDate: nil,
+                    modificationDate: nil,
+                    childCount: nil,
+                    isDownloaded: area.isUbiquitous ? false : nil,
+                    isDownloading: area.isUbiquitous ? false : nil,
+                    capabilities: [.allowsReading, .allowsWriting, .allowsRenaming, .allowsReparenting, .allowsDeleting],
+                )
+            }
+            let values = try? item.url.resourceValues(forKeys: SharedFilesFolder.resourceKeys)
+            let isPackage = values?.isPackage ?? false
+            let isDirectory = (values?.isDirectory ?? item.isDirectory) && !isPackage
+            let type: UTType = isDirectory ? .folder : (values?.contentType ?? UTType(filenameExtension: item.url.pathExtension) ?? .data)
+            let childCount: Int? = if isDirectory {
+                DataAreaItems.list(in: item.url).count
+            } else {
+                nil
+            }
+            let size: Int64 = if isDirectory {
+                0
+            } else if isPackage {
+                Self.directoryDiskSize(at: item.url)
+            } else {
+                Int64(values?.totalFileSize ?? values?.fileSize ?? 0)
+            }
+            let capabilities: NSFileProviderItemCapabilities = isDirectory
+                ? [.allowsContentEnumerating, .allowsAddingSubItems, .allowsRenaming, .allowsReparenting, .allowsDeleting]
+                : [.allowsReading, .allowsWriting, .allowsRenaming, .allowsReparenting, .allowsDeleting]
+            return MappedFileProviderEntry(
+                identifier: id.rawIdentifier,
+                parentIdentifier: id.parent.rawIdentifier,
+                name: item.name,
+                isDirectory: isDirectory,
+                typeIdentifier: type.identifier,
+                size: size,
+                creationDate: values?.creationDate,
+                modificationDate: values?.contentModificationDate,
+                childCount: childCount,
+                isDownloaded: isDirectory ? nil : (area.isUbiquitous ? true : nil),
+                isDownloading: isDirectory ? nil : (area.isUbiquitous ? false : nil),
+                capabilities: capabilities,
+            )
+        }
+
+        private static func directoryDiskSize(at url: URL) -> Int64 {
+            var total: Int64 = 0
+            let fm = FileManager.default
+            guard let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]) else { return 0 }
+            for case let fileURL as URL in enumerator {
+                let vals = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+                if vals?.isRegularFile == true, let sz = vals?.fileSize { total += Int64(sz) }
+            }
+            return total
+        }
+
+        private func conversationUserFileEntry(packageRel: String, subpath: String, area: ResolvedDataArea) throws -> MappedFileProviderEntry {
+            let packageURL = try requireConversation(packageRel, in: area)
+            let id = MappedItemID.conversationUserFile(package: packageRel, subpath: subpath)
+            guard let url = ConversationPackage.conversationFileURL(package: packageURL, relativePath: subpath) else {
+                throw SharedFilesError.noSuchItem(id.rawIdentifier)
+            }
+            let entry = try DataAreaItems.withoutMaterializing { () throws -> MappedFileProviderEntry in
+                let status = DataAreaItems.status(of: url)
+                switch status {
+                case .missing:
+                    throw SharedFilesError.noSuchItem(id.rawIdentifier)
+                case .notDownloaded:
+                    let item = DataAreaItem(url: url, isDirectory: false, status: .notDownloaded, isPlaceholder: !FileManager.default.fileExists(atPath: url.path))
+                    return makeConversationUserFileEntry(packageRel: packageRel, subpath: subpath, item: item, area: area)
+                case .downloaded:
+                    var isDir: ObjCBool = false
+                    guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
+                        throw SharedFilesError.noSuchItem(id.rawIdentifier)
+                    }
+                    let item = DataAreaItem(url: url, isDirectory: isDir.boolValue, status: .downloaded, isPlaceholder: false)
+                    return makeConversationUserFileEntry(packageRel: packageRel, subpath: subpath, item: item, area: area)
+                }
+            }
+            return withUnsavedReasons([entry])[0]
+        }
+
+        private func listConversationUserDirectory(packageRel: String, subpath: String, area: ResolvedDataArea) throws -> [MappedFileProviderEntry] {
+            let packageURL = try requireConversation(packageRel, in: area)
+            let id = MappedItemID.conversationUserFile(package: packageRel, subpath: subpath)
+            guard let dirURL = ConversationPackage.conversationFileURL(package: packageURL, relativePath: subpath) else {
+                throw SharedFilesError.noSuchItem(id.rawIdentifier)
+            }
+            let entries = try DataAreaItems.withoutMaterializing { () throws -> [MappedFileProviderEntry] in
+                let status = DataAreaItems.status(of: dirURL)
+                switch status {
+                case .missing:
+                    throw SharedFilesError.noSuchItem(id.rawIdentifier)
+                case .notDownloaded:
+                    throw notDownloaded(dirURL, conversation: packageRel)
+                case .downloaded:
+                    let vals = try? dirURL.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
+                    guard vals?.isDirectory == true, vals?.isPackage != true else {
+                        throw SharedFilesError.notADirectory(id.rawIdentifier)
+                    }
+                    return try items(in: dirURL).map { child in
+                        makeConversationUserFileEntry(packageRel: packageRel, subpath: "\(subpath)/\(child.name)", item: child, area: area)
+                    }
                 }
             }
             return withUnsavedReasons(entries)
@@ -2305,11 +2732,11 @@
             let reference: ConversationAttachmentReference?
         }
 
-        private func conversationFiles(_ rel: String, of package: URL) throws -> [ConversationFolderFile] {
+        private func conversationFiles(_ rel: String, of package: URL, reserved: Set<String> = []) throws -> [ConversationFolderFile] {
             let jsonlURL = ConversationPackage.jsonlURL(package: package)
             let stamp = Self.stamp(jsonlURL)
-            var files = cache.withLock { state in state.contents[jsonlURL.path].flatMap { $0.stamp == stamp ? $0.files : nil } }
-            if files == nil {
+            var references = cache.withLock { state in state.contents[jsonlURL.path].flatMap { $0.stamp == stamp ? $0.references : nil } }
+            if references == nil {
                 let data: Data
                 do { data = try Data(contentsOf: jsonlURL, options: .mappedIfSafe) } catch {
                     switch DataAreaItems.status(of: jsonlURL) {
@@ -2318,22 +2745,30 @@
                     case .downloaded: throw MappedFileProviderError.unavailable(.dataUnreadable(FilesErrorCause(error)))
                     }
                 }
-                let references = ConversationAttachmentReference.all(in: data)
-                let named = Array(zip(MappedFilenameSanitizer.fileNames(of: references), references)).map { (name: $0, reference: $1) }
-                files = named
+                // Skip large text attachments whose full original lives in `files/` so they never appear twice in `<title>`.
+                let parsed = ConversationAttachmentReference.all(in: data).filter { $0.conversationFile == nil }
+                references = parsed
                 if let stamp {
                     cache.withLock { state in
                         if state.contents.count >= 20 { state.contents = [:] }
-                        state.contents[jsonlURL.path] = (stamp, named)
+                        state.contents[jsonlURL.path] = (stamp, parsed)
                     }
                 }
             }
+            let refs = references ?? []
+            let names = MappedFilenameSanitizer.fileNames(of: refs, reserved: reserved)
             return [ConversationFolderFile(name: ConversationFileFormat.jsonlFileName, url: jsonlURL, reference: nil)]
-                + (files ?? []).map { ConversationFolderFile(name: $0.name, url: ConversationPackage.attachmentURL(package: package, fileName: $0.reference.file), reference: $0.reference) }
+                + zip(names, refs).map { name, ref in
+                    ConversationFolderFile(name: name, url: ConversationPackage.attachmentURL(package: package, fileName: ref.file), reference: ref)
+                }
         }
 
         private func conversationFile(_ rel: String, name: String, area: ResolvedDataArea) throws -> ConversationFolderFile {
-            guard let file = try conversationFiles(rel, of: requireConversation(rel, in: area)).first(where: { $0.name == name }) else {
+            let packageURL = try requireConversation(rel, in: area)
+            let reserved = try DataAreaItems.withoutMaterializing {
+                Set(try topLevelConversationUserItems(in: packageURL, rel: rel, area: area).map { $0.name.lowercased() })
+            }
+            guard let file = try conversationFiles(rel, of: packageURL, reserved: reserved).first(where: { $0.name == name }) else {
                 throw SharedFilesError.noSuchItem(MappedItemID.conversationFile(rel, name: name).rawIdentifier)
             }
             return file
@@ -2350,13 +2785,64 @@
             }
         }
 
-        /// The whole folder, for an app that copies it.
+        private func materializeConversationUserFile(packageRel: String, subpath: String, to mirrorURL: URL) throws {
+            let area = resolveActiveArea()
+            let packageURL = try requireConversation(packageRel, in: area)
+            let id = MappedItemID.conversationUserFile(package: packageRel, subpath: subpath)
+            guard let realURL = ConversationPackage.conversationFileURL(package: packageURL, relativePath: subpath) else {
+                throw SharedFilesError.noSuchItem(id.rawIdentifier)
+            }
+            let stamp = try DataAreaItems.withoutMaterializing { () throws -> String in
+                switch DataAreaItems.status(of: realURL) {
+                case .missing:
+                    throw SharedFilesError.noSuchItem(id.rawIdentifier)
+                case .notDownloaded:
+                    throw notDownloaded(realURL, conversation: packageRel)
+                case .downloaded:
+                    break
+                }
+                if let missing = Self.firstUndownloadedDescendant(in: realURL) {
+                    throw notDownloaded(missing, conversation: packageRel)
+                }
+                return Self.recursiveStamp(of: realURL)
+            }
+            let stampURL = mirrorURL.deletingLastPathComponent().appendingPathComponent(Self.mirrorStampSidecarName, isDirectory: false)
+            if FileManager.default.fileExists(atPath: mirrorURL.path),
+               (try? String(contentsOf: stampURL, encoding: .utf8)) == stamp
+            {
+                return
+            }
+            try copyIntoMirror(mirrorURL) { staging in
+                try DataAreaFiles.reading(realURL) { coordinatedSource in
+                    try ConversationPackage.copyTreeStreaming(from: coordinatedSource, to: staging)
+                }
+            }
+            try? Data(stamp.utf8).write(to: stampURL, options: .atomic)
+        }
+
+        /// The whole folder (including `conversation.jsonl`, virtual attachments, and recursive `files/`), for an app that
+        /// copies it.
         private func materializeConversationFolder(_ rel: String, to mirrorURL: URL) throws {
             let area = resolveActiveArea()
             let package = try requireConversation(rel, in: area)
-            let files = try conversationFiles(rel, of: package).filter { area.isUbiquitous || DataAreaItems.status(of: $0.url) != .missing }
-            for file in files { try requireDownloaded(file, of: rel, in: area) }
-            let stamp = Self.sha256Hex(files.map { "\($0.name)|\(Self.sizeAndTime($0.url) ?? "")" }.joined(separator: "\n"))
+            let (files, userStamp) = try DataAreaItems.withoutMaterializing { () throws -> ([ConversationFolderFile], String) in
+                let realItems = try topLevelConversationUserItems(in: package, rel: rel, area: area)
+                let filesDir = ConversationPackage.filesURL(package: package)
+                if DataAreaItems.status(of: filesDir) == .downloaded,
+                   let missing = Self.firstUndownloadedDescendant(in: filesDir)
+                {
+                    throw notDownloaded(missing, conversation: rel)
+                }
+                let reserved = Set(realItems.map { $0.name.lowercased() })
+                let virtual = try conversationFiles(rel, of: package, reserved: reserved)
+                    .filter { area.isUbiquitous || DataAreaItems.status(of: $0.url) != .missing }
+                for file in virtual { try requireDownloaded(file, of: rel, in: area) }
+                let userStamp = DataAreaItems.status(of: filesDir) == .downloaded ? Self.recursiveStamp(of: filesDir) : ""
+                return (virtual, userStamp)
+            }
+            let stamp = Self.sha256Hex(
+                files.map { "\($0.name)|\(Self.sizeAndTime($0.url) ?? "")" }.joined(separator: "\n") + "\n---\n" + userStamp,
+            )
             let stampURL = mirrorURL.deletingLastPathComponent().appendingPathComponent(Self.mirrorStampSidecarName, isDirectory: false)
             if FileManager.default.fileExists(atPath: mirrorURL.path), (try? String(contentsOf: stampURL, encoding: .utf8)) == stamp { return }
             try copyIntoMirror(mirrorURL) { staging in
@@ -2364,11 +2850,608 @@
                 try DataAreaFiles.reading(package) { package in
                     for file in files {
                         let source = file.reference.map { ConversationPackage.attachmentURL(package: package, fileName: $0.file) } ?? ConversationPackage.jsonlURL(package: package)
-                        try FileManager.default.copyItem(at: source, to: staging.appendingPathComponent(file.name, isDirectory: false))
+                        try FilesCopy.clone(source, to: staging.appendingPathComponent(file.name, isDirectory: false))
+                    }
+                    let filesDir = ConversationPackage.filesURL(package: package)
+                    if DataAreaItems.status(of: filesDir) == .downloaded {
+                        for item in DataAreaItems.list(in: filesDir) where ConversationPackage.normalizedConversationFileRelativePath(item.name) != nil {
+                            try ConversationPackage.copyTreeStreaming(
+                                from: item.url,
+                                to: staging.appendingPathComponent(item.name, isDirectory: item.isDirectory),
+                            )
+                        }
                     }
                 }
             }
             try? Data(stamp.utf8).write(to: stampURL, options: .atomic)
+        }
+
+        private static func firstUndownloadedDescendant(in url: URL) -> URL? {
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else { return nil }
+            for item in DataAreaItems.list(in: url) {
+                if item.status == .notDownloaded { return item.url }
+                if item.isDirectory, let nested = firstUndownloadedDescendant(in: item.url) { return nested }
+            }
+            return nil
+        }
+
+        private static func recursiveStamp(of url: URL) -> String {
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { return "" }
+            if !isDir.boolValue { return sizeAndTime(url) ?? "" }
+            var lines: [String] = []
+            func walk(_ dir: URL, prefix: String) {
+                for item in DataAreaItems.list(in: dir) {
+                    let rel = prefix.isEmpty ? item.name : "\(prefix)/\(item.name)"
+                    if item.status == .notDownloaded {
+                        lines.append("\(rel)|nd")
+                    } else if item.isDirectory {
+                        lines.append("\(rel)|d")
+                        walk(item.url, prefix: rel)
+                    } else {
+                        lines.append("\(rel)|f|\(sizeAndTime(item.url) ?? "")")
+                    }
+                }
+            }
+            walk(url, prefix: "")
+            lines.sort()
+            return sha256Hex(lines.joined(separator: "\n"))
+        }
+
+        // MARK: Writable Conversation `files/` Operations
+
+        private func requireDownloadedConversationPackage(_ rel: String, in area: ResolvedDataArea) throws -> URL {
+            let packageURL = try requireConversation(rel, in: area, orNotDownloaded: false)
+            if area.isUbiquitous, DataAreaItems.withoutMaterializing({ DataAreaItems.status(of: ConversationPackage.jsonlURL(package: packageURL)) }) == .notDownloaded {
+                throw notDownloaded(packageURL, conversation: rel)
+            }
+            let filesDir = ConversationPackage.filesURL(package: packageURL)
+            if area.isUbiquitous, DataAreaItems.withoutMaterializing({ DataAreaItems.status(of: filesDir) }) == .notDownloaded {
+                throw notDownloaded(filesDir, conversation: rel)
+            }
+            return packageURL
+        }
+
+        private func requireConversationUserParentDir(packageRel: String, packageURL: URL, parentSubpath: String?) throws -> URL {
+            guard let parentSubpath else {
+                return ConversationPackage.filesURL(package: packageURL)
+            }
+            let parentID = MappedItemID.conversationUserFile(package: packageRel, subpath: parentSubpath)
+            guard let parentURL = ConversationPackage.conversationFileURL(package: packageURL, relativePath: parentSubpath) else {
+                throw SharedFilesError.noSuchItem(parentID.rawIdentifier)
+            }
+            return try DataAreaItems.withoutMaterializing {
+                switch DataAreaItems.status(of: parentURL) {
+                case .missing:
+                    throw SharedFilesError.noSuchItem(parentID.rawIdentifier)
+                case .notDownloaded:
+                    throw notDownloaded(parentURL, conversation: packageRel)
+                case .downloaded:
+                    let vals = try? parentURL.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
+                    guard vals?.isDirectory == true, vals?.isPackage != true else {
+                        throw SharedFilesError.notADirectory(parentID.rawIdentifier)
+                    }
+                    return parentURL
+                }
+            }
+        }
+
+        private static func isValidConversationUserLeafName(_ name: String) -> Bool {
+            guard SharedFilesFolder.isValidName(name), !name.hasPrefix("."), !name.contains("\\") else { return false }
+            return !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+        }
+
+        private func validateConversationUserDestination(
+            name: String,
+            packageRel: String,
+            packageURL: URL,
+            parentSubpath: String?,
+            excludingSubpath: String?,
+            area: ResolvedDataArea,
+        ) throws -> (subpath: String, url: URL) {
+            guard Self.isValidConversationUserLeafName(name) else {
+                throw SharedFilesError.invalidName(name)
+            }
+            if parentSubpath == nil {
+                if name.caseInsensitiveCompare(ConversationFileFormat.jsonlFileName) == .orderedSame {
+                    throw MappedFileProviderError.protectedItem(
+                        MappedItemID.conversationFile(packageRel, name: ConversationFileFormat.jsonlFileName).rawIdentifier,
+                    )
+                }
+                let reserved = try DataAreaItems.withoutMaterializing {
+                    Set(try topLevelConversationUserItems(in: packageURL, rel: packageRel, area: area).map { $0.name.lowercased() })
+                }
+                let virtualFiles = try conversationFiles(packageRel, of: packageURL, reserved: reserved)
+                if let clash = virtualFiles.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
+                    throw MappedFileProviderError.protectedItem(
+                        MappedItemID.conversationFile(packageRel, name: clash.name).rawIdentifier,
+                    )
+                }
+            }
+            let targetSubpath = parentSubpath.map { "\($0)/\(name)" } ?? name
+            guard ConversationPackage.normalizedConversationFileRelativePath(targetSubpath) == targetSubpath,
+                  let targetURL = ConversationPackage.conversationFileURL(package: packageURL, relativePath: targetSubpath)
+            else {
+                throw SharedFilesError.invalidName(name)
+            }
+            let parentURL = try requireConversationUserParentDir(packageRel: packageRel, packageURL: packageURL, parentSubpath: parentSubpath)
+            let siblings = DataAreaItems.withoutMaterializing { DataAreaItems.list(in: parentURL) }
+            if let clash = siblings.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
+                let clashSubpath = parentSubpath.map { "\($0)/\(clash.name)" } ?? clash.name
+                if clashSubpath != excludingSubpath {
+                    throw SharedFilesError.collision(
+                        existing: MappedItemID.conversationUserFile(package: packageRel, subpath: clashSubpath).rawIdentifier,
+                    )
+                }
+            }
+            return (targetSubpath, targetURL)
+        }
+
+        private static func containsNonRegularOrDirectory(at url: URL) throws -> Bool {
+            let fm = FileManager.default
+            let rootType = try fm.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType
+            guard rootType == .typeRegular || rootType == .typeDirectory else { return true }
+            guard rootType == .typeDirectory else { return false }
+            let subpaths = fm.enumerator(atPath: url.path)?.compactMap { $0 as? String } ?? []
+            for sub in subpaths {
+                let type = try fm.attributesOfItem(atPath: url.appendingPathComponent(sub).path)[.type] as? FileAttributeType
+                if type != .typeRegular && type != .typeDirectory { return true }
+            }
+            return false
+        }
+
+        private func importConversationUserItem(
+            from sourceURL: URL,
+            packageRel: String,
+            intoSubpath parentSubpath: String?,
+            preferredName: String?,
+        ) throws -> MappedFileProviderEntry {
+            let area = resolveActiveArea()
+            let packageURL = try requireDownloadedConversationPackage(packageRel, in: area)
+            let name = preferredName ?? sourceURL.lastPathComponent
+            let dest = try validateConversationUserDestination(
+                name: name,
+                packageRel: packageRel,
+                packageURL: packageURL,
+                parentSubpath: parentSubpath,
+                excludingSubpath: nil,
+                area: area,
+            )
+            var isDirFlag: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: sourceURL.path, isDirectory: &isDirFlag) else {
+                throw SharedFilesError.noSuchItem(sourceURL.lastPathComponent)
+            }
+            let isDirectory = isDirFlag.boolValue
+            let nowMs = ConversationTimestamp.milliseconds(of: config.now())
+
+            if let areaId = area.copy?.areaId {
+                let outline = conversationOutline(of: packageURL)
+                let request = FilesRequest(
+                    areaId: areaId,
+                    createdMs: nowMs,
+                    action: .writeConversationFile,
+                    path: packageRel,
+                    conversationId: knownConversationId(outline, packageRel),
+                    subpath: dest.subpath,
+                    payloadIsDirectory: isDirectory,
+                )
+                try change(
+                    request,
+                    payload: { payloadURL in
+                        try DataAreaFiles.reading(sourceURL) { coordinatedSource in
+                            if try Self.containsNonRegularOrDirectory(at: coordinatedSource) {
+                                throw MappedFileProviderError.invalidDocument("conversation file contains unsupported item type")
+                            }
+                            try ConversationPackage.copyTreeStreaming(from: coordinatedSource, to: payloadURL)
+                        }
+                    },
+                    inCopy: { payloadURL in
+                        let fm = FileManager.default
+                        let parent = dest.url.deletingLastPathComponent()
+                        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+                        let stagingRoot = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: parent, create: true)
+                        defer { try? fm.removeItem(at: stagingRoot) }
+                        let staging = stagingRoot.appendingPathComponent(dest.url.lastPathComponent)
+                        try ConversationPackage.copyTreeStreaming(from: payloadURL, to: staging)
+                        try FilesCopy.swap(staging, into: dest.url)
+                    },
+                )
+            } else {
+                try DataAreaFiles.reading(sourceURL, writing: dest.url) { coordinatedSource, coordinatedDest in
+                    if try Self.containsNonRegularOrDirectory(at: coordinatedSource) {
+                        throw MappedFileProviderError.invalidDocument("conversation file contains unsupported item type")
+                    }
+                    let fm = FileManager.default
+                    let parent = coordinatedDest.deletingLastPathComponent()
+                    try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+                    let stagingRoot = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: parent, create: true)
+                    defer { try? fm.removeItem(at: stagingRoot) }
+                    let staging = stagingRoot.appendingPathComponent(coordinatedDest.lastPathComponent)
+                    try ConversationPackage.copyTreeStreaming(from: coordinatedSource, to: staging)
+                    try fm.moveItem(at: staging, to: coordinatedDest)
+                }
+            }
+
+            let newID = MappedItemID.conversationUserFile(package: packageRel, subpath: dest.subpath)
+            try? unsaved.set(nil, for: newID.rawIdentifier)
+            return try conversationUserFileEntry(packageRel: packageRel, subpath: dest.subpath, area: area)
+        }
+
+        private func createConversationUserDirectory(
+            named directoryName: String,
+            packageRel: String,
+            inSubpath parentSubpath: String?,
+        ) throws -> MappedFileProviderEntry {
+            let area = resolveActiveArea()
+            let packageURL = try requireDownloadedConversationPackage(packageRel, in: area)
+            let dest = try validateConversationUserDestination(
+                name: directoryName,
+                packageRel: packageRel,
+                packageURL: packageURL,
+                parentSubpath: parentSubpath,
+                excludingSubpath: nil,
+                area: area,
+            )
+            let nowMs = ConversationTimestamp.milliseconds(of: config.now())
+
+            if let areaId = area.copy?.areaId {
+                let outline = conversationOutline(of: packageURL)
+                let request = FilesRequest(
+                    areaId: areaId,
+                    createdMs: nowMs,
+                    action: .createConversationDirectory,
+                    path: packageRel,
+                    conversationId: knownConversationId(outline, packageRel),
+                    subpath: dest.subpath,
+                )
+                try change(request) { _ in
+                    try FileManager.default.createDirectory(at: dest.url, withIntermediateDirectories: true)
+                }
+            } else {
+                try DataAreaFiles.writing(dest.url) { coordinatedDest in
+                    try FileManager.default.createDirectory(at: coordinatedDest.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try FileManager.default.createDirectory(at: coordinatedDest, withIntermediateDirectories: false)
+                }
+            }
+
+            return try conversationUserFileEntry(packageRel: packageRel, subpath: dest.subpath, area: area)
+        }
+
+        private func writeBackConversationUserFileChange(packageRel: String, subpath: String, mirrorURL: URL) throws {
+            let area = resolveActiveArea()
+            let packageURL = try requireDownloadedConversationPackage(packageRel, in: area)
+            let id = MappedItemID.conversationUserFile(package: packageRel, subpath: subpath)
+            guard let realURL = ConversationPackage.conversationFileURL(package: packageURL, relativePath: subpath) else {
+                throw SharedFilesError.noSuchItem(id.rawIdentifier)
+            }
+            let status = DataAreaItems.withoutMaterializing { DataAreaItems.status(of: realURL) }
+            switch status {
+            case .missing:
+                throw SharedFilesError.noSuchItem(id.rawIdentifier)
+            case .notDownloaded:
+                throw notDownloaded(realURL, conversation: packageRel)
+            case .downloaded:
+                break
+            }
+            if try Self.containsNonRegularOrDirectory(at: mirrorURL) {
+                throw MappedFileProviderError.invalidDocument("conversation file contains unsupported item type")
+            }
+            var isDirFlag: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: mirrorURL.path, isDirectory: &isDirFlag) else {
+                throw SharedFilesError.noSuchItem(id.rawIdentifier)
+            }
+            let isDirectory = isDirFlag.boolValue
+            let nowMs = ConversationTimestamp.milliseconds(of: config.now())
+
+            if let areaId = area.copy?.areaId {
+                let outline = conversationOutline(of: packageURL)
+                let request = FilesRequest(
+                    areaId: areaId,
+                    createdMs: nowMs,
+                    action: .writeConversationFile,
+                    path: packageRel,
+                    conversationId: knownConversationId(outline, packageRel),
+                    subpath: subpath,
+                    payloadIsDirectory: isDirectory,
+                )
+                try change(
+                    request,
+                    payload: { payloadURL in
+                        try ConversationPackage.copyTreeStreaming(from: mirrorURL, to: payloadURL)
+                    },
+                    inCopy: { payloadURL in
+                        let fm = FileManager.default
+                        let parent = realURL.deletingLastPathComponent()
+                        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+                        let stagingRoot = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: parent, create: true)
+                        defer { try? fm.removeItem(at: stagingRoot) }
+                        let staging = stagingRoot.appendingPathComponent(realURL.lastPathComponent)
+                        try ConversationPackage.copyTreeStreaming(from: payloadURL, to: staging)
+                        try FilesCopy.swap(staging, into: realURL)
+                    },
+                )
+            } else {
+                try DataAreaFiles.writing(realURL, options: .forReplacing) { coordinatedTarget in
+                    let fm = FileManager.default
+                    let parent = coordinatedTarget.deletingLastPathComponent()
+                    try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+                    let stagingRoot = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: parent, create: true)
+                    defer { try? fm.removeItem(at: stagingRoot) }
+                    let staging = stagingRoot.appendingPathComponent(coordinatedTarget.lastPathComponent)
+                    try ConversationPackage.copyTreeStreaming(from: mirrorURL, to: staging)
+                    try FilesCopy.swap(staging, into: coordinatedTarget)
+                }
+            }
+
+            let stamp = Self.recursiveStamp(of: realURL)
+            let stampURL = mirrorURL.deletingLastPathComponent().appendingPathComponent(Self.mirrorStampSidecarName, isDirectory: false)
+            try? Data(stamp.utf8).write(to: stampURL, options: .atomic)
+        }
+
+        private func moveConversationUserFile(
+            packageRel: String,
+            fromSubpath srcSubpath: String,
+            toParentSubpath targetParentSubpath: String?,
+            newName: String?,
+        ) throws -> MappedFileProviderEntry {
+            let area = resolveActiveArea()
+            let packageURL = try requireDownloadedConversationPackage(packageRel, in: area)
+            let srcID = MappedItemID.conversationUserFile(package: packageRel, subpath: srcSubpath)
+            guard let srcURL = ConversationPackage.conversationFileURL(package: packageURL, relativePath: srcSubpath) else {
+                throw SharedFilesError.noSuchItem(srcID.rawIdentifier)
+            }
+            try DataAreaItems.withoutMaterializing {
+                switch DataAreaItems.status(of: srcURL) {
+                case .missing:
+                    throw SharedFilesError.noSuchItem(srcID.rawIdentifier)
+                case .notDownloaded:
+                    throw notDownloaded(srcURL, conversation: packageRel)
+                case .downloaded:
+                    break
+                }
+            }
+            if let targetParentSubpath,
+               targetParentSubpath.caseInsensitiveCompare(srcSubpath) == .orderedSame
+               || targetParentSubpath.lowercased().hasPrefix(srcSubpath.lowercased() + "/")
+            {
+                throw SharedFilesError.invalidDestination(
+                    MappedItemID.conversationUserFile(package: packageRel, subpath: targetParentSubpath).rawIdentifier,
+                )
+            }
+            let targetName = newName ?? (srcSubpath as NSString).lastPathComponent
+            let dest = try validateConversationUserDestination(
+                name: targetName,
+                packageRel: packageRel,
+                packageURL: packageURL,
+                parentSubpath: targetParentSubpath,
+                excludingSubpath: srcSubpath,
+                area: area,
+            )
+            if dest.subpath == srcSubpath {
+                return try conversationUserFileEntry(packageRel: packageRel, subpath: srcSubpath, area: area)
+            }
+
+            let nowMs = ConversationTimestamp.milliseconds(of: config.now())
+            let isCaseOnly = dest.subpath.caseInsensitiveCompare(srcSubpath) == .orderedSame
+
+            if let areaId = area.copy?.areaId {
+                let outline = conversationOutline(of: packageURL)
+                let request = FilesRequest(
+                    areaId: areaId,
+                    createdMs: nowMs,
+                    action: .moveConversationFile,
+                    path: packageRel,
+                    conversationId: knownConversationId(outline, packageRel),
+                    subpath: srcSubpath,
+                    destinationSubpath: dest.subpath,
+                )
+                try change(request) { _ in
+                    let fm = FileManager.default
+                    if isCaseOnly {
+                        let temp = srcURL.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString)")
+                        try fm.moveItem(at: srcURL, to: temp)
+                        try fm.moveItem(at: temp, to: dest.url)
+                    } else {
+                        try fm.createDirectory(at: dest.url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        try fm.moveItem(at: srcURL, to: dest.url)
+                    }
+                }
+            } else if isCaseOnly {
+                try DataAreaFiles.writing(srcURL, options: .forMoving) { coordinatedSource in
+                    let fm = FileManager.default
+                    let temp = coordinatedSource.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString)")
+                    let finalURL = coordinatedSource.deletingLastPathComponent().appendingPathComponent(targetName)
+                    try fm.moveItem(at: coordinatedSource, to: temp)
+                    try fm.moveItem(at: temp, to: finalURL)
+                }
+            } else {
+                try DataAreaFiles.move(srcURL, to: dest.url)
+            }
+
+            removeConversationUserMirrors(forPackage: packageRel, subpathPrefix: srcSubpath)
+            return try conversationUserFileEntry(packageRel: packageRel, subpath: dest.subpath, area: area)
+        }
+
+        private func deleteConversationUserFile(packageRel: String, subpath: String) throws {
+            let area = resolveActiveArea()
+            let packageURL = try requireDownloadedConversationPackage(packageRel, in: area)
+            let id = MappedItemID.conversationUserFile(package: packageRel, subpath: subpath)
+            guard let targetURL = ConversationPackage.conversationFileURL(package: packageURL, relativePath: subpath) else {
+                throw SharedFilesError.noSuchItem(id.rawIdentifier)
+            }
+            guard DataAreaItems.withoutMaterializing({ DataAreaItems.status(of: targetURL) }) != .missing else {
+                throw SharedFilesError.noSuchItem(id.rawIdentifier)
+            }
+            let nowMs = ConversationTimestamp.milliseconds(of: config.now())
+
+            if let areaId = area.copy?.areaId {
+                let outline = conversationOutline(of: packageURL)
+                let request = FilesRequest(
+                    areaId: areaId,
+                    createdMs: nowMs,
+                    action: .deleteConversationFile,
+                    path: packageRel,
+                    conversationId: knownConversationId(outline, packageRel),
+                    subpath: subpath,
+                )
+                try change(request) { _ in
+                    try Self.removeFromCopy(targetURL)
+                }
+            } else {
+                try DataAreaFiles.remove(targetURL)
+            }
+
+            removeConversationUserMirrors(forPackage: packageRel, subpathPrefix: subpath)
+        }
+
+        private func reparentLocalItemIntoConversation(
+            localPath: String,
+            destPackageRel: String,
+            destSubpath: String?,
+            newName: String?,
+        ) throws -> MappedFileProviderEntry {
+            guard localPath != SharedFilesFolder.rootIdentifier else {
+                throw MappedFileProviderError.protectedItem(localPath)
+            }
+            guard let sourceURL = sharedFolder.url(for: localPath),
+                  FileManager.default.fileExists(atPath: sourceURL.path)
+            else {
+                throw SharedFilesError.noSuchItem(localPath)
+            }
+            let entry = try importConversationUserItem(
+                from: sourceURL,
+                packageRel: destPackageRel,
+                intoSubpath: destSubpath,
+                preferredName: newName ?? sourceURL.lastPathComponent,
+            )
+            try sharedFolder.delete(localPath)
+            removeSharedPlaceholder(for: localPath)
+            return entry
+        }
+
+        private func reparentConversationUserFileAcrossConversations(
+            fromPackageRel srcRel: String,
+            subpath srcSubpath: String,
+            toPackageRel destRel: String,
+            destSubpath: String?,
+            newName: String?,
+        ) throws -> MappedFileProviderEntry {
+            let area = resolveActiveArea()
+            let srcPackageURL = try requireDownloadedConversationPackage(srcRel, in: area)
+            let srcID = MappedItemID.conversationUserFile(package: srcRel, subpath: srcSubpath)
+            guard let srcURL = ConversationPackage.conversationFileURL(package: srcPackageURL, relativePath: srcSubpath) else {
+                throw SharedFilesError.noSuchItem(srcID.rawIdentifier)
+            }
+            try DataAreaItems.withoutMaterializing {
+                switch DataAreaItems.status(of: srcURL) {
+                case .missing:
+                    throw SharedFilesError.noSuchItem(srcID.rawIdentifier)
+                case .notDownloaded:
+                    throw notDownloaded(srcURL, conversation: srcRel)
+                case .downloaded:
+                    if let missing = Self.firstUndownloadedDescendant(in: srcURL) {
+                        throw notDownloaded(missing, conversation: srcRel)
+                    }
+                }
+            }
+            let targetName = newName ?? (srcSubpath as NSString).lastPathComponent
+            let entry = try importConversationUserItem(
+                from: srcURL,
+                packageRel: destRel,
+                intoSubpath: destSubpath,
+                preferredName: targetName,
+            )
+            try deleteConversationUserFile(packageRel: srcRel, subpath: srcSubpath)
+            return entry
+        }
+
+        private func reparentConversationUserFileToLocal(
+            fromPackageRel srcRel: String,
+            subpath srcSubpath: String,
+            toLocalParent parentPath: String,
+            newName: String?,
+        ) throws -> MappedFileProviderEntry {
+            let area = resolveActiveArea()
+            let srcPackageURL = try requireDownloadedConversationPackage(srcRel, in: area)
+            let srcID = MappedItemID.conversationUserFile(package: srcRel, subpath: srcSubpath)
+            guard let srcURL = ConversationPackage.conversationFileURL(package: srcPackageURL, relativePath: srcSubpath) else {
+                throw SharedFilesError.noSuchItem(srcID.rawIdentifier)
+            }
+            try DataAreaItems.withoutMaterializing {
+                switch DataAreaItems.status(of: srcURL) {
+                case .missing:
+                    throw SharedFilesError.noSuchItem(srcID.rawIdentifier)
+                case .notDownloaded:
+                    throw notDownloaded(srcURL, conversation: srcRel)
+                case .downloaded:
+                    if let missing = Self.firstUndownloadedDescendant(in: srcURL) {
+                        throw notDownloaded(missing, conversation: srcRel)
+                    }
+                }
+            }
+            let targetName = newName ?? (srcSubpath as NSString).lastPathComponent
+            if parentPath == SharedFilesFolder.rootIdentifier {
+                try ensureNoVirtualRootCollision(named: targetName)
+            }
+            let destination = try sharedFolder.destinationURL(named: targetName, in: parentPath, replacing: nil)
+            try DataAreaFiles.reading(srcURL, writing: destination.url) { coordinatedSource, coordinatedDest in
+                let fm = FileManager.default
+                let parent = coordinatedDest.deletingLastPathComponent()
+                try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+                let stagingRoot = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: parent, create: true)
+                defer { try? fm.removeItem(at: stagingRoot) }
+                let staging = stagingRoot.appendingPathComponent(coordinatedDest.lastPathComponent)
+                try ConversationPackage.copyTreeStreaming(from: coordinatedSource, to: staging)
+                try fm.moveItem(at: staging, to: coordinatedDest)
+            }
+            try deleteConversationUserFile(packageRel: srcRel, subpath: srcSubpath)
+            return MappedFileProviderEntry(sharedEntry: try sharedFolder.entry(for: destination.identifier))
+        }
+
+        private func removeConversationUserMirrors(forPackage packageRel: String, subpathPrefix: String? = nil) {
+            let exactId: String? = subpathPrefix.map { MappedItemID.conversationUserFile(package: packageRel, subpath: $0).rawIdentifier }
+            let prefixId = subpathPrefix.map { MappedItemID.conversationUserFile(package: packageRel, subpath: $0).rawIdentifier + "/" }
+                ?? (MappedItemID.convUserFilePrefix + packageRel + "/")
+            func matches(_ raw: String) -> Bool {
+                if let exactId, raw == exactId { return true }
+                return raw.hasPrefix(prefixId)
+            }
+
+            let matchedSlots: [String] = cache.withLock { state in
+                var slots: [String] = []
+                for (slotKey, identifier) in state.mirrorIdBySlotKey where slotKey.hasPrefix("convuser/") && matches(identifier) {
+                    slots.append(slotKey)
+                }
+                for slotKey in slots {
+                    state.mirrorIdBySlotKey.removeValue(forKey: slotKey)
+                }
+                return slots
+            }
+            let fm = FileManager.default
+            for slotKey in matchedSlots {
+                let parts = slotKey.split(separator: "/", maxSplits: 1)
+                if parts.count == 2 {
+                    let slotURL = config.mirrorRootURL
+                        .appendingPathComponent(String(parts[0]), isDirectory: true)
+                        .appendingPathComponent(String(parts[1]), isDirectory: true)
+                    try? fm.removeItem(at: slotURL)
+                }
+            }
+            let convuserRoot = config.mirrorRootURL.appendingPathComponent("convuser", isDirectory: true)
+            for hashName in (try? fm.contentsOfDirectory(atPath: convuserRoot.path)) ?? [] {
+                let slotURL = convuserRoot.appendingPathComponent(hashName, isDirectory: true)
+                let sidecarURL = slotURL.appendingPathComponent(SharedFiles.mirrorIdentifierFileName, isDirectory: false)
+                if let raw = try? String(contentsOf: sidecarURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+                   matches(raw)
+                {
+                    try? fm.removeItem(at: slotURL)
+                }
+            }
+            if let subpathPrefix {
+                removeMirrorSlot(category: "convuser", key: "\(packageRel)/\(subpathPrefix)")
+            }
+            try? unsaved.clear { matches($0) }
         }
 
         private func requireDownloaded(_ file: ConversationFolderFile, of rel: String, in area: ResolvedDataArea) throws {
@@ -2436,6 +3519,28 @@
                 if let v = try? item.url.resourceValues(forKeys: [.fileSizeKey]), let sz = v.fileSize {
                     total += Int64(sz)
                 }
+            }
+            let filesURL = ConversationPackage.filesURL(package: packageURL)
+            switch DataAreaItems.status(of: filesURL) {
+            case .missing:
+                break
+            case .notDownloaded:
+                isWhole = false
+            case .downloaded:
+                func walk(_ dir: URL) {
+                    for item in DataAreaItems.list(in: dir) {
+                        guard item.status == .downloaded else {
+                            isWhole = false
+                            continue
+                        }
+                        if item.isDirectory {
+                            walk(item.url)
+                        } else if let v = try? item.url.resourceValues(forKeys: [.fileSizeKey]), let sz = v.fileSize {
+                            total += Int64(sz)
+                        }
+                    }
+                }
+                walk(filesURL)
             }
             return (total, isWhole)
         }
@@ -2551,7 +3656,9 @@
                 let jSize = jVals?.fileSize ?? 0
                 let attachmentsDir = packageURL.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
                 let attCount = DataAreaItems.list(in: attachmentsDir).count
-                return "\(jSize)|\(String(format: "%.6f", jTime))|\(attCount)"
+                let filesDir = ConversationPackage.filesURL(package: packageURL)
+                let filesStamp = DataAreaItems.status(of: filesDir) == .downloaded ? Self.recursiveStamp(of: filesDir) : ""
+                return "\(jSize)|\(String(format: "%.6f", jTime))|\(attCount)|\(filesStamp)"
             }
         }
 
@@ -2715,6 +3822,7 @@
             }
 
             for category in ["conv", "convfold", "convfile"] { removeMirrorSlot(category: category, key: rel) }
+            removeConversationUserMirrors(forPackage: rel)
             let items = [MappedItemID.conversationPackage(rel), .conversationFolder(rel)].map(\.rawIdentifier), files = MappedItemID.conversationFile(rel, name: "").rawIdentifier
             try? unsaved.clear { items.contains($0) || $0.hasPrefix(files) }
             updateTitleBridge { entries in

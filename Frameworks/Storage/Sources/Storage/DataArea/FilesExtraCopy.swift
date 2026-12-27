@@ -66,6 +66,9 @@ public enum FilesExtraCopy {
         if let missing = try attachments(of: package).first(where: { $0.status == .notDownloaded && !hasAttachment($0.name, in: target) }) {
             return .notDownloaded(missing.url)
         }
+        if let missingUserFile = try ConversationPackage.undownloadedFiles(in: package).first {
+            return .notDownloaded(missingUserFile)
+        }
 
         let staged = FileManager.default.temporaryDirectory
             .appendingPathComponent("extra-\(UUID().uuidString).\(ConversationFileFormat.packageExtension)", isDirectory: true)
@@ -84,6 +87,7 @@ public enum FilesExtraCopy {
             let expired = AttachmentCleanup.expired(merging: [merged, there].compactMap(\.self), in: target)
             guard try Data(contentsOf: jsonl) == merged, holds(merged, in: target),
                   try attachments(of: actual).allSatisfy({ expired.contains($0.name) || hasAttachment($0.name, in: target) }),
+                  ConversationPackage.filesAreContained(from: actual, in: target),
                   [actual, jsonl].allSatisfy({ versions?.conflictVersions(of: $0).isEmpty ?? true })
             else { throw changed(package) }
             try FileManager.default.removeItem(at: actual)
