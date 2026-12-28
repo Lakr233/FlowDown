@@ -193,7 +193,7 @@
 		<key>iCloud.wiki.qaq.flow.sync</key>
 		<dict>
 			<key>NSUbiquitousContainerIsDocumentScopePublic</key>
-			<true/>
+			<false/>
 			<key>NSUbiquitousContainerName</key>
 			<string>FlowDown</string>
 			<key>NSUbiquitousContainerSupportedFolderLevels</key>
