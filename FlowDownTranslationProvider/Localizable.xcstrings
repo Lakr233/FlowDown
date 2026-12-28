@@ -2757,58 +2757,6 @@
         }
       }
     },
-    "Review your plan or this app's limit in %@ settings." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Prüfe dein Abo oder das Limit dieser App in den %@-Einstellungen."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Review your plan or this app's limit in %@ settings."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Revisa tu plan o el límite de esta app en los ajustes de %@."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Vérifiez votre forfait ou la limite de cette app dans les réglages de %@."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ の設定で、プランの使用量またはこのアプリの上限を確認してください。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ 설정에서 요금제 사용량 또는 이 앱의 한도를 확인하세요."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "请在 %@ 设置中查看套餐用量或此应用的限额。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "請在 %@ 設定中檢視方案用量或此 App 的限額。"
-          }
-        }
-      }
-    },
     "Review your subscription usage in the OpenCode Console." : {
       "localizations" : {
         "de" : {

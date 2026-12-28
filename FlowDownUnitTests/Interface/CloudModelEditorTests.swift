@@ -274,7 +274,7 @@ struct CloudModelProviderPresetTests {
         let subscriptionMenu = try #require(cloudMenu.children.last as? UIMenu)
         #expect(subscriptionMenu.title == String(localized: "Use Existing Subscription") && subscriptionMenu.image == UIImage(systemName: "person.crop.circle"))
         let subscriptionActions = try subscriptionMenu.children.map { try #require($0 as? UIAction) }
-        #expect(subscriptionActions.map(\.title) == ["ChatGPT", "OpenRouter", "Kimi Code", "OpenCode Go"])
+        #expect(subscriptionActions.map(\.title) == SubscriptionProvider.allCases.map(\.title))
         #expect(subscriptionActions.allSatisfy { $0.image != nil })
         for (action, provider) in zip(subscriptionActions, SubscriptionProvider.allCases) {
             #expect(action.title == provider.title && action.image == provider.page.icon)

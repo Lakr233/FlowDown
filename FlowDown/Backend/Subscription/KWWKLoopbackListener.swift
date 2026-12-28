@@ -16,6 +16,7 @@ final class KWWKLoopbackListener: OAuthLoopbackListener, @unchecked Sendable {
         var boundPort: UInt16?
         var connections: [ObjectIdentifier: NWConnection] = [:]
         var hasCallback = false
+        var isMissingCodexEntitlement = false
         var isStopped = false
     }
 
@@ -44,6 +45,9 @@ final class KWWKLoopbackListener: OAuthLoopbackListener, @unchecked Sendable {
     }
 
     deinit { stop() }
+
+    /// As the Codex command line tells it. `kwwk` takes every `access_denied` for a person who went back.
+    var isMissingCodexEntitlement: Bool { state.withLockUnchecked { $0.isMissingCodexEntitlement } }
 
     var redirectURI: String {
         let port = state.withLockUnchecked { $0.boundPort } ?? requestedPort
@@ -195,6 +199,8 @@ final class KWWKLoopbackListener: OAuthLoopbackListener, @unchecked Sendable {
         let taken = state.withLockUnchecked { state -> Bool in
             if state.hasCallback || state.isStopped { return false }
             state.hasCallback = true
+            state.isMissingCodexEntitlement = params["error"] == "access_denied"
+                && params["error_description"]?.lowercased().contains("missing_codex_entitlement") == true
             return true
         }
         guard taken else {
@@ -521,7 +527,7 @@ final class KWWKBrowserPresenter: OAuthBrowserPresenter, @unchecked Sendable {
         }
         let workTask = Task { try await work() }
         let sheetTask = Task { [presenter, callbackScheme] in
-            try await presenter.present(url, callbackScheme: callbackScheme)
+            try await presenter.present(ChatGPTHTTPClient.address(for: url), callbackScheme: callbackScheme)
         }
         let watcher = Task {
             switch await sheetTask.result {

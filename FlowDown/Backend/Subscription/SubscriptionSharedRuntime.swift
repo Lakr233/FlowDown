@@ -18,6 +18,40 @@ enum SubscriptionHTTPDefaults {
     static func providerScope(for id: String) -> String { "fd.\(id)" }
 }
 
+/// Says that FlowDown is asking: `kwwk` sends no User-Agent, and signs in and renews without an originator.
+struct ChatGPTHTTPClient: HTTPClient {
+    static let originator = "flowdown"
+
+    let inner: any HTTPClient
+
+    func stream(
+        url: URL, method: String, headers: [String: String], body: Data?, cancellation: CancellationHandle?,
+    ) async throws -> (HTTPURLResponse, AsyncThrowingStream<Data, Error>) {
+        try await inner.stream(url: Self.address(for: url), method: method, headers: Self.named(headers), body: body, cancellation: cancellation)
+    }
+
+    func stream(
+        url: URL, method: String, headers: [String: String], body: Data?, cancellation: CancellationHandle?, timeoutSeconds: TimeInterval,
+    ) async throws -> (HTTPURLResponse, AsyncThrowingStream<Data, Error>) {
+        try await inner.stream(url: Self.address(for: url), method: method, headers: Self.named(headers), body: body, cancellation: cancellation, timeoutSeconds: timeoutSeconds)
+    }
+
+    static func address(for url: URL) -> URL {
+        #if DEBUG
+            DebugChatGPTServer.address(for: url)
+        #else
+            url
+        #endif
+    }
+
+    private static func named(_ headers: [String: String]) -> [String: String] {
+        var headers = headers.filter { !["user-agent", "originator"].contains($0.key.lowercased()) }
+        headers["User-Agent"] = SubscriptionIdentity.userAgent
+        headers["originator"] = originator
+        return headers
+    }
+}
+
 /// RFC 3986 form encoding shared by OAuth token clients without pulling MCP into the translation extension.
 enum SubscriptionFormEncoding {
     private static let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))

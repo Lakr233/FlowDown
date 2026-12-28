@@ -68,7 +68,7 @@ final class SubscriptionAccountSource {
             .again(accountID: file.objectId, account: file.account)
         } else {
             .newAccount { [files] account in
-                let known = files.files.filter { $0.provider == provider.rawValue && $0.account.subject == account.subject }
+                let known = files.files.filter { $0.provider == provider.rawValue && Self.isSame($0.account, account, of: provider) }
                 if let oldest = known.min(by: { ($0.creation, $0.objectId) < ($1.creation, $1.objectId) }) { return oldest.objectId }
                 let file = ManagedModelFile(objectId: UUID().uuidString, provider: provider.rawValue, account: account, models: [])
                 files.save(file)
@@ -90,8 +90,8 @@ final class SubscriptionAccountSource {
             throw SubscriptionError.signInFailed("the account was removed")
         }
         files.edit(id: id) { file in
-            // Another device may have an older client, or the person another address/key by now.
-            file.account.clientID = outcome.account.clientID
+            // The person may have another address/key by now. The ids of an older ChatGPT sign-in stay: a device that still
+            // has one needs them.
             if !outcome.account.email.isEmpty { file.account.email = outcome.account.email }
             if let resolvedRegion = outcome.account.region { file.account.region = resolvedRegion }
             if provider == .openRouter {
@@ -110,6 +110,12 @@ final class SubscriptionAccountSource {
         update()
         chooseDefaultModel(of: id)
         return SignedIn(accountID: id, isFirst: noteSignIn(to: id, of: provider))
+    }
+
+    /// Older ChatGPT sign-ins know the same person by another id, so the address goes first there.
+    private nonisolated static func isSame(_ known: ManagedModelFile.Account, _ account: ManagedModelFile.Account, of provider: SubscriptionProvider) -> Bool {
+        guard provider == .chatGPT, !known.email.isEmpty, !account.email.isEmpty else { return known.subject == account.subject }
+        return known.email.lowercased() == account.email.lowercased()
     }
 
     /// Connects or updates a pasted-token provider (OpenCode Go, OpenCode Zen, Fireworks Nexus, or legacy Kimi Code)
@@ -284,9 +290,11 @@ final class SubscriptionAccountSource {
     // MARK: Changing
 
     /// The provider's list as it is now, with the switches as they were. Nothing is asked for an account without a sign-in,
-    /// and on-demand catalog providers load their catalog when browsing instead of writing hundreds of models into `.fdmm`.
+    /// nor for a former ChatGPT sign-in, whose list would replace the one another device got with a new sign-in. On-demand
+    /// catalog providers load their catalog when browsing instead of writing hundreds of models into `.fdmm`.
     func refreshModels(of accountID: SubscriptionAccountInfo.ID) async throws {
         guard sessions.state(for: accountID) == .signedIn,
+              !sessions.isFormerChatGPTSignIn(for: accountID),
               let file = files.account(id: accountID),
               let provider = SubscriptionProvider(rawValue: file.provider),
               !provider.usesOnDemandCatalog

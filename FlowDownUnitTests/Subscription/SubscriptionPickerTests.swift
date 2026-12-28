@@ -20,10 +20,6 @@ struct SubscriptionPickerTests {
         }
     }
 
-    private static func list(_ names: [String]) -> [String: Any] {
-        ["models": names.map { ["slug": $0, "display_name": $0.uppercased(), "visibility": "list", "input_modalities": $0 == "text" ? ["text"] : ["text", "image"]] as [String: Any] }]
-    }
-
     /// The titles, a menu's children in brackets.
     private static func outline(_ elements: [UIMenuElement]) -> [String] {
         elements.map { element in
@@ -42,8 +38,7 @@ struct SubscriptionPickerTests {
     func `the picker lists the models that are on, under the plan they use`() async throws {
         try await Self.with("models") { desk in
             #expect(Self.picker().isEmpty)
-            desk.server.update { $0.models = Self.list(["one", "two", "text"]) }
-            let id = try await desk.signIn().accountID
+            let id = try await desk.signIn(having: ["one", "two", "text"])
             func model(_ name: String) -> String { Source.model(id, name) }
             let elements = ModelManager.shared.buildModelSelectionMenu(currentSelection: model("two")) { _ in }
             let place = try #require(elements.firstIndex { $0.title == Self.plan })
@@ -63,8 +58,7 @@ struct SubscriptionPickerTests {
     @Test(.timeLimit(.minutes(1)))
     func `four models and more go into a menu of their own`() async throws {
         try await Self.with("many") { desk in
-            desk.server.update { $0.models = Self.list(["one", "two", "three", "four"]) }
-            try await desk.signIn()
+            _ = try await desk.signIn(having: ["one", "two", "three", "four"])
             let elements = ModelManager.shared.buildModelSelectionMenu { _ in }
             #expect(Self.picker() == ["[ChatGPT[\(Self.plan)[ONE, TWO, THREE, FOUR]]]"])
             #expect(Self.outline(elements).allSatisfy { !$0.contains(Self.manageUsageTitle) })
@@ -75,8 +69,7 @@ struct SubscriptionPickerTests {
     func `more than eight enabled subscription models are not flattened to top level`() async throws {
         try await Self.with("cap-eight") { desk in
             let names = (1 ... 9).map { "m\($0)" }
-            desk.server.update { $0.models = Self.list(names) }
-            let id = try await desk.signIn().accountID
+            let id = try await desk.signIn(having: names)
             // Ensure >2 groups so the flattening branch is eligible.
             let extra1 = SubscriptionAccounts.file(id: UUID().uuidString, provider: "kimi-code", email: "")
             let extra2 = SubscriptionAccounts.file(id: UUID().uuidString, provider: "opencode-go", email: "Work")
@@ -110,7 +103,7 @@ struct SubscriptionPickerTests {
     @Test(.timeLimit(.minutes(1)))
     func `all four providers show provider-specific picker titles, multi-account disambiguation, and token re-auth action`() async throws {
         try await Self.with("all-four-picker") { desk in
-            let chatID = try await desk.signIn().accountID
+            let chatID = try await desk.signIn(having: ["one"])
 
             let orPersonal = ManagedModelFile(
                 objectId: UUID().uuidString,
@@ -175,7 +168,7 @@ struct SubscriptionPickerTests {
             let usingOpenCodeTeam = String(localized: "\(String(localized: "Using OpenCode Go")) (\("Team"))")
             let openCodeTeamGroup = String(localized: "\("OpenCode Go") (\("Team"))")
 
-            #expect(outlined.contains("\(usingChatGPT)[GPT-6.2 Sol]"))
+            #expect(outlined.contains("\(usingChatGPT)[ONE]"))
             #expect(outlined.contains("\(usingORPersonal)[OR One, OR Two]"))
             #expect(outlined.contains("[\(orWorkGroup)[\(usingORWork)[Work 1, Work 2, Work 3, Work 4]]]"))
             #expect(outlined.contains("\(usingKimiGlobal)[K3.2 Flash]"))
@@ -459,8 +452,7 @@ struct SubscriptionPickerTests {
     @Test(.timeLimit(.minutes(1)))
     func `the page of an account follows its sign-in`() async throws {
         try await Self.with("page") { desk in
-            desk.server.update { $0.models = Self.list(["one"]) }
-            let id = try await desk.signIn().accountID
+            let id = try await desk.formerAccount(models: Source.models(["one"]))
             try await withAsyncWindow(root: UINavigationController(rootViewController: SubscriptionAccountController(accountID: id))) { _, root in
                 let page = try #require((root as? UINavigationController)?.topViewController)
                 page.loadViewIfNeeded()
@@ -479,8 +471,7 @@ struct SubscriptionPickerTests {
     @Test(.timeLimit(.minutes(1)))
     func `the model list has a row for an account and not one for each of its models`() async throws {
         try await Self.with("list") { desk in
-            desk.server.update { $0.models = Self.list(["one", "two"]) }
-            let id = try await desk.signIn().accountID
+            let id = try await desk.signIn(having: ["one", "two"])
             let controller = SettingController.SettingContent.ModelController()
             controller.loadViewIfNeeded()
             @MainActor func rows() -> [String] { controller.dataSource.snapshot().itemIdentifiers(inSection: .subscription).map(\.identifier) }

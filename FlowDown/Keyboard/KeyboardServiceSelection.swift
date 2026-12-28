@@ -18,7 +18,7 @@ enum KeyboardServiceSelection {
         guard account.provider.canTranscribe,
               KeyboardPreferences.hasAccepted(account.provider, for: .speech, in: defaults)
         else { return .systemVoice }
-        return .account(account)
+        return account.isFormerChatGPTSignIn ? .signedOut : .account(account)
     }
 
     /// The chosen account whether or not the person agreed to send text to it.

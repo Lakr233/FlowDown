@@ -254,7 +254,7 @@ struct SubscriptionNoticeTests {
                 let refused = try notice(Date())
                 refused.act(from: controller)
                 await desk.expectSoon("told") { told == [String(localized: "Signed In")] }
-                #expect(desk.browser.pages.count == 2 && desk.server.read { $0.authorizeQueries.last?["client_id"] } == "oaiapp_1")
+                #expect(desk.browser.pages.count == 2)
                 #expect(desk.source.accounts.value.map(\.id) == [id])
 
                 refused.act(from: controller)

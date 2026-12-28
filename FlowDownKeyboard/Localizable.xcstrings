@@ -1768,6 +1768,58 @@
           }
         }
       }
+    },
+    "ChatGPT refused the request. Switch to System Voice in Settings." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ChatGPT refused the request. Switch to System Voice in Settings."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ChatGPT hat die Anfrage abgelehnt. Wechsle in den Einstellungen zur Systemspracherkennung."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ChatGPT rechazó la solicitud. Cambia al reconocimiento de voz del sistema en los ajustes."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ChatGPT a refusé la demande. Passez à la reconnaissance vocale du système dans les réglages."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ChatGPTがリクエストを拒否しました。設定でシステムの音声認識に切り替えてください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ChatGPT가 요청을 거부했습니다. 설정에서 시스템 음성 인식으로 바꾸세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ChatGPT 拒绝了请求，请在设置中改用系统语音"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ChatGPT 拒絕了要求，請在設定中改用系統語音"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

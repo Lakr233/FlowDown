@@ -16,7 +16,7 @@ struct SubscriptionRequestChatTests {
 
     @MainActor
     static func run(
-        tools: [any ModelTool] = [], tokens: FakeSubscriptionTokens? = FakeSubscriptionTokens(), server: SubscriptionServer, problem: SubscriptionError? = nil,
+        tools: [any ModelTool] = [], tokens: (any SubscriptionTokenProviding)? = FakeSubscriptionTokens(), server: SubscriptionServer, problem: SubscriptionError? = nil,
         _ body: @MainActor (S.Harness) async throws -> Void,
     ) async throws {
         try await T.with(tokens: tokens, server: server, problem: problem) { _ in

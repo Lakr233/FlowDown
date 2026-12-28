@@ -38,6 +38,10 @@ struct SubscriptionCredential: Codable, Equatable, Sendable {
         provider.flatMap(SubscriptionProvider.init(rawValue:)) ?? .chatGPT
     }
 
+    /// From before ChatGPT moved to `kwwk`: good for the endpoints it was made for and for nothing else. It stays in use
+    /// until the person signs in again.
+    var isFormerChatGPTSignIn: Bool { resolvedProvider == .chatGPT && kwwkStoreID == nil }
+
     init(
         tokens: Tokens?,
         idToken: String?,

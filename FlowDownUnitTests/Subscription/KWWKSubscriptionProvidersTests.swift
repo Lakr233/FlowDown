@@ -12,7 +12,7 @@ struct KWWKSubscriptionProvidersTests {
     // MARK: Completeness & Catalog Mapping
 
     @Test
-    func `every kwwk OAuthSubscription except openai-codex plus coding plans is wired into SubscriptionProvider and Storage`() {
+    func `every kwwk OAuthSubscription plus coding plans is wired into SubscriptionProvider and Storage`() {
         var coveredStoreIDs: Set<String> = []
         for provider in SubscriptionProvider.allCases {
             #expect(FilesManagedModelFile.isKnownProvider(provider.rawValue), "FilesManagedModelFile missing \(provider.rawValue)")
@@ -30,7 +30,7 @@ struct KWWKSubscriptionProvidersTests {
         // OpenRouter is wired via FlowDown's standalone PKCE flow rather than kwwk storeID.
         coveredStoreIDs.insert("openrouter")
 
-        let expectedOAuth = Set(OAuthSubscriptions.providers.map(\.id)).subtracting(["openai-codex"])
+        let expectedOAuth = Set(OAuthSubscriptions.providers.map(\.id))
         let missing = expectedOAuth.subtracting(coveredStoreIDs)
         #expect(missing.isEmpty, "Missing kwwk OAuthSubscriptions in FlowDown: \(missing.sorted())")
         #expect(coveredStoreIDs.contains("opencode"))
@@ -40,6 +40,7 @@ struct KWWKSubscriptionProvidersTests {
     @Test
     func `kwwkModel resolves native API wire and strips audio input for every kwwk-native provider`() {
         let expectedAPIs: [(SubscriptionProvider, SubscriptionRegion?, String, String)] = [
+            (.chatGPT, nil, "gpt-6.1-sol", "chatgpt-codex"),
             (.claude, nil, "claude-opus-4-8", "anthropic-messages"),
             (.githubCopilot, nil, "gpt-5.5", "openai-completions"),
             (.githubCopilot, nil, "claude-opus-4.8", "anthropic-messages"),

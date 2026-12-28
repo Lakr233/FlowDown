@@ -543,8 +543,13 @@
             let credentials = SubscriptionCredentialMemoryStore()
             let server = ChatGPTTestServer()
             let browser = ChatGPTTestBrowser { page in try await ChatGPTTestBrowser.visit(server.allow(page)) }
-            let sessions = SubscriptionSessions(store: credentials, client: server.client, signOutLimit: .seconds(2), revocationPauses: [.zero, .zero])
-            let signIn = SubscriptionSignIn(sessions: sessions, presenter: browser, timeLimit: .seconds(30), notifications: NotificationCenter())
+            let sessions = SubscriptionSessions(
+                store: credentials, client: server.client, kwwkHTTPClient: server.kwwkClient, kwwkRefreshHTTPClient: server.kwwkClient,
+                signOutLimit: .seconds(2), revocationPauses: [.zero, .zero],
+            )
+            let signIn = SubscriptionSignIn(
+                sessions: sessions, presenter: browser, timeLimit: .seconds(30), notifications: NotificationCenter(), kwwkLogin: server.login,
+            )
             let accountSource = SubscriptionAccountSource(sessions: sessions, signIn: signIn, defaults: defaults)
 
             var activeArea: (any DataArea)?

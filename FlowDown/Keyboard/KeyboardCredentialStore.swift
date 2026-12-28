@@ -137,6 +137,9 @@ struct KeyboardStoredCredential: Codable, Equatable, Sendable {
         return KeyboardSubscriptionProvider(rawValue: raw)
     }
 
+    /// As `SubscriptionCredential` has it.
+    var isFormerChatGPTSignIn: Bool { resolvedProvider == .chatGPT && kwwkStoreID == nil }
+
     func renewed(with kwwk: KeyboardOAuthCredentials) -> KeyboardStoredCredential {
         let expiresAt: Date = if kwwk.expires == .max {
             .distantFuture
@@ -700,6 +703,8 @@ final class KeyboardCredentialManager: @unchecked Sendable {
         minimumRemaining: TimeInterval,
     ) async throws -> KeyboardStoredCredential {
         switch provider {
+        case .chatGPT where !credential.isFormerChatGPTSignIn:
+            return try await refreshCodex(credential, refreshToken: refreshToken, deadline: deadline, minimumRemaining: minimumRemaining)
         case .chatGPT:
             return try await refreshChatGPT(credential, refreshToken: refreshToken, deadline: deadline, minimumRemaining: minimumRemaining)
         case .claude:
@@ -711,7 +716,14 @@ final class KeyboardCredentialManager: @unchecked Sendable {
         case .kimiCode:
             return try await refreshKimiCode(credential, region: region, refreshToken: refreshToken, deadline: deadline, minimumRemaining: minimumRemaining)
         case .xai:
-            return try await refreshXAI(credential, refreshToken: refreshToken, deadline: deadline, minimumRemaining: minimumRemaining)
+            return try await refreshWithForm(
+                credential,
+                tokenURL: "https://auth.x.ai/oauth2/token",
+                clientID: "b1a00492-073a-47ea-816f-4c329264a828",
+                refreshToken: refreshToken,
+                deadline: deadline,
+                minimumRemaining: minimumRemaining,
+            )
         case .workBuddy:
             return try await refreshWorkBuddy(credential, region: region, refreshToken: refreshToken, deadline: deadline, minimumRemaining: minimumRemaining)
         case .trae:
@@ -1029,26 +1041,33 @@ final class KeyboardCredentialManager: @unchecked Sendable {
         return credential.renewed(with: kwwk)
     }
 
-    private func refreshXAI(
+    /// The plain OAuth 2 renewal.
+    private func refreshWithForm(
         _ credential: KeyboardStoredCredential,
+        tokenURL: String,
+        clientID: String,
+        headers: [String: String] = [:],
+        unauthorized: KeyboardCredentialError? = nil,
         refreshToken: String,
         deadline: Date?,
         minimumRemaining: TimeInterval,
     ) async throws -> KeyboardStoredCredential {
-        var req = URLRequest(url: URL(string: "https://auth.x.ai/oauth2/token")!)
+        var req = URLRequest(url: URL(string: tokenURL)!)
         req.httpMethod = "POST"
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
+        for (name, value) in headers { req.setValue(value, forHTTPHeaderField: name) }
         req.httpBody = Data(Self.formBody([
             "grant_type": "refresh_token",
             "refresh_token": refreshToken,
-            "client_id": "b1a00492-073a-47ea-816f-4c329264a828",
+            "client_id": clientID,
         ]).utf8)
         let (data, http) = try await executeRefreshRequest(req, deadline: deadline, minimumRemaining: minimumRemaining)
         guard http.statusCode == 200,
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let access = obj["access_token"] as? String, !access.isEmpty
         else {
+            if http.statusCode == 401, let unauthorized { throw unauthorized }
             throw Self.classifyRefreshError(status: http.statusCode, data: data)
         }
         let expiresIn = Self.parseExpiresInSeconds(obj["expires_in"], default: 3600)
@@ -1060,6 +1079,29 @@ final class KeyboardCredentialManager: @unchecked Sendable {
             extras: credential.kwwkCredentials?.extras ?? [:],
         )
         return credential.renewed(with: kwwk)
+    }
+
+    private func refreshCodex(
+        _ credential: KeyboardStoredCredential,
+        refreshToken: String,
+        deadline: Date?,
+        minimumRemaining: TimeInterval,
+    ) async throws -> KeyboardStoredCredential {
+        var renewed = try await refreshWithForm(
+            credential,
+            tokenURL: "https://auth.openai.com/oauth/token",
+            clientID: "app_EMoamEEZ73f0CkXaXp7hrann",
+            headers: KeyboardTextActionService.chatGPTIdentityHeaders,
+            // Whatever code comes with it, ChatGPT takes the sign-in no longer. `signInExpired` would delete the tokens.
+            unauthorized: .signInRequired,
+            refreshToken: refreshToken,
+            deadline: deadline,
+            minimumRemaining: minimumRemaining,
+        )
+        if let access = renewed.tokens?.access, let accountID = Self.codexAccountID(in: access) {
+            renewed.kwwkCredentials?.extras["accountId"] = .string(accountID)
+        }
+        return renewed
     }
 
     private func refreshWorkBuddy(
@@ -1419,12 +1461,21 @@ final class KeyboardCredentialManager: @unchecked Sendable {
         return nowMs + 55 * 60 * 1000
     }
 
-    private static func jwtExpiryMillis(_ token: String) -> Int64? {
+    private static func jwtClaims(_ token: String) -> [String: Any]? {
         let parts = token.split(separator: ".")
-        guard parts.count == 3,
-              let data = base64URLDecode(String(parts[1])),
-              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        else { return nil }
+        guard parts.count == 3, let data = base64URLDecode(String(parts[1])) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
+    /// The ChatGPT account an access token belongs to, as `OpenAICodexOAuthProvider` reads it.
+    static func codexAccountID(in token: String) -> String? {
+        let claim = jwtClaims(token)?["https://api.openai.com/auth"] as? [String: Any]
+        guard let accountID = claim?["chatgpt_account_id"] as? String, !accountID.isEmpty else { return nil }
+        return accountID
+    }
+
+    private static func jwtExpiryMillis(_ token: String) -> Int64? {
+        guard let obj = jwtClaims(token) else { return nil }
         if let number = obj["exp"] as? NSNumber, CFBooleanGetTypeID() != CFGetTypeID(number), number.doubleValue > 0 {
             return Int64(number.doubleValue * 1000.0) - expiryMarginMs
         }

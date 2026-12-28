@@ -17,6 +17,8 @@
                 return true
             }()
             private var speechReadinessTask: Task<Void, Never>?
+            /// For tests, which have their own.
+            var sessions = SubscriptionSessions.shared
 
             deinit { speechReadinessTask?.cancel() }
 
@@ -134,19 +136,39 @@
                 }
             }
 
-            private func speechMenu() -> [UIMenuElement] {
+            /// System Voice, ChatGPT, OpenRouter, then the others in the order of the accounts.
+            func speechMenu() -> [UIMenuElement] {
                 let accounts = signedInAccounts()
                 let selection = KeyboardServiceSelection.transcription(among: accounts)
                 let system = menuAction("System Voice", icon: "mic", state: selection == .systemVoice ? .on : .off) { [weak self] in
                     KeyboardPreferences.setTranscriptionAccountID(nil)
                     self?.refreshUI()
                 }
-                let services = accounts.filter(\.provider.canTranscribe).map { account in
+                let others = accounts.filter { $0.provider.canTranscribe && $0.provider != .chatGPT }
+                let services = chatGPTAccounts(among: accounts) + others.filter { $0.provider == .openRouter } + others.filter { $0.provider != .openRouter }
+                let actions = services.map { account in
                     accountAction(account, isSelected: selection == .account(account)) { [weak self] in
-                        self?.confirm(account, for: .speech) { KeyboardPreferences.setTranscriptionAccountID(account.accountID) }
+                        if account.provider == .chatGPT, selection == .account(account) {
+                            self?.signInAgainIfOver(account)
+                        } else if accounts.contains(account), !account.isFormerChatGPTSignIn {
+                            self?.confirm(account, for: .speech) { KeyboardPreferences.setTranscriptionAccountID(account.accountID) }
+                        } else {
+                            self?.signInToChatGPT(accountID: account.accountID.nilIfEmpty)
+                        }
                     }
                 }
-                return [inlineMenu([system] + services), inlineMenu([manageSubscriptionsAction()])]
+                return [inlineMenu([system] + actions), inlineMenu([manageSubscriptionsAction()])]
+            }
+
+            /// ChatGPT can always be chosen: signed out here, or for somebody without an account, that signs in first.
+            private func chatGPTAccounts(among signedIn: [KeyboardSubscriptionAccount]) -> [KeyboardSubscriptionAccount] {
+                let known = SubscriptionAccountStore.shared.accounts.value.filter { $0.provider == KeyboardSubscriptionProvider.chatGPT.rawValue }
+                guard !known.isEmpty else {
+                    return [.init(accountID: "", provider: .chatGPT, displayName: KeyboardSubscriptionProvider.chatGPT.title, accountLabel: "", region: nil, models: [])]
+                }
+                return KeyboardSubscriptionScanner.accounts(for: known.map { ($0, .chatGPT) }).map { account in
+                    signedIn.first { $0.accountID == account.accountID } ?? account
+                }
             }
 
             private func textActionMenu() -> [UIMenuElement] {
@@ -163,7 +185,7 @@
             private func accountAction(_ account: KeyboardSubscriptionAccount, isSelected: Bool, handler: @escaping () -> Void) -> UIAction {
                 UIAction(
                     title: account.displayName,
-                    subtitle: account.displayName == account.provider.title ? account.accountLabel : nil,
+                    subtitle: account.displayName == account.provider.title ? account.accountLabel.nilIfEmpty : nil,
                     image: UIImage(systemName: "sparkles"),
                     state: isSelected ? .on : .off,
                 ) { _ in handler() }
@@ -215,12 +237,13 @@
             }
 
             private func signedInAccounts() -> [KeyboardSubscriptionAccount] {
-                KeyboardSubscriptionScanner.accounts(for: SubscriptionAccountStore.shared.accounts.value.compactMap { file in
+                let signedIn: [(ManagedModelFile, KeyboardSubscriptionProvider)] = SubscriptionAccountStore.shared.accounts.value.compactMap { file in
                     guard let provider = KeyboardSubscriptionProvider(rawValue: file.provider),
-                          SubscriptionSessions.shared.state(for: file.objectId) == .signedIn
+                          sessions.state(for: file.objectId) == .signedIn
                     else { return nil }
                     return (file, provider)
-                })
+                }
+                return KeyboardSubscriptionScanner.accounts(for: signedIn, isFormerChatGPTSignIn: sessions.isFormerChatGPTSignIn)
             }
 
             /// A service that was chosen before, or by default, waits here for the person to agree. People who do not
@@ -240,6 +263,34 @@
                 }
             }
 
+            /// Nothing changes, the consent included, unless the sign-in succeeds. An older one is replaced by it.
+            private func signInToChatGPT(accountID: String?) {
+                ask(.chatGPT, for: .speech) {
+                    Task { @MainActor [weak self] in
+                        guard let self, let signedIn = await SubscriptionAccountSource.shared.signIn(to: .chatGPT, accountID: accountID, from: self) else { return }
+                        KeyboardPreferences.accept(.chatGPT, for: .speech)
+                        KeyboardPreferences.setTranscriptionAccountID(signedIn.accountID)
+                        refreshUI()
+                        confirmPendingServices()
+                    }
+                }
+            }
+
+            /// The keyboard may know that ChatGPT takes the sign-in no longer when the app does not yet. A renewal tells.
+            private func signInAgainIfOver(_ account: KeyboardSubscriptionAccount) {
+                Task { @MainActor [weak self, sessions] in
+                    do {
+                        let token = try await sessions.accessToken(for: account.accountID)
+                        _ = try await sessions.accessToken(for: account.accountID, replacing: token)
+                    } catch SubscriptionError.signInExpired, SubscriptionError.signInRequired {
+                        guard let self, viewIfLoaded?.window != nil else { return }
+                        signInToChatGPT(accountID: account.accountID)
+                    } catch {
+                        // Without an answer the sign-in may be as good as before.
+                    }
+                }
+            }
+
             /// Asks once per service and purpose, then runs `choose`.
             private func confirm(
                 _ account: KeyboardSubscriptionAccount,
@@ -252,8 +303,23 @@
                     self?.refreshUI()
                     self?.confirmPendingServices()
                 }
-                guard !KeyboardPreferences.hasAccepted(account.provider, for: purpose) else { return finish(choose) }
-                let service = account.provider.title
+                ask(account.provider, for: purpose, onCancel: { finish(onCancel) }) {
+                    finish {
+                        KeyboardPreferences.accept(account.provider, for: purpose)
+                        choose()
+                    }
+                }
+            }
+
+            /// Runs `onContinue` at once for a service the person agreed to before.
+            private func ask(
+                _ provider: KeyboardSubscriptionProvider,
+                for purpose: KeyboardPreferences.Purpose,
+                onCancel: @escaping () -> Void = {},
+                onContinue: @escaping () -> Void,
+            ) {
+                guard !KeyboardPreferences.hasAccepted(provider, for: purpose) else { return onContinue() }
+                let service = provider.title
                 let alert = AlertViewController(
                     title: purpose == .speech ? "Send Recordings to \(service)" : "Send Text to \(service)",
                     message: purpose == .speech
@@ -261,15 +327,10 @@
                         : "When you tap Tidy or Translate, that text is sent to \(service).",
                 ) { context in
                     context.addAction(title: "Cancel") {
-                        context.dispose { finish(onCancel) }
+                        context.dispose { onCancel() }
                     }
                     context.addAction(title: "Continue", attribute: .accent) {
-                        context.dispose {
-                            finish {
-                                KeyboardPreferences.accept(account.provider, for: purpose)
-                                choose()
-                            }
-                        }
+                        context.dispose { onContinue() }
                     }
                 }
                 presentOnTop(alert, animated: true)

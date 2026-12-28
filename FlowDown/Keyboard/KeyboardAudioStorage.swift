@@ -184,6 +184,26 @@ final class KeyboardWAVRecorder: @unchecked Sendable {
         }
     }
 
+    /// The recording with silence after it, when it is shorter than the second ChatGPT needs, else nil. A recording made in
+    /// FlowDown has other parts of the header before its samples.
+    static func filledToOneSecond(_ recording: URL) throws -> Data? {
+        let wav = try Data(contentsOf: recording, options: .mappedIfSafe)
+        func size(at offset: Int) -> Int {
+            wav[offset ..< offset + 4].reversed().reduce(0) { $0 << 8 | Int($1) }
+        }
+        var chunk = 12
+        while chunk + 8 <= wav.count, wav[chunk ..< chunk + 4] != Data("data".utf8) {
+            chunk += 8 + size(at: chunk + 4)
+            chunk += chunk % 2
+        }
+        guard chunk + 8 <= wav.count else { return nil }
+        // To the end of the file: the header of an interrupted recording is behind.
+        let samples = wav[(chunk + 8)...]
+        let second = Int(sampleRate) * Int(channelCount) * Int(bitsPerSample / 8)
+        guard samples.count < second else { return nil }
+        return makeHeader(dataByteCount: UInt32(second)) + samples + Data(count: second - samples.count)
+    }
+
     /// Computes normalized RMS amplitude in `0...1` for a 16-bit signed little-endian PCM buffer.
     static func normalizedLevel(forPCM16 data: Data) -> Float {
         let sampleCount = data.count / MemoryLayout<Int16>.size

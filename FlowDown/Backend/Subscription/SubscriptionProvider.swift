@@ -70,7 +70,7 @@ enum SubscriptionProvider: String, CaseIterable, Sendable {
     /// Backed by `kwwk`'s native OAuth/protocol providers rather than FlowDown's standalone OpenAI-wire clients.
     var isKWWKNative: Bool {
         switch self {
-        case .chatGPT, .openRouter, .openCodeGo: false
+        case .openRouter, .openCodeGo: false
         default: true
         }
     }
@@ -175,7 +175,7 @@ enum SubscriptionProvider: String, CaseIterable, Sendable {
         let region = account?.region.flatMap(SubscriptionRegion.init(rawValue:)) ?? .defaultRegion
         switch self {
         case .chatGPT:
-            return URL(string: "https://chatgpt.com/settings/usage")!
+            return URL(string: "https://chatgpt.com/codex/settings/usage")!
         case .claude:
             return URL(string: "https://claude.ai/settings/usage")!
         case .githubCopilot:
@@ -229,7 +229,7 @@ enum SubscriptionProvider: String, CaseIterable, Sendable {
 
     func consoleHostDisplay(region: SubscriptionRegion? = nil) -> String {
         switch self {
-        case .chatGPT: "chatgpt.com/settings/usage"
+        case .chatGPT: "chatgpt.com/codex/settings/usage"
         case .openRouter: "openrouter.ai/settings/keys"
         case .kimiCode: (region ?? .defaultRegion).consoleHostDisplay
         case .openCodeGo, .openCodeZen: "opencode.ai/console"

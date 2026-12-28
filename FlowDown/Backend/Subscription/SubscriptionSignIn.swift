@@ -34,7 +34,6 @@ final class SubscriptionSignIn: @unchecked Sendable {
         _ client: any HTTPClient,
     ) async throws -> OAuthCredentials
 
-    static let callbackPath = "/auth/callback"
     static let openRouterCallbackPath = "/callback"
     /// Never opens this app: the browser window closes on its own as soon as it is sent there.
     static let callbackScheme = "flowdown-sign-in"
@@ -98,17 +97,6 @@ final class SubscriptionSignIn: @unchecked Sendable {
     ) async throws -> Outcome {
         do {
             switch provider {
-            case .chatGPT:
-                let (accountID, account) = try await withTimeLimit(timeLimit, orThrow: SubscriptionError.signInTimedOut) { [self] in
-                    try await signInAndKeepChatGPT(purpose)
-                }
-                // Signed in from here on, whatever comes of the list.
-                do {
-                    return try await Outcome(accountID: accountID, account: account, models: .success(sessions.modelList(for: accountID, provider: .chatGPT, account: account)))
-                } catch {
-                    Logger.network.errorFile("[Subscription] no model list after signing in: \(error.logCode)")
-                    return Outcome(accountID: accountID, account: account, models: .failure(error))
-                }
             case .openRouter:
                 let (accountID, account) = try await withTimeLimit(timeLimit, orThrow: SubscriptionError.signInTimedOut) { [self] in
                     try await signInAndKeepOpenRouter(purpose)
@@ -124,6 +112,7 @@ final class SubscriptionSignIn: @unchecked Sendable {
                 if provider == .githubCopilot {
                     await KWWKSubscriptionCatalog.enableCopilotModelsIfNeeded(credentials: credentials, client: sessions.kwwkHTTPClient)
                 }
+                // Signed in from here on, whatever comes of the list.
                 do {
                     let catalog = try await sessions.modelList(for: accountID, provider: provider, account: account)
                     let initial = provider.usesOnDemandCatalog
@@ -189,16 +178,21 @@ final class SubscriptionSignIn: @unchecked Sendable {
             },
         )
         let kimiIdentity = provider == .kimiCode ? KWWKSubscriptionCatalog.kimiDeviceIdentity(hostID: hostID) : nil
+        let client = sessions.namedClient(sessions.kwwkHTTPClient, for: provider)
 
         let credentials: OAuthCredentials = if provider == .kiro, kwwkLoginIsDefault {
-            try await withBackgroundTime { [client = sessions.kwwkHTTPClient] in
+            try await withBackgroundTime {
                 let kiroListener = KWWKKiroLoopbackListener()
                 activeKiro.withLock { $0 = kiroListener }
                 return try await OAuthLogin.loginKiro(callbacks: callbacks, client: client, listener: kiroListener)
             }
         } else {
-            try await withBackgroundTime { [kwwkLogin, client = sessions.kwwkHTTPClient] in
-                try await kwwkLogin(storeID, callbacks, kimiIdentity, client)
+            try await withBackgroundTime { [kwwkLogin] in
+                do {
+                    return try await kwwkLogin(storeID, callbacks, kimiIdentity, client)
+                } catch OAuthLoginError.cancelled where provider == .chatGPT && activeLoopback.withLock({ $0?.isMissingCodexEntitlement }) == true {
+                    throw SubscriptionError.notAllowed(provider)
+                }
             }
         }
 
@@ -207,8 +201,12 @@ final class SubscriptionSignIn: @unchecked Sendable {
             storeID: storeID,
             region: resolvedRegion,
             credentials: credentials,
-            client: sessions.kwwkHTTPClient,
+            client: client,
         )
+        // Only by the address: the ids of older sign-ins are others for the same person. Without one nobody can tell.
+        if provider == .chatGPT, let email = known?.email.nilIfEmpty, !account.email.isEmpty, email.lowercased() != account.email.lowercased() {
+            throw SubscriptionError.otherAccount(.chatGPT, email: email)
+        }
         if let known, account.email.isEmpty {
             account.email = known.email
         }
@@ -219,8 +217,8 @@ final class SubscriptionSignIn: @unchecked Sendable {
         case let .again(accountID, _): accountID
         }
         try Task.checkCancellation()
-        try sessions.adopt(
-            SubscriptionCredential(kwwk: credentials, provider: provider, storeID: storeID, subject: account.subject),
+        try await sessions.replace(
+            with: SubscriptionCredential(kwwk: credentials, provider: provider, storeID: storeID, subject: account.subject),
             for: accountID,
         )
         return (accountID, account, storeID, credentials)
@@ -238,39 +236,6 @@ final class SubscriptionSignIn: @unchecked Sendable {
             kimiIdentity: kimiIdentity,
             client: client,
         )
-    }
-
-    private func signInAndKeepChatGPT(_ purpose: Purpose) async throws -> (String, ManagedModelFile.Account) {
-        // Before the person does anything: without a Keychain there is no point in it.
-        let hostID = try sessions.hostIDForSignIn()
-        var known: ManagedModelFile.Account?
-        var hint: String?
-        if case let .again(accountID, account) = purpose {
-            known = account
-            hint = sessions.idTokenHint(for: accountID)
-        }
-
-        var grant = try await authorizeChatGPT(clientID: known?.clientID, hostID: hostID, idTokenHint: hint, loginHint: known?.email.nilIfEmpty)
-        let redeemed: (ChatGPTOAuthClient.Tokens, ChatGPTIdentityToken)
-        do { redeemed = try await redeemChatGPT(grant) } catch let refusal as ChatGPTOAuthClient.Refusal where refusal.code == "invalid_grant" {
-            // The code is worth nothing, but the client was given out with it: once more, without a second registration.
-            grant = try await authorizeChatGPT(clientID: grant.clientID, hostID: hostID, idTokenHint: hint, loginHint: known?.email.nilIfEmpty)
-            redeemed = try await redeemChatGPT(grant)
-        }
-        let (tokens, identity) = redeemed
-
-        if let known, identity.subject != known.subject { throw SubscriptionError.otherAccount(.chatGPT, email: known.email) }
-        guard tokens.scopes?.contains(ChatGPTOAuthClient.planScope) == true else { throw SubscriptionError.notAllowed(.chatGPT) }
-
-        let account = ManagedModelFile.Account(subject: identity.subject, email: identity.email ?? known?.email ?? "", clientID: grant.clientID)
-        try Task.checkCancellation()
-        let accountID = switch purpose {
-        case let .newAccount(chooseID): try await chooseID(account)
-        case let .again(accountID, _): accountID
-        }
-        try Task.checkCancellation()
-        try sessions.adopt(SubscriptionCredential(tokens, clientID: grant.clientID, subject: identity.subject), for: accountID)
-        return (accountID, account)
     }
 
     private func signInAndKeepOpenRouter(_ purpose: Purpose) async throws -> (String, ManagedModelFile.Account) {
@@ -330,60 +295,6 @@ final class SubscriptionSignIn: @unchecked Sendable {
     }
 
     // MARK: Steps
-
-    private struct Grant {
-        var code, clientID, redirectURI, verifier, nonce: String
-    }
-
-    private func authorizeChatGPT(clientID: String?, hostID: String, idTokenHint: String?, loginHint: String?) async throws -> Grant {
-        let state = PKCE.makeVerifier(length: 43), nonce = PKCE.makeVerifier(length: 43), verifier = PKCE.makeVerifier()
-        let listener = LoopbackCallbackListener(path: Self.callbackPath, nextPage: URL(string: "\(Self.callbackScheme)://done")!) {
-            Self.query(of: $0)["state"] == state
-        }
-        defer { listener.stop() }
-        let port = try await listener.listen()
-        didStartListening?(listener)
-        let redirectURI = "http://127.0.0.1:\(port)\(Self.callbackPath)"
-        let page = try sessions.client.authorizationURL(.init(
-            clientID: clientID, hostID: hostID, redirectURI: redirectURI, state: state, nonce: nonce,
-            codeChallenge: PKCE.makeChallenge(from: verifier), idTokenHint: idTokenHint, loginHint: loginHint,
-        ))
-        let answer = Self.query(of: try await callback(on: listener, showing: page))
-
-        if let issuer = answer["iss"], issuer != sessions.client.endpoints.issuer { throw SubscriptionError.signInFailed("issuer") }
-        if let error = answer["error"] {
-            throw error == "access_denied" ? SubscriptionError.notAllowed(.chatGPT) : .signInFailed(ChatGPTOAuthClient.code(error) ?? "error")
-        }
-        let issued = answer["client_id"]?.nilIfEmpty
-        if let clientID, let issued, issued != clientID { throw SubscriptionError.signInFailed("another client_id") }
-        guard let clientID = clientID ?? issued, clientID != ChatGPTOAuthClient.registeringClientID else { throw SubscriptionError.signInFailed("no client_id") }
-        guard let code = answer["code"]?.nilIfEmpty else { throw SubscriptionError.signInFailed("no code") }
-        return Grant(code: code, clientID: clientID, redirectURI: redirectURI, verifier: verifier, nonce: nonce)
-    }
-
-    /// The tokens for the code, and who they belong to.
-    private func redeemChatGPT(_ grant: Grant) async throws -> (ChatGPTOAuthClient.Tokens, ChatGPTIdentityToken) {
-        try await withBackgroundTime { [client = sessions.client] in
-            let tokens = try await client.exchange(code: grant.code, verifier: grant.verifier, redirectURI: grant.redirectURI, clientID: grant.clientID)
-            return try await (tokens, Self.identity(in: tokens, of: grant, client: client))
-        }
-    }
-
-    private static func identity(in tokens: ChatGPTOAuthClient.Tokens, of grant: Grant, client: ChatGPTOAuthClient) async throws -> ChatGPTIdentityToken {
-        guard let token = tokens.id else { throw SubscriptionError.signInFailed("no ID token") }
-        func verified() async throws -> ChatGPTIdentityToken {
-            try await ChatGPTIdentityToken(
-                verifying: token, keys: client.signingKeys(), issuer: client.endpoints.issuer,
-                clientID: grant.clientID, nonce: grant.nonce, now: tokens.receivedAt,
-            )
-        }
-        do {
-            // Signed with a key that is newer than the list: the next one has it.
-            do { return try await verified() } catch ChatGPTIdentityToken.Failure.key { return try await verified() }
-        } catch let failure as ChatGPTIdentityToken.Failure {
-            throw SubscriptionError.signInFailed("ID token: \(failure.rawValue)")
-        }
-    }
 
     /// Shows the page and waits for the callback that ends it. Both the page and what listens for it are gone afterwards.
     private func callback(on listener: LoopbackCallbackListener, showing page: URL) async throws -> URL {
@@ -450,17 +361,29 @@ final class SubscriptionSignIn: @unchecked Sendable {
             switch error {
             case .cancelled: SubscriptionError.cancelled
             case .timedOut: SubscriptionError.signInTimedOut
+            case let .denied(reason) where provider == .chatGPT: failure(reason, of: provider)
             case let .denied(reason): SubscriptionError.signInFailed(reason)
             }
         case let error as OAuthError:
             switch error {
             case .transport: SubscriptionError.temporarilyUnavailable(provider)
-            case let .invalidResponse(detail), let .refreshFailed(detail): SubscriptionError.signInFailed(detail)
-            default: SubscriptionError.signInFailed(error.localizedDescription)
+            case let .invalidResponse(detail), let .refreshFailed(detail): failure(detail, of: provider)
+            default: failure(error.localizedDescription, of: provider)
             }
-        case let refusal as ChatGPTOAuthClient.Refusal:
-            refusal.isTemporary ? SubscriptionError.temporarilyUnavailable(provider) : SubscriptionError.signInFailed(refusal.reason)
+        case let error as OAuthRefreshError: failure(error.localizedDescription, of: provider)
         default: error
         }
+    }
+
+    /// `kwwk` writes "codex exchange 400: " and then the whole answer, which can have a token in it. Only the status and the
+    /// code of the answer are kept, or without a status the words before it.
+    private static func failure(_ text: String, of provider: SubscriptionProvider) -> SubscriptionError {
+        if let match = text.firstMatch(of: #/[ (]([45]\d\d)\)?(?:: |$)/#), let status = Int(match.1) {
+            let refusal = ChatGPTOAuthClient.Refusal(status: status, body: Data(text[match.range.upperBound...].utf8))
+            return refusal.isTemporary ? .temporarilyUnavailable(provider) : .signInFailed(refusal.reason)
+        }
+        let words = text.components(separatedBy: ": ")[0]
+        // No word of `kwwk`'s own is as long as a token.
+        return .signInFailed(words.split(separator: " ").contains { $0.count > 40 } ? "unexpected answer" : words)
     }
 }

@@ -299,9 +299,7 @@ final class TranslationProviderModel: ObservableObject {
             let sessionID = UUID().uuidString.lowercased()
             let tokens = subscriptionTokens ?? SubscriptionSessions.shared
             let client = httpClient ?? SubscriptionRequestClient.httpClient
-            let usesKWWKNative = sub.provider.isKWWKNative
-                && !(sub.provider == .kimiCode && !tokens.hasKWWKCredentials(for: sub.accountID))
-            if usesKWWKNative {
+            if tokens.usesKWWK(for: sub.accountID, provider: sub.provider) {
                 let kwwkModel = KWWKSubscriptionCatalog.kwwkModel(
                     identifier: sub.modelIdentifier,
                     provider: sub.provider,

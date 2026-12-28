@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 protocol KeyboardTranscribing: Sendable {
     /// The words exactly as they were said. The recording stays where it is.
@@ -14,6 +15,8 @@ final class KeyboardTranscriptionService: KeyboardTranscribing, @unchecked Senda
     static let openRouterModel = "openai/gpt-transcribe"
     static let googlePrompt =
         "Transcribe the audio verbatim in the language or languages spoken. Keep every word, including mixed languages. Add punctuation only. Do not translate, summarize, rephrase, or answer. Output only the transcript. If there is no speech, output nothing."
+
+    private static let log = os.Logger(subsystem: "wiki.qaq.flow.keyboard", category: "Transcription")
 
     private let request: KeyboardAuthorizedRequest
     private let uploader: Uploader
@@ -41,6 +44,7 @@ final class KeyboardTranscriptionService: KeyboardTranscribing, @unchecked Senda
 
     func transcribe(_ recording: URL, using account: KeyboardSubscriptionAccount) async -> Result<String, KeyboardServiceFailure> {
         guard account.provider.canTranscribe else { return .failure(.failed) }
+        guard !account.isFormerChatGPTSignIn else { return .failure(.signInExpired) }
         let body = KeyboardUploadCopy.makeURL(in: temporaryDirectory)
         defer { try? FileManager.default.removeItem(at: body) }
         let contentType: String
@@ -48,14 +52,15 @@ final class KeyboardTranscriptionService: KeyboardTranscribing, @unchecked Senda
         do {
             contentType = switch account.provider {
             case .googleAIUltra: try Self.writeGoogleBody(recording: recording, plan: plan, to: body)
-            default: try Self.writeFormBody(recording: recording, model: Self.openRouterModel, to: body)
+            case .chatGPT: try Self.writeChatGPTBody(recording: recording, to: body)
+            default: try Self.writeFormBody(recording: recording, fields: ["model": Self.openRouterModel, "response_format": "json"], to: body)
             }
         } catch {
             return .failure(.failed)
         }
 
         return await request.run(account: account) { [uploader] credential, remaining in
-            guard let token = credential.tokens?.access, !token.isEmpty else { return .failure(.signInExpired) }
+            guard let token = credential.tokens?.access, !token.isEmpty, !credential.isFormerChatGPTSignIn else { return .failure(.signInExpired) }
             var request = URLRequest(url: Self.endpoint(for: account, plan: plan, credential: credential))
             request.httpMethod = "POST"
             request.timeoutInterval = remaining
@@ -65,6 +70,12 @@ final class KeyboardTranscriptionService: KeyboardTranscribing, @unchecked Senda
             request.setValue(contentType, forHTTPHeaderField: "Content-Type")
             do {
                 let (data, http) = try await uploader(request, body)
+                if account.provider == .chatGPT {
+                    // Set by the bot check in front of ChatGPT, whatever the status is.
+                    let isMitigated = http.value(forHTTPHeaderField: "cf-mitigated") != nil
+                    Self.log.notice("ChatGPT answered \(http.statusCode, privacy: .public), cf-mitigated: \(isMitigated, privacy: .public)")
+                    if isMitigated || http.statusCode == 403 { return .failure(.refused) }
+                }
                 guard (200 ..< 300).contains(http.statusCode) else {
                     return .failure(KeyboardTextActionService.classify(statusCode: http.statusCode, body: data, provider: account.provider))
                 }
@@ -80,9 +91,11 @@ final class KeyboardTranscriptionService: KeyboardTranscribing, @unchecked Senda
         plan: KeyboardExecutionPlan,
         credential: KeyboardStoredCredential,
     ) -> URL {
-        account.provider == .openRouter
-            ? URL(string: "https://openrouter.ai/api/v1/audio/transcriptions")!
-            : KeyboardTextActionService.endpointURL(for: plan, account: account, credential: credential)
+        switch account.provider {
+        case .chatGPT: URL(string: "https://chatgpt.com/backend-api/transcribe")!
+        case .openRouter: URL(string: "https://openrouter.ai/api/v1/audio/transcriptions")!
+        default: KeyboardTextActionService.endpointURL(for: plan, account: account, credential: credential)
+        }
     }
 
     private static func transcript(in data: Data, wire: KeyboardExecutionPlan.WireProtocol) -> Result<String, KeyboardServiceFailure> {
@@ -105,9 +118,21 @@ final class KeyboardTranscriptionService: KeyboardTranscribing, @unchecked Senda
 
     // MARK: - Request bodies
 
-    private static func writeFormBody(recording: URL, model: String, to file: URL) throws -> String {
+    /// ChatGPT finds the model and the language itself.
+    private static func writeChatGPTBody(recording: URL, to file: URL) throws -> String {
+        guard let filled = try KeyboardWAVRecorder.filledToOneSecond(recording) else {
+            return try writeFormBody(recording: recording, fields: [:], to: file)
+        }
+        // Has the name of `file`, so `KeyboardUploadCopy` finds it as well when it is left behind.
+        let copy = file.appendingPathExtension("wav")
+        defer { try? FileManager.default.removeItem(at: copy) }
+        try filled.write(to: copy)
+        return try writeFormBody(recording: copy, fields: [:], to: file)
+    }
+
+    private static func writeFormBody(recording: URL, fields: [String: String], to file: URL) throws -> String {
         let boundary = "FlowDown-\(UUID().uuidString)"
-        let fields = ["model": model, "response_format": "json"].sorted { $0.key < $1.key }.map { name, value in
+        let fields = fields.sorted { $0.key < $1.key }.map { name, value in
             "--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n"
         }.joined()
         let head = fields + "--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"recording.wav\"\r\nContent-Type: audio/wav\r\n\r\n"

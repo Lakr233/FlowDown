@@ -150,6 +150,7 @@
             case "offline": snapshot.state = .retry(.offline)
             case "failed": snapshot.state = .retry(.failed)
             case "expired": snapshot.state = .retry(.signInExpired)
+            case "refused": snapshot.state = .retry(.refused)
             case "unfinished": snapshot.state = .unfinished
             case "transcript": snapshot.state = .transcript
             case "choose-model":

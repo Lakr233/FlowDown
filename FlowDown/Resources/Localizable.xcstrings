@@ -6463,6 +6463,58 @@
         }
       }
     },
+    "ChatGPT refused the request. Switch to System Voice in Settings." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ChatGPT refused the request. Switch to System Voice in Settings."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ChatGPT hat die Anfrage abgelehnt. Wechsle in den Einstellungen zur Systemspracherkennung."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ChatGPT rechazó la solicitud. Cambia al reconocimiento de voz del sistema en los ajustes."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ChatGPT a refusé la demande. Passez à la reconnaissance vocale du système dans les réglages."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ChatGPTがリクエストを拒否しました。設定でシステムの音声認識に切り替えてください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ChatGPT가 요청을 거부했습니다. 설정에서 시스템 음성 인식으로 바꾸세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ChatGPT 拒绝了请求，请在设置中改用系统语音"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ChatGPT 拒絕了要求，請在設定中改用系統語音"
+          }
+        }
+      }
+    },
     "Check" : {
       "localizations" : {
         "de" : {
@@ -84449,58 +84501,6 @@
         }
       }
     },
-    "Review your plan or this app's limit in %@ settings." : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Review your plan or this app's limit in %@ settings."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "请在 %@ 设置中查看套餐用量或此应用的限额。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "請在 %@ 設定中檢視方案用量或此 App 的限額。"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ の設定で、プランの使用量またはこのアプリの上限を確認してください。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ 설정에서 요금제 사용량 또는 이 앱의 한도를 확인하세요."
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Prüfe dein Abo oder das Limit dieser App in den %@-Einstellungen."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Revisa tu plan o el límite de esta app en los ajustes de %@."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Vérifiez votre forfait ou la limite de cette app dans les réglages de %@."
-          }
-        }
-      }
-    },
     "%@ is temporarily unavailable. Try again later." : {
       "localizations" : {
         "en" : {
@@ -85277,58 +85277,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Gérer l’utilisation"
-          }
-        }
-      }
-    },
-    "View your usage or adjust FlowDown's limit in %@ settings." : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "View your usage or adjust FlowDown's limit in %@ settings."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "在 %@ 设置中查看用量，或调整浮望的限额。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "在 %@ 設定中檢視用量，或調整浮望的限額。"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ の設定で使用量を確認したり、FlowDown の上限を調整したりできます。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ 설정에서 사용량을 확인하거나 FlowDown의 한도를 조정합니다."
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Sieh dir die Nutzung in den %@-Einstellungen an oder passe das Limit für FlowDown an."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Consulta el uso o ajusta el límite de FlowDown en los ajustes de %@."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Consultez l’utilisation ou ajustez la limite de FlowDown dans les réglages de %@."
           }
         }
       }
