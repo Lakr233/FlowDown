@@ -495,9 +495,8 @@ struct WrittenFileCardTests {
     }
 
     @Test
-    func `saving a card elsewhere keeps no copy in Exports`() throws {
-        let exporter = try #require(MessageMenuExecutor.exporter(for: Self.file("page.html", "<p>")))
-        #expect(!exporter.savesPublicCopy(mode: .file) && !exporter.savesPublicCopy(mode: .text))
+    func `saving a card elsewhere keeps its name and type`() throws {
+        #expect(MessageMenuExecutor.exporter(for: Self.file("page.html", "<p>")) != nil)
         let file = try #require(MessageMenuExecutor.exportFile(for: Self.file("page.html", "<p>")))
         #expect(file.data == Data("<p>".utf8) && file.name == "page.html" && file.pathExtension == "html")
         #expect(MessageMenuExecutor.exportFile(for: Self.file("Makefile", "all:"))?.pathExtension == "", "not Makefile.txt")

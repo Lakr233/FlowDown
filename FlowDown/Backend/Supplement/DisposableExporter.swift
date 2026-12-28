@@ -10,24 +10,18 @@ final class DisposableExporter: NSObject {
     private let items: [URL]
     private let cleanupTargets: [URL]
     private let title: String?
-    /// Whether an export (`.file`) also keeps a copy in Exports (`PublicFolder`: the Files app on iPhone and iPad,
-    /// iCloud Drive on a Mac). Off for local model packages, which are too large (often gigabytes) to
-    /// duplicate on the device or put into the user's iCloud storage unasked.
-    let keepsPublicCopy: Bool
 
-    init(deletableItem: URL, title: String.LocalizationValue? = nil, keepsPublicCopy: Bool = true) {
+    init(deletableItem: URL, title: String.LocalizationValue? = nil) {
         items = [deletableItem]
         cleanupTargets = [deletableItem]
         self.title = title.map { String(localized: $0) }
-        self.keepsPublicCopy = keepsPublicCopy
         super.init()
     }
 
-    init(deletableItems: [URL], cleanupURLs: [URL]? = nil, title: String.LocalizationValue? = nil, keepsPublicCopy: Bool = true) {
+    init(deletableItems: [URL], cleanupURLs: [URL]? = nil, title: String.LocalizationValue? = nil) {
         items = deletableItems
         cleanupTargets = cleanupURLs ?? deletableItems
         self.title = title.map { String(localized: $0) }
-        self.keepsPublicCopy = keepsPublicCopy
         super.init()
     }
 
@@ -36,18 +30,16 @@ final class DisposableExporter: NSObject {
         name: String = UUID().uuidString,
         pathExtension: String,
         title: String.LocalizationValue? = nil,
-        keepsPublicCopy: Bool = true,
     ) {
         let tempURL = disposableResourcesDir.appendingPathComponent(name).appendingPathExtension(pathExtension)
         try? FileManager.default.createDirectory(at: disposableResourcesDir, withIntermediateDirectories: true)
         try? data.write(to: tempURL)
-        self.init(deletableItem: tempURL, title: title, keepsPublicCopy: keepsPublicCopy)
+        self.init(deletableItem: tempURL, title: title)
     }
 
     static func make(
         files: [(data: Data, name: String, pathExtension: String)],
         title: String.LocalizationValue? = nil,
-        keepsPublicCopy: Bool = true,
     ) -> DisposableExporter? {
         guard !files.isEmpty else { return nil }
         let stagingDir = disposableResourcesDir.appendingPathComponent(UUID().uuidString)
@@ -79,7 +71,7 @@ final class DisposableExporter: NSObject {
             try? FileManager.default.removeItem(at: stagingDir)
             return nil
         }
-        return DisposableExporter(deletableItems: stagedURLs, cleanupURLs: [stagingDir], title: title, keepsPublicCopy: keepsPublicCopy)
+        return DisposableExporter(deletableItems: stagedURLs, cleanupURLs: [stagingDir], title: title)
     }
 
     /// Streams a copy of an existing file on disk into a disposable staging directory without loading
@@ -88,7 +80,6 @@ final class DisposableExporter: NSObject {
         copyingFileAt sourceURL: URL,
         displayName: String,
         title: String.LocalizationValue? = nil,
-        keepsPublicCopy: Bool = true,
     ) -> DisposableExporter? {
         let stagingDir = disposableResourcesDir.appendingPathComponent(UUID().uuidString)
         guard (try? FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)) != nil else {
@@ -109,7 +100,7 @@ final class DisposableExporter: NSObject {
             try? FileManager.default.removeItem(at: stagingDir)
             return nil
         }
-        return DisposableExporter(deletableItems: [destination], cleanupURLs: [stagingDir], title: title, keepsPublicCopy: keepsPublicCopy)
+        return DisposableExporter(deletableItems: [destination], cleanupURLs: [stagingDir], title: title)
     }
 
     private enum Anchor {
@@ -133,10 +124,6 @@ final class DisposableExporter: NSObject {
         }
         guard let presenter, !items.isEmpty else { return cleanup() }
         Self.activeExporters[identifier] = self
-
-        // An export (`.file`) also keeps a copy in Exports (`PublicFolder`); a share (`.text`) does not.
-        // The share sheet below is unchanged.
-        if savesPublicCopy(mode: mode) { PublicFolder.saveExportCopies(of: items) }
 
         #if targetEnvironment(macCatalyst)
             if mode == .file {
@@ -166,11 +153,6 @@ final class DisposableExporter: NSObject {
         if !presenter.presentOnTop(activityVC, animated: true) {
             cleanup()
         }
-    }
-
-    /// Whether running in `mode` keeps a copy in the public folder's Exports: exports only, unless turned off.
-    func savesPublicCopy(mode: RunMode) -> Bool {
-        mode == .file && keepsPublicCopy
     }
 
     @MainActor

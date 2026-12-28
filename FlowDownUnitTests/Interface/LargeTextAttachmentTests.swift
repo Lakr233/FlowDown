@@ -603,7 +603,7 @@ struct LargeTextAttachmentSessionTests {
         // Exporting a `.pdf` plain-text extract stored as `.txt` must not use a `.pdf` suffix.
         let plainTextFile = staging.appendingPathComponent("manual.txt")
         try "extracted pdf text".write(to: plainTextFile, atomically: true, encoding: .utf8)
-        let exporter = try #require(DisposableExporter.make(copyingFileAt: plainTextFile, displayName: "manual.pdf", keepsPublicCopy: false))
+        let exporter = try #require(DisposableExporter.make(copyingFileAt: plainTextFile, displayName: "manual.pdf"))
         _ = exporter
         let previewName = LargeTextAttachmentProcessor.previewFileName(for: "manual.pdf")
         #expect(previewName == "manual.txt")

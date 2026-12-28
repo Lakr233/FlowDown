@@ -90,19 +90,14 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         #if !targetEnvironment(macCatalyst)
             SharedFilesDomain.register()
         #endif
-        // Exports and Generated Images, made in the background: in the Files app on iPhone and iPad, in iCloud Drive on a
-        // Mac when iCloud is there and sync is on.
         if !isRunningTests {
             ConversationManager.shared.sweepOrphanedStagedLargeTextFiles()
-            PublicFolder.prepare()
+            LeftoverFolders.removeAtLaunch()
             #if !targetEnvironment(macCatalyst)
                 Task.detached(priority: .utility) {
                     KeyboardRecoveryStore().removeExpired()
                     KeyboardUploadCopy.removeAbandoned()
                 }
-            #endif
-            #if DEBUG
-                PublicFolder.saveDebugGeneratedImageIfRequested()
             #endif
         }
         return true

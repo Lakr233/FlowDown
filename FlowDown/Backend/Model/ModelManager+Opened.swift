@@ -52,7 +52,7 @@ extension ModelManager {
 
     /// Moves a package from the inbox into `folder`, and returns its name there. It stays when that is not possible.
     static func makeVisible(_ package: URL, in folder: URL) -> String? {
-        let target = PublicFolder.uniqueURL(for: package.lastPathComponent, in: folder) { FileManager.default.fileExists(atPath: $0.path) }
+        let target = uniqueURL(for: package.lastPathComponent, in: folder) { FileManager.default.fileExists(atPath: $0.path) }
         do { try DataAreaFiles.move(package, to: target) } catch {
             Logger.model.errorFile("an opened package stays in the inbox: \(error.logCode)")
             return nil
@@ -61,6 +61,21 @@ extension ModelManager {
             SharedFilesDomain.signalChanges(inFolders: [""])
         #endif
         return target.lastPathComponent
+    }
+
+    /// `name` in `folder`, or `name 2`, `name 3`, ... (before the extension) when something is already there.
+    static func uniqueURL(for name: String, in folder: URL, exists: (URL) -> Bool) -> URL {
+        let first = folder.appendingPathComponent(name)
+        guard exists(first) else { return first }
+        let ext = (name as NSString).pathExtension
+        let base = ext.isEmpty ? name : (name as NSString).deletingPathExtension
+        var index = 2
+        while true {
+            let candidate = ext.isEmpty ? "\(base) \(index)" : "\(base) \(index).\(ext)"
+            let url = folder.appendingPathComponent(candidate)
+            if !exists(url) { return url }
+            index += 1
+        }
     }
 
     private static func path(_ url: URL) -> String { url.resolvingSymlinksInPath().path }

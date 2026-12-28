@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 
 /// Shows FlowDown's shared folder plus mapped Conversations, Cloud Models, and Local Models in the Files app.
 ///
-/// Existing shared folder items (`导出`, `生成的图片`, user files) continue to live directly at
+/// Existing shared folder items (user files) continue to live directly at
 /// `<documentStorageURL>/FlowDown/`. Mapped items are served through `<documentStorageURL>/FlowDown/.fp-mirror/`
 /// using coordinated I/O against the active data area (`iCloud` or `LocalData`) and `Models.Local/`.
 final class FileProviderExtension: NSFileProviderExtension {
