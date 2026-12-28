@@ -432,6 +432,8 @@ enum KeyboardCrossProcessLock {
 /// Coordinates cross-process refreshes via `KeyboardCrossProcessLock` and posts Darwin state notifications.
 final class KeyboardCredentialManager: @unchecked Sendable {
     typealias HTTPExecutor = @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
+    /// Runs a block that keeps the process awake until it returns, and once more with `true` when the time is up.
+    typealias BackgroundActivity = @Sendable (@escaping @Sendable (_ isExpired: Bool) -> Void) -> Void
 
     private static let expiryMarginMs: Int64 = 5 * 60 * 1000
     private static let formAllowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
@@ -440,20 +442,25 @@ final class KeyboardCredentialManager: @unchecked Sendable {
     let lockDirectory: URL?
     let httpExecutor: HTTPExecutor
     let onStatePersisted: @Sendable () -> Void
+    private let backgroundActivity: BackgroundActivity
 
     init(
         store: any KeyboardCredentialStoring = KeyboardKeychainCredentialStore.shared,
         lockDirectory: URL? = AppGroup.sharedSubscriptionLocksURL,
         httpExecutor: HTTPExecutor? = nil,
         onStatePersisted: (@Sendable () -> Void)? = nil,
+        backgroundActivity: @escaping BackgroundActivity = {
+            ProcessInfo.processInfo.performExpiringActivity(withReason: "wiki.qaq.flowdown.subscription", using: $0)
+        },
     ) {
         self.store = store
         self.lockDirectory = lockDirectory
+        self.backgroundActivity = backgroundActivity
         if let httpExecutor {
             self.httpExecutor = httpExecutor
         } else {
             let config = URLSessionConfiguration.ephemeral
-            config.timeoutIntervalForRequest = 8
+            config.timeoutIntervalForRequest = 12
             config.timeoutIntervalForResource = 12
             config.httpCookieAcceptPolicy = .never
             config.httpShouldSetCookies = false
@@ -504,11 +511,7 @@ final class KeyboardCredentialManager: @unchecked Sendable {
             lockTimeout = KeyboardCrossProcessLock.defaultTimeout
         }
 
-        return try await KeyboardCrossProcessLock.withAccountLock(
-            accountID: accountID,
-            directory: lockDirectory,
-            timeout: lockTimeout,
-        ) {
+        return try await holdingLock(accountID: accountID, timeout: lockTimeout, deadline: deadline) {
             if let deadline, deadline.timeIntervalSinceNow <= floor {
                 throw URLError(.timedOut)
             }
@@ -599,6 +602,54 @@ final class KeyboardCredentialManager: @unchecked Sendable {
         }
     }
 
+    /// Runs `renewal` under the lock of the account. A refresh token works only once, so a renewal that has begun goes on
+    /// until its answer is saved, and keeps the lock until then. Whoever is cancelled or reaches `deadline` just stops
+    /// waiting. Only iOS can end it: a keyboard that is suspended with the lock is killed.
+    private func holdingLock(
+        accountID: String,
+        timeout: Duration,
+        deadline: Date?,
+        renewal: @escaping @Sendable () async throws -> KeyboardStoredCredential,
+    ) async throws -> KeyboardStoredCredential {
+        try Task.checkCancellation()
+        let (answers, answer) = AsyncThrowingStream<KeyboardStoredCredential, any Error>.makeStream()
+        let hasBegun = OSAllocatedUnfairLock(initialState: false)
+        let running = DispatchGroup()
+        running.enter()
+        let work = Task { [lockDirectory] in
+            do {
+                let credential = try await KeyboardCrossProcessLock.withAccountLock(accountID: accountID, directory: lockDirectory, timeout: timeout) {
+                    hasBegun.withLock { $0 = true }
+                    try Task.checkCancellation()
+                    return try await renewal()
+                }
+                answer.yield(credential)
+                answer.finish()
+            } catch {
+                answer.finish(throwing: error)
+            }
+            running.leave()
+        }
+        backgroundActivity { isExpired in
+            // Called again when the time is up, while the first call still waits.
+            if isExpired { work.cancel() }
+            running.wait()
+        }
+        let clock = Task {
+            guard let deadline else { return }
+            try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow)))
+            answer.finish(throwing: URLError(.timedOut))
+        }
+        defer {
+            hasBegun.withLock { if !$0 { work.cancel() } }
+            clock.cancel()
+        }
+        for try await credential in answers {
+            return credential
+        }
+        throw CancellationError()
+    }
+
     /// Marks the credential expired only if the current Keychain entry still matches the rejected refresh/access token.
     /// Returns a newer credential if another login or refresh replaced it concurrently; throws `.signInRequired` if
     /// the account was signed out (never resurrecting a deleted Keychain entry).
@@ -627,37 +678,15 @@ final class KeyboardCredentialManager: @unchecked Sendable {
         return nil
     }
 
+    /// The deadline only decides whether the request is sent. Then it has the time of its session: an answer that is
+    /// never read costs the sign-in.
     private func executeRefreshRequest(
         _ request: URLRequest,
         deadline: Date?,
         minimumRemaining: TimeInterval,
     ) async throws -> (Data, HTTPURLResponse) {
-        guard let deadline else {
-            return try await httpExecutor(request)
-        }
-        let remaining = deadline.timeIntervalSinceNow
-        guard remaining > minimumRemaining else { throw URLError(.timedOut) }
-        let boundedRequest: URLRequest = {
-            var copy = request
-            copy.timeoutInterval = max(0.05, remaining)
-            return copy
-        }()
-        let timeoutNanos = UInt64(max(0.01, remaining) * 1_000_000_000)
-        let executor = httpExecutor
-        return try await withThrowingTaskGroup(of: (Data, HTTPURLResponse).self) { group in
-            group.addTask {
-                try await executor(boundedRequest)
-            }
-            group.addTask {
-                try await Task.sleep(nanoseconds: timeoutNanos)
-                throw URLError(.timedOut)
-            }
-            defer { group.cancelAll() }
-            guard let first = try await group.next() else {
-                throw URLError(.timedOut)
-            }
-            return first
-        }
+        if let deadline, deadline.timeIntervalSinceNow <= minimumRemaining { throw URLError(.timedOut) }
+        return try await httpExecutor(request)
     }
 
     // MARK: - Provider Refresh Implementations

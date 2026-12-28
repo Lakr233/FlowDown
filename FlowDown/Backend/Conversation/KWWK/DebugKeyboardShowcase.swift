@@ -20,6 +20,8 @@
             let stateName = url.pathComponents.dropFirst().first?.lowercased() ?? "ready"
             let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
             let forceCompact = components?.queryItems?.first(where: { $0.name == "compact" })?.value == "1"
+            // Narrower phones than the simulators have.
+            let width = components?.queryItems?.first(where: { $0.name == "width" })?.value.flatMap(Double.init)
 
             func topmostPresenter(from root: UIViewController) -> UIViewController {
                 var host = root
@@ -30,10 +32,12 @@
             }
 
             if let existing = activeController, existing.presentingViewController != nil {
+                existing.width = width
                 existing.apply(stateName: stateName, forceCompact: forceCompact)
                 return true
             }
             let controller = DebugKeyboardShowcaseController(initialState: stateName, forceCompact: forceCompact)
+            controller.width = width
             controller.modalPresentationStyle = .fullScreen
             activeController = controller
             topmostPresenter(from: presenter).present(controller, animated: false)
@@ -46,6 +50,13 @@
         private let composerLabel = UILabel()
         private let initialState: String
         private var forceCompact: Bool
+        private lazy var keyboardWidth = keyboardView.widthAnchor.constraint(equalToConstant: 0)
+        var width: Double? {
+            didSet {
+                keyboardWidth.constant = width ?? 0
+                keyboardWidth.isActive = width != nil
+            }
+        }
 
         init(initialState: String, forceCompact: Bool) {
             self.initialState = initialState
@@ -73,11 +84,14 @@
 
             let dockSpacer = UIView()
             dockSpacer.translatesAutoresizingMaskIntoConstraints = false
-            dockSpacer.backgroundColor = KeyboardPalette.background
+            // The gray of the system keyboard.
+            dockSpacer.backgroundColor = KeyboardPalette.dynamic(light: UIColor(white: 0.84, alpha: 1), dark: UIColor(white: 0.16, alpha: 1))
 
             keyboardView.translatesAutoresizingMaskIntoConstraints = false
-            [composerCard, keyboardView, dockSpacer].forEach(view.addSubview)
+            [composerCard, dockSpacer, keyboardView].forEach(view.addSubview)
 
+            let fullWidth = keyboardView.widthAnchor.constraint(equalTo: view.widthAnchor)
+            fullWidth.priority = .defaultHigh
             NSLayoutConstraint.activate([
                 composerCard.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
                 composerCard.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
@@ -89,11 +103,11 @@
                 composerLabel.trailingAnchor.constraint(equalTo: composerCard.trailingAnchor, constant: -14),
                 composerLabel.bottomAnchor.constraint(equalTo: composerCard.bottomAnchor, constant: -12),
 
-                keyboardView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-                keyboardView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+                keyboardView.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+                fullWidth,
                 keyboardView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
 
-                dockSpacer.topAnchor.constraint(equalTo: keyboardView.bottomAnchor),
+                dockSpacer.topAnchor.constraint(equalTo: keyboardView.topAnchor),
                 dockSpacer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
                 dockSpacer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
                 dockSpacer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
@@ -113,106 +127,41 @@
             self.forceCompact = forceCompact
             keyboardView.updateCompactHeight(forceCompact || traitCollection.verticalSizeClass == .compact)
 
-            let claude = KeyboardSubscriptionAccount(
-                accountID: "preview-claude",
-                provider: .claude,
-                displayName: "Claude",
-                accountLabel: "user@example.com",
-                region: nil,
-                models: [],
-                processingMode: .textPolish,
-            )
-            let chatGPT = KeyboardSubscriptionAccount(
-                accountID: "preview-chatgpt",
-                provider: .chatGPT,
-                displayName: "ChatGPT",
-                accountLabel: "user@example.com",
-                region: nil,
-                models: [],
-                processingMode: .textPolish,
-            )
-            let ultra = KeyboardSubscriptionAccount(
-                accountID: "preview-ultra",
-                provider: .googleAIUltra,
-                displayName: "Google AI Ultra",
-                accountLabel: "user@example.com",
-                region: nil,
-                models: [],
-                processingMode: .nativeAudio,
-            )
-            let options: [KeyboardSubscriptionOption] = [
-                .systemVoice,
-                .subscription(claude),
-                .subscription(chatGPT),
-                .subscription(ultra),
-            ]
-
-            var snap = KeyboardViewSnapshot()
-            snap.availableOptions = options
-            snap.selectedOption = .subscription(claude)
-            snap.returnKeyType = .send
-
             // Plain debug-only literals so check_translations.py never tracks debug showcase copy.
-            let sampleDraft = "Move the 3 PM voice keyboard review to 4:30 PM and remind the team to test latency on device."
-            let sampleStable = "Move the 3 PM voice keyboard review to 4:30 PM, "
-            let sampleVolatile = "and remind the team to test latency on device"
-
+            var snapshot = KeyboardViewSnapshot()
+            var hasText = false
             switch stateName {
             case "recording":
-                snap.visualState = .recording
-                snap.stableTranscript = sampleStable
-                snap.volatileTranscript = sampleVolatile
-                snap.recordingSeconds = 4
-                snap.audioLevel = 0.72
-                composerLabel.text = ""
-            case "polishing":
-                snap.visualState = .polishing
-                snap.stableTranscript = sampleDraft
-                composerLabel.text = ""
-            case "done":
-                snap.visualState = .done
-                snap.hasDocumentText = true
-                snap.lastInsertion = KeyboardLastInsertion(
-                    rawText: sampleStable + sampleVolatile,
-                    polishedText: sampleDraft,
-                    subscriptionName: "Claude",
-                    isShowingRaw: false,
-                )
-                composerLabel.text = sampleDraft
-            case "drawer":
-                snap.visualState = .ready
-                snap.isSubscriptionDrawerOpen = true
-                composerLabel.text = ""
-            case "drawer_consent", "drawer-consent", "kb_drawer_consent":
-                snap.visualState = .ready
-                snap.selectedOption = .systemVoice
-                snap.isSubscriptionDrawerOpen = true
-                snap.pendingCloudDisclosureAccount = claude
-                composerLabel.text = ""
-            case "noaccess":
-                snap.visualState = .noaccess
-                snap.selectedOption = .systemVoice
-                composerLabel.text = ""
-            case "fallback":
-                snap.visualState = .fallback
-                snap.fallbackReason = .lockdownOrUnavailable
-                composerLabel.text = ""
-            case "recover":
-                snap.visualState = .recover
-                snap.recoveryDraft = KeyboardRecoveryDraft(
-                    text: sampleDraft,
-                    createdAt: .now,
-                    source: .interruptedRecording,
-                    wavFileName: "recovery.wav",
-                )
-                composerLabel.text = ""
-            default:
-                snap.visualState = .ready
-                snap.selectedOption = .systemVoice
-                composerLabel.text = ""
+                snapshot.state = .recording
+                snapshot.recordingSeconds = 5
+                snapshot.audioLevel = 0.2
+            case "transcribing": snapshot.state = .transcribing
+            case "text":
+                snapshot.canEdit = true
+                hasText = true
+            case "working":
+                snapshot.state = .editing(.tidy)
+                snapshot.canEdit = true
+                hasText = true
+            case "edited":
+                snapshot.canEdit = true
+                snapshot.canUndo = true
+                hasText = true
+            case "offline": snapshot.state = .retry(.offline)
+            case "failed": snapshot.state = .retry(.failed)
+            case "expired": snapshot.state = .retry(.signInExpired)
+            case "unfinished": snapshot.state = .unfinished
+            case "transcript": snapshot.state = .transcript
+            case "choose-model":
+                snapshot.notice = .chooseModel
+                snapshot.canEdit = true
+                hasText = true
+            case "no-access": snapshot.state = .noFullAccess
+            case "unavailable": snapshot.state = .unavailable
+            default: break
             }
-
-            keyboardView.apply(snapshot: snap)
+            composerLabel.text = hasText ? "Meet at 3 PM tomorrow to go through the new FlowDown keyboard once more. Wang, bring the test phone." : ""
+            keyboardView.apply(snapshot: snapshot)
         }
     }
 #endif

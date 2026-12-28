@@ -14,9 +14,6 @@ enum AppGroup {
     static var sharedSubscriptionAccountsURL: URL? { path("Models", "Subscriptions") }
     static var sharedSubscriptionLocksURL: URL? { path("Locks") }
     static var sharedKeyboardDirectoryURL: URL? { path("Keyboard") }
-    static var sharedKeyboardRecoveryWAVURL: URL? { path("Keyboard", "recovery.wav") }
-    static var sharedKeyboardRecoveryTextURL: URL? { path("Keyboard", "recovery.txt") }
-    static var sharedKeyboardFallbackTranscriptURL: URL? { path("Keyboard", "fallback-transcript.json") }
     static var sharedAdditionalPromptURL: URL? { path("Prompts", "Additional.txt") }
     static var sharedPrivateCloudComputeEnabledURL: URL? { path("Models", "PrivateCloudComputeEnabled.txt") }
     static var sharedStructuredTranslationEnabledURL: URL? { path("Translation", "StructuredTranslationEnabled.txt") }

@@ -1,25 +1,32 @@
 #if !targetEnvironment(macCatalyst)
     import AVFAudio
+    import Combine
     import SnapKit
     import UIKit
 
-    /// Main-app fallback voice recording sheet launched strictly when the user explicitly taps
-    /// "Record in FlowDown" (`flowdown://keyboard/record`) inside the keyboard's fallback card.
-    /// Captures via `AVAudioEngine` + `SystemSpeechTranscriber`, optionally polishes with the
-    /// chosen subscription, saves the transcript to the shared App Group, and copies it to clipboard.
-    final class KeyboardFallbackRecordController: UIViewController {
-        private let transcriber = SystemSpeechTranscriber()
-        private let polishService = KeyboardPolishService()
+    /// Records in FlowDown when the keyboard cannot, opened from the keyboard with `flowdown://keyboard/record`. The text
+    /// goes to the clipboard and waits in the App Group for the keyboard, which inserts it.
+    final class KeyboardFallbackRecordController: UIViewController, AVAudioRecorderDelegate {
+        private enum Phase {
+            case preparing
+            case recording
+            case transcribing
+            /// The recording is still there and can be transcribed.
+            case kept
+            case finished
+        }
+
+        private let transcriber = KeyboardRecordingTranscriber()
         private let recoveryStore = KeyboardRecoveryStore()
 
-        private var audioEngine: AVAudioEngine?
-        private var latestText = ""
-        private var isRecording = false
-        private var hasStartedRecording = false
+        private var phase = Phase.preparing
+        private var recorder: AVAudioRecorder?
+        private var recordingID: Int?
         private var isClosed = false
         private var didActivateAudioSession = false
         private var startTask: Task<Void, Never>?
         private var finishTask: Task<Void, Never>?
+        private var cancellables: Set<AnyCancellable> = []
 
         private var isControllerActive: Bool {
             !isClosed && !isBeingDismissed && (presentingViewController != nil || parent != nil)
@@ -44,33 +51,56 @@
             view.tintColor = .accent
 
             setupUI()
+            observeSystem()
         }
 
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
-            guard !hasStartedRecording, !isClosed else { return }
-            hasStartedRecording = true
+            guard phase == .preparing, !isClosed else { return }
             startRecording()
         }
 
-        override func viewWillDisappear(_ animated: Bool) {
-            super.viewWillDisappear(animated)
+        /// Opened from the keyboard once more, while the page still shows the last result.
+        func recordAgainIfFinished() {
+            guard phase == .finished, isControllerActive else { return }
+            startRecording()
+        }
+
+        /// Not in `viewWillDisappear`, which also comes when a swipe down is not completed.
+        override func viewDidDisappear(_ animated: Bool) {
+            super.viewDidDisappear(animated)
             guard isBeingDismissed || isMovingFromParent else { return }
             teardownOnClose()
         }
 
         private func teardownOnClose() {
+            guard !isClosed else { return }
             isClosed = true
             startTask?.cancel()
             startTask = nil
             finishTask?.cancel()
             finishTask = nil
-            let wasRecording = isRecording
-            isRecording = false
-            stopAudioEngineOnly()
-            if wasRecording || hasStartedRecording {
-                Task { await transcriber.cancel() }
-            }
+            guard phase == .recording else { return }
+            stopRecorder()
+            // Removes a recording that is too short to hold words. Any other waits for the keyboard.
+            _ = recoveryStore.loadPending()
+        }
+
+        private func observeSystem() {
+            let center = NotificationCenter.default
+            center.publisher(for: AVAudioSession.interruptionNotification)
+                .filter { $0.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt == AVAudioSession.InterruptionType.began.rawValue }
+                .ensureMainThread()
+                .sink { [weak self] _ in self?.finishRecording() }
+                .store(in: &cancellables)
+            center.publisher(for: UIApplication.didEnterBackgroundNotification)
+                .ensureMainThread()
+                .sink { [weak self] _ in self?.keepRecording() }
+                .store(in: &cancellables)
+            center.publisher(for: UIApplication.willEnterForegroundNotification)
+                .ensureMainThread()
+                .sink { [weak self] _ in self?.closeIfTranscribedElsewhere() }
+                .store(in: &cancellables)
         }
 
         private func setupUI() {
@@ -91,7 +121,6 @@
             transcriptView.backgroundColor = .secondarySystemBackground
             transcriptView.layer.cornerRadius = 14
             transcriptView.textContainerInset = UIEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
-            transcriptView.text = String(localized: "Listening...")
 
             spinner.color = .accent
             spinner.hidesWhenStopped = true
@@ -152,145 +181,158 @@
             }
         }
 
+        private func enter(_ phase: Phase, status: String, button title: String? = nil) {
+            self.phase = phase
+            isModalInPresentation = phase == .recording || phase == .transcribing
+            if phase == .transcribing { spinner.startAnimating() } else { spinner.stopAnimating() }
+            transcriptView.text = phase == .recording ? String(localized: "Listening...") : nil
+            statusLabel.text = status
+            if let title { actionButton.configuration?.title = title }
+            actionButton.isEnabled = phase != .transcribing
+        }
+
         private func startRecording() {
-            guard !isRecording, !isClosed else { return }
-            isRecording = true
-            latestText = ""
-            statusLabel.text = String(localized: "Recording...")
+            enter(.recording, status: String(localized: "Recording..."), button: String(localized: "Stop and Save"))
 
             startTask = Task { @MainActor [weak self] in
-                guard let self else { return }
                 let granted = await AVAudioApplication.requestRecordPermission()
-                guard !Task.isCancelled, self.isRecording, self.isControllerActive else {
-                    self.isRecording = false
-                    return
-                }
+                guard let self, !Task.isCancelled, isControllerActive else { return }
                 guard granted else {
-                    self.isRecording = false
-                    self.statusLabel.text = String(localized: "Microphone is not authorized.")
-                    self.actionButton.isEnabled = false
-                    return
+                    return enter(.finished, status: String(localized: "Microphone is not authorized."), button: String(localized: "Done"))
                 }
                 do {
-                    let audioSession = AVAudioSession.sharedInstance()
-                    try audioSession.setCategory(.record, mode: .measurement, options: .duckOthers)
-                    try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
-                    self.didActivateAudioSession = true
-
-                    try await self.transcriber.start(locale: SystemSpeechTranscriber.preferredSpeechLocale()) { [weak self] update in
-                        Task { @MainActor [weak self] in
-                            guard let self, self.isRecording, self.isControllerActive else { return }
-                            self.latestText = update.fullText
-                            self.transcriptView.text = update.fullText.isEmpty ? String(localized: "Listening...") : update.fullText
-                        }
-                    }
-
-                    guard !Task.isCancelled, self.isRecording, self.isControllerActive else {
-                        self.isRecording = false
-                        self.stopAudioEngineOnly()
-                        await self.transcriber.cancel()
-                        return
-                    }
-
-                    let engine = AVAudioEngine()
-                    let inputFormat = engine.inputNode.outputFormat(forBus: 0)
-                    guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
-                        self.isRecording = false
-                        self.stopAudioEngineOnly()
-                        await self.transcriber.cancel()
-                        throw SystemSpeechError.recognizerUnavailable
-                    }
-                    engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
-                        self?.transcriber.appendAudioBuffer(buffer)
-                    }
-                    self.audioEngine = engine
-                    engine.prepare()
-                    try engine.start()
-                } catch is CancellationError {
-                    self.isRecording = false
-                    self.stopAudioEngineOnly()
-                    await self.transcriber.cancel()
+                    try startRecorder()
                 } catch {
-                    self.isRecording = false
-                    self.stopAudioEngineOnly()
-                    await self.transcriber.cancel()
-                    if self.isControllerActive {
-                        self.statusLabel.text = error.localizedDescription
-                    }
+                    stopRecorder()
+                    enter(.finished, status: error.localizedDescription, button: String(localized: "Done"))
                 }
             }
+        }
+
+        private func startRecorder() throws {
+            guard let url = recoveryStore.recordingURL else { throw CocoaError(.fileNoSuchFile) }
+            recoveryStore.clear()
+            try AppGroup.ensureDirectoryExcludedFromBackup(url.deletingLastPathComponent())
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.record, mode: .measurement, options: .duckOthers)
+            try session.setActive(true, options: .notifyOthersOnDeactivation)
+            didActivateAudioSession = true
+            let recorder = try AVAudioRecorder(url: url, settings: [
+                AVFormatIDKey: kAudioFormatLinearPCM,
+                AVSampleRateKey: Double(KeyboardWAVRecorder.sampleRate),
+                AVNumberOfChannelsKey: Int(KeyboardWAVRecorder.channelCount),
+                AVLinearPCMBitDepthKey: Int(KeyboardWAVRecorder.bitsPerSample),
+            ])
+            recorder.delegate = self
+            self.recorder = recorder
+            guard recorder.record(forDuration: KeyboardWAVRecorder.maxDurationSeconds) else { throw CocoaError(.fileWriteUnknown) }
+        }
+
+        /// The five minutes are over, or the file can no longer be written.
+        nonisolated func audioRecorderDidFinishRecording(_: AVAudioRecorder, successfully _: Bool) {
+            Task { @MainActor [weak self] in self?.finishRecording() }
+        }
+
+        nonisolated func audioRecorderEncodeErrorDidOccur(_: AVAudioRecorder, error _: Error?) {
+            Task { @MainActor [weak self] in self?.finishRecording() }
         }
 
         @objc private func handlePrimaryAction() {
-            guard isRecording else {
-                teardownOnClose()
-                dismiss(animated: true)
-                return
+            switch phase {
+            case .recording: finishRecording()
+            case .kept: transcribe()
+            case .transcribing: break
+            case .preparing, .finished: handleClose()
             }
-            isRecording = false
-            startTask?.cancel()
-            startTask = nil
-            actionButton.isEnabled = false
-            stopAudioEngineOnly()
-            spinner.startAnimating()
-            statusLabel.text = String(localized: "Processing speech...")
+        }
+
+        /// Whatever ends the recording first is the only one that gets through.
+        private func finishRecording() {
+            guard phase == .recording, recorder != nil else { return }
+            stopRecorder()
+            transcribe()
+        }
+
+        /// FlowDown cannot record in the background, and the file is only complete once the recorder has stopped.
+        private func keepRecording() {
+            guard phase == .recording, recorder != nil else { return }
+            stopRecorder()
+            guard case .recording = recoveryStore.loadPending() else { return finishWithoutSpeech() }
+            enter(.kept, status: String(localized: "Your last recording is not transcribed yet. Tap to continue."), button: String(localized: "Continue"))
+        }
+
+        private func finishWithoutSpeech() {
+            enter(.finished, status: String(localized: "No speech detected."), button: String(localized: "Done"))
+        }
+
+        private func transcribe() {
+            guard case let .recording(url) = recoveryStore.loadPending() else { return finishWithoutSpeech() }
+            enter(.transcribing, status: String(localized: "Processing speech..."))
 
             finishTask = Task { @MainActor [weak self] in
                 guard let self else { return }
-                let finalized = await self.transcriber.finish().trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !Task.isCancelled, self.isControllerActive else { return }
-                let rawText = finalized.isEmpty ? self.latestText.trimmingCharacters(in: .whitespacesAndNewlines) : finalized
-
-                var outputText = rawText
-                let scan = KeyboardSubscriptionScanner.scanAccounts()
-                let selected = KeyboardSubscriptionScanner.resolveSelectedOption(
-                    selectedAccountID: KeyboardPreferences.selectedAccountID(),
-                    in: scan,
-                )
-                if case let .subscription(account) = selected, !rawText.isEmpty {
-                    let outcome = await self.polishService.polish(
-                        rawTranscript: rawText,
-                        wavAudioData: nil,
-                        audioDurationSeconds: 0,
-                        account: account,
+                let choice = KeyboardServiceSelection.transcription(among: KeyboardSubscriptionScanner.scanAccounts().accounts)
+                let result = await withBackgroundTime { [transcriber] in await transcriber.transcribe(url, with: choice) }
+                guard !Task.isCancelled, isControllerActive else { return }
+                guard recoveryStore.isPending(recordingID) else { return close(animated: false) }
+                switch result {
+                case let .success(text):
+                    recoveryStore.clear()
+                    recoveryStore.saveTranscript(text)
+                    UIPasteboard.general.string = text
+                    enter(
+                        .finished,
+                        status: String(localized: "Saved and copied. Switch back to your app and tap the microphone on the keyboard to insert it."),
+                        button: String(localized: "Done"),
                     )
-                    guard !Task.isCancelled, self.isControllerActive else { return }
-                    switch outcome {
-                    case let .polished(polished):
-                        outputText = polished
-                    case let .fallbackToRaw(text, _):
-                        outputText = text
+                    transcriptView.text = text
+                case .failure(.nothingHeard):
+                    recoveryStore.clear()
+                    finishWithoutSpeech()
+                case let .failure(failure):
+                    let provider: SubscriptionProvider? = if case let .account(account) = choice {
+                        SubscriptionProvider(rawValue: account.provider.rawValue)
+                    } else {
+                        nil
                     }
+                    enter(.kept, status: Self.message(for: failure, from: provider), button: String(localized: "Retry"))
                 }
-
-                guard !Task.isCancelled, self.isControllerActive else { return }
-                self.spinner.stopAnimating()
-                if !outputText.isEmpty {
-                    self.recoveryStore.saveFallbackTranscript(outputText)
-                    UIPasteboard.general.string = outputText
-                    self.transcriptView.text = outputText
-                    self.statusLabel.text = String(localized: "Saved and copied. Switch back to your app and tap Insert on the keyboard.")
-                } else {
-                    self.statusLabel.text = String(localized: "No speech detected.")
-                }
-                var doneConfig = self.actionButton.configuration
-                doneConfig?.title = String(localized: "Done")
-                self.actionButton.configuration = doneConfig
-                self.actionButton.isEnabled = true
             }
+        }
+
+        /// The keyboard's own words ask the person to open FlowDown, which is where this page is.
+        static func message(for failure: KeyboardServiceFailure, from provider: SubscriptionProvider?) -> String {
+            switch failure {
+            case .signInExpired:
+                provider.map { SubscriptionError.signInExpired($0).localizedDescription } ?? String(localized: "Sign in again to continue.")
+            case .usageLimit:
+                provider.map { SubscriptionError.usageLimitReached($0).localizedDescription } ?? String(localized: "Usage limit reached")
+            case .speechNotAllowed: String(localized: "Speech recognizer is not authorized.")
+            case .offline: String(localized: "No network. Tap to try again.")
+            case .nothingHeard: String(localized: "No speech detected.")
+            case .timedOut, .failed: String(localized: "Transcription failed. Tap to try again.")
+            }
+        }
+
+        /// Back from the other app, where the keyboard may have inserted the text already.
+        private func closeIfTranscribedElsewhere() {
+            guard phase == .kept, !recoveryStore.isPending(recordingID) else { return }
+            close(animated: false)
         }
 
         @objc private func handleClose() {
-            teardownOnClose()
-            dismiss(animated: true)
+            close(animated: true)
         }
 
-        private func stopAudioEngineOnly() {
-            if let engine = audioEngine {
-                engine.stop()
-                engine.inputNode.removeTap(onBus: 0)
-                audioEngine = nil
-            }
+        private func close(animated: Bool) {
+            teardownOnClose()
+            dismiss(animated: animated)
+        }
+
+        private func stopRecorder() {
+            recorder?.stop()
+            recorder = nil
+            recordingID = recoveryStore.recordingID
             if didActivateAudioSession {
                 didActivateAudioSession = false
                 try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)

@@ -28,19 +28,10 @@ enum SystemSpeechError: Error, LocalizedError {
     }
 }
 
-protocol KeyboardSpeechTranscribing: AnyObject, Sendable {
-    func start(locale: Locale, onUpdate: @escaping @Sendable (SpeechTranscriptUpdate) -> Void) async throws
-    func appendPCM16(_ data: Data, sampleRate: Double)
-    func appendAudioBuffer(_ buffer: AVAudioPCMBuffer)
-    func finish() async -> String
-    func cancel() async
-}
-
-/// Unified system on-device speech recognizer shared between `FlowDownKeyboard` and the main app's
-/// `SimpleSpeechController`. Prefers iOS 26+ `SpeechAnalyzer` (`SpeechTranscriber` with automatic
-/// `DictationTranscriber` fallback for unsupported locales) and falls back cleanly to `SFSpeechRecognizer`
-/// on iOS 17 to 25 or when modern speech assets are not installed.
-final class SystemSpeechTranscriber: KeyboardSpeechTranscribing, @unchecked Sendable {
+/// Live dictation of the main app's `SimpleSpeechController`. Prefers iOS 26+ `SpeechAnalyzer` (`SpeechTranscriber`
+/// with automatic `DictationTranscriber` fallback for unsupported locales) and falls back cleanly to
+/// `SFSpeechRecognizer` on iOS 17 to 25 or when modern speech assets are not installed.
+final class SystemSpeechTranscriber: @unchecked Sendable {
     /// Audio stays on this device whenever the recognizer can work here. Where it cannot, Apple's servers may be used.
     nonisolated static func makeLegacyRequest(supportsOnDeviceRecognition: Bool) -> SFSpeechAudioBufferRecognitionRequest {
         let request = SFSpeechAudioBufferRecognitionRequest()
@@ -368,12 +359,6 @@ final class SystemSpeechTranscriber: KeyboardSpeechTranscribing, @unchecked Send
         }
     }
 
-    func appendPCM16(_ data: Data, sampleRate: Double = 16_000) {
-        let backend = stateLock.withLock { $0.activeBackend }
-        guard let backend, let buffer = Self.pcmBuffer(fromInt16PCM: data, sampleRate: sampleRate) else { return }
-        backend.append(buffer: buffer)
-    }
-
     func appendAudioBuffer(_ buffer: AVAudioPCMBuffer) {
         let backend = stateLock.withLock { $0.activeBackend }
         backend?.append(buffer: buffer)
@@ -406,27 +391,6 @@ final class SystemSpeechTranscriber: KeyboardSpeechTranscribing, @unchecked Send
             return current
         }
         await backend?.cancel()
-    }
-
-    static func pcmBuffer(fromInt16PCM data: Data, sampleRate: Double) -> AVAudioPCMBuffer? {
-        let frameCount = data.count / MemoryLayout<Int16>.size
-        guard frameCount > 0,
-              let format = AVAudioFormat(
-                  commonFormat: .pcmFormatInt16,
-                  sampleRate: sampleRate,
-                  channels: 1,
-                  interleaved: true,
-              ),
-              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frameCount)),
-              let channelData = buffer.int16ChannelData
-        else { return nil }
-
-        buffer.frameLength = AVAudioFrameCount(frameCount)
-        data.withUnsafeBytes { raw in
-            guard let src = raw.baseAddress else { return }
-            memcpy(channelData[0], src, frameCount * MemoryLayout<Int16>.size)
-        }
-        return buffer
     }
 }
 
@@ -815,7 +779,7 @@ struct LegacySpeechTranscript: Equatable, Sendable {
     }
 
     /// Characters and punctuation.
-    private static func isChineseOrJapanese(_ character: Character) -> Bool {
+    static func isChineseOrJapanese(_ character: Character) -> Bool {
         guard let scalar = character.unicodeScalars.first?.value else { return false }
         return switch scalar {
         case 0x3000 ... 0x30FF, 0x31F0 ... 0x31FF, 0x3400 ... 0x4DBF, 0x4E00 ... 0x9FFF, 0xF900 ... 0xFAFF, 0xFF00 ... 0xFF9F, 0x20000 ... 0x3FFFF: true

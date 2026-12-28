@@ -47,16 +47,31 @@
 
             override func viewWillAppear(_ animated: Bool) {
                 super.viewWillAppear(animated)
+                KeyboardPreferences.migrateFormerSelection(accounts: signedInAccounts().map { ($0.accountID, $0.provider) })
                 refresh()
+                // The download goes on when this page is closed.
+                Task { [weak self] in
+                    await SystemSpeechFileTranscriber().prepare(SystemSpeechLanguages.candidates)
+                    self?.refreshSpeechReadiness()
+                }
+            }
+
+            override func viewDidAppear(_ animated: Bool) {
+                super.viewDidAppear(animated)
+                confirmPendingServices()
             }
 
             private func refresh() {
                 refreshUI()
+                refreshSpeechReadiness()
+            }
+
+            private func refreshSpeechReadiness() {
                 speechReadinessTask?.cancel()
                 speechReadinessTask = Task { @MainActor [weak self] in
-                    let modernReady = await Self.isModernSpeechAnalyzerReady()
-                    guard !Task.isCancelled, let self, needsLegacySpeechAuthorization == modernReady else { return }
-                    needsLegacySpeechAuthorization = !modernReady
+                    let needsPermission = await SystemSpeechFileTranscriber.needsPermission(for: SystemSpeechLanguages.candidates)
+                    guard !Task.isCancelled, let self, needsLegacySpeechAuthorization != needsPermission else { return }
+                    needsLegacySpeechAuthorization = needsPermission
                     refreshUI()
                 }
             }
@@ -84,15 +99,24 @@
                     value: Self.keyboardValue(for: status, hasBeenOpened: KeyboardPreferences.lastActiveDate(in: AppGroup.sharedDefaults) != nil),
                 ) { _ in UIApplication.shared.openSettings() }
 
+                let accounts = signedInAccounts()
                 addHeader("Speech")
                 addInfoRow(
                     icon: "waveform",
-                    title: "Voice Subscription",
-                    description: "Cleans up punctuation and filler words after you speak.",
-                    value: selectedAccount(in: eligibleSignedInAccounts())?.displayName ?? String(localized: "System Voice Only"),
-                    menu: { [weak self] _ in self?.subscriptionMenu() ?? [] },
+                    title: "Speech to Text",
+                    description: "Turns what you say into text, word for word.",
+                    value: speechTitle(among: accounts),
+                    menu: { [weak self] _ in self?.speechMenu() ?? [] },
                 )
-                addFooter("With a subscription, what you say is sent to that service after you stop speaking.")
+
+                addHeader("Text Actions")
+                addInfoRow(
+                    icon: "sparkles",
+                    title: "Model",
+                    description: "Used when you tap Tidy or Translate.",
+                    value: KeyboardServiceSelection.textActionAccount(among: accounts)?.displayName ?? String(localized: "None"),
+                    menu: { [weak self] _ in self?.textActionMenu() ?? [] },
+                )
             }
 
             /// Full Access is only known once the keyboard has been opened.
@@ -102,29 +126,53 @@
                 return hasBeenOpened ? String(localized: "Set Up") : String(localized: "Added")
             }
 
-            private func selectedAccount(in accounts: [KeyboardSubscriptionAccount]) -> KeyboardSubscriptionAccount? {
-                guard let id = KeyboardPreferences.selectedAccountID() else { return nil }
-                return accounts.first { $0.accountID.caseInsensitiveCompare(id) == .orderedSame }
+            private func speechTitle(among accounts: [KeyboardSubscriptionAccount]) -> String {
+                switch KeyboardServiceSelection.transcription(among: accounts) {
+                case .systemVoice: String(localized: "System Voice")
+                case let .account(account): account.displayName
+                case .signedOut: String(localized: "Not Signed In")
+                }
             }
 
-            private func subscriptionMenu() -> [UIMenuElement] {
-                let accounts = eligibleSignedInAccounts()
-                let selected = selectedAccount(in: accounts)
-                let system = menuAction("System Voice Only", icon: "mic", state: selected == nil ? .on : .off) { [weak self] in
-                    self?.selectSystemVoice()
+            private func speechMenu() -> [UIMenuElement] {
+                let accounts = signedInAccounts()
+                let selection = KeyboardServiceSelection.transcription(among: accounts)
+                let system = menuAction("System Voice", icon: "mic", state: selection == .systemVoice ? .on : .off) { [weak self] in
+                    KeyboardPreferences.setTranscriptionAccountID(nil)
+                    self?.refreshUI()
                 }
-                let subscriptions = accounts.map { account in
-                    UIAction(
-                        title: account.displayName,
-                        subtitle: account.displayName == account.provider.title ? account.accountLabel : nil,
-                        image: UIImage(systemName: "sparkles"),
-                        state: account.accountID == selected?.accountID ? .on : .off,
-                    ) { [weak self] _ in self?.requestSelectSubscription(account) }
+                let services = accounts.filter(\.provider.canTranscribe).map { account in
+                    accountAction(account, isSelected: selection == .account(account)) { [weak self] in
+                        self?.confirm(account, for: .speech) { KeyboardPreferences.setTranscriptionAccountID(account.accountID) }
+                    }
                 }
-                let manage = menuAction("Manage Existing Subscriptions", icon: "person.crop.circle") { [weak self] in
+                return [inlineMenu([system] + services), inlineMenu([manageSubscriptionsAction()])]
+            }
+
+            private func textActionMenu() -> [UIMenuElement] {
+                let accounts = signedInAccounts()
+                let selected = KeyboardServiceSelection.textActionAccount(among: accounts)
+                let services = accounts.map { account in
+                    accountAction(account, isSelected: account == selected) { [weak self] in
+                        self?.confirm(account, for: .text) { KeyboardPreferences.setTextActionAccount(.account(account.accountID)) }
+                    }
+                }
+                return [inlineMenu(services), inlineMenu([manageSubscriptionsAction()])]
+            }
+
+            private func accountAction(_ account: KeyboardSubscriptionAccount, isSelected: Bool, handler: @escaping () -> Void) -> UIAction {
+                UIAction(
+                    title: account.displayName,
+                    subtitle: account.displayName == account.provider.title ? account.accountLabel : nil,
+                    image: UIImage(systemName: "sparkles"),
+                    state: isSelected ? .on : .off,
+                ) { _ in handler() }
+            }
+
+            private func manageSubscriptionsAction() -> UIAction {
+                menuAction("Manage Existing Subscriptions", icon: "person.crop.circle") { [weak self] in
                     self?.openSubscriptionsManagement()
                 }
-                return [inlineMenu([system] + subscriptions), inlineMenu([manage])]
             }
 
             // MARK: - Actions
@@ -146,9 +194,8 @@
                         self.refresh()
                         return
                     }
-                    let modernReady = await Self.isModernSpeechAnalyzerReady()
-                    self.needsLegacySpeechAuthorization = !modernReady
-                    if !modernReady {
+                    self.needsLegacySpeechAuthorization = await SystemSpeechFileTranscriber.needsPermission(for: SystemSpeechLanguages.candidates)
+                    if self.needsLegacySpeechAuthorization {
                         let speechStatus = SFSpeechRecognizer.authorizationStatus()
                         if speechStatus == .denied || speechStatus == .restricted {
                             self.refresh()
@@ -167,91 +214,61 @@
                 }
             }
 
-            private static func isModernSpeechAnalyzerReady() async -> Bool {
-                if #available(iOS 26.0, *) {
-                    let locale = SystemSpeechTranscriber.preferredSpeechLocale()
-                    if SpeechTranscriber.isAvailable,
-                       let resolved = await SpeechTranscriber.supportedLocale(equivalentTo: locale)
-                    {
-                        let transcriber = SpeechTranscriber(
-                            locale: resolved,
-                            transcriptionOptions: [],
-                            reportingOptions: [.volatileResults, .fastResults],
-                            attributeOptions: [],
-                        )
-                        if await AssetInventory.status(forModules: [transcriber]) == .installed {
-                            return true
-                        }
-                    }
-                    if let dictLocale = await DictationTranscriber.supportedLocale(equivalentTo: locale),
-                       !(await DictationTranscriber.installedLocales).isEmpty
-                    {
-                        let dictation = DictationTranscriber(
-                            locale: dictLocale,
-                            contentHints: [.shortForm],
-                            transcriptionOptions: [.punctuation],
-                            reportingOptions: [.volatileResults, .frequentFinalization],
-                            attributeOptions: [],
-                        )
-                        if await AssetInventory.status(forModules: [dictation]) == .installed {
-                            return true
-                        }
-                    }
-                    return false
-                }
-                return false
+            private func signedInAccounts() -> [KeyboardSubscriptionAccount] {
+                KeyboardSubscriptionScanner.accounts(for: SubscriptionAccountStore.shared.accounts.value.compactMap { file in
+                    guard let provider = KeyboardSubscriptionProvider(rawValue: file.provider),
+                          SubscriptionSessions.shared.state(for: file.objectId) == .signedIn
+                    else { return nil }
+                    return (file, provider)
+                })
             }
 
-            private func eligibleSignedInAccounts() -> [KeyboardSubscriptionAccount] {
-                let rawFiles = SubscriptionAccountStore.shared.accounts.value
-                var signedInFiles: [(file: ManagedModelFile, provider: KeyboardSubscriptionProvider)] = []
-                for file in rawFiles {
-                    guard let provider = KeyboardSubscriptionProvider(rawValue: file.provider) else { continue }
-                    guard SubscriptionSessions.shared.state(for: file.objectId) == .signedIn else { continue }
-                    signedInFiles.append((file, provider))
-                }
-                let eligibleFiles = signedInFiles.map(\.file)
-                return signedInFiles.map { item in
-                    let hostLabel = KeyboardSubscriptionScanner.hostLabel(for: item.file, among: eligibleFiles, provider: item.provider)
-                    let subtitle = KeyboardSubscriptionScanner.accountSubtitle(for: item.file, provider: item.provider)
-                    let mode = KeyboardModelRouter.preferredProcessingMode(for: item.provider, models: item.file.models)
-                    return KeyboardSubscriptionAccount(
-                        accountID: item.file.objectId,
-                        provider: item.provider,
-                        displayName: hostLabel,
-                        accountLabel: subtitle,
-                        region: item.file.account.region,
-                        models: item.file.models,
-                        processingMode: mode,
-                    )
+            /// A service that was chosen before, or by default, waits here for the person to agree. People who do not
+            /// use the keyboard are not asked.
+            private func confirmPendingServices() {
+                guard KeyboardSetupStatus.current().isKeyboardAdded, view.window != nil, presentedViewController == nil else { return }
+                let accounts = signedInAccounts()
+                if let id = KeyboardPreferences.transcriptionAccountID(),
+                   let account = accounts.first(where: { $0.accountID.caseInsensitiveCompare(id) == .orderedSame }),
+                   account.provider.canTranscribe, !KeyboardPreferences.hasAccepted(account.provider, for: .speech)
+                {
+                    confirm(account, for: .speech, onCancel: { KeyboardPreferences.setTranscriptionAccountID(nil) }) {}
+                } else if let account = KeyboardServiceSelection.chosenTextActionAccount(among: accounts),
+                          !KeyboardPreferences.hasAccepted(account.provider, for: .text)
+                {
+                    confirm(account, for: .text, onCancel: { KeyboardPreferences.setTextActionAccount(.none) }) {}
                 }
             }
 
-            private func selectSystemVoice() {
-                KeyboardPreferences.setSelectedAccountID(nil)
-                refreshUI()
-            }
-
-            private func requestSelectSubscription(_ account: KeyboardSubscriptionAccount) {
-                if KeyboardPreferences.hasAcceptedCloudDisclosure() {
-                    KeyboardPreferences.setSelectedAccountID(account.accountID)
-                    refreshUI()
-                    return
+            /// Asks once per service and purpose, then runs `choose`.
+            private func confirm(
+                _ account: KeyboardSubscriptionAccount,
+                for purpose: KeyboardPreferences.Purpose,
+                onCancel: @escaping () -> Void = {},
+                choose: @escaping () -> Void,
+            ) {
+                let finish: (@escaping () -> Void) -> Void = { [weak self] change in
+                    change()
+                    self?.refreshUI()
+                    self?.confirmPendingServices()
                 }
-
-                let providerName = account.provider.title
+                guard !KeyboardPreferences.hasAccepted(account.provider, for: purpose) else { return finish(choose) }
+                let service = account.provider.title
                 let alert = AlertViewController(
-                    title: "Send Speech Data to \(providerName)",
-                    message: "When you finish speaking, your recording or draft text is sent to \(providerName) to clean up the text. You can switch back to System Voice Only at any time.",
+                    title: purpose == .speech ? "Send Recordings to \(service)" : "Send Text to \(service)",
+                    message: purpose == .speech
+                        ? "After you finish speaking, your recording is sent to \(service) to be turned into text. You can switch back to System Voice at any time."
+                        : "When you tap Tidy or Translate, that text is sent to \(service).",
                 ) { context in
                     context.addAction(title: "Cancel") {
-                        context.dispose()
+                        context.dispose { finish(onCancel) }
                     }
                     context.addAction(title: "Continue", attribute: .accent) {
                         context.dispose {
-                            KeyboardPreferences.setCloudDisclosureAccepted(true)
-                            KeyboardPreferences.setSelectedAccountID(account.accountID)
-                            self.refreshUI()
+                            finish {
+                                KeyboardPreferences.accept(account.provider, for: purpose)
+                                choose()
+                            }
                         }
                     }
                 }

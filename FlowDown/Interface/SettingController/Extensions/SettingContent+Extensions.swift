@@ -13,7 +13,7 @@
                     ConfigurableObject(
                         icon: "keyboard",
                         title: "Keyboard",
-                        explain: "Configure the FlowDown voice keyboard and select the subscription used for speech polishing.",
+                        explain: "Configure voice input for the FlowDown keyboard.",
                         ephemeralAnnotation: .page { KeyboardSettingsController() },
                     ),
                     TranslationSettings.structuredTranslationConfigurableObject,
