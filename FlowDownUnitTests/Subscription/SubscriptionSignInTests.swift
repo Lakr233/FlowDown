@@ -185,11 +185,11 @@ struct SubscriptionSignInTests {
         try await desk.expectNothingLeft()
     }
 
-    @Test(.timeLimit(.minutes(1)))
-    func refusingOnThePageIsNoError() async throws {
+    @Test(.timeLimit(.minutes(1)), arguments: [nil, "The user denied the request."])
+    func refusingOnThePageIsNoError(reason: String?) async throws {
         let desk = Desk()
         let server = desk.server
-        desk.browser.use { page in try await ChatGPTTestBrowser.visit(server.deny(page)) }
+        desk.browser.use { page in try await ChatGPTTestBrowser.visit(server.deny(page, because: reason)) }
         await #expect(throws: SubscriptionError.cancelled) { try await desk.signInFirst() }
         #expect(server.read { $0.tokenRequests.isEmpty })
         try await desk.expectNothingLeft()

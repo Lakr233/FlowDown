@@ -190,7 +190,7 @@ final class SubscriptionSignIn: @unchecked Sendable {
             try await withBackgroundTime { [kwwkLogin] in
                 do {
                     return try await kwwkLogin(storeID, callbacks, kimiIdentity, client)
-                } catch OAuthLoginError.cancelled where provider == .chatGPT && activeLoopback.withLock({ $0?.isDeniedWithReason }) == true {
+                } catch OAuthLoginError.cancelled where provider == .chatGPT && activeLoopback.withLock({ $0?.isMissingCodexEntitlement }) == true {
                     throw SubscriptionError.notAllowed(provider)
                 }
             }
