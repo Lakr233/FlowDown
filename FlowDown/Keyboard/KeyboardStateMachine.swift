@@ -6,24 +6,30 @@ import UIKit
 @MainActor
 protocol KeyboardTextDocumentProxy: AnyObject {
     var documentContextBeforeInput: String? { get }
+    var selectedText: String? { get }
     var hasText: Bool { get }
     var returnKeyType: UIReturnKeyType { get }
     func insertText(_ text: String)
     func deleteBackward()
 }
 
-final class UITextDocumentProxyAdapter: KeyboardTextDocumentProxy {
-    private let proxyProvider: () -> UITextDocumentProxy
+extension KeyboardTextDocumentProxy {
+    var selectedText: String? { nil }
+}
 
-    init(proxyProvider: @escaping () -> UITextDocumentProxy) {
+final class UITextDocumentProxyAdapter: KeyboardTextDocumentProxy {
+    private let proxyProvider: () -> (any UITextDocumentProxy)?
+
+    init(proxyProvider: @escaping () -> (any UITextDocumentProxy)?) {
         self.proxyProvider = proxyProvider
     }
 
-    var documentContextBeforeInput: String? { proxyProvider().documentContextBeforeInput }
-    var hasText: Bool { proxyProvider().hasText }
-    var returnKeyType: UIReturnKeyType { proxyProvider().returnKeyType ?? .default }
-    func insertText(_ text: String) { proxyProvider().insertText(text) }
-    func deleteBackward() { proxyProvider().deleteBackward() }
+    var documentContextBeforeInput: String? { proxyProvider()?.documentContextBeforeInput }
+    var selectedText: String? { proxyProvider()?.selectedText }
+    var hasText: Bool { proxyProvider()?.hasText ?? false }
+    var returnKeyType: UIReturnKeyType { proxyProvider()?.returnKeyType ?? .default }
+    func insertText(_ text: String) { proxyProvider()?.insertText(text) }
+    func deleteBackward() { proxyProvider()?.deleteBackward() }
 }
 
 /// All 7 visual states of the FlowDown Voice Keyboard. Every transition preserves exact `272 pt` (portrait)
@@ -61,6 +67,7 @@ struct KeyboardViewSnapshot: Equatable, Sendable {
     var selectedOption: KeyboardSubscriptionOption = .systemVoice
     var availableOptions: [KeyboardSubscriptionOption] = [.systemVoice]
     var isSubscriptionDrawerOpen: Bool = false
+    var pendingCloudDisclosureAccount: KeyboardSubscriptionAccount?
     var stableTranscript: String = ""
     var volatileTranscript: String = ""
     var recordingSeconds: Int = 0
@@ -113,6 +120,7 @@ final class KeyboardStateMachine {
         if !hasFullAccess {
             next.visualState = .noaccess
             next.isSubscriptionDrawerOpen = false
+            next.pendingCloudDisclosureAccount = nil
             next.statusNotice = nil
         } else if next.visualState != .recording && next.visualState != .polishing {
             if let pendingRecovery {
@@ -134,10 +142,62 @@ final class KeyboardStateMachine {
         snapshot = next
     }
 
+    func clearDoneState() {
+        guard snapshot.visualState == .done || snapshot.lastInsertion != nil else { return }
+        var next = snapshot
+        if next.visualState == .done {
+            next.visualState = .ready
+        }
+        next.lastInsertion = nil
+        snapshot = next
+    }
+
+    func clearStaleDoneIfNeeded(using proxy: any KeyboardTextDocumentProxy) {
+        guard snapshot.visualState == .done else { return }
+        guard let insertion = snapshot.lastInsertion else {
+            clearDoneState()
+            return
+        }
+        if let selected = proxy.selectedText, !selected.isEmpty {
+            clearDoneState()
+            return
+        }
+        let before = proxy.documentContextBeforeInput ?? ""
+        if !before.hasSuffix(insertion.currentlyInsertedText) {
+            clearDoneState()
+        }
+    }
+
     func setSubscriptionDrawerOpen(_ isOpen: Bool) {
-        guard snapshot.visualState != .recording && snapshot.visualState != .polishing else { return }
+        if isOpen {
+            guard snapshot.visualState != .recording,
+                  snapshot.visualState != .polishing,
+                  snapshot.visualState != .noaccess
+            else { return }
+        }
         var next = snapshot
         next.isSubscriptionDrawerOpen = isOpen
+        if !isOpen {
+            next.pendingCloudDisclosureAccount = nil
+        }
+        snapshot = next
+    }
+
+    func presentInlineCloudDisclosure(for account: KeyboardSubscriptionAccount) {
+        guard snapshot.visualState != .recording,
+              snapshot.visualState != .polishing,
+              snapshot.visualState != .noaccess
+        else { return }
+        var next = snapshot
+        next.isSubscriptionDrawerOpen = true
+        next.pendingCloudDisclosureAccount = account
+        snapshot = next
+    }
+
+    func cancelInlineCloudDisclosure() {
+        guard snapshot.pendingCloudDisclosureAccount != nil else { return }
+        var next = snapshot
+        next.pendingCloudDisclosureAccount = nil
         snapshot = next
     }
 
@@ -145,7 +205,12 @@ final class KeyboardStateMachine {
         var next = snapshot
         next.selectedOption = option
         next.isSubscriptionDrawerOpen = false
+        next.pendingCloudDisclosureAccount = nil
         next.statusNotice = nil
+        if next.visualState == .done {
+            next.visualState = .ready
+            next.lastInsertion = nil
+        }
         snapshot = next
     }
 
@@ -155,11 +220,13 @@ final class KeyboardStateMachine {
         var next = snapshot
         next.visualState = .recording
         next.isSubscriptionDrawerOpen = false
+        next.pendingCloudDisclosureAccount = nil
         next.stableTranscript = ""
         next.volatileTranscript = ""
         next.recordingSeconds = 0
         next.audioLevel = 0
         next.lastInsertion = nil
+        next.recoveryDraft = nil
         next.statusNotice = nil
         next.fallbackReason = nil
         snapshot = next
@@ -184,6 +251,8 @@ final class KeyboardStateMachine {
     func cancelRecording() {
         var next = snapshot
         next.visualState = .ready
+        next.isSubscriptionDrawerOpen = false
+        next.pendingCloudDisclosureAccount = nil
         next.stableTranscript = ""
         next.volatileTranscript = ""
         next.recordingSeconds = 0
@@ -195,6 +264,8 @@ final class KeyboardStateMachine {
     func enterPolishing(rawDraft: String) {
         var next = snapshot
         next.visualState = .polishing
+        next.isSubscriptionDrawerOpen = false
+        next.pendingCloudDisclosureAccount = nil
         next.stableTranscript = rawDraft
         next.volatileTranscript = ""
         next.audioLevel = 0
@@ -202,10 +273,32 @@ final class KeyboardStateMachine {
         snapshot = next
     }
 
+    func abortPolishing(recoveryDraft: KeyboardRecoveryDraft? = nil) {
+        var next = snapshot
+        next.isSubscriptionDrawerOpen = false
+        next.pendingCloudDisclosureAccount = nil
+        next.stableTranscript = ""
+        next.volatileTranscript = ""
+        next.recordingSeconds = 0
+        next.audioLevel = 0
+        next.statusNotice = nil
+        if let recoveryDraft,
+           !recoveryDraft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            next.recoveryDraft = recoveryDraft
+            next.visualState = .recover
+        } else {
+            next.recoveryDraft = nil
+            next.visualState = .ready
+        }
+        snapshot = next
+    }
+
     func enterFallback(reason: KeyboardFallbackReason) {
         var next = snapshot
         next.visualState = .fallback
         next.isSubscriptionDrawerOpen = false
+        next.pendingCloudDisclosureAccount = nil
         next.fallbackReason = reason
         next.audioLevel = 0
         next.statusNotice = nil
@@ -216,6 +309,7 @@ final class KeyboardStateMachine {
         var next = snapshot
         next.visualState = .recover
         next.isSubscriptionDrawerOpen = false
+        next.pendingCloudDisclosureAccount = nil
         next.recoveryDraft = draft
         next.audioLevel = 0
         snapshot = next
@@ -274,7 +368,10 @@ final class KeyboardStateMachine {
         case let .polished(polishedText):
             let trimmedPolished = polishedText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedPolished.isEmpty else {
-                finishWithSystemVoiceText(trimmedRaw, using: proxy)
+                let notice = trimmedRaw.isEmpty
+                    ? Self.emptyRawNoticeMessage(for: .emptyOutput)
+                    : Self.noticeMessage(for: .emptyOutput)
+                finishWithSystemVoiceText(trimmedRaw, using: proxy, notice: notice)
                 return
             }
             proxy.insertText(trimmedPolished)
@@ -303,7 +400,9 @@ final class KeyboardStateMachine {
             let toInsert = fallbackText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? trimmedRaw
                 : fallbackText.trimmingCharacters(in: .whitespacesAndNewlines)
-            let notice = Self.noticeMessage(for: reason)
+            let notice = toInsert.isEmpty
+                ? Self.emptyRawNoticeMessage(for: reason)
+                : Self.noticeMessage(for: reason)
             finishWithSystemVoiceText(toInsert, using: proxy, notice: notice)
         }
     }
@@ -334,6 +433,15 @@ final class KeyboardStateMachine {
         let current = insertion.currentlyInsertedText
         let replacement = insertion.isShowingRaw ? insertion.polishedText : insertion.rawText
         guard !current.isEmpty, !replacement.isEmpty else { return false }
+
+        // Never deleteBackward while the user has an active selection (could destroy selected text).
+        if let selected = proxy.selectedText, !selected.isEmpty {
+            var next = snapshot
+            next.lastInsertion = nil
+            next.visualState = .ready
+            snapshot = next
+            return false
+        }
 
         // Confirm the cursor is still directly after the text we inserted so we never delete unrelated user text.
         let before = proxy.documentContextBeforeInput ?? ""
@@ -410,6 +518,21 @@ final class KeyboardStateMachine {
             String(localized: "Quota reached, original text inserted")
         case .serverError, .emptyOutput:
             String(localized: "Polishing unavailable, original text inserted")
+        }
+    }
+
+    static func emptyRawNoticeMessage(for reason: KeyboardPolishFailureReason) -> String {
+        switch reason {
+        case .offline:
+            String(localized: "Offline, could not transcribe audio")
+        case .timedOut:
+            String(localized: "Timed out, could not transcribe audio")
+        case .authExpired:
+            String(localized: "Sign-in expired, could not transcribe audio")
+        case .quotaOrRateLimited:
+            String(localized: "Quota reached, could not transcribe audio")
+        case .serverError, .emptyOutput:
+            String(localized: "Could not transcribe audio")
         }
     }
 

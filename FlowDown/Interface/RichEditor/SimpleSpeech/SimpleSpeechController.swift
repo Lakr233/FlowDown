@@ -15,10 +15,17 @@ class SimpleSpeechController: AlertBaseController {
     private var audioEngine: AVAudioEngine?
     private var latestTranscript = ""
     private var isStopping = false
+    private var hasStartedSession = false
+    private var didActivateAudioSession = false
+    private var startTask: Task<Void, Never>?
 
     override init() {
         super.init()
         overrideUserInterfaceStyle = .dark
+    }
+
+    deinit {
+        startTask?.cancel()
     }
 
     override func contentViewDidLoad() {
@@ -51,7 +58,23 @@ class SimpleSpeechController: AlertBaseController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        Task { @MainActor in await startTranscript() }
+        guard !hasStartedSession, !isStopping else { return }
+        hasStartedSession = true
+        startTask = Task { @MainActor [weak self] in
+            await self?.startTranscript()
+        }
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        guard isBeingDismissed else { return }
+        startTask?.cancel()
+        startTask = nil
+        if !isStopping {
+            isStopping = true
+            stopAudioEngine()
+            Task { await transcriber.cancel() }
+        }
     }
 
     override func contentViewLayout(in bounds: CGRect) {
@@ -64,6 +87,8 @@ class SimpleSpeechController: AlertBaseController {
     @objc private func stopTranscriptButton() {
         guard !isStopping else { return }
         isStopping = true
+        startTask?.cancel()
+        startTask = nil
         doneButton.isEnabled = false
         doneButton.setTitle(NSLocalizedString("Transcript Stopped", comment: ""), for: .normal)
         stopAudioEngine()
@@ -71,8 +96,14 @@ class SimpleSpeechController: AlertBaseController {
         Task { @MainActor [weak self] in
             guard let self else { return }
             let finalized = await self.transcriber.finish()
-            var text = finalized.isEmpty ? (self.latestTranscript.isEmpty ? (self.textView.text ?? "") : self.latestTranscript) : finalized
-            if text.hasSuffix(self.placeholderText) { text.removeLast(self.placeholderText.count) }
+            let fallbackText: String
+            if !self.latestTranscript.isEmpty {
+                fallbackText = self.latestTranscript
+            } else {
+                let currentText = self.textView.text ?? ""
+                fallbackText = currentText == self.placeholderText ? "" : currentText
+            }
+            let text = finalized.isEmpty ? fallbackText : finalized
             self.callback(text)
             self.dismiss(animated: true)
         }
@@ -81,13 +112,25 @@ class SimpleSpeechController: AlertBaseController {
     private func startTranscript() async {
         do {
             guard try await startTranscriptSession() else { return }
+            guard !Task.isCancelled, !isStopping, presentingViewController != nil, !isBeingDismissed else {
+                await transcriber.cancel()
+                stopAudioEngine()
+                return
+            }
             doneButton.doWithAnimation { self.doneButton.isEnabled = true }
             doneButton.setTitle(NSLocalizedString("Stop Transcript", comment: ""), for: .normal)
-        } catch {
-            onErrorCallback(error)
+        } catch is CancellationError {
             stopAudioEngine()
             await transcriber.cancel()
-            dismiss(animated: true)
+        } catch {
+            stopAudioEngine()
+            await transcriber.cancel()
+            guard !isStopping else { return }
+            isStopping = true
+            onErrorCallback(error)
+            if presentingViewController != nil, !isBeingDismissed {
+                dismiss(animated: true)
+            }
         }
     }
 
@@ -97,7 +140,10 @@ class SimpleSpeechController: AlertBaseController {
             engine.inputNode.removeTap(onBus: 0)
             audioEngine = nil
         }
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if didActivateAudioSession {
+            didActivateAudioSession = false
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
     private func speechError(_ message: String) -> NSError {
@@ -108,16 +154,17 @@ class SimpleSpeechController: AlertBaseController {
         guard await AVAudioApplication.requestRecordPermission() else {
             throw speechError(NSLocalizedString("Microphone is not authorized.", comment: ""))
         }
-        guard presentingViewController != nil, !isBeingDismissed else { return false }
+        guard !Task.isCancelled, !isStopping, presentingViewController != nil, !isBeingDismissed else { return false }
 
         let audioSession = AVAudioSession.sharedInstance()
         try audioSession.setCategory(.record, mode: .measurement, options: .duckOthers)
         try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
+        didActivateAudioSession = true
 
         let locale = SystemSpeechTranscriber.preferredSpeechLocale()
         try await transcriber.start(locale: locale) { [weak self] update in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, !self.isStopping else { return }
                 let text = update.fullText
                 guard !text.isEmpty else { return }
                 self.latestTranscript = text
@@ -128,13 +175,25 @@ class SimpleSpeechController: AlertBaseController {
             }
         }
 
+        guard !Task.isCancelled, !isStopping, presentingViewController != nil, !isBeingDismissed else {
+            await transcriber.cancel()
+            stopAudioEngine()
+            return false
+        }
+
         let engine = AVAudioEngine()
-        engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: engine.inputNode.outputFormat(forBus: 0)) { [weak self] buffer, _ in
+        let inputFormat = engine.inputNode.outputFormat(forBus: 0)
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+            await transcriber.cancel()
+            stopAudioEngine()
+            throw SystemSpeechError.recognizerUnavailable
+        }
+        engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
             self?.transcriber.appendAudioBuffer(buffer)
         }
+        audioEngine = engine
         engine.prepare()
         try engine.start()
-        audioEngine = engine
         return true
     }
 }

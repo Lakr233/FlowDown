@@ -10,6 +10,7 @@
     enum DebugKeyboardShowcase {
         static let environmentKey = "FLOWDOWN_DEBUG_KEYBOARD_PREVIEW"
         private static weak var activeController: DebugKeyboardShowcaseController?
+        private static weak var activeGuideController: UINavigationController?
 
         static var isEnabled: Bool {
             ProcessInfo.processInfo.environment[environmentKey] == "1"
@@ -18,18 +19,54 @@
         static func handleIfEnabled(_ url: URL, source: FlowDownURLSource, presenter: UIViewController) -> Bool {
             guard isEnabled, source == .external, url.host()?.lowercased() == "debug-keyboard" else { return false }
             let stateName = url.pathComponents.dropFirst().first?.lowercased() ?? "ready"
-            if let existing = activeController, existing.presentingViewController != nil {
-                existing.apply(stateName: stateName)
+            let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            let forceCompact = components?.queryItems?.first(where: { $0.name == "compact" })?.value == "1"
+
+            func topmostPresenter(from root: UIViewController) -> UIViewController {
+                var host = root
+                while let presented = host.presentedViewController, !presented.isBeingDismissed {
+                    host = presented
+                }
+                return host
+            }
+
+            if stateName == "setup_guide" || stateName == "setup-guide" {
+                let presentGuide = {
+                    if let existingGuide = activeGuideController, existingGuide.presentingViewController != nil {
+                        return
+                    }
+                    let guideNav = UINavigationController(rootViewController: KeyboardSetupGuideController())
+                    guideNav.modalPresentationStyle = .fullScreen
+                    activeGuideController = guideNav
+                    topmostPresenter(from: presenter).present(guideNav, animated: false)
+                }
+                if let existing = activeController, existing.presentingViewController != nil {
+                    activeController = nil
+                    existing.dismiss(animated: false, completion: presentGuide)
+                } else {
+                    activeController = nil
+                    presentGuide()
+                }
                 return true
             }
-            let controller = DebugKeyboardShowcaseController(initialState: stateName)
-            controller.modalPresentationStyle = .fullScreen
-            activeController = controller
-            var host = presenter
-            while let presented = host.presentedViewController {
-                host = presented
+
+            let presentShowcase = {
+                if let existing = activeController, existing.presentingViewController != nil {
+                    existing.apply(stateName: stateName, forceCompact: forceCompact)
+                    return
+                }
+                let controller = DebugKeyboardShowcaseController(initialState: stateName, forceCompact: forceCompact)
+                controller.modalPresentationStyle = .fullScreen
+                activeController = controller
+                topmostPresenter(from: presenter).present(controller, animated: false)
             }
-            host.present(controller, animated: false)
+            if let existingGuide = activeGuideController, existingGuide.presentingViewController != nil {
+                activeGuideController = nil
+                existingGuide.dismiss(animated: false, completion: presentShowcase)
+            } else {
+                activeGuideController = nil
+                presentShowcase()
+            }
             return true
         }
     }
@@ -38,9 +75,11 @@
         private let keyboardView = FlowDownKeyboardView()
         private let composerLabel = UILabel()
         private let initialState: String
+        private var forceCompact: Bool
 
-        init(initialState: String) {
+        init(initialState: String, forceCompact: Bool) {
             self.initialState = initialState
+            self.forceCompact = forceCompact
             super.init(nibName: nil, bundle: nil)
         }
 
@@ -90,10 +129,20 @@
                 dockSpacer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             ])
 
-            apply(stateName: initialState)
+            apply(stateName: initialState, forceCompact: forceCompact)
         }
 
-        func apply(stateName: String) {
+        override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+            super.traitCollectionDidChange(previousTraitCollection)
+            if traitCollection.verticalSizeClass != previousTraitCollection?.verticalSizeClass {
+                keyboardView.updateCompactHeight(forceCompact || traitCollection.verticalSizeClass == .compact)
+            }
+        }
+
+        func apply(stateName: String, forceCompact: Bool = false) {
+            self.forceCompact = forceCompact
+            keyboardView.updateCompactHeight(forceCompact || traitCollection.verticalSizeClass == .compact)
+
             let claude = KeyboardSubscriptionAccount(
                 accountID: "preview-claude",
                 provider: .claude,
@@ -133,9 +182,10 @@
             snap.selectedOption = .subscription(claude)
             snap.returnKeyType = .send
 
-            let sampleDraft = String(localized: "Move the 3 PM voice keyboard review to 4:30 PM and remind the team to test latency on device.")
-            let sampleStable = String(localized: "Move the 3 PM voice keyboard review to 4:30 PM, ")
-            let sampleVolatile = String(localized: "and remind the team to test latency on device")
+            // Plain debug-only literals so check_translations.py never tracks debug showcase copy.
+            let sampleDraft = "Move the 3 PM voice keyboard review to 4:30 PM and remind the team to test latency on device."
+            let sampleStable = "Move the 3 PM voice keyboard review to 4:30 PM, "
+            let sampleVolatile = "and remind the team to test latency on device"
 
             switch stateName {
             case "recording":
@@ -162,6 +212,12 @@
             case "drawer":
                 snap.visualState = .ready
                 snap.isSubscriptionDrawerOpen = true
+                composerLabel.text = ""
+            case "drawer_consent", "drawer-consent", "kb_drawer_consent":
+                snap.visualState = .ready
+                snap.selectedOption = .systemVoice
+                snap.isSubscriptionDrawerOpen = true
+                snap.pendingCloudDisclosureAccount = claude
                 composerLabel.text = ""
             case "noaccess":
                 snap.visualState = .noaccess

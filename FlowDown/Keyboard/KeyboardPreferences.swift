@@ -116,10 +116,14 @@ struct KeyboardSetupStatus: Equatable, Sendable {
         } else {
             AVAudioApplication.shared.recordPermission == .granted
         }
-        let installedKeyboards = (standardDefaults.object(forKey: "AppleKeyboards") as? [String]) ?? []
-        let activeMatches = installedKeyboards.contains { $0.caseInsensitiveCompare(KeyboardPreferences.keyboardBundleIdentifier) == .orderedSame }
-        let observedActive = KeyboardPreferences.lastActiveDate(in: sharedDefaults) != nil
-        let isAdded = activeMatches || observedActive
+        let installedKeyboards = standardDefaults.object(forKey: "AppleKeyboards") as? [String]
+        let isAdded: Bool = if let installedKeyboards, !installedKeyboards.isEmpty {
+            installedKeyboards.contains {
+                $0.caseInsensitiveCompare(KeyboardPreferences.keyboardBundleIdentifier) == .orderedSame
+            }
+        } else {
+            KeyboardPreferences.lastActiveDate(in: sharedDefaults) != nil
+        }
         let hasFullAccess = isAdded && KeyboardPreferences.lastKnownHasFullAccess(in: sharedDefaults)
         return KeyboardSetupStatus(
             isMicrophoneAuthorized: micGranted,

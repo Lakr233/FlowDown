@@ -31,6 +31,16 @@ final class KeyboardPolishService: KeyboardPolishServing, @unchecked Sendable {
     typealias HTTPExecutor = @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
 
     static let requestTimeoutSeconds: TimeInterval = 9.0
+    static let minimumRemainingBudgetSeconds: TimeInterval = 0.1
+
+    static var appUserAgent: String { appUserAgent(bundle: .main) }
+
+    static func appUserAgent(bundle: Bundle) -> String {
+        let raw = (bundle.infoDictionary?["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let version = (raw?.isEmpty == false) ? raw! : "6.0.6"
+        return "FlowDown/\(version)"
+    }
 
     static let textPolishSystemPrompt =
         "Clean up dictated speech into ready-to-send text. Fix punctuation, remove filler words and verbal stumbles, preserve the speaker's original language, tone, and meaning, fix technical or mixed CJK/English spacing, and output ONLY the final text with no commentary, quotes, or explanations."
@@ -81,17 +91,37 @@ final class KeyboardPolishService: KeyboardPolishServing, @unchecked Sendable {
             return .fallbackToRaw(text: "", reason: .emptyOutput)
         }
 
+        // Single unified deadline covering initial auth/lock/refresh, first request, 401 refresh/lock, and retry.
+        let deadline = Date().addingTimeInterval(max(0, timeoutSeconds))
+        let minStepBudget: TimeInterval = timeoutSeconds > Self.minimumRemainingBudgetSeconds
+            ? Self.minimumRemainingBudgetSeconds
+            : 0.0
+
+        func hasRemainingBudget() -> Bool {
+            deadline.timeIntervalSinceNow > minStepBudget
+        }
+
+        guard hasRemainingBudget() else {
+            return .fallbackToRaw(text: trimmedRaw, reason: .timedOut)
+        }
+
         let initialCredential: KeyboardStoredCredential
         do {
             initialCredential = try await credentialManager.validCredential(
                 for: account.accountID,
                 provider: account.provider,
                 region: account.region,
+                deadline: deadline,
+                minimumRemaining: minStepBudget,
             )
         } catch KeyboardCredentialError.signInExpired, KeyboardCredentialError.signInRequired {
             return .fallbackToRaw(text: trimmedRaw, reason: .authExpired)
         } catch {
             return .fallbackToRaw(text: trimmedRaw, reason: Self.classify(error: error))
+        }
+
+        guard hasRemainingBudget() else {
+            return .fallbackToRaw(text: trimmedRaw, reason: .timedOut)
         }
 
         let plan = KeyboardModelRouter.selectPlan(
@@ -102,7 +132,9 @@ final class KeyboardPolishService: KeyboardPolishServing, @unchecked Sendable {
         )
 
         let audioPayload = plan.usesNativeAudio ? wavAudioData : nil
-        let firstAttempt = await executeWithTimeout(
+        let firstAttempt = await executeUntilDeadline(
+            deadline: deadline,
+            minStepBudget: minStepBudget,
             plan: plan,
             account: account,
             credential: initialCredential,
@@ -115,26 +147,49 @@ final class KeyboardPolishService: KeyboardPolishServing, @unchecked Sendable {
             return .polished(text)
 
         case let .failure(reason):
-            if reason == .authExpired, account.provider.isRefreshingOAuth, let oldAccess = initialCredential.tokens?.access {
-                if let refreshed = try? await credentialManager.validCredential(
-                    for: account.accountID,
-                    provider: account.provider,
-                    region: account.region,
-                    replacing: oldAccess,
-                ) {
-                    let retryAttempt = await executeWithTimeout(
-                        plan: plan,
-                        account: account,
-                        credential: refreshed,
-                        rawTranscript: trimmedRaw,
-                        wavAudioData: audioPayload,
+            // Only HTTP 401 maps to `.authExpired`; HTTP 403 maps to `.quotaOrRateLimited` and never refreshes or wipes Keychain.
+            if reason == .authExpired,
+               account.provider.isRefreshingOAuth,
+               let oldAccess = initialCredential.tokens?.access
+            {
+                guard hasRemainingBudget() else {
+                    return .fallbackToRaw(text: trimmedRaw, reason: .timedOut)
+                }
+
+                let refreshed: KeyboardStoredCredential
+                do {
+                    refreshed = try await credentialManager.validCredential(
+                        for: account.accountID,
+                        provider: account.provider,
+                        region: account.region,
+                        replacing: oldAccess,
+                        deadline: deadline,
+                        minimumRemaining: minStepBudget,
                     )
-                    if case let .success(text) = retryAttempt {
-                        return .polished(text)
-                    }
-                    if case let .failure(retryReason) = retryAttempt {
-                        return .fallbackToRaw(text: trimmedRaw, reason: retryReason)
-                    }
+                } catch KeyboardCredentialError.signInExpired, KeyboardCredentialError.signInRequired {
+                    return .fallbackToRaw(text: trimmedRaw, reason: .authExpired)
+                } catch {
+                    return .fallbackToRaw(text: trimmedRaw, reason: Self.classify(error: error))
+                }
+
+                guard hasRemainingBudget() else {
+                    return .fallbackToRaw(text: trimmedRaw, reason: .timedOut)
+                }
+
+                let retryAttempt = await executeUntilDeadline(
+                    deadline: deadline,
+                    minStepBudget: minStepBudget,
+                    plan: plan,
+                    account: account,
+                    credential: refreshed,
+                    rawTranscript: trimmedRaw,
+                    wavAudioData: audioPayload,
+                )
+                if case let .success(text) = retryAttempt {
+                    return .polished(text)
+                }
+                if case let .failure(retryReason) = retryAttempt {
+                    return .fallbackToRaw(text: trimmedRaw, reason: retryReason)
                 }
             }
 
@@ -151,14 +206,20 @@ final class KeyboardPolishService: KeyboardPolishServing, @unchecked Sendable {
         case failure(KeyboardPolishFailureReason)
     }
 
-    private func executeWithTimeout(
+    private func executeUntilDeadline(
+        deadline: Date,
+        minStepBudget: TimeInterval,
         plan: KeyboardExecutionPlan,
         account: KeyboardSubscriptionAccount,
         credential: KeyboardStoredCredential,
         rawTranscript: String,
         wavAudioData: Data?,
     ) async -> ExecutionResult {
-        let timeoutNanos = UInt64(max(0.1, timeoutSeconds) * 1_000_000_000)
+        let remaining = deadline.timeIntervalSinceNow
+        guard remaining > minStepBudget else {
+            return .failure(.timedOut)
+        }
+        let timeoutNanos = UInt64(max(0.01, remaining) * 1_000_000_000)
         return await withTaskGroup(of: ExecutionResult.self) { group in
             group.addTask {
                 await self.performRequest(
@@ -167,6 +228,7 @@ final class KeyboardPolishService: KeyboardPolishServing, @unchecked Sendable {
                     credential: credential,
                     rawTranscript: rawTranscript,
                     wavAudioData: wavAudioData,
+                    requestTimeout: remaining,
                 )
             }
             group.addTask {
@@ -185,11 +247,12 @@ final class KeyboardPolishService: KeyboardPolishServing, @unchecked Sendable {
         credential: KeyboardStoredCredential,
         rawTranscript: String,
         wavAudioData: Data?,
+        requestTimeout: TimeInterval,
     ) async -> ExecutionResult {
         guard let token = credential.tokens?.access, !token.isEmpty else {
             return .failure(.authExpired)
         }
-        let request: URLRequest
+        var request: URLRequest
         do {
             request = try Self.buildRequest(
                 plan: plan,
@@ -199,6 +262,7 @@ final class KeyboardPolishService: KeyboardPolishServing, @unchecked Sendable {
                 rawTranscript: rawTranscript,
                 wavAudioData: wavAudioData,
             )
+            request.timeoutInterval = max(0.05, requestTimeout)
         } catch {
             return .failure(.serverError)
         }
@@ -207,6 +271,9 @@ final class KeyboardPolishService: KeyboardPolishServing, @unchecked Sendable {
             let (data, http) = try await httpExecutor(request)
             guard (200 ..< 300).contains(http.statusCode) else {
                 return .failure(Self.classify(statusCode: http.statusCode))
+            }
+            if let embeddedError = Self.embeddedErrorReason(in: data, wire: plan.wireProtocol) {
+                return .failure(embeddedError)
             }
             guard let parsed = Self.extractText(from: data, wire: plan.wireProtocol),
                   let cleaned = Self.sanitizeOutput(parsed)
@@ -269,9 +336,11 @@ final class KeyboardPolishService: KeyboardPolishServing, @unchecked Sendable {
                     "max_output_tokens": 1024,
                 ],
             ]
-            if plan.lowReasoningEffort {
+            if plan.lowReasoningEffort,
+               let thinkingLevel = KeyboardModelRouter.googleThinkingLevel(for: plan.modelIdentifier)
+            {
                 var genConfig = payload["generation_config"] as? [String: Any] ?? [:]
-                genConfig["thinking_level"] = "minimal"
+                genConfig["thinking_level"] = thinkingLevel
                 payload["generation_config"] = genConfig
             }
             bodyObject = payload
@@ -299,7 +368,11 @@ final class KeyboardPolishService: KeyboardPolishServing, @unchecked Sendable {
                 ],
             ]
             if plan.provider == .kimiCode, plan.lowReasoningEffort {
-                payload["thinking"] = ["type": "enabled", "budget_tokens": 1024]
+                // Aligned 1:1 with kwwk AnthropicProvider + kimi-coding forceAdaptiveThinking:
+                // adaptive thinking with low effort and max_tokens >= 2048 avoids budget_tokens == max_tokens 400s.
+                payload["max_tokens"] = 4096
+                payload["thinking"] = ["type": "adaptive", "display": "summarized"]
+                payload["output_config"] = ["effort": "low"]
             }
             bodyObject = payload
 
@@ -314,7 +387,7 @@ final class KeyboardPolishService: KeyboardPolishServing, @unchecked Sendable {
                     ["type": "message", "role": "user", "content": rawTranscript],
                 ],
             ]
-            if plan.lowReasoningEffort {
+            if plan.lowReasoningEffort, KeyboardModelRouter.isOpenAIReasoningModel(plan.modelIdentifier) {
                 payload["reasoning"] = ["effort": "low"]
             }
             bodyObject = payload
@@ -350,10 +423,55 @@ final class KeyboardPolishService: KeyboardPolishServing, @unchecked Sendable {
                 ],
             ]
             bodyObject = payload
+
+        case .traeUtilsChat:
+            // Aligned 1:1 with kwwk TraeWire.mend for /api/agent/v3/llm_utils_chat.
+            request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+            let traeMessages: [[String: Any]] = [
+                [
+                    "role": "system",
+                    "content": [["type": "text", "text": textPolishSystemPrompt]],
+                ],
+                [
+                    "role": "user",
+                    "content": [["type": "text", "text": rawTranscript]],
+                ],
+            ]
+            bodyObject = [
+                "app_id": "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8",
+                "app_version_code": 20260820,
+                "function": "solo_work_remote",
+                "model": plan.modelIdentifier,
+                "config_name": plan.modelIdentifier,
+                "stream": true,
+                "messages": traeMessages,
+            ]
         }
 
         request.httpBody = try JSONSerialization.data(withJSONObject: bodyObject, options: [.sortedKeys, .withoutEscapingSlashes])
         return request
+    }
+
+    private static func isChinaKimi(account: KeyboardSubscriptionAccount, credential: KeyboardStoredCredential) -> Bool {
+        if credential.kwwkStoreID == "kimi-coding" { return true }
+        if credential.kwwkStoreID == "kimi-coding-ai" { return false }
+        return account.region?.lowercased() == "china"
+    }
+
+    private static func isChinaZAI(account: KeyboardSubscriptionAccount, credential: KeyboardStoredCredential) -> Bool {
+        if credential.kwwkStoreID == "zai-coding-cn" { return true }
+        if credential.kwwkStoreID == "zai" { return false }
+        return account.region?.lowercased() == "china"
+    }
+
+    private static func isChinaWorkBuddy(account: KeyboardSubscriptionAccount, credential: KeyboardStoredCredential) -> Bool {
+        account.region?.lowercased() == "china" || credential.kwwkStoreID == "workbuddy"
+    }
+
+    private static func isChinaTrae(account: KeyboardSubscriptionAccount, credential: KeyboardStoredCredential) -> Bool {
+        if credential.kwwkStoreID == "trae" { return true }
+        if credential.kwwkStoreID == "trae-intl" { return false }
+        return account.region?.lowercased() == "china"
     }
 
     static func endpointURL(
@@ -361,31 +479,32 @@ final class KeyboardPolishService: KeyboardPolishServing, @unchecked Sendable {
         account: KeyboardSubscriptionAccount,
         credential: KeyboardStoredCredential,
     ) -> URL {
-        let isChina = (account.region?.lowercased() == "china")
-            || (credential.kwwkStoreID == "kimi-coding")
-            || (credential.kwwkStoreID == "zai-coding-cn")
-            || (credential.kwwkStoreID == "workbuddy")
-            || (credential.kwwkStoreID == "trae")
-
         switch plan.provider {
         case .googleAIUltra:
             return URL(string: "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota")!
         case .claude:
+            // Verified against kwwk ProviderVariants.anthropicOAuth + AnthropicProvider.messagesURL (no ?beta=true).
             return URL(string: "https://api.anthropic.com/v1/messages")!
         case .chatGPT:
             return URL(string: "https://api.openai.com/v1/responses")!
         case .openRouter:
             return URL(string: "https://openrouter.ai/api/v1/chat/completions")!
         case .kimiCode:
+            let isChina = isChinaKimi(account: account, credential: credential)
             if plan.wireProtocol == .anthropicMessages {
                 return URL(string: isChina ? "https://api.kimi.com/coding/v1/messages" : "https://api.kimi.ai/coding/v1/messages")!
             }
             return URL(string: isChina ? "https://api.kimi.com/coding/v1/responses" : "https://api.kimi.ai/coding/v1/responses")!
         case .githubCopilot:
-            let base = (credential.kwwkCredentials?.extras["endpoint"]?.stringValue ?? "https://api.individual.githubcopilot.com")
+            let rawEndpoint = credential.kwwkCredentials?.extras["endpoint"]?.stringValue?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let base = ((rawEndpoint?.isEmpty == false) ? rawEndpoint! : "https://api.individual.githubcopilot.com")
                 .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             if plan.wireProtocol == .anthropicMessages {
                 return URL(string: "\(base)/v1/messages")!
+            }
+            if plan.wireProtocol == .openAIResponses {
+                return URL(string: "\(base)/responses")!
             }
             return URL(string: "\(base)/chat/completions")!
         case .xai:
@@ -399,14 +518,17 @@ final class KeyboardPolishService: KeyboardPolishServing, @unchecked Sendable {
                 ? "https://opencode.ai/inference/anthropic/v1/messages"
                 : "https://opencode.ai/inference/openai/v1/chat/completions")!
         case .zai:
+            let isChina = isChinaZAI(account: account, credential: credential)
             return URL(string: isChina
                 ? "https://open.bigmodel.cn/api/coding/paas/v4/chat/completions"
                 : "https://api.z.ai/api/coding/paas/v4/chat/completions")!
         case .workBuddy:
+            let isChina = isChinaWorkBuddy(account: account, credential: credential)
             return URL(string: isChina
                 ? "https://copilot.tencent.com/v2/chat/completions"
                 : "https://www.workbuddy.ai/v2/chat/completions")!
         case .trae:
+            let isChina = isChinaTrae(account: account, credential: credential)
             return URL(string: isChina
                 ? "https://trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat"
                 : "https://core-normal.trae.ai/api/agent/v3/llm_utils_chat")!
@@ -427,7 +549,13 @@ final class KeyboardPolishService: KeyboardPolishServing, @unchecked Sendable {
     ) -> [String: String] {
         var headers: [String: String] = ["Authorization": "Bearer \(token)"]
         let extras = credential.kwwkCredentials?.extras ?? [:]
-        let isChina = (account.region?.lowercased() == "china")
+
+        func trimmedExtra(_ key: String) -> String? {
+            guard let raw = extras[key]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty
+            else { return nil }
+            return raw
+        }
 
         switch plan.provider {
         case .claude:
@@ -439,12 +567,13 @@ final class KeyboardPolishService: KeyboardPolishServing, @unchecked Sendable {
             headers["HTTP-Referer"] = "https://flowdown.ai"
             headers["X-OpenRouter-Title"] = "FlowDown"
             headers["X-OpenRouter-Categories"] = "general-chat,personal-agent"
+            headers["User-Agent"] = appUserAgent
         case .kimiCode:
             if plan.wireProtocol == .anthropicMessages {
                 headers["anthropic-version"] = "2023-06-01"
                 headers["User-Agent"] = "KimiCLI/1.5"
             } else {
-                headers["User-Agent"] = "FlowDown/6.0.6"
+                headers["User-Agent"] = appUserAgent
             }
         case .githubCopilot:
             headers["editor-version"] = "vscode/1.107.0"
@@ -457,7 +586,7 @@ final class KeyboardPolishService: KeyboardPolishServing, @unchecked Sendable {
                 headers["anthropic-version"] = "2023-06-01"
             }
         case .openCodeGo, .openCodeZen:
-            headers["User-Agent"] = "FlowDown/6.0.6"
+            headers["User-Agent"] = appUserAgent
             headers["x-opencode-session"] = UUID().uuidString.lowercased()
             if plan.wireProtocol == .anthropicMessages {
                 headers["anthropic-version"] = "2023-06-01"
@@ -467,6 +596,7 @@ final class KeyboardPolishService: KeyboardPolishServing, @unchecked Sendable {
                 headers["anthropic-version"] = "2023-06-01"
             }
         case .workBuddy:
+            let isChina = isChinaWorkBuddy(account: account, credential: credential)
             let reqID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
             headers["X-Product"] = "SaaS"
             headers["X-IDE-Type"] = "WorkBuddy"
@@ -476,25 +606,30 @@ final class KeyboardPolishService: KeyboardPolishServing, @unchecked Sendable {
             headers["X-Agent-Purpose"] = "conversation"
             headers["X-IDE-Name"] = "WorkBuddy"
             headers["X-IDE-Version"] = "5.5.6"
-            headers["X-User-Id"] = extras["uid"]?.stringValue ?? ""
-            headers["X-Domain"] = extras["domain"]?.stringValue ?? (isChina ? "copilot.tencent.com" : "www.workbuddy.ai")
+            headers["X-User-Id"] = trimmedExtra("uid") ?? ""
+            headers["X-Domain"] = trimmedExtra("domain") ?? (isChina ? "copilot.tencent.com" : "www.workbuddy.ai")
             headers["X-Conversation-Message-ID"] = reqID
             headers["X-Request-ID"] = reqID
             headers["X-Conversation-Request-ID"] = reqID
             if !isChina { headers["X-Agent-Type"] = "main" }
-            if let enterprise = extras["enterpriseId"]?.stringValue, !enterprise.isEmpty {
+            if let enterprise = trimmedExtra("enterpriseId") {
                 headers["X-Enterprise-Id"] = enterprise
                 headers["X-Tenant-Id"] = enterprise
             }
         case .trae:
-            let userID = extras["userId"]?.stringValue ?? ""
-            let machineID = extras["machineId"]?.stringValue ?? SHA256.hash(data: Data((userID.isEmpty ? token : userID).utf8))
+            let userID = trimmedExtra("userId") ?? ""
+            let machineID = trimmedExtra("machineId") ?? SHA256.hash(data: Data((userID.isEmpty ? token : userID).utf8))
                 .prefix(16).map { String(format: "%02x", $0) }.joined()
-            let deviceID = extras["checkinDeviceId"]?.stringValue ?? machineID
+            let deviceID = trimmedExtra("checkinDeviceId") ?? machineID
             var bytes = [UInt8](repeating: 0, count: 16)
             _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
             let trace = bytes.map { String(format: "%02x", $0) }.joined()
-            let os = ProcessInfo.processInfo.operatingSystemVersion
+            #if os(iOS)
+                let os = ProcessInfo.processInfo.operatingSystemVersion
+                let osVersion = "iOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)"
+            #else
+                let osVersion = "iOS 18.5.0"
+            #endif
             headers["Authorization"] = "Cloud-IDE-JWT \(token)"
             headers["X-Ide-Token"] = token
             headers["X-Cloudide-Token"] = token
@@ -507,7 +642,7 @@ final class KeyboardPolishService: KeyboardPolishServing, @unchecked Sendable {
             headers["x-app-id"] = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8"
             headers["x-device-type"] = "ios"
             headers["x-device-cpu"] = "arm64"
-            headers["x-os-version"] = "iOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)"
+            headers["x-os-version"] = osVersion
             headers["x-ide-version-type"] = "stable"
             headers["x-app-version"] = "0.1.61"
             headers["x-ide-version"] = "0.1.61"
@@ -518,7 +653,7 @@ final class KeyboardPolishService: KeyboardPolishServing, @unchecked Sendable {
         case .raccoon:
             headers["X-Raccoon-Language"] = "zh"
             headers["X-Client-Platform"] = "desktop-windows"
-            headers["X-Org-Code"] = extras["officeIdentity"]?.stringValue ?? ""
+            headers["X-Org-Code"] = trimmedExtra("officeIdentity") ?? ""
         case .chatGPT, .googleAIUltra, .xai, .zai:
             break
         }
@@ -537,37 +672,201 @@ final class KeyboardPolishService: KeyboardPolishServing, @unchecked Sendable {
             return parseOpenAIResponses(data)
         case .openAIChatCompletions:
             return parseOpenAIChatCompletions(data)
+        case .traeUtilsChat:
+            return parseTraeUtilsChatSSE(data)
         }
+    }
+
+    /// Inspects HTTP 200 JSON / SSE payloads for embedded provider errors (such as OpenRouter `{"error": ...}`
+    /// or Trae `event: error` / non-200 `statusCodeValue`), returning the classified failure reason instead of
+    /// empty or partial output.
+    static func embeddedErrorReason(
+        in data: Data,
+        wire: KeyboardExecutionPlan.WireProtocol,
+    ) -> KeyboardPolishFailureReason? {
+        if let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            if let rawError = root["error"], !(rawError is NSNull) {
+                return classifyEmbeddedError(rawError)
+            }
+            if wire == .openAIChatCompletions,
+               let choices = root["choices"] as? [[String: Any]],
+               let first = choices.first,
+               (first["finish_reason"] as? String) == "error"
+            {
+                return classifyEmbeddedError(first["error"] ?? root)
+            }
+            if wire == .traeUtilsChat,
+               let status = (root["statusCodeValue"] as? NSNumber)?.intValue,
+               status != 200
+            {
+                return classify(statusCode: status)
+            }
+            return nil
+        }
+
+        let raw = String(decoding: data, as: UTF8.self)
+        for event in sseEvents(from: raw) {
+            guard let obj = (try? JSONSerialization.jsonObject(with: Data(event.data.utf8))) as? [String: Any] else {
+                continue
+            }
+            switch wire {
+            case .openAIChatCompletions:
+                if let rawError = obj["error"], !(rawError is NSNull) {
+                    return classifyEmbeddedError(rawError)
+                }
+                if let choices = obj["choices"] as? [[String: Any]],
+                   let first = choices.first,
+                   (first["finish_reason"] as? String) == "error"
+                {
+                    return classifyEmbeddedError(first["error"] ?? obj)
+                }
+            case .openAIResponses:
+                let type = (obj["type"] as? String) ?? event.event
+                if type == "response.failed" || type == "response.error" || type == "error" {
+                    let payload = obj["error"] ?? (obj["response"] as? [String: Any])?["error"] ?? obj
+                    return classifyEmbeddedError(payload)
+                }
+            case .googleInteractions:
+                let eventType = (obj["event_type"] as? String) ?? event.event
+                if eventType == "error" {
+                    return classifyEmbeddedError(obj["error"] ?? obj)
+                }
+            case .traeUtilsChat:
+                if let status = (obj["statusCodeValue"] as? NSNumber)?.intValue, status != 200 {
+                    return classify(statusCode: status)
+                }
+                if event.event == "error" {
+                    return classifyEmbeddedError(obj)
+                }
+            case .anthropicMessages:
+                if (obj["type"] as? String) == "error" {
+                    return classifyEmbeddedError(obj["error"] ?? obj)
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func classifyEmbeddedError(_ errorValue: Any) -> KeyboardPolishFailureReason {
+        var textParts: [String] = []
+        if let dict = errorValue as? [String: Any] {
+            let numericCode: Int? = if let num = dict["code"] as? NSNumber, CFBooleanGetTypeID() != CFGetTypeID(num) {
+                num.intValue
+            } else if let str = dict["code"] as? String {
+                Int(str.trimmingCharacters(in: .whitespacesAndNewlines))
+            } else {
+                nil
+            }
+            if let numericCode, (400 ..< 600).contains(numericCode) {
+                return classify(statusCode: numericCode)
+            }
+            for key in ["type", "code", "message", "msg"] {
+                if let text = dict[key] as? String, !text.isEmpty {
+                    textParts.append(text.lowercased())
+                }
+            }
+        } else if let text = errorValue as? String, !text.isEmpty {
+            textParts.append(text.lowercased())
+        }
+        let combined = textParts.joined(separator: " ")
+        let quotaMarkers = ["rate_limit", "rate limit", "too many requests", "quota", "insufficient", "credits", "balance", "limit_exceeded"]
+        if quotaMarkers.contains(where: combined.contains) {
+            return .quotaOrRateLimited
+        }
+        if combined.contains("timeout") || combined.contains("timed out") {
+            return .timedOut
+        }
+        return .serverError
     }
 
     private static func parseGoogleInteractionsSSE(_ data: Data) -> String? {
         let raw = String(decoding: data, as: UTF8.self)
         var collected = ""
-        for payload in sseDataPayloads(from: raw) {
-            guard let obj = (try? JSONSerialization.jsonObject(with: Data(payload.utf8))) as? [String: Any],
-                  let eventType = obj["event_type"] as? String
-            else { continue }
-            if eventType == "step.delta",
-               let delta = obj["delta"] as? [String: Any],
-               (delta["type"] as? String) == "text",
-               let text = delta["text"] as? String
-            {
-                collected += text
+        var completedText: String?
+        for event in sseEvents(from: raw) {
+            guard let obj = (try? JSONSerialization.jsonObject(with: Data(event.data.utf8))) as? [String: Any] else {
+                continue
+            }
+            let eventType = (obj["event_type"] as? String) ?? event.event
+            switch eventType {
+            case "step.delta", "content.delta":
+                if let delta = obj["delta"] as? [String: Any] {
+                    let deltaType = (delta["type"] as? String)?.lowercased()
+                    if deltaType == "text" || deltaType == nil,
+                       let text = delta["text"] as? String
+                    {
+                        collected += text
+                    }
+                } else if let text = obj["text"] as? String {
+                    collected += text
+                }
+            case "interaction.completed", "interaction.complete":
+                if let interaction = obj["interaction"] as? [String: Any],
+                   let extracted = extractGoogleInteractionOutputs(interaction)
+                {
+                    completedText = extracted
+                } else if let extracted = extractGoogleInteractionOutputs(obj) {
+                    completedText = extracted
+                }
+            case "error":
+                return nil
+            default:
+                break
             }
         }
         if !collected.isEmpty { return collected }
+        if let completedText, !completedText.isEmpty { return completedText }
         // Non-streaming JSON fallback
-        if let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-           let outputs = root["outputs"] as? [[String: Any]]
-        {
-            let texts = outputs.compactMap { $0["text"] as? String }
-            if !texts.isEmpty { return texts.joined() }
+        if let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            if let rawError = root["error"], !(rawError is NSNull) { return nil }
+            if let interaction = root["interaction"] as? [String: Any],
+               let extracted = extractGoogleInteractionOutputs(interaction)
+            {
+                return extracted
+            }
+            return extractGoogleInteractionOutputs(root)
         }
         return nil
     }
 
+    private static func extractGoogleInteractionOutputs(_ container: [String: Any]) -> String? {
+        var pieces: [String] = []
+        if let outputs = container["outputs"] as? [[String: Any]] {
+            for output in outputs {
+                let type = (output["type"] as? String)?.lowercased()
+                if type == "thought" || type == "thought_summary" { continue }
+                if let text = output["text"] as? String, !text.isEmpty {
+                    pieces.append(text)
+                } else if let content = output["content"] as? [[String: Any]] {
+                    for part in content {
+                        if (part["type"] as? String)?.lowercased() == "text",
+                           let text = part["text"] as? String, !text.isEmpty
+                        {
+                            pieces.append(text)
+                        }
+                    }
+                }
+            }
+        }
+        if pieces.isEmpty, let steps = container["steps"] as? [[String: Any]] {
+            for step in steps where (step["type"] as? String) == "model_output" {
+                if let content = step["content"] as? [[String: Any]] {
+                    for part in content {
+                        if (part["type"] as? String) == "text",
+                           let text = part["text"] as? String, !text.isEmpty
+                        {
+                            pieces.append(text)
+                        }
+                    }
+                }
+            }
+        }
+        return pieces.isEmpty ? nil : pieces.joined()
+    }
+
     private static func parseAnthropicResponse(_ data: Data) -> String? {
         guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              (root["error"] == nil || root["error"] is NSNull),
               let content = root["content"] as? [[String: Any]]
         else { return nil }
         let pieces = content.compactMap { block -> String? in
@@ -581,9 +880,9 @@ final class KeyboardPolishService: KeyboardPolishServing, @unchecked Sendable {
         let raw = String(decoding: data, as: UTF8.self)
         var deltas = ""
         var completedText: String?
-        for payload in sseDataPayloads(from: raw) {
-            guard let obj = (try? JSONSerialization.jsonObject(with: Data(payload.utf8))) as? [String: Any],
-                  let type = obj["type"] as? String
+        for event in sseEvents(from: raw) {
+            guard let obj = (try? JSONSerialization.jsonObject(with: Data(event.data.utf8))) as? [String: Any],
+                  let type = (obj["type"] as? String) ?? (event.event.isEmpty ? nil : event.event)
             else { continue }
             if type == "response.output_text.delta", let delta = obj["delta"] as? String {
                 deltas += delta
@@ -593,11 +892,14 @@ final class KeyboardPolishService: KeyboardPolishServing, @unchecked Sendable {
                 if let extracted = extractResponsesObjectText(response) {
                     completedText = extracted
                 }
+            } else if type == "response.failed" || type == "response.error" || type == "error" {
+                return nil
             }
         }
         if !deltas.isEmpty { return deltas }
         if let completedText, !completedText.isEmpty { return completedText }
         if let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            if let rawError = root["error"], !(rawError is NSNull) { return nil }
             return extractResponsesObjectText(root)
         }
         return nil
@@ -618,39 +920,113 @@ final class KeyboardPolishService: KeyboardPolishServing, @unchecked Sendable {
     }
 
     private static func parseOpenAIChatCompletions(_ data: Data) -> String? {
-        if let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-           let choices = root["choices"] as? [[String: Any]],
-           let first = choices.first,
-           let message = first["message"] as? [String: Any]
-        {
-            if let text = message["content"] as? String { return text }
-            if let parts = message["content"] as? [[String: Any]] {
-                let texts = parts.compactMap { $0["text"] as? String }
-                if !texts.isEmpty { return texts.joined() }
+        if let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            if let rawError = root["error"], !(rawError is NSNull) { return nil }
+            if let choices = root["choices"] as? [[String: Any]],
+               let first = choices.first
+            {
+                if (first["finish_reason"] as? String) == "error" { return nil }
+                if let message = first["message"] as? [String: Any] {
+                    if let text = message["content"] as? String { return text }
+                    if let parts = message["content"] as? [[String: Any]] {
+                        let texts = parts.compactMap { $0["text"] as? String }
+                        if !texts.isEmpty { return texts.joined() }
+                    }
+                }
             }
         }
         let raw = String(decoding: data, as: UTF8.self)
         var deltas = ""
-        for payload in sseDataPayloads(from: raw) {
-            guard let obj = (try? JSONSerialization.jsonObject(with: Data(payload.utf8))) as? [String: Any],
-                  let choices = obj["choices"] as? [[String: Any]],
-                  let delta = choices.first?["delta"] as? [String: Any],
-                  let content = delta["content"] as? String
+        for event in sseEvents(from: raw) {
+            guard let obj = (try? JSONSerialization.jsonObject(with: Data(event.data.utf8))) as? [String: Any] else {
+                continue
+            }
+            if let rawError = obj["error"], !(rawError is NSNull) { return nil }
+            guard let choices = obj["choices"] as? [[String: Any]],
+                  let first = choices.first
             else { continue }
-            deltas += content
+            if (first["finish_reason"] as? String) == "error" { return nil }
+            if let delta = first["delta"] as? [String: Any],
+               let content = delta["content"] as? String
+            {
+                deltas += content
+            }
         }
         return deltas.isEmpty ? nil : deltas
     }
 
-    private static func sseDataPayloads(from raw: String) -> [String] {
-        var results: [String] = []
-        for line in raw.components(separatedBy: .newlines) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard trimmed.hasPrefix("data:") else { continue }
-            let payload = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
-            if payload.isEmpty || payload == "[DONE]" { continue }
-            results.append(payload)
+    private static func parseTraeUtilsChatSSE(_ data: Data) -> String? {
+        let raw = String(decoding: data, as: UTF8.self)
+        var collected = ""
+        for event in sseEvents(from: raw) {
+            guard let obj = (try? JSONSerialization.jsonObject(with: Data(event.data.utf8))) as? [String: Any] else {
+                continue
+            }
+            if let status = (obj["statusCodeValue"] as? NSNumber)?.intValue, status != 200 {
+                return nil
+            }
+            let name = (event.event.isEmpty || event.event == "message") ? "output" : event.event
+            switch name {
+            case "error":
+                return nil
+            case "output":
+                if let text = obj["response"] as? String, !text.isEmpty {
+                    collected += text
+                }
+            case "done":
+                return collected.isEmpty ? nil : collected
+            default:
+                break
+            }
         }
+        if !collected.isEmpty { return collected }
+        if let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            if let status = (root["statusCodeValue"] as? NSNumber)?.intValue, status != 200 { return nil }
+            if let rawError = root["error"], !(rawError is NSNull) { return nil }
+            if let text = root["response"] as? String, !text.isEmpty { return text }
+        }
+        return nil
+    }
+
+    private static func sseEvents(from raw: String) -> [(event: String, data: String)] {
+        var results: [(event: String, data: String)] = []
+        var currentEvent = ""
+        var currentDataLines: [String] = []
+
+        func flush() {
+            guard !currentDataLines.isEmpty else { return }
+            let payload = currentDataLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            currentDataLines.removeAll(keepingCapacity: true)
+            guard !payload.isEmpty, payload != "[DONE]" else { return }
+            results.append((event: currentEvent, data: payload))
+        }
+
+        let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        for line in normalized.components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                flush()
+                currentEvent = ""
+                continue
+            }
+            if trimmed.hasPrefix(":") { continue }
+            if trimmed.hasPrefix("event:") {
+                flush()
+                currentEvent = String(trimmed.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+                continue
+            }
+            if trimmed.hasPrefix("data:") {
+                let piece = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                if !currentDataLines.isEmpty {
+                    let existing = currentDataLines.joined(separator: "\n")
+                    if (try? JSONSerialization.jsonObject(with: Data(existing.utf8))) != nil {
+                        flush()
+                    }
+                }
+                currentDataLines.append(piece)
+            }
+        }
+        flush()
         return results
     }
 
@@ -660,10 +1036,10 @@ final class KeyboardPolishService: KeyboardPolishServing, @unchecked Sendable {
         return trimmed
     }
 
-    private static func classify(statusCode: Int) -> KeyboardPolishFailureReason {
+    static func classify(statusCode: Int) -> KeyboardPolishFailureReason {
         switch statusCode {
-        case 401, 403: .authExpired
-        case 429: .quotaOrRateLimited
+        case 401: .authExpired
+        case 402, 403, 429: .quotaOrRateLimited
         case 408, 504: .timedOut
         default: .serverError
         }

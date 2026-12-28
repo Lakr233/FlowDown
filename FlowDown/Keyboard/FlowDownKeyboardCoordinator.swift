@@ -25,6 +25,10 @@ final class FlowDownKeyboardCoordinator {
     private var wavRecorder: KeyboardWAVRecorder?
     private var recordingTimer: Timer?
     private var recordingStartedAt: Date?
+    private var recordingSessionID: UInt64 = 0
+    private var isFinishing: Bool = false
+    private var activeStartTask: Task<Void, Never>?
+    private var activeFinishTask: Task<Void, Never>?
     private var activePolishTask: Task<Void, Never>?
     private var lastAudioLevel: Float = 0
     private var latestRawTranscript: String = ""
@@ -67,6 +71,8 @@ final class FlowDownKeyboardCoordinator {
 
     deinit {
         recordingTimer?.invalidate()
+        activeStartTask?.cancel()
+        activeFinishTask?.cancel()
         activePolishTask?.cancel()
     }
 
@@ -107,15 +113,49 @@ final class FlowDownKeyboardCoordinator {
             hasText: textProxy.hasText,
             returnKeyType: textProxy.returnKeyType,
         )
+        stateMachine.clearStaleDoneIfNeeded(using: textProxy)
+    }
+
+    func handleTextDidChange() {
+        syncDocumentState()
     }
 
     func handleWillDisappear() {
-        if stateMachine.snapshot.visualState == .recording {
+        recordingSessionID &+= 1
+        isFinishing = false
+        activeStartTask?.cancel()
+        activeStartTask = nil
+        activeFinishTask?.cancel()
+        activeFinishTask = nil
+        activePolishTask?.cancel()
+        activePolishTask = nil
+
+        switch stateMachine.snapshot.visualState {
+        case .recording:
             // Preserve recovery WAV & live transcript when dismissed unexpectedly mid-recording.
-            stopCaptureKeepingRecovery()
-        } else {
-            activePolishTask?.cancel()
-            activePolishTask = nil
+            stopCaptureKeepingRecovery(alreadyIncrementedSession: true)
+
+        case .polishing:
+            // Never leave .polishing stuck across disappearance (Guideline 4.4.1 bottom keys must stay interactive).
+            let trimmedRaw = latestRawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedRaw.isEmpty {
+                recoveryStore.saveRecoveryTextImmediately(trimmedRaw)
+            }
+            if let pending = recoveryStore.loadPendingDraft(),
+               !pending.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            {
+                stateMachine.abortPolishing(recoveryDraft: pending)
+            } else {
+                recoveryStore.clearRecoveryArtifacts()
+                stateMachine.abortPolishing(recoveryDraft: nil)
+            }
+
+        case .done:
+            stateMachine.clearDoneState()
+            stateMachine.setSubscriptionDrawerOpen(false)
+
+        case .ready, .noaccess, .fallback, .recover:
+            stateMachine.setSubscriptionDrawerOpen(false)
         }
     }
 
@@ -127,32 +167,34 @@ final class FlowDownKeyboardCoordinator {
         }
 
         audioCapture.onPCMChunk = { [weak self] pcmData, level in
-            Task { @MainActor [weak self] in
-                self?.handlePCMChunk(pcmData, level: level)
-            }
+            self?.handlePCMChunk(pcmData, level: level)
         }
         audioCapture.onFailure = { [weak self] failure in
-            Task { @MainActor [weak self] in
-                self?.handleCaptureFailure(failure)
-            }
+            guard let self else { return }
+            self.handleCaptureFailure(failure, sessionID: self.recordingSessionID, requireActiveRecording: true)
         }
         audioCapture.onInterrupted = { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.handleCaptureInterrupted()
-            }
+            guard let self else { return }
+            self.handleCaptureInterrupted(sessionID: self.recordingSessionID)
         }
 
         keyboardView.callbacks.onOpenSwitcher = { [weak self] in
-            self?.refreshEnvironment()
-            self?.stateMachine.setSubscriptionDrawerOpen(true)
+            guard let self else { return }
+            guard self.stateMachine.snapshot.visualState != .noaccess else { return }
+            self.refreshEnvironment(clearFallback: false)
+            self.stateMachine.setSubscriptionDrawerOpen(true)
         }
         keyboardView.callbacks.onCloseSwitcher = { [weak self] in
             self?.stateMachine.setSubscriptionDrawerOpen(false)
         }
         keyboardView.callbacks.onSelectSubscription = { [weak self] option in
-            guard let self else { return }
-            KeyboardPreferences.setSelectedAccountID(option.account?.accountID, in: self.sharedDefaults)
-            self.stateMachine.selectSubscription(option)
+            self?.handleSelectSubscription(option)
+        }
+        keyboardView.callbacks.onConfirmCloudDisclosure = { [weak self] in
+            self?.confirmPendingCloudDisclosure()
+        }
+        keyboardView.callbacks.onCancelCloudDisclosure = { [weak self] in
+            self?.stateMachine.cancelInlineCloudDisclosure()
         }
         keyboardView.callbacks.onOpenSettings = { [weak self] in
             if let url = URL(string: "flowdown://settings/keyboard") {
@@ -219,6 +261,29 @@ final class FlowDownKeyboardCoordinator {
         }
     }
 
+    private func handleSelectSubscription(_ option: KeyboardSubscriptionOption) {
+        switch option {
+        case .systemVoice:
+            KeyboardPreferences.setSelectedAccountID(nil, in: sharedDefaults)
+            stateMachine.selectSubscription(.systemVoice)
+
+        case let .subscription(account):
+            if KeyboardPreferences.hasAcceptedCloudDisclosure(in: sharedDefaults) {
+                KeyboardPreferences.setSelectedAccountID(account.accountID, in: sharedDefaults)
+                stateMachine.selectSubscription(option)
+            } else {
+                stateMachine.presentInlineCloudDisclosure(for: account)
+            }
+        }
+    }
+
+    private func confirmPendingCloudDisclosure() {
+        guard let account = stateMachine.snapshot.pendingCloudDisclosureAccount else { return }
+        KeyboardPreferences.setCloudDisclosureAccepted(true, in: sharedDefaults)
+        KeyboardPreferences.setSelectedAccountID(account.accountID, in: sharedDefaults)
+        stateMachine.selectSubscription(.subscription(account))
+    }
+
     private func startCrossProcessObservers() {
         #if !targetEnvironment(macCatalyst)
             if settingsObserver == nil {
@@ -241,9 +306,19 @@ final class FlowDownKeyboardCoordinator {
             refreshEnvironment()
             return
         }
-        guard stateMachine.snapshot.visualState != .recording,
+        guard !isFinishing,
+              stateMachine.snapshot.visualState != .recording,
               stateMachine.snapshot.visualState != .polishing
         else { return }
+
+        recordingSessionID &+= 1
+        let sessionID = recordingSessionID
+        activeStartTask?.cancel()
+        activeStartTask = nil
+        activeFinishTask?.cancel()
+        activeFinishTask = nil
+        activePolishTask?.cancel()
+        activePolishTask = nil
 
         recoveryStore.clearRecoveryArtifacts()
         latestRawTranscript = ""
@@ -256,45 +331,70 @@ final class FlowDownKeyboardCoordinator {
             wavRecorder = nil
         }
 
-        Task { @MainActor [weak self] in
+        activeStartTask = Task { @MainActor [weak self] in
             guard let self else { return }
             let captureResult = await self.audioCapture.startCapture()
-            guard self.stateMachine.snapshot.visualState == .recording else {
-                self.audioCapture.stopCapture()
-                self.wavRecorder?.close()
-                self.wavRecorder = nil
+            guard !Task.isCancelled,
+                  self.recordingSessionID == sessionID,
+                  !self.isFinishing,
+                  self.stateMachine.snapshot.visualState == .recording
+            else {
+                if self.stateMachine.snapshot.visualState != .recording {
+                    self.audioCapture.stopCapture()
+                    self.wavRecorder?.close()
+                    self.wavRecorder = nil
+                }
                 return
             }
 
             switch captureResult {
             case .success:
-                self.startRecordingTimer()
+                self.startRecordingTimer(sessionID: sessionID)
                 do {
                     try await self.speechTranscriber.start(
                         locale: SystemSpeechTranscriber.preferredSpeechLocale(),
                     ) { [weak self] update in
                         Task { @MainActor [weak self] in
-                            guard let self, self.stateMachine.snapshot.visualState == .recording else { return }
+                            guard let self,
+                                  self.recordingSessionID == sessionID,
+                                  !self.isFinishing,
+                                  self.stateMachine.snapshot.visualState == .recording
+                            else { return }
                             self.latestRawTranscript = update.fullText
                             self.recoveryStore.saveLiveRecoveryText(update.fullText)
                             self.stateMachine.updateLiveTranscript(stable: update.stableText, volatile: update.volatileText)
                         }
                     }
+                    guard !Task.isCancelled,
+                          self.recordingSessionID == sessionID,
+                          !self.isFinishing,
+                          self.stateMachine.snapshot.visualState == .recording
+                    else {
+                        if self.recordingSessionID != sessionID && self.stateMachine.snapshot.visualState != .recording {
+                            Task { await self.speechTranscriber.cancel() }
+                        }
+                        return
+                    }
                 } catch {
+                    guard !Task.isCancelled,
+                          self.recordingSessionID == sessionID,
+                          !self.isFinishing,
+                          self.stateMachine.snapshot.visualState == .recording
+                    else { return }
                     // If on-device STT cannot start while native audio subscription is selected, recording can still
                     // finish via WAV upload; for System Voice Only, surface fallback card cleanly.
                     if self.stateMachine.snapshot.selectedOption.processingMode == .systemOnly {
-                        self.handleCaptureFailure(.lockdownOrUnavailable)
+                        self.handleCaptureFailure(.lockdownOrUnavailable, sessionID: sessionID, requireActiveRecording: true)
                     }
                 }
             case let .failure(failure):
-                self.handleCaptureFailure(failure)
+                self.handleCaptureFailure(failure, sessionID: sessionID, requireActiveRecording: true)
             }
         }
     }
 
     private func handlePCMChunk(_ pcmData: Data, level: Float) {
-        guard stateMachine.snapshot.visualState == .recording else { return }
+        guard !isFinishing, stateMachine.snapshot.visualState == .recording else { return }
         lastAudioLevel = level
         wavRecorder?.appendPCM16(pcmData)
         speechTranscriber.appendPCM16(pcmData, sampleRate: Double(KeyboardWAVRecorder.sampleRate))
@@ -303,7 +403,11 @@ final class FlowDownKeyboardCoordinator {
     }
 
     private func finishVoiceRecording() {
-        guard stateMachine.snapshot.visualState == .recording else { return }
+        guard stateMachine.snapshot.visualState == .recording, !isFinishing else { return }
+        isFinishing = true
+        let sessionID = recordingSessionID
+        activeStartTask?.cancel()
+        activeStartTask = nil
         stopRecordingTimer()
         audioCapture.stopCapture()
 
@@ -312,9 +416,23 @@ final class FlowDownKeyboardCoordinator {
         wavRecorder = nil
         let selectedOption = stateMachine.snapshot.selectedOption
 
-        Task { @MainActor [weak self] in
+        activeFinishTask?.cancel()
+        activeFinishTask = Task { @MainActor [weak self] in
             guard let self else { return }
             let finalizedSystemText = await self.speechTranscriber.finish()
+            guard !Task.isCancelled,
+                  self.recordingSessionID == sessionID,
+                  self.isFinishing,
+                  self.stateMachine.snapshot.visualState == .recording
+            else {
+                if self.recordingSessionID == sessionID {
+                    self.isFinishing = false
+                }
+                return
+            }
+            self.isFinishing = false
+            self.activeFinishTask = nil
+
             let rawText = finalizedSystemText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? self.latestRawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
                 : finalizedSystemText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -325,11 +443,11 @@ final class FlowDownKeyboardCoordinator {
                 self.stateMachine.finishWithSystemVoiceText(rawText, using: self.textProxy)
 
             case let .subscription(account):
-                let wavData: Data? = if let finishedWAVURL, account.processingMode == .nativeAudio {
-                    try? Data(contentsOf: finishedWAVURL)
-                } else {
-                    nil
-                }
+                let wavData = Self.loadMultimodalWAVDataIfWithinLimits(
+                    url: finishedWAVURL,
+                    durationSeconds: recordedDuration,
+                    processingMode: account.processingMode,
+                )
                 guard !rawText.isEmpty || (wavData?.count ?? 0) > KeyboardWAVRecorder.headerByteCount else {
                     self.recoveryStore.clearRecoveryArtifacts()
                     self.stateMachine.cancelRecording()
@@ -347,7 +465,11 @@ final class FlowDownKeyboardCoordinator {
                         audioDurationSeconds: recordedDuration,
                         account: account,
                     )
-                    guard !Task.isCancelled, self.stateMachine.snapshot.visualState == .polishing else { return }
+                    guard !Task.isCancelled,
+                          self.recordingSessionID == sessionID,
+                          self.stateMachine.snapshot.visualState == .polishing
+                    else { return }
+                    self.activePolishTask = nil
                     self.recoveryStore.clearRecoveryArtifacts()
                     self.stateMachine.finishWithPolishedResult(
                         rawText: rawText,
@@ -360,7 +482,32 @@ final class FlowDownKeyboardCoordinator {
         }
     }
 
+    static func loadMultimodalWAVDataIfWithinLimits(
+        url: URL?,
+        durationSeconds: TimeInterval,
+        processingMode: KeyboardProcessingMode,
+    ) -> Data? {
+        guard processingMode == .nativeAudio,
+              let url,
+              durationSeconds > 0,
+              durationSeconds <= KeyboardWAVRecorder.maxRecommendedDurationSeconds
+        else { return nil }
+        guard let fileSize = KeyboardRecoveryStore.fileSizeBytes(at: url),
+              fileSize > KeyboardWAVRecorder.headerByteCount,
+              fileSize <= KeyboardWAVRecorder.maxMultimodalAudioBytes
+        else { return nil }
+        return try? Data(contentsOf: url)
+    }
+
     private func cancelVoiceRecording() {
+        recordingSessionID &+= 1
+        isFinishing = false
+        activeStartTask?.cancel()
+        activeStartTask = nil
+        activeFinishTask?.cancel()
+        activeFinishTask = nil
+        activePolishTask?.cancel()
+        activePolishTask = nil
         stopRecordingTimer()
         audioCapture.stopCapture()
         wavRecorder?.close()
@@ -372,33 +519,65 @@ final class FlowDownKeyboardCoordinator {
     }
 
     private func useRawTextImmediately() {
+        recordingSessionID &+= 1
+        isFinishing = false
         activePolishTask?.cancel()
         activePolishTask = nil
         recoveryStore.clearRecoveryArtifacts()
         stateMachine.useRawImmediately(rawText: latestRawTranscript, using: textProxy)
     }
 
-    private func stopCaptureKeepingRecovery() {
+    private func stopCaptureKeepingRecovery(alreadyIncrementedSession: Bool = false) {
+        if !alreadyIncrementedSession {
+            recordingSessionID &+= 1
+        }
+        isFinishing = false
+        activeStartTask?.cancel()
+        activeStartTask = nil
+        activeFinishTask?.cancel()
+        activeFinishTask = nil
         stopRecordingTimer()
         audioCapture.stopCapture()
         _ = wavRecorder?.finish()
         wavRecorder = nil
-        if !latestRawTranscript.isEmpty {
-            recoveryStore.saveLiveRecoveryText(latestRawTranscript)
+        let trimmed = latestRawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            recoveryStore.saveRecoveryTextImmediately(trimmed)
         }
         Task { await speechTranscriber.cancel() }
-        if let pending = recoveryStore.loadPendingDraft() {
+        if let pending = recoveryStore.loadPendingDraft(),
+           !pending.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
             stateMachine.enterRecovery(pending)
         } else {
+            recoveryStore.clearRecoveryArtifacts()
             stateMachine.cancelRecording()
         }
     }
 
-    private func handleCaptureInterrupted() {
+    private func handleCaptureInterrupted(sessionID: UInt64) {
+        guard sessionID == recordingSessionID,
+              !isFinishing,
+              stateMachine.snapshot.visualState == .recording
+        else { return }
         stopCaptureKeepingRecovery()
     }
 
-    private func handleCaptureFailure(_ failure: KeyboardAudioCaptureFailure) {
+    private func handleCaptureFailure(
+        _ failure: KeyboardAudioCaptureFailure,
+        sessionID: UInt64,
+        requireActiveRecording: Bool,
+    ) {
+        if requireActiveRecording {
+            guard sessionID == recordingSessionID,
+                  !isFinishing,
+                  stateMachine.snapshot.visualState == .recording
+            else { return }
+        }
+        recordingSessionID &+= 1
+        isFinishing = false
+        activeStartTask?.cancel()
+        activeStartTask = nil
         stopRecordingTimer()
         audioCapture.stopCapture()
         wavRecorder?.close()
@@ -414,12 +593,16 @@ final class FlowDownKeyboardCoordinator {
         stateMachine.enterFallback(reason: reason)
     }
 
-    private func startRecordingTimer() {
+    private func startRecordingTimer(sessionID: UInt64) {
         stopRecordingTimer()
         recordingStartedAt = Date()
         let timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.stateMachine.snapshot.visualState == .recording else { return }
+                guard let self,
+                      self.recordingSessionID == sessionID,
+                      !self.isFinishing,
+                      self.stateMachine.snapshot.visualState == .recording
+                else { return }
                 let elapsed = self.recordingStartedAt.map { Int(Date().timeIntervalSince($0)) } ?? 0
                 self.stateMachine.updateRecordingMetrics(seconds: elapsed, audioLevel: self.lastAudioLevel)
             }

@@ -263,6 +263,7 @@ struct KeyboardExecutionPlan: Equatable, Sendable {
         case anthropicMessages
         case openAIResponses
         case openAIChatCompletions
+        case traeUtilsChat
     }
 
     let provider: KeyboardSubscriptionProvider
@@ -317,7 +318,7 @@ enum KeyboardModelRouter {
                 modelIdentifier: modelID,
                 wireProtocol: .googleInteractions,
                 usesNativeAudio: canUseAudio,
-                lowReasoningEffort: true,
+                lowReasoningEffort: Self.supportsGoogleThinkingLevel(modelID),
             )
 
         case .openRouter:
@@ -370,7 +371,7 @@ enum KeyboardModelRouter {
                 modelIdentifier: modelID,
                 wireProtocol: .openAIResponses,
                 usesNativeAudio: false,
-                lowReasoningEffort: true,
+                lowReasoningEffort: Self.isOpenAIReasoningModel(modelID),
             )
 
         case .kimiCode:
@@ -385,24 +386,28 @@ enum KeyboardModelRouter {
                 modelIdentifier: modelID,
                 wireProtocol: hasKWWKCredentials ? .anthropicMessages : .openAIResponses,
                 usesNativeAudio: false,
-                lowReasoningEffort: true,
+                lowReasoningEffort: hasKWWKCredentials,
             )
 
         case .githubCopilot:
             let modelID = pickFastTextModel(
                 in: candidateModels,
-                exactPriority: ["gpt-5-mini", "gpt-4.1", "gpt-4o-mini", "claude-haiku-4.5", "gemini-2.5-flash"],
+                exactPriority: ["gpt-4.1", "gpt-4o-mini", "gemini-4-carbon", "claude-haiku-4.5", "claude-haiku-5.5", "gemini-2.5-flash", "gpt-5-mini"],
                 fallback: candidateModels.first?.identifier ?? "gpt-4o-mini",
             )
-            let wire: KeyboardExecutionPlan.WireProtocol = modelID.lowercased().hasPrefix("claude")
-                ? .anthropicMessages
-                : .openAIChatCompletions
+            let wire: KeyboardExecutionPlan.WireProtocol = if modelID.lowercased().hasPrefix("claude") {
+                .anthropicMessages
+            } else if Self.isOpenAIReasoningModel(modelID) {
+                .openAIResponses
+            } else {
+                .openAIChatCompletions
+            }
             return KeyboardExecutionPlan(
                 provider: .githubCopilot,
                 modelIdentifier: modelID,
                 wireProtocol: wire,
                 usesNativeAudio: false,
-                lowReasoningEffort: false,
+                lowReasoningEffort: wire == .openAIResponses,
             )
 
         case .xai:
@@ -464,7 +469,21 @@ enum KeyboardModelRouter {
                 lowReasoningEffort: false,
             )
 
-        case .workBuddy, .trae, .raccoon:
+        case .trae:
+            let modelID = pickFastTextModel(
+                in: candidateModels,
+                exactPriority: ["auto", "Doubao-Seed-2.1-Turbo", "DeepSeek-V4-Flash-Official", "Doubao-Seed-Evolving"],
+                fallback: candidateModels.first?.identifier ?? "auto",
+            )
+            return KeyboardExecutionPlan(
+                provider: .trae,
+                modelIdentifier: modelID,
+                wireProtocol: .traeUtilsChat,
+                usesNativeAudio: false,
+                lowReasoningEffort: false,
+            )
+
+        case .workBuddy, .raccoon:
             let modelID = pickFastTextModel(
                 in: candidateModels,
                 exactPriority: [],
@@ -568,6 +587,47 @@ enum KeyboardModelRouter {
             return light
         }
         return pool.first ?? models.first
+    }
+
+    static func isOpenAIReasoningModel(_ modelID: String) -> Bool {
+        let lower = modelID.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let slug = lower.split(separator: "/").last.map(String.init) ?? lower
+        if slug.hasPrefix("gpt-5") || slug.hasPrefix("gpt-6") || slug.hasPrefix("codex") {
+            return true
+        }
+        for prefix in ["o1", "o3", "o4"] {
+            if slug == prefix
+                || slug.hasPrefix("\(prefix)-")
+                || slug.hasPrefix("\(prefix).")
+                || slug.hasPrefix("\(prefix)_")
+            {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func supportsGoogleThinkingLevel(_ modelID: String) -> Bool {
+        let lower = modelID.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let slug = lower.split(separator: "/").last.map(String.init) ?? lower
+        if slug.hasPrefix("gemini-2") || slug.hasPrefix("gemini-1") {
+            return false
+        }
+        return slug.hasPrefix("gemini-3")
+            || slug.hasPrefix("gemini-4")
+            || slug.hasPrefix("gemini-5")
+            || slug.hasPrefix("gemini-helium")
+            || slug.hasPrefix("gemma-4")
+    }
+
+    static func googleThinkingLevel(for modelID: String) -> String? {
+        guard supportsGoogleThinkingLevel(modelID) else { return nil }
+        let lower = modelID.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let slug = lower.split(separator: "/").last.map(String.init) ?? lower
+        if slug.contains("hydrogen") || slug.contains("neon") || slug.hasSuffix("-pro") {
+            return "low"
+        }
+        return "minimal"
     }
 
     private static func isHeavyReasoningName(_ lower: String) -> Bool {

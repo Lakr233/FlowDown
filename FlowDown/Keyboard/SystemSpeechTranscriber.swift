@@ -48,83 +48,354 @@ final class SystemSpeechTranscriber: KeyboardSpeechTranscribing, @unchecked Send
     }
 
     private let stateLock = OSAllocatedUnfairLock(initialState: State())
-    private var activeBackend: (any InternalSpeechBackend)?
 
     private struct State {
         var latestUpdate = SpeechTranscriptUpdate(stableText: "", volatileText: "")
         var activeKind: BackendKind?
+        var activeBackend: (any InternalSpeechBackend)?
+        var generation: UInt64 = 0
+    }
+
+    deinit {
+        let backend = stateLock.withLock { state -> (any InternalSpeechBackend)? in
+            state.generation &+= 1
+            let current = state.activeBackend
+            state.activeBackend = nil
+            state.activeKind = nil
+            return current
+        }
+        if let backend {
+            backend.cancelSynchronously()
+            Task {
+                await backend.cancel()
+            }
+        }
     }
 
     var activeBackendKind: BackendKind? {
         stateLock.withLock { $0.activeKind }
     }
 
-    static func preferredSpeechLocale(bundle: Bundle = .main, preferredLanguages: [String] = Locale.preferredLanguages) -> Locale {
-        let appLang = bundle.preferredLocalizations.first ?? "en"
-        let identifier = appLang != "en" ? appLang : (preferredLanguages.first ?? "en")
-        return Locale(identifier: identifier.replacingOccurrences(of: "_", with: "-"))
+    private static let canonicalLanguageDefaults: [String: String] = [
+        "en": "en-US",
+        "ja": "ja-JP",
+        "ko": "ko-KR",
+        "de": "de-DE",
+        "fr": "fr-FR",
+        "es": "es-ES",
+        "pt": "pt-BR",
+        "it": "it-IT",
+        "ru": "ru-RU",
+        "ar": "ar-SA",
+        "nl": "nl-NL",
+        "sv": "sv-SE",
+        "da": "da-DK",
+        "nb": "nb-NO",
+        "fi": "fi-FI",
+        "pl": "pl-PL",
+        "tr": "tr-TR",
+        "th": "th-TH",
+        "vi": "vi-VN",
+        "id": "id-ID",
+        "ms": "ms-MY",
+        "hi": "hi-IN",
+        "he": "he-IL",
+        "uk": "uk-UA",
+        "cs": "cs-CZ",
+        "el": "el-GR",
+        "hu": "hu-HU",
+        "ro": "ro-RO",
+        "sk": "sk-SK",
+        "ca": "ca-ES",
+        "hr": "hr-HR",
+    ]
+
+    static func preferredSpeechLocale(
+        bundle: Bundle = .main,
+        preferredLanguages: [String] = Locale.preferredLanguages,
+        currentLocale: Locale = .current,
+        supportedLocales: Set<Locale>? = nil,
+    ) -> Locale {
+        let supported: Set<Locale>
+        if let supportedLocales {
+            supported = supportedLocales
+        } else {
+            #if canImport(Speech)
+                supported = SFSpeechRecognizer.supportedLocales()
+            #else
+                supported = []
+            #endif
+        }
+
+        // 1. Check full BCP-47 tags from `Locale.preferredLanguages` first.
+        for language in preferredLanguages {
+            if let resolved = resolveSpeechLocale(
+                for: language,
+                currentLocale: currentLocale,
+                supportedLocales: supported,
+            ) {
+                return resolved
+            }
+        }
+
+        // 2. Fall back to the bundle's preferred localizations (e.g. when preferredLanguages is empty or unsupported).
+        for localization in bundle.preferredLocalizations {
+            if let resolved = resolveSpeechLocale(
+                for: localization,
+                currentLocale: currentLocale,
+                supportedLocales: supported,
+            ) {
+                return resolved
+            }
+        }
+
+        // 3. Fall back to current locale, then canonical en-US.
+        if let resolved = resolveSpeechLocale(
+            for: currentLocale.identifier,
+            currentLocale: currentLocale,
+            supportedLocales: supported,
+        ) {
+            return resolved
+        }
+        return resolveSpeechLocale(for: "en-US", currentLocale: currentLocale, supportedLocales: supported)
+            ?? Locale(identifier: "en-US")
+    }
+
+    /// Maps regionless or script-only BCP-47 tags (notably `"zh-Hans"` and `"zh-Hant"`) to valid regional
+    /// speech recognition locales and validates against `supportedLocales` when non-empty.
+    static func resolveSpeechLocale(
+        for rawIdentifier: String,
+        currentLocale: Locale = .current,
+        supportedLocales: Set<Locale>? = nil,
+    ) -> Locale? {
+        let trimmed = rawIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let normalized = trimmed.replacingOccurrences(of: "_", with: "-")
+
+        let supported: Set<Locale>
+        if let supportedLocales {
+            supported = supportedLocales
+        } else {
+            #if canImport(Speech)
+                supported = SFSpeechRecognizer.supportedLocales()
+            #else
+                supported = []
+            #endif
+        }
+
+        let components = Locale.Components(identifier: normalized)
+        let language = components.languageComponents.languageCode?.identifier.lowercased()
+            ?? normalized.split(separator: "-").first.map { String($0).lowercased() }
+        guard let language, !language.isEmpty else { return nil }
+        let script = components.languageComponents.script?.identifier
+        let region = components.languageComponents.region?.identifier.uppercased()
+        let currentRegion = currentLocale.region?.identifier.uppercased()
+
+        var candidates: [String] = []
+        if language == "zh" {
+            if script == "Hans" {
+                let effectiveRegion = region ?? currentRegion
+                if effectiveRegion == "SG" {
+                    candidates.append("zh-SG")
+                }
+                candidates.append("zh-CN")
+            } else if script == "Hant" {
+                let effectiveRegion = region ?? currentRegion
+                if effectiveRegion == "HK" || effectiveRegion == "MO" {
+                    candidates.append("zh-HK")
+                    candidates.append("zh-TW")
+                } else {
+                    candidates.append("zh-TW")
+                    candidates.append("zh-HK")
+                }
+            } else if let region {
+                candidates.append("zh-\(region)")
+                if region == "MO" {
+                    candidates.append("zh-HK")
+                }
+                if region != "CN" {
+                    candidates.append("zh-CN")
+                }
+            } else {
+                if currentRegion == "TW" {
+                    candidates.append(contentsOf: ["zh-TW", "zh-CN"])
+                } else if currentRegion == "HK" || currentRegion == "MO" {
+                    candidates.append(contentsOf: ["zh-HK", "zh-TW", "zh-CN"])
+                } else if currentRegion == "SG" {
+                    candidates.append(contentsOf: ["zh-SG", "zh-CN"])
+                } else {
+                    candidates.append(contentsOf: ["zh-CN", "zh-TW"])
+                }
+            }
+        } else if language == "yue" {
+            candidates.append(contentsOf: ["yue-CN", "zh-HK"])
+        } else {
+            if let region {
+                candidates.append("\(language)-\(region)")
+            } else if let currentRegion {
+                candidates.append("\(language)-\(currentRegion)")
+            }
+            if let canonical = canonicalLanguageDefaults[language], !candidates.contains(canonical) {
+                candidates.append(canonical)
+            }
+            if !candidates.contains(normalized) {
+                candidates.append(normalized)
+            }
+        }
+
+        guard !supported.isEmpty else {
+            return Locale(identifier: candidates.first ?? normalized)
+        }
+
+        let supportedByNormalizedTag: [String: Locale] = Dictionary(
+            supported.map { ($0.identifier.replacingOccurrences(of: "_", with: "-").lowercased(), $0) },
+            uniquingKeysWith: { first, _ in first },
+        )
+
+        for candidate in candidates {
+            if let matched = supportedByNormalizedTag[candidate.lowercased()] {
+                return Locale(identifier: matched.identifier.replacingOccurrences(of: "_", with: "-"))
+            }
+        }
+
+        // For non-Chinese languages, fall back to any supported locale sharing the same base language.
+        if language != "zh" {
+            let matchingLanguage = supported
+                .filter { locale in
+                    let comp = Locale.Components(identifier: locale.identifier.replacingOccurrences(of: "_", with: "-"))
+                    return comp.languageComponents.languageCode?.identifier.lowercased() == language
+                }
+                .sorted { $0.identifier < $1.identifier }
+            if let first = matchingLanguage.first {
+                return Locale(identifier: first.identifier.replacingOccurrences(of: "_", with: "-"))
+            }
+        }
+
+        return nil
     }
 
     func start(
         locale: Locale = SystemSpeechTranscriber.preferredSpeechLocale(),
         onUpdate: @escaping @Sendable (SpeechTranscriptUpdate) -> Void,
     ) async throws {
-        await cancel()
-        stateLock.withLock {
-            $0.latestUpdate = SpeechTranscriptUpdate(stableText: "", volatileText: "")
-            $0.activeKind = nil
+        let (sessionGeneration, previousBackend) = stateLock.withLock { state -> (UInt64, (any InternalSpeechBackend)?) in
+            state.generation &+= 1
+            let previous = state.activeBackend
+            state.activeBackend = nil
+            state.activeKind = nil
+            state.latestUpdate = SpeechTranscriptUpdate(stableText: "", volatileText: "")
+            return (state.generation, previous)
+        }
+        await previousBackend?.cancel()
+        try Task.checkCancellation()
+        guard stateLock.withLock({ $0.generation == sessionGeneration }) else {
+            throw CancellationError()
         }
 
         let wrappedUpdate: @Sendable (SpeechTranscriptUpdate) -> Void = { [weak self] update in
-            self?.stateLock.withLock { $0.latestUpdate = update }
+            guard let self else { return }
+            let isCurrent = self.stateLock.withLock { state -> Bool in
+                guard state.generation == sessionGeneration else { return false }
+                state.latestUpdate = update
+                return true
+            }
+            guard isCurrent else { return }
             onUpdate(update)
         }
 
         #if canImport(Speech)
             if #available(iOS 26.0, macCatalyst 26.0, *) {
                 if let modern = await ModernSpeechAnalyzerBackend.makeIfAvailable(locale: locale) {
+                    if Task.isCancelled || stateLock.withLock({ $0.generation != sessionGeneration }) {
+                        await modern.cancel()
+                        throw CancellationError()
+                    }
                     do {
                         try await modern.start(onUpdate: wrappedUpdate)
-                        activeBackend = modern
-                        stateLock.withLock { $0.activeKind = modern.kind }
-                        return
+                        let installed = stateLock.withLock { state -> Bool in
+                            guard !Task.isCancelled, state.generation == sessionGeneration else { return false }
+                            state.activeBackend = modern
+                            state.activeKind = modern.kind
+                            return true
+                        }
+                        if installed {
+                            return
+                        } else {
+                            await modern.cancel()
+                            throw CancellationError()
+                        }
+                    } catch is CancellationError {
+                        await modern.cancel()
+                        throw CancellationError()
                     } catch {
                         await modern.cancel()
+                        if Task.isCancelled || stateLock.withLock({ $0.generation != sessionGeneration }) {
+                            throw CancellationError()
+                        }
                     }
+                }
+                if Task.isCancelled || stateLock.withLock({ $0.generation != sessionGeneration }) {
+                    throw CancellationError()
                 }
             }
         #endif
 
         let legacy = LegacySFSpeechBackend(locale: locale)
-        try await legacy.start(onUpdate: wrappedUpdate)
-        activeBackend = legacy
-        stateLock.withLock { $0.activeKind = .sfSpeechRecognizer }
+        do {
+            try await legacy.start(onUpdate: wrappedUpdate)
+        } catch {
+            await legacy.cancel()
+            throw error
+        }
+        let installed = stateLock.withLock { state -> Bool in
+            guard !Task.isCancelled, state.generation == sessionGeneration else { return false }
+            state.activeBackend = legacy
+            state.activeKind = .sfSpeechRecognizer
+            return true
+        }
+        if !installed {
+            await legacy.cancel()
+            throw CancellationError()
+        }
     }
 
     func appendPCM16(_ data: Data, sampleRate: Double = 16_000) {
-        guard let buffer = Self.pcmBuffer(fromInt16PCM: data, sampleRate: sampleRate) else { return }
-        activeBackend?.append(buffer: buffer)
+        let backend = stateLock.withLock { $0.activeBackend }
+        guard let backend, let buffer = Self.pcmBuffer(fromInt16PCM: data, sampleRate: sampleRate) else { return }
+        backend.append(buffer: buffer)
     }
 
     func appendAudioBuffer(_ buffer: AVAudioPCMBuffer) {
-        activeBackend?.append(buffer: buffer)
+        let backend = stateLock.withLock { $0.activeBackend }
+        backend?.append(buffer: buffer)
     }
 
     func finish() async -> String {
-        let backend = activeBackend
-        activeBackend = nil
+        let (backend, fallbackText) = stateLock.withLock { state -> ((any InternalSpeechBackend)?, String) in
+            state.generation &+= 1
+            let current = state.activeBackend
+            state.activeBackend = nil
+            state.activeKind = nil
+            return (current, state.latestUpdate.fullText)
+        }
         if let backend {
             let finalText = await backend.finish()
             if !finalText.isEmpty {
                 return finalText
             }
         }
-        return stateLock.withLock { $0.latestUpdate.fullText }
+        let latest = stateLock.withLock { $0.latestUpdate.fullText }
+        return latest.isEmpty ? fallbackText : latest
     }
 
     func cancel() async {
-        let backend = activeBackend
-        activeBackend = nil
+        let backend = stateLock.withLock { state -> (any InternalSpeechBackend)? in
+            state.generation &+= 1
+            let current = state.activeBackend
+            state.activeBackend = nil
+            state.activeKind = nil
+            return current
+        }
         await backend?.cancel()
     }
 
@@ -156,6 +427,7 @@ private protocol InternalSpeechBackend: AnyObject, Sendable {
     func append(buffer: AVAudioPCMBuffer)
     func finish() async -> String
     func cancel() async
+    func cancelSynchronously()
 }
 
 // MARK: - iOS 26+ SpeechAnalyzer Backend
@@ -195,6 +467,10 @@ private protocol InternalSpeechBackend: AnyObject, Sendable {
             self.moduleBox = moduleBox
         }
 
+        deinit {
+            cancelSynchronously()
+        }
+
         static func makeIfAvailable(locale: Locale) async -> ModernSpeechAnalyzerBackend? {
             if SpeechTranscriber.isAvailable,
                let resolved = await SpeechTranscriber.supportedLocale(equivalentTo: locale)
@@ -211,7 +487,9 @@ private protocol InternalSpeechBackend: AnyObject, Sendable {
                 }
             }
 
-            if let dictLocale = await DictationTranscriber.supportedLocale(equivalentTo: locale) {
+            if let dictLocale = await DictationTranscriber.supportedLocale(equivalentTo: locale),
+               !(await DictationTranscriber.installedLocales).isEmpty
+            {
                 let dictation = DictationTranscriber(
                     locale: dictLocale,
                     contentHints: [.shortForm],
@@ -233,10 +511,15 @@ private protocol InternalSpeechBackend: AnyObject, Sendable {
             let preferredInput = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true)
             let targetFormat = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [module], considering: preferredInput)
                 ?? preferredInput
+            try Task.checkCancellation()
 
             let options = SpeechAnalyzer.Options(priority: .userInitiated, modelRetention: .whileInUse)
             let analyzer = SpeechAnalyzer(modules: [module], options: options)
             try await analyzer.prepareToAnalyze(in: targetFormat)
+            if Task.isCancelled {
+                await analyzer.cancelAndFinishNow()
+                throw CancellationError()
+            }
 
             let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .bufferingNewest(64))
 
@@ -269,7 +552,16 @@ private protocol InternalSpeechBackend: AnyObject, Sendable {
                 $0.resultsTask = resultsTask
             }
 
-            try await analyzer.start(inputSequence: stream)
+            do {
+                try await analyzer.start(inputSequence: stream)
+            } catch {
+                await cancel()
+                throw error
+            }
+            if Task.isCancelled {
+                await cancel()
+                throw CancellationError()
+            }
         }
 
         private func handleSegment(text: String, isFinal: Bool, onUpdate: @escaping @Sendable (SpeechTranscriptUpdate) -> Void) {
@@ -286,22 +578,55 @@ private protocol InternalSpeechBackend: AnyObject, Sendable {
         }
 
         func append(buffer: AVAudioPCMBuffer) {
-            let converted: AVAudioPCMBuffer? = lock.withLock { state in
-                guard state.inputContinuation != nil else { return nil }
-                guard let targetFormat = state.targetFormat else { return buffer }
-                if buffer.format == targetFormat {
-                    return buffer
-                }
-                if state.converter == nil || state.converterSourceFormat != buffer.format {
-                    state.converter = AVAudioConverter(from: buffer.format, to: targetFormat)
-                    state.converterSourceFormat = buffer.format
-                }
-                guard let converter = state.converter else { return buffer }
-                return Self.convert(buffer: buffer, using: converter, to: targetFormat)
+            enum Action {
+                case drop
+                case passthrough(AsyncStream<AnalyzerInput>.Continuation)
+                case convert(AVAudioFormat, AVAudioConverter?)
             }
-            guard let converted else { return }
-            let continuation = lock.withLock { $0.inputContinuation }
-            continuation?.yield(AnalyzerInput(buffer: converted))
+
+            let action: Action = lock.withLock { state in
+                guard let continuation = state.inputContinuation else { return .drop }
+                guard let targetFormat = state.targetFormat else { return .passthrough(continuation) }
+                if buffer.format == targetFormat {
+                    return .passthrough(continuation)
+                }
+                if state.converterSourceFormat == buffer.format, let cached = state.converter {
+                    // Check out cached converter so conversion runs completely outside the unfair lock.
+                    state.converter = nil
+                    return .convert(targetFormat, cached)
+                }
+                return .convert(targetFormat, nil)
+            }
+
+            switch action {
+            case .drop:
+                return
+            case let .passthrough(continuation):
+                continuation.yield(AnalyzerInput(buffer: buffer))
+            case let .convert(targetFormat, cachedConverter):
+                let converter: AVAudioConverter
+                if let cachedConverter {
+                    converter = cachedConverter
+                } else {
+                    guard let created = AVAudioConverter(from: buffer.format, to: targetFormat) else {
+                        // Never feed an incompatible raw buffer into SpeechAnalyzer.
+                        return
+                    }
+                    converter = created
+                }
+
+                let converted = Self.convert(buffer: buffer, using: converter, to: targetFormat)
+                let continuation: AsyncStream<AnalyzerInput>.Continuation? = lock.withLock { state in
+                    guard let continuation = state.inputContinuation else { return nil }
+                    if state.targetFormat == targetFormat {
+                        state.converter = converter
+                        state.converterSourceFormat = buffer.format
+                    }
+                    return continuation
+                }
+                guard let converted, let continuation else { return }
+                continuation.yield(AnalyzerInput(buffer: converted))
+            }
         }
 
         func finish() async -> String {
@@ -315,20 +640,39 @@ private protocol InternalSpeechBackend: AnyObject, Sendable {
                 try? await analyzer.finalizeAndFinishThroughEndOfInput()
             }
             if let resultsTask {
-                await withTaskGroup(of: Void.self) { group in
-                    group.addTask { await resultsTask.value }
-                    group.addTask { try? await Task.sleep(for: .milliseconds(350)) }
-                    _ = await group.next()
-                    group.cancelAll()
+                let drainTimeout = Task {
+                    try? await Task.sleep(for: .milliseconds(350))
+                    resultsTask.cancel()
                 }
-                resultsTask.cancel()
+                await withTaskCancellationHandler {
+                    await resultsTask.value
+                } onCancel: {
+                    drainTimeout.cancel()
+                    resultsTask.cancel()
+                }
+                drainTimeout.cancel()
             }
             return lock.withLock { state in
                 let full = state.finalizedText + state.volatileText
                 state.analyzer = nil
                 state.resultsTask = nil
+                state.converter = nil
+                state.converterSourceFormat = nil
                 return full
             }
+        }
+
+        func cancelSynchronously() {
+            let (continuation, resultsTask) = lock.withLock { state -> (AsyncStream<AnalyzerInput>.Continuation?, Task<Void, Never>?) in
+                let pair = (state.inputContinuation, state.resultsTask)
+                state.inputContinuation = nil
+                state.resultsTask = nil
+                state.converter = nil
+                state.converterSourceFormat = nil
+                return pair
+            }
+            continuation?.finish()
+            resultsTask?.cancel()
         }
 
         func cancel() async {
@@ -337,6 +681,8 @@ private protocol InternalSpeechBackend: AnyObject, Sendable {
                 state.analyzer = nil
                 state.inputContinuation = nil
                 state.resultsTask = nil
+                state.converter = nil
+                state.converterSourceFormat = nil
                 return triple
             }
             continuation?.finish()
@@ -382,11 +728,16 @@ private final class LegacySFSpeechBackend: InternalSpeechBackend, @unchecked Sen
         var request: SFSpeechAudioBufferRecognitionRequest?
         var task: SFSpeechRecognitionTask?
         var latestText: String = ""
+        var isCompleted: Bool = false
         var finalContinuation: CheckedContinuation<String, Never>?
     }
 
     init(locale: Locale) {
         self.locale = locale
+    }
+
+    deinit {
+        cancelSynchronously()
     }
 
     func start(onUpdate: @escaping @Sendable (SpeechTranscriptUpdate) -> Void) async throws {
@@ -395,16 +746,28 @@ private final class LegacySFSpeechBackend: InternalSpeechBackend, @unchecked Sen
                 continuation.resume(returning: authStatus)
             }
         }
+        try Task.checkCancellation()
         guard status == .authorized else {
             throw SystemSpeechError.speechNotAuthorized
         }
-        guard let recognizer = SFSpeechRecognizer(locale: locale) ?? SFSpeechRecognizer() else {
+        let resolvedLocale = SystemSpeechTranscriber.resolveSpeechLocale(for: locale.identifier) ?? locale
+        guard let recognizer = SFSpeechRecognizer(locale: resolvedLocale)
+            ?? SFSpeechRecognizer(locale: locale)
+            ?? SFSpeechRecognizer()
+        else {
             throw SystemSpeechError.recognizerUnavailable
         }
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
         request.addsPunctuation = true
+
+        lock.withLock {
+            $0.request = request
+            $0.task = nil
+            $0.latestText = ""
+            $0.isCompleted = false
+        }
 
         let task = recognizer.recognitionTask(with: request) { [weak self] result, error in
             guard let self else { return }
@@ -414,6 +777,7 @@ private final class LegacySFSpeechBackend: InternalSpeechBackend, @unchecked Sen
                 let continuationToResume: CheckedContinuation<String, Never>? = self.lock.withLock { state in
                     state.latestText = text
                     if isFinal {
+                        state.isCompleted = true
                         let cont = state.finalContinuation
                         state.finalContinuation = nil
                         return cont
@@ -427,6 +791,7 @@ private final class LegacySFSpeechBackend: InternalSpeechBackend, @unchecked Sen
                 continuationToResume?.resume(returning: text)
             } else if error != nil {
                 let (text, cont) = self.lock.withLock { state -> (String, CheckedContinuation<String, Never>?) in
+                    state.isCompleted = true
                     let pending = state.finalContinuation
                     state.finalContinuation = nil
                     return (state.latestText, pending)
@@ -435,10 +800,15 @@ private final class LegacySFSpeechBackend: InternalSpeechBackend, @unchecked Sen
             }
         }
 
-        lock.withLock {
-            $0.request = request
-            $0.task = task
-            $0.latestText = ""
+        let shouldCancelImmediately: Bool = lock.withLock { state in
+            if state.isCompleted {
+                return true
+            }
+            state.task = task
+            return false
+        }
+        if shouldCancelImmediately {
+            task.cancel()
         }
     }
 
@@ -448,14 +818,30 @@ private final class LegacySFSpeechBackend: InternalSpeechBackend, @unchecked Sen
     }
 
     func finish() async -> String {
-        let request = lock.withLock { $0.request }
+        let (request, immediateText) = lock.withLock { state -> (SFSpeechAudioBufferRecognitionRequest?, String?) in
+            let req = state.request
+            if state.task == nil || state.isCompleted {
+                return (req, state.latestText)
+            }
+            return (req, nil)
+        }
         request?.endAudio()
 
-        let text = await withTaskGroup(of: String.self) { group in
-            group.addTask {
+        let finalText: String
+        if let immediateText {
+            finalText = immediateText
+        } else {
+            let timeoutTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(450))
+                self?.completePendingFinish()
+            }
+            finalText = await withTaskCancellationHandler {
                 await withCheckedContinuation { continuation in
                     let immediate: String? = self.lock.withLock { state in
-                        guard state.task != nil else { return state.latestText }
+                        if state.isCompleted || state.task == nil || state.finalContinuation != nil || Task.isCancelled {
+                            state.isCompleted = true
+                            return state.latestText
+                        }
                         state.finalContinuation = continuation
                         return nil
                     }
@@ -463,31 +849,40 @@ private final class LegacySFSpeechBackend: InternalSpeechBackend, @unchecked Sen
                         continuation.resume(returning: immediate)
                     }
                 }
+            } onCancel: {
+                timeoutTask.cancel()
+                self.completePendingFinish()
             }
-            group.addTask {
-                try? await Task.sleep(for: .milliseconds(450))
-                return self.lock.withLock { state in
-                    let cont = state.finalContinuation
-                    state.finalContinuation = nil
-                    cont?.resume(returning: state.latestText)
-                    return state.latestText
-                }
-            }
-            let first = await group.next() ?? ""
-            group.cancelAll()
-            return first
+            timeoutTask.cancel()
         }
 
-        lock.withLock { state in
-            state.task?.finish()
+        let (taskToFinish, staleCont, latest) = lock.withLock { state -> (SFSpeechRecognitionTask?, CheckedContinuation<String, Never>?, String) in
+            state.isCompleted = true
+            let task = state.task
+            let cont = state.finalContinuation
             state.task = nil
             state.request = nil
+            state.finalContinuation = nil
+            return (task, cont, state.latestText)
         }
-        return text
+        taskToFinish?.finish()
+        staleCont?.resume(returning: latest)
+        return finalText
     }
 
-    func cancel() async {
+    private func completePendingFinish() {
+        let (cont, text) = lock.withLock { state -> (CheckedContinuation<String, Never>?, String) in
+            state.isCompleted = true
+            let pending = state.finalContinuation
+            state.finalContinuation = nil
+            return (pending, state.latestText)
+        }
+        cont?.resume(returning: text)
+    }
+
+    func cancelSynchronously() {
         let (task, request, cont, latest) = lock.withLock { state -> (SFSpeechRecognitionTask?, SFSpeechAudioBufferRecognitionRequest?, CheckedContinuation<String, Never>?, String) in
+            state.isCompleted = true
             let tuple = (state.task, state.request, state.finalContinuation, state.latestText)
             state.task = nil
             state.request = nil
@@ -497,5 +892,9 @@ private final class LegacySFSpeechBackend: InternalSpeechBackend, @unchecked Sen
         request?.endAudio()
         task?.cancel()
         cont?.resume(returning: latest)
+    }
+
+    func cancel() async {
+        cancelSynchronously()
     }
 }

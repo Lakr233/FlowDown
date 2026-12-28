@@ -2,6 +2,7 @@
     import AVFAudio
     import Combine
     import SnapKit
+    import Speech
     import Storage
     import UIKit
 
@@ -10,10 +11,21 @@
     final class KeyboardSetupGuideController: UIViewController {
         private var cancellables: Set<AnyCancellable> = []
         private var darwinObserver: FileProviderDarwinNotify.Observer?
+        private var needsLegacySpeechAuthorization: Bool = {
+            if #available(iOS 26.0, *) {
+                return false
+            }
+            return true
+        }()
+        private var speechReadinessTask: Task<Void, Never>?
 
         private var micStepRow: KeyboardSetupStepRow!
         private var addKeyboardStepRow: KeyboardSetupStepRow!
         private var fullAccessStepRow: KeyboardSetupStepRow!
+
+        deinit {
+            speechReadinessTask?.cancel()
+        }
 
         init() {
             super.init(nibName: nil, bundle: nil)
@@ -137,9 +149,9 @@
             micStepRow = KeyboardSetupStepRow(
                 stepNumber: 1,
                 title: String(localized: "Allow Microphone Access"),
-                detail: String(localized: "Authorize microphone access once in FlowDown so the keyboard can capture voice inline with no persistent indicator."),
+                detail: String(localized: "Authorize microphone access once in FlowDown to dictate on demand inside the keyboard."),
             ) { [weak self] in
-                self?.requestMicrophonePermission()
+                self?.requestVoicePermissions()
             }
 
             addKeyboardStepRow = KeyboardSetupStepRow(
@@ -184,9 +196,11 @@
 
         private func refreshStepStates() {
             let status = KeyboardSetupStatus.current()
+            let speechAuthorized = SFSpeechRecognizer.authorizationStatus() == .authorized
+            let voiceAuthorized = status.isMicrophoneAuthorized && (!needsLegacySpeechAuthorization || speechAuthorized)
             micStepRow.update(
-                isDone: status.isMicrophoneAuthorized,
-                tagText: status.isMicrophoneAuthorized ? String(localized: "Granted") : String(localized: "Authorize"),
+                isDone: voiceAuthorized,
+                tagText: voiceAuthorized ? String(localized: "Granted") : String(localized: "Authorize"),
             )
             addKeyboardStepRow.update(
                 isDone: status.isKeyboardAdded,
@@ -196,18 +210,95 @@
                 isDone: status.hasFullAccess,
                 tagText: status.hasFullAccess ? String(localized: "Enabled") : String(localized: "Pending"),
             )
+
+            speechReadinessTask?.cancel()
+            speechReadinessTask = Task { @MainActor [weak self] in
+                let modernReady = await Self.isModernSpeechAnalyzerReady()
+                guard !Task.isCancelled, let self else { return }
+                let nextNeedsLegacy = !modernReady
+                guard nextNeedsLegacy != self.needsLegacySpeechAuthorization else { return }
+                self.needsLegacySpeechAuthorization = nextNeedsLegacy
+                let updatedStatus = KeyboardSetupStatus.current()
+                let updatedVoiceAuthorized = updatedStatus.isMicrophoneAuthorized
+                    && (!nextNeedsLegacy || SFSpeechRecognizer.authorizationStatus() == .authorized)
+                self.micStepRow.update(
+                    isDone: updatedVoiceAuthorized,
+                    tagText: updatedVoiceAuthorized ? String(localized: "Granted") : String(localized: "Authorize"),
+                )
+            }
         }
 
-        private func requestMicrophonePermission() {
-            let currentPermission = AVAudioApplication.shared.recordPermission
-            if currentPermission == .denied {
+        private func requestVoicePermissions() {
+            let currentMic = AVAudioApplication.shared.recordPermission
+            if currentMic == .denied {
                 openSystemSettings()
                 return
             }
             Task { @MainActor [weak self] in
-                _ = await AVAudioApplication.requestRecordPermission()
-                self?.refreshStepStates()
+                guard let self else { return }
+                let micGranted: Bool = if currentMic == .granted {
+                    true
+                } else {
+                    await AVAudioApplication.requestRecordPermission()
+                }
+                guard micGranted else {
+                    self.refreshStepStates()
+                    return
+                }
+                let modernReady = await Self.isModernSpeechAnalyzerReady()
+                self.needsLegacySpeechAuthorization = !modernReady
+                if !modernReady {
+                    let speechStatus = SFSpeechRecognizer.authorizationStatus()
+                    if speechStatus == .denied || speechStatus == .restricted {
+                        self.refreshStepStates()
+                        self.openSystemSettings()
+                        return
+                    }
+                    if speechStatus == .notDetermined {
+                        await withCheckedContinuation { continuation in
+                            SFSpeechRecognizer.requestAuthorization { _ in
+                                continuation.resume()
+                            }
+                        }
+                    }
+                }
+                self.refreshStepStates()
             }
+        }
+
+        private static func isModernSpeechAnalyzerReady() async -> Bool {
+            if #available(iOS 26.0, *) {
+                let locale = SystemSpeechTranscriber.preferredSpeechLocale()
+                if SpeechTranscriber.isAvailable,
+                   let resolved = await SpeechTranscriber.supportedLocale(equivalentTo: locale)
+                {
+                    let transcriber = SpeechTranscriber(
+                        locale: resolved,
+                        transcriptionOptions: [],
+                        reportingOptions: [.volatileResults, .fastResults],
+                        attributeOptions: [],
+                    )
+                    if await AssetInventory.status(forModules: [transcriber]) == .installed {
+                        return true
+                    }
+                }
+                if let dictLocale = await DictationTranscriber.supportedLocale(equivalentTo: locale),
+                   !(await DictationTranscriber.installedLocales).isEmpty
+                {
+                    let dictation = DictationTranscriber(
+                        locale: dictLocale,
+                        contentHints: [.shortForm],
+                        transcriptionOptions: [.punctuation],
+                        reportingOptions: [.volatileResults, .frequentFinalization],
+                        attributeOptions: [],
+                    )
+                    if await AssetInventory.status(forModules: [dictation]) == .installed {
+                        return true
+                    }
+                }
+                return false
+            }
+            return false
         }
 
         private func openSystemSettings() {

@@ -562,13 +562,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "未授权此软件使用听写。"
+            "value" : "尚未授权浮望使用语音识别。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "尚未授權 App 使用語音辨識。"
+            "value" : "尚未授權浮望使用語音辨識。"
           }
         }
       }
@@ -712,7 +712,7 @@
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@로 다듬음"
+            "value" : "%@(으)로 다듬음"
           }
         },
         "zh-Hans" : {
@@ -822,13 +822,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "重新整理"
+            "value" : "恢复整理稿"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "重新整理"
+            "value" : "恢復整理稿"
           }
         }
       }
@@ -1180,7 +1180,7 @@
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@로 받아쓰기 및 다듬는 중..."
+            "value" : "%@(으)로 받아쓰기 및 다듬는 중..."
           }
         },
         "zh-Hans" : {
@@ -1232,7 +1232,7 @@
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@로 문장 다듬는 중..."
+            "value" : "%@(으)로 문장 다듬는 중..."
           }
         },
         "zh-Hans" : {
@@ -1297,58 +1297,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "需要開啟「允許完整取用」"
-          }
-        }
-      }
-    },
-    "Enable Full Access to record in the keyboard and polish with your chosen subscription. Basic keys below work now." : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Enable Full Access to record in the keyboard and polish with your chosen subscription. Basic keys below work now."
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Aktiviere den Vollzugriff für direkte Aufnahme und Textüberarbeitung. Die Tasten unten funktionieren bereits."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Activa el acceso total para grabar en el teclado y pulir con tu suscripción. Las teclas básicas ya funcionan."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Activez l'accès complet pour dicter dans le clavier et améliorer le texte. Les touches ci-dessous restent actives."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "フルアクセスを許可するとキーボード内で直接録音して整理できます。下の基本キーはそのまま使えます。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "전체 접근을 허용하면 키보드에서 바로 녹음하고 문장을 다듬을 수 있습니다. 아래 기본 키는 바로 사용할 수 있습니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "开启后即可在键盘内直接录音并使用所选订阅整理文本，下方基础按键现已可用。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "開啟後即可在鍵盤內直接錄音並使用所選訂閱整理文字，下方基礎按鍵現已可用。"
           }
         }
       }
@@ -1654,13 +1602,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "恢复上屏"
+            "value" : "插入"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "恢復輸入"
+            "value" : "插入"
           }
         }
       }
@@ -2701,6 +2649,422 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "換行"
+          }
+        }
+      }
+    },
+    "Send Speech Data to %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Send Speech Data to %@"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sprachdaten an %@ senden"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enviar datos de voz a %@"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Envoyer les données vocales à %@"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@に音声データを送信"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@(으)로 음성 데이터 전송"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "向 %@ 发送语音整理内容"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "向 %@ 傳送語音整理內容"
+          }
+        }
+      }
+    },
+    "Enable Full Access in Settings > General > Keyboard > Keyboards > FlowDown > Allow Full Access to record in the keyboard and polish with your chosen subscription. Basic keys below work now." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enable Full Access in Settings > General > Keyboard > Keyboards > FlowDown > Allow Full Access to record in the keyboard and polish with your chosen subscription. Basic keys below work now."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aktiviere den Vollzugriff unter Einstellungen > Allgemein > Tastatur > Tastaturen > FlowDown > Vollen Zugriff erlauben, um direkt aufzunehmen und mit deinem Abonnement zu überarbeiten. Die Tasten unten funktionieren bereits."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Activa el acceso total en Ajustes > General > Teclado > Teclados > FlowDown > Permitir acceso total para dictar en el teclado y pulir con tu suscripción. Las teclas básicas ya funcionan."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Activez l'accès complet dans Réglages > Général > Clavier > Claviers > FlowDown > Autoriser l'accès complet pour dicter dans le clavier et améliorer le texte avec votre abonnement. Les touches ci-dessous fonctionnent déjà."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "「設定 > 一般 > キーボード > キーボード > FlowDown」で「フルアクセスを許可」をオンにすると、キーボード内で音声入力して選択したサブスクリプションで整理できます。下の基本キーはそのまま使えます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "설정 > 일반 > 키보드 > 키보드 > FlowDown에서 전체 접근 허용을 켜면 키보드에서 바로 음성을 입력하고 선택한 구독으로 문장을 다듬을 수 있습니다. 아래 기본 키는 바로 사용할 수 있습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请在「设置 > 通用 > 键盘 > 键盘」中选择「浮望」并开启「允许完全访问」，即可在键盘内语音输入并用所选订阅整理。下方基础按键现已可用。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "請在「設定 > 一般 > 鍵盤 > 鍵盤」中選擇「浮望」並開啟「允許完整取用」，即可在鍵盤內語音輸入並使用所選訂閱整理。下方基礎按鍵現已可用。"
+          }
+        }
+      }
+    },
+    "When you stop speaking, audio or draft text is sent to %@ for polishing. On-device text is always kept if polishing fails." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "When you stop speaking, audio or draft text is sent to %@ for polishing. On-device text is always kept if polishing fails."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wenn du aufhörst zu sprechen, werden Audio oder Entwurfstext zur Überarbeitung an %@ gesendet. Bei Fehlern bleibt der lokale Text stets erhalten."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Al dejar de hablar, el audio o el borrador se envía a %@ para pulirlo. Si falla, siempre se conserva el texto local."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lorsque vous cessez de parler, l'audio ou le brouillon est envoyé à %@ pour être amélioré. Le texte local est toujours conservé en cas d'échec."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "話し終えると、音声または下書きテキストが整理のため%@へ送信されます。失敗した場合もデバイス上の原文は保持されます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "말을 마치면 문장 정리를 위해 오디오나 초안 텍스트가 %@(으)로 전송됩니다. 실패해도 기기에서 인식한 원문은 항상 유지됩니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "停止说话后，录音或识别初稿将发送至 %@ 进行整理。若整理失败，将始终保留本机识别原文。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "停止說話後，錄音或辨識初稿將傳送至 %@ 進行整理。若整理失敗，將始終保留本機辨識原文。"
+          }
+        }
+      }
+    },
+    "Offline, could not transcribe audio" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Offline, could not transcribe audio"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Offline, Audio konnte nicht transkribiert werden"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sin conexión, no se pudo transcribir el audio"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hors ligne, impossible de transcrire l'audio"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "オフラインのため音声を文字起こしできませんでした"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "오프라인 상태여서 음성을 받아쓸 수 없습니다"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "当前离线，无法转写语音"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "目前離線，無法轉寫語音"
+          }
+        }
+      }
+    },
+    "Timed out, could not transcribe audio" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Timed out, could not transcribe audio"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zeitüberschreitung, Audio konnte nicht transkribiert werden"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tiempo agotado, no se pudo transcribir el audio"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Délai dépassé, impossible de transcrire l'audio"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "タイムアウトのため音声を文字起こしできませんでした"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "시간 초과로 음성을 받아쓸 수 없습니다"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "转写超时，未能获取语音文本"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "轉寫逾時，未能取得語音文字"
+          }
+        }
+      }
+    },
+    "Sign-in expired, could not transcribe audio" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sign-in expired, could not transcribe audio"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Anmeldung abgelaufen, Audio konnte nicht transkribiert werden"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sesión caducada, no se pudo transcribir el audio"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Session expirée, impossible de transcrire l'audio"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "サインイン期限切れのため音声を文字起こしできませんでした"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "로그인 만료로 음성을 받아쓸 수 없습니다"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "订阅登录已过期，无法转写语音"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "訂閱登入已過期，無法轉寫語音"
+          }
+        }
+      }
+    },
+    "Quota reached, could not transcribe audio" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quota reached, could not transcribe audio"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kontingent erreicht, Audio konnte nicht transkribiert werden"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Límite alcanzado, no se pudo transcribir el audio"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quota atteint, impossible de transcrire l'audio"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "利用上限のため音声を文字起こしできませんでした"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "할당량 초과로 음성을 받아쓸 수 없습니다"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "订阅额度受限，无法转写语音"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "訂閱額度受限，無法轉寫語音"
+          }
+        }
+      }
+    },
+    "Could not transcribe audio" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not transcribe audio"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Audio konnte nicht transkribiert werden"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se pudo transcribir el audio"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Impossible de transcrire l'audio"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "音声を文字起こしできませんでした"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "음성을 받아쓸 수 없습니다"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "暂无法转写该段语音"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "暫無法轉寫該段語音"
           }
         }
       }

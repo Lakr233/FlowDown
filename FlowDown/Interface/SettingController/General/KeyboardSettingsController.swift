@@ -76,10 +76,11 @@
                     } else {
                         String(localized: "Uses live on-device dictation and automatically polishes punctuation and spoken phrasing with the fastest model.")
                     }
+                    let accountTag = account.displayName == account.provider.title ? account.accountLabel : ""
                     addRow(KeyboardSubscriptionRadioRowView(
                         iconName: "sparkles",
-                        title: account.provider.title,
-                        accountTag: account.accountLabel,
+                        title: account.displayName,
+                        accountTag: accountTag,
                         explain: explain,
                         isSelected: isSelected,
                     ) { [weak self] in
@@ -293,6 +294,7 @@
             titleLabel.text = title
             titleLabel.font = .preferredFont(forTextStyle: .body).bold
             titleLabel.textColor = .label
+            titleLabel.lineBreakMode = .byTruncatingTail
             titleLabel.isUserInteractionEnabled = false
 
             let accountLabel = UILabel()
@@ -300,6 +302,7 @@
             accountLabel.font = .preferredFont(forTextStyle: .footnote)
             accountLabel.textColor = .secondaryLabel
             accountLabel.lineBreakMode = .byTruncatingTail
+            accountLabel.isHidden = accountTag.isEmpty
             accountLabel.isUserInteractionEnabled = false
 
             let titleRow = UIStackView(arrangedSubviews: [titleLabel, accountLabel])
@@ -307,8 +310,10 @@
             titleRow.alignment = .firstBaseline
             titleRow.spacing = 8
             titleRow.isUserInteractionEnabled = false
-            titleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-            titleLabel.setContentHuggingPriority(.required, for: .horizontal)
+            if !accountTag.isEmpty {
+                titleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+                titleLabel.setContentHuggingPriority(.required, for: .horizontal)
+            }
 
             let explainLabel = UILabel()
             explainLabel.text = explain

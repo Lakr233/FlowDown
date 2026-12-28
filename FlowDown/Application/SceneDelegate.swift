@@ -9,6 +9,9 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     var cancellables = Set<AnyCancellable>()
     lazy var mainController = MainController()
     private static var lookedInInbox = false
+    #if !targetEnvironment(macCatalyst)
+        private var isPresentingKeyboardFallbackRecorder = false
+    #endif
 
     func scene(_ scene: UIScene, willConnectTo _: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
         guard let windowScene = scene as? UIWindowScene else { return }
@@ -219,8 +222,29 @@ private extension SceneDelegate {
     }
 
     #if !targetEnvironment(macCatalyst)
+        private func hasPresentedKeyboardFallbackRecorder() -> Bool {
+            var current: UIViewController? = mainController
+            while let controller = current {
+                if !controller.isBeingDismissed {
+                    if controller is KeyboardFallbackRecordController {
+                        return true
+                    }
+                    if let nav = controller as? UINavigationController,
+                       nav.viewControllers.contains(where: { $0 is KeyboardFallbackRecordController })
+                    {
+                        return true
+                    }
+                }
+                current = controller.presentedViewController
+            }
+            return false
+        }
+
         func presentKeyboardFallbackRecorderWhenReady() async {
             guard !RecoveryMode.isActivated else { return }
+            guard !isPresentingKeyboardFallbackRecorder, !hasPresentedKeyboardFallbackRecorder() else { return }
+            isPresentingKeyboardFallbackRecorder = true
+            defer { isPresentingKeyboardFallbackRecorder = false }
             let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
             for _ in 0 ..< 50 {
                 let hasWindow = mainController.viewIfLoaded?.window != nil
@@ -230,6 +254,7 @@ private extension SceneDelegate {
             }
             guard mainController.viewIfLoaded?.window != nil else { return }
             guard !FlowDownLinkRouter.isBlockedByUpgradeOrRecovery else { return }
+            guard !hasPresentedKeyboardFallbackRecorder() else { return }
             let recorder = KeyboardFallbackRecordController()
             recorder.modalPresentationStyle = .pageSheet
             _ = mainController.presentOnTop(recorder, animated: true)

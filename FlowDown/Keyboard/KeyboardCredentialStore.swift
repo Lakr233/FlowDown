@@ -209,12 +209,14 @@ final class KeyboardKeychainCredentialStore: KeyboardCredentialStoring, @uncheck
     }()
 
     static func resolvedSharedAccessGroup(bundle: Bundle = .main) -> String? {
+        resolvedSharedAccessGroup(rawPrefix: bundle.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String)
+    }
+
+    static func resolvedSharedAccessGroup(rawPrefix: String?) -> String? {
         #if targetEnvironment(macCatalyst)
             return nil
         #else
-            guard let rawPrefix = bundle.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String,
-                  !rawPrefix.contains("$(")
-            else { return nil }
+            guard let rawPrefix, !rawPrefix.contains("$(") else { return nil }
             let prefix = rawPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !prefix.isEmpty, prefix.hasSuffix(".") else { return nil }
             return "\(prefix)\(sharedAccessGroupSuffix)"
@@ -323,6 +325,10 @@ final class KeyboardMemoryCredentialStore: KeyboardCredentialStoring, @unchecked
 
     func save(_ credential: KeyboardStoredCredential, for accountID: String) throws {
         state.withLock { $0.items[accountID.lowercased()] = credential }
+    }
+
+    func removeCredential(for accountID: String) {
+        state.withLock { _ = $0.items.removeValue(forKey: accountID.lowercased()) }
     }
 
     func hostID() throws -> String? {
@@ -473,7 +479,13 @@ final class KeyboardCredentialManager: @unchecked Sendable {
         provider: KeyboardSubscriptionProvider,
         region: String? = nil,
         replacing rejectedAccess: String? = nil,
+        deadline: Date? = nil,
+        minimumRemaining: TimeInterval = 0.1,
     ) async throws -> KeyboardStoredCredential {
+        let floor = max(0, minimumRemaining)
+        if let deadline, deadline.timeIntervalSinceNow <= floor {
+            throw URLError(.timedOut)
+        }
         guard let initial = try store.credential(for: accountID) else {
             throw KeyboardCredentialError.signInRequired
         }
@@ -483,7 +495,23 @@ final class KeyboardCredentialManager: @unchecked Sendable {
         let needsRefresh = (rejectedAccess != nil && tokens.access == rejectedAccess) || tokens.needsRenewal()
         guard needsRefresh else { return initial }
 
-        return try await KeyboardCrossProcessLock.withAccountLock(accountID: accountID, directory: lockDirectory) {
+        let lockTimeout: Duration
+        if let deadline {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > floor else { throw URLError(.timedOut) }
+            lockTimeout = .milliseconds(max(1, Int64(remaining * 1000)))
+        } else {
+            lockTimeout = KeyboardCrossProcessLock.defaultTimeout
+        }
+
+        return try await KeyboardCrossProcessLock.withAccountLock(
+            accountID: accountID,
+            directory: lockDirectory,
+            timeout: lockTimeout,
+        ) {
+            if let deadline, deadline.timeIntervalSinceNow <= floor {
+                throw URLError(.timedOut)
+            }
             guard let latest = try self.store.credential(for: accountID) else {
                 throw KeyboardCredentialError.signInRequired
             }
@@ -498,26 +526,67 @@ final class KeyboardCredentialManager: @unchecked Sendable {
             }
 
             guard let refreshToken = latestTokens.refresh, !refreshToken.isEmpty else {
-                if rejectedAccess != nil {
-                    try self.markExpiredHoldingLock(latest, accountID: accountID)
+                if let rejectedAccess {
+                    if let newer = try self.markExpiredHoldingLock(
+                        accountID: accountID,
+                        usedRefresh: nil,
+                        usedAccess: rejectedAccess,
+                    ) {
+                        return newer
+                    }
                     throw KeyboardCredentialError.signInExpired
                 }
                 if Date.now >= latestTokens.expiresAt {
-                    try self.markExpiredHoldingLock(latest, accountID: accountID)
+                    if let newer = try self.markExpiredHoldingLock(
+                        accountID: accountID,
+                        usedRefresh: nil,
+                        usedAccess: latestTokens.access,
+                    ) {
+                        return newer
+                    }
                     throw KeyboardCredentialError.signInExpired
                 }
                 return latest
             }
 
             do {
-                let renewed = try await self.refreshCredential(latest, provider: provider, region: region, refreshToken: refreshToken)
+                let renewed = try await self.refreshCredential(
+                    latest,
+                    provider: provider,
+                    region: region,
+                    refreshToken: refreshToken,
+                    deadline: deadline,
+                    minimumRemaining: floor,
+                )
+                // CAS write-back verification (aligned with SubscriptionSessions.swift:427):
+                // re-read Keychain while holding the cross-process lock so we never resurrect a signed-out
+                // account or clobber a fresher login written concurrently by the main app.
+                guard let current = try self.store.credential(for: accountID) else {
+                    throw KeyboardCredentialError.signInRequired
+                }
+                guard current.tokens?.refresh == refreshToken else {
+                    guard current.tokens != nil else {
+                        throw KeyboardCredentialError.signInExpired
+                    }
+                    return current
+                }
                 try self.store.save(renewed, for: accountID)
                 self.onStatePersisted()
                 return renewed
             } catch KeyboardCredentialError.signInExpired {
-                try self.markExpiredHoldingLock(latest, accountID: accountID)
+                if let newer = try self.markExpiredHoldingLock(
+                    accountID: accountID,
+                    usedRefresh: refreshToken,
+                    usedAccess: nil,
+                ) {
+                    return newer
+                }
                 throw KeyboardCredentialError.signInExpired
             } catch {
+                if error is CancellationError { throw error }
+                if let deadline, deadline.timeIntervalSinceNow <= floor {
+                    throw URLError(.timedOut)
+                }
                 if rejectedAccess == nil, Date.now < latestTokens.expiresAt {
                     return latest
                 }
@@ -526,12 +595,65 @@ final class KeyboardCredentialManager: @unchecked Sendable {
         }
     }
 
-    private func markExpiredHoldingLock(_ credential: KeyboardStoredCredential, accountID: String) throws {
-        var expired = credential
-        expired.tokens = nil
-        expired.kwwkCredentials = nil
-        try store.save(expired, for: accountID)
-        onStatePersisted()
+    /// Marks the credential expired only if the current Keychain entry still matches the rejected refresh/access token.
+    /// Returns a newer credential if another login or refresh replaced it concurrently; throws `.signInRequired` if
+    /// the account was signed out (never resurrecting a deleted Keychain entry).
+    private func markExpiredHoldingLock(
+        accountID: String,
+        usedRefresh: String?,
+        usedAccess: String?,
+    ) throws -> KeyboardStoredCredential? {
+        guard var current = try store.credential(for: accountID) else {
+            throw KeyboardCredentialError.signInRequired
+        }
+        if let tokens = current.tokens {
+            if let usedRefresh, tokens.refresh != usedRefresh {
+                return current
+            }
+            if let usedAccess, tokens.access != usedAccess {
+                return current
+            }
+        }
+        if current.tokens != nil || current.kwwkCredentials != nil {
+            current.tokens = nil
+            current.kwwkCredentials = nil
+            try store.save(current, for: accountID)
+            onStatePersisted()
+        }
+        return nil
+    }
+
+    private func executeRefreshRequest(
+        _ request: URLRequest,
+        deadline: Date?,
+        minimumRemaining: TimeInterval,
+    ) async throws -> (Data, HTTPURLResponse) {
+        guard let deadline else {
+            return try await httpExecutor(request)
+        }
+        let remaining = deadline.timeIntervalSinceNow
+        guard remaining > minimumRemaining else { throw URLError(.timedOut) }
+        let boundedRequest: URLRequest = {
+            var copy = request
+            copy.timeoutInterval = max(0.05, remaining)
+            return copy
+        }()
+        let timeoutNanos = UInt64(max(0.01, remaining) * 1_000_000_000)
+        let executor = httpExecutor
+        return try await withThrowingTaskGroup(of: (Data, HTTPURLResponse).self) { group in
+            group.addTask {
+                try await executor(boundedRequest)
+            }
+            group.addTask {
+                try await Task.sleep(nanoseconds: timeoutNanos)
+                throw URLError(.timedOut)
+            }
+            defer { group.cancelAll() }
+            guard let first = try await group.next() else {
+                throw URLError(.timedOut)
+            }
+            return first
+        }
     }
 
     // MARK: - Provider Refresh Implementations
@@ -541,32 +663,39 @@ final class KeyboardCredentialManager: @unchecked Sendable {
         provider: KeyboardSubscriptionProvider,
         region: String?,
         refreshToken: String,
+        deadline: Date?,
+        minimumRemaining: TimeInterval,
     ) async throws -> KeyboardStoredCredential {
         switch provider {
         case .chatGPT:
-            return try await refreshChatGPT(credential, refreshToken: refreshToken)
+            return try await refreshChatGPT(credential, refreshToken: refreshToken, deadline: deadline, minimumRemaining: minimumRemaining)
         case .claude:
-            return try await refreshClaude(credential, refreshToken: refreshToken)
+            return try await refreshClaude(credential, refreshToken: refreshToken, deadline: deadline, minimumRemaining: minimumRemaining)
         case .googleAIUltra:
-            return try await refreshGoogleAIUltra(credential, refreshToken: refreshToken)
+            return try await refreshGoogleAIUltra(credential, refreshToken: refreshToken, deadline: deadline, minimumRemaining: minimumRemaining)
         case .githubCopilot:
-            return try await refreshGitHubCopilot(credential, refreshToken: refreshToken)
+            return try await refreshGitHubCopilot(credential, refreshToken: refreshToken, deadline: deadline, minimumRemaining: minimumRemaining)
         case .kimiCode:
-            return try await refreshKimiCode(credential, region: region, refreshToken: refreshToken)
+            return try await refreshKimiCode(credential, region: region, refreshToken: refreshToken, deadline: deadline, minimumRemaining: minimumRemaining)
         case .xai:
-            return try await refreshXAI(credential, refreshToken: refreshToken)
+            return try await refreshXAI(credential, refreshToken: refreshToken, deadline: deadline, minimumRemaining: minimumRemaining)
         case .workBuddy:
-            return try await refreshWorkBuddy(credential, region: region, refreshToken: refreshToken)
+            return try await refreshWorkBuddy(credential, region: region, refreshToken: refreshToken, deadline: deadline, minimumRemaining: minimumRemaining)
         case .trae:
-            return try await refreshTrae(credential, region: region, refreshToken: refreshToken)
+            return try await refreshTrae(credential, region: region, refreshToken: refreshToken, deadline: deadline, minimumRemaining: minimumRemaining)
         case .raccoon:
-            return try await refreshRaccoon(credential, refreshToken: refreshToken)
+            return try await refreshRaccoon(credential, refreshToken: refreshToken, deadline: deadline, minimumRemaining: minimumRemaining)
         case .openRouter, .openCodeGo, .openCodeZen, .zai, .fireworksNexus:
-            throw KeyboardCredentialError.signInExpired
+            throw KeyboardCredentialError.temporarilyUnavailable
         }
     }
 
-    private func refreshChatGPT(_ credential: KeyboardStoredCredential, refreshToken: String) async throws -> KeyboardStoredCredential {
+    private func refreshChatGPT(
+        _ credential: KeyboardStoredCredential,
+        refreshToken: String,
+        deadline: Date?,
+        minimumRemaining: TimeInterval,
+    ) async throws -> KeyboardStoredCredential {
         var req = URLRequest(url: URL(string: "https://auth.openai.com/api/accounts/oauth/token")!)
         req.httpMethod = "POST"
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
@@ -577,30 +706,58 @@ final class KeyboardCredentialManager: @unchecked Sendable {
             "refresh_token": refreshToken,
             "resource": "https://api.openai.com/v1",
         ]).utf8)
-        let (data, http) = try await httpExecutor(req)
+        let (data, http) = try await executeRefreshRequest(req, deadline: deadline, minimumRemaining: minimumRemaining)
         guard http.statusCode == 200,
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let access = obj["access_token"] as? String, !access.isEmpty
         else {
             throw Self.classifyRefreshError(status: http.statusCode, data: data)
         }
-        let expiresIn = (obj["expires_in"] as? Double) ?? Double((obj["expires_in"] as? Int) ?? 3600)
+        if let tokenType = obj["token_type"] as? String, !tokenType.isEmpty, tokenType.lowercased() != "bearer" {
+            throw KeyboardCredentialError.temporarilyUnavailable
+        }
+        let expiresIn = Self.parseExpiresInSeconds(obj["expires_in"], default: 3600)
+        let rotatedRefresh = Self.nonEmptyRefreshToken(obj["refresh_token"], fallback: refreshToken)
+        let earliestRefreshAt = Self.parseMomentDate(obj["earliest_refresh_at"])
+        let scopes: [String] = if let scopeStr = obj["scope"] as? String, !scopeStr.isEmpty {
+            scopeStr.split(separator: " ").map(String.init)
+        } else {
+            credential.tokens?.scopes ?? []
+        }
+
         var renewed = credential
         renewed.tokens = KeyboardStoredCredential.Tokens(
             access: access,
-            refresh: (obj["refresh_token"] as? String) ?? refreshToken,
+            refresh: rotatedRefresh,
             expiresAt: Date.now.addingTimeInterval(expiresIn),
-            earliestRefreshAt: nil,
-            scopes: (obj["scope"] as? String).map { $0.split(separator: " ").map(String.init) } ?? credential.tokens?.scopes ?? [],
+            earliestRefreshAt: earliestRefreshAt,
+            scopes: scopes,
         )
         if let idToken = obj["id_token"] as? String, !idToken.isEmpty {
             renewed.idToken = idToken
+        }
+        if var kwwk = renewed.kwwkCredentials {
+            let nowMs = Int64(Date.now.timeIntervalSince1970 * 1000)
+            kwwk.access = access
+            kwwk.refresh = rotatedRefresh
+            kwwk.expires = nowMs + Int64(expiresIn * 1000.0) - Self.expiryMarginMs
+            if let earliestRefreshAt {
+                kwwk.extras["earliest_refresh_at"] = .double(earliestRefreshAt.timeIntervalSince1970)
+            } else {
+                kwwk.extras.removeValue(forKey: "earliest_refresh_at")
+            }
+            renewed.kwwkCredentials = kwwk
         }
         renewed.savedAt = .now
         return renewed
     }
 
-    private func refreshClaude(_ credential: KeyboardStoredCredential, refreshToken: String) async throws -> KeyboardStoredCredential {
+    private func refreshClaude(
+        _ credential: KeyboardStoredCredential,
+        refreshToken: String,
+        deadline: Date?,
+        minimumRemaining: TimeInterval,
+    ) async throws -> KeyboardStoredCredential {
         var req = URLRequest(url: URL(string: "https://platform.claude.com/v1/oauth/token")!)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -610,42 +767,53 @@ final class KeyboardCredentialManager: @unchecked Sendable {
             "client_id": "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
             "refresh_token": refreshToken,
         ])
-        let (data, http) = try await httpExecutor(req)
+        let (data, http) = try await executeRefreshRequest(req, deadline: deadline, minimumRemaining: minimumRemaining)
         guard http.statusCode == 200,
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let access = obj["access_token"] as? String, !access.isEmpty
         else {
             throw Self.classifyRefreshError(status: http.statusCode, data: data)
         }
-        let expiresIn = Int64((obj["expires_in"] as? Int) ?? 3600)
+        let expiresIn = Self.parseExpiresInSeconds(obj["expires_in"], default: 3600)
         let nowMs = Int64(Date.now.timeIntervalSince1970 * 1000)
         let kwwk = KeyboardOAuthCredentials(
             access: access,
-            refresh: (obj["refresh_token"] as? String) ?? refreshToken,
-            expires: nowMs + expiresIn * 1000 - Self.expiryMarginMs,
+            refresh: Self.nonEmptyRefreshToken(obj["refresh_token"], fallback: refreshToken),
+            expires: nowMs + Int64(expiresIn * 1000.0) - Self.expiryMarginMs,
             extras: credential.kwwkCredentials?.extras ?? [:],
         )
         return credential.renewed(with: kwwk)
     }
 
-    private func refreshGoogleAIUltra(_ credential: KeyboardStoredCredential, refreshToken: String) async throws -> KeyboardStoredCredential {
+    private func refreshGoogleAIUltra(
+        _ credential: KeyboardStoredCredential,
+        refreshToken: String,
+        deadline: Date?,
+        minimumRemaining: TimeInterval,
+    ) async throws -> KeyboardStoredCredential {
+        // Aligned with kwwk GoogleAiUltraOAuth extras ("dpopKey", "dpopNonce", "clientId", "clientSecret").
+        // Missing or unreadable local config MUST return `.temporarilyUnavailable` and NEVER `.signInExpired`,
+        // so the shared Keychain (including the DPoP private key) stays completely untouched.
         let extras = credential.kwwkCredentials?.extras ?? [:]
         guard let keyObj = extras["dpopKey"]?.objectValue,
-              let x = keyObj["x"]?.stringValue,
-              let y = keyObj["y"]?.stringValue,
-              let d = keyObj["d"]?.stringValue,
+              (keyObj["kty"]?.stringValue ?? "EC") == "EC",
+              (keyObj["crv"]?.stringValue ?? "P-256") == "P-256",
+              let x = keyObj["x"]?.stringValue, !x.isEmpty,
+              let y = keyObj["y"]?.stringValue, !y.isEmpty,
+              let d = keyObj["d"]?.stringValue, !d.isEmpty,
               let rawKey = Self.base64URLDecode(d),
               let privateKey = try? P256.Signing.PrivateKey(rawRepresentation: rawKey)
         else {
-            throw KeyboardCredentialError.signInExpired
+            throw KeyboardCredentialError.temporarilyUnavailable
         }
-        guard let clientID = extras["clientId"]?.stringValue, !clientID.isEmpty,
-              let clientSecret = extras["clientSecret"]?.stringValue, !clientSecret.isEmpty
+        guard let clientID = extras["clientId"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !clientID.isEmpty,
+              let clientSecret = extras["clientSecret"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !clientSecret.isEmpty
         else {
-            throw KeyboardCredentialError.signInExpired
+            throw KeyboardCredentialError.temporarilyUnavailable
         }
         let tokenURL = URL(string: "https://oauth2.googleapis.com/token")!
-        var nonce = extras["dpopNonce"]?.stringValue
+        let rawNonce = extras["dpopNonce"]?.stringValue
+        var nonce: String? = (rawNonce?.isEmpty == false) ? rawNonce : nil
         var iat: Int64?
 
         func sendOnce() async throws -> (Data, HTTPURLResponse, [String: Any]) {
@@ -681,7 +849,7 @@ final class KeyboardCredentialManager: @unchecked Sendable {
                 "client_id": clientID,
                 "client_secret": clientSecret,
             ]).utf8)
-            let (data, http) = try await httpExecutor(req)
+            let (data, http) = try await executeRefreshRequest(req, deadline: deadline, minimumRemaining: minimumRemaining)
             let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
             return (data, http, body)
         }
@@ -711,48 +879,50 @@ final class KeyboardCredentialManager: @unchecked Sendable {
         guard http.statusCode == 200, let access = body["access_token"] as? String, !access.isEmpty else {
             throw Self.classifyRefreshError(status: http.statusCode, data: data)
         }
-        let expiresIn = Int64((body["expires_in"] as? Int) ?? 3599)
+        let expiresIn = Self.parseExpiresInSeconds(body["expires_in"], default: 3599)
         let nowMs = Int64(Date.now.timeIntervalSince1970 * 1000)
         var updatedExtras = extras
-        if let keptNonce = http.value(forHTTPHeaderField: "DPoP-Nonce") ?? nonce, !keptNonce.isEmpty {
+        let headerNonce = http.value(forHTTPHeaderField: "DPoP-Nonce").flatMap { $0.isEmpty ? nil : $0 }
+        if let keptNonce = headerNonce ?? nonce, !keptNonce.isEmpty {
             updatedExtras["dpopNonce"] = .string(keptNonce)
         }
         let kwwk = KeyboardOAuthCredentials(
             access: access,
-            refresh: (body["refresh_token"] as? String) ?? refreshToken,
-            expires: nowMs + expiresIn * 1000 - Self.expiryMarginMs,
+            refresh: Self.nonEmptyRefreshToken(body["refresh_token"], fallback: refreshToken),
+            expires: nowMs + Int64(expiresIn * 1000.0) - Self.expiryMarginMs,
             extras: updatedExtras,
         )
         return credential.renewed(with: kwwk)
     }
 
-    private func refreshGitHubCopilot(_ credential: KeyboardStoredCredential, refreshToken: String) async throws -> KeyboardStoredCredential {
+    private func refreshGitHubCopilot(
+        _ credential: KeyboardStoredCredential,
+        refreshToken: String,
+        deadline: Date?,
+        minimumRemaining: TimeInterval,
+    ) async throws -> KeyboardStoredCredential {
         var req = URLRequest(url: URL(string: "https://api.github.com/copilot_internal/v2/token")!)
         req.httpMethod = "GET"
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        req.setValue("Bearer \(refreshToken)", forHTTPHeaderField: "Authorization")
+        req.setValue("token \(refreshToken)", forHTTPHeaderField: "Authorization")
         req.setValue("vscode/1.107.0", forHTTPHeaderField: "editor-version")
         req.setValue("copilot-chat/0.35.0", forHTTPHeaderField: "editor-plugin-version")
         req.setValue("GitHubCopilotChat/0.35.0", forHTTPHeaderField: "user-agent")
         req.setValue("vscode-chat", forHTTPHeaderField: "copilot-integration-id")
-        let (data, http) = try await httpExecutor(req)
+        let (data, http) = try await executeRefreshRequest(req, deadline: deadline, minimumRemaining: minimumRemaining)
         guard http.statusCode == 200,
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let token = obj["token"] as? String, !token.isEmpty
         else {
             throw Self.classifyRefreshError(status: http.statusCode, data: data)
         }
-        let expiresAtSec: Int64 = if let v = obj["expires_at"] as? Int64 {
-            v
-        } else if let v = obj["expires_at"] as? Int {
-            Int64(v)
-        } else if let v = obj["expires_at"] as? Double {
-            Int64(v)
-        } else {
-            Int64(Date.now.timeIntervalSince1970) + 25 * 60
-        }
+        let expiresAtSec: Int64 = Self.parseInt64(obj["expires_at"]).flatMap { $0 > 0 ? $0 : nil }
+            ?? (Int64(Date.now.timeIntervalSince1970) + 25 * 60)
         var extras = credential.kwwkCredentials?.extras ?? [:]
-        if let endpoints = obj["endpoints"] as? [String: Any], let api = endpoints["api"] as? String, !api.isEmpty {
+        if let endpoints = obj["endpoints"] as? [String: Any],
+           let api = (endpoints["api"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !api.isEmpty
+        {
             extras["endpoint"] = .string(api)
         }
         let kwwk = KeyboardOAuthCredentials(
@@ -764,11 +934,31 @@ final class KeyboardCredentialManager: @unchecked Sendable {
         return credential.renewed(with: kwwk)
     }
 
-    private func refreshKimiCode(_ credential: KeyboardStoredCredential, region: String?, refreshToken: String) async throws -> KeyboardStoredCredential {
-        let isChina = (credential.kwwkStoreID == "kimi-coding") || (region == "china")
+    private func refreshKimiCode(
+        _ credential: KeyboardStoredCredential,
+        region: String?,
+        refreshToken: String,
+        deadline: Date?,
+        minimumRemaining: TimeInterval,
+    ) async throws -> KeyboardStoredCredential {
+        let isChina: Bool = if credential.kwwkStoreID == "kimi-coding" {
+            true
+        } else if credential.kwwkStoreID == "kimi-coding-ai" {
+            false
+        } else {
+            region?.lowercased() == "china"
+        }
         let tokenURL = URL(string: isChina ? "https://auth.kimi.com/api/oauth/token" : "https://auth.kimi.ai/api/oauth/token")!
         let extras = credential.kwwkCredentials?.extras ?? [:]
-        let deviceID = extras["deviceId"]?.stringValue ?? (try? store.hostID()) ?? UUID().uuidString.lowercased()
+        let recordedDeviceID = extras["deviceId"]?.stringValue
+        let storedHostID = try? store.hostID()
+        let deviceID: String = if let recordedDeviceID, !recordedDeviceID.isEmpty {
+            recordedDeviceID
+        } else if let storedHostID, !storedHostID.isEmpty {
+            storedHostID
+        } else {
+            UUID().uuidString.lowercased()
+        }
         let os = ProcessInfo.processInfo.operatingSystemVersion
         var req = URLRequest(url: tokenURL)
         req.httpMethod = "POST"
@@ -786,27 +976,32 @@ final class KeyboardCredentialManager: @unchecked Sendable {
             "refresh_token": refreshToken,
             "client_id": "17e5f671-d194-4dfb-9706-5516cb48c098",
         ]).utf8)
-        let (data, http) = try await httpExecutor(req)
+        let (data, http) = try await executeRefreshRequest(req, deadline: deadline, minimumRemaining: minimumRemaining)
         guard http.statusCode == 200,
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let access = obj["access_token"] as? String, !access.isEmpty
         else {
             throw Self.classifyRefreshError(status: http.statusCode, data: data)
         }
-        let expiresIn = Int64((obj["expires_in"] as? Int) ?? 3600)
+        let expiresIn = Self.parseExpiresInSeconds(obj["expires_in"], default: 3600)
         let nowMs = Int64(Date.now.timeIntervalSince1970 * 1000)
         var updatedExtras = extras
         updatedExtras["deviceId"] = .string(deviceID)
         let kwwk = KeyboardOAuthCredentials(
             access: access,
-            refresh: (obj["refresh_token"] as? String) ?? refreshToken,
-            expires: nowMs + expiresIn * 1000 - Self.expiryMarginMs,
+            refresh: Self.nonEmptyRefreshToken(obj["refresh_token"], fallback: refreshToken),
+            expires: nowMs + Int64(expiresIn * 1000.0) - Self.expiryMarginMs,
             extras: updatedExtras,
         )
         return credential.renewed(with: kwwk)
     }
 
-    private func refreshXAI(_ credential: KeyboardStoredCredential, refreshToken: String) async throws -> KeyboardStoredCredential {
+    private func refreshXAI(
+        _ credential: KeyboardStoredCredential,
+        refreshToken: String,
+        deadline: Date?,
+        minimumRemaining: TimeInterval,
+    ) async throws -> KeyboardStoredCredential {
         var req = URLRequest(url: URL(string: "https://auth.x.ai/oauth2/token")!)
         req.httpMethod = "POST"
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
@@ -816,32 +1011,35 @@ final class KeyboardCredentialManager: @unchecked Sendable {
             "refresh_token": refreshToken,
             "client_id": "b1a00492-073a-47ea-816f-4c329264a828",
         ]).utf8)
-        let (data, http) = try await httpExecutor(req)
+        let (data, http) = try await executeRefreshRequest(req, deadline: deadline, minimumRemaining: minimumRemaining)
         guard http.statusCode == 200,
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let access = obj["access_token"] as? String, !access.isEmpty
         else {
             throw Self.classifyRefreshError(status: http.statusCode, data: data)
         }
-        let expiresIn = Int64((obj["expires_in"] as? Int) ?? 3600)
+        let expiresIn = Self.parseExpiresInSeconds(obj["expires_in"], default: 3600)
         let nowMs = Int64(Date.now.timeIntervalSince1970 * 1000)
         let kwwk = KeyboardOAuthCredentials(
             access: access,
-            refresh: (obj["refresh_token"] as? String) ?? refreshToken,
-            expires: nowMs + expiresIn * 1000 - Self.expiryMarginMs,
+            refresh: Self.nonEmptyRefreshToken(obj["refresh_token"], fallback: refreshToken),
+            expires: nowMs + Int64(expiresIn * 1000.0) - Self.expiryMarginMs,
             extras: credential.kwwkCredentials?.extras ?? [:],
         )
         return credential.renewed(with: kwwk)
     }
 
-    private func refreshWorkBuddy(_ credential: KeyboardStoredCredential, region: String?, refreshToken: String) async throws -> KeyboardStoredCredential {
+    private func refreshWorkBuddy(
+        _ credential: KeyboardStoredCredential,
+        region: String?,
+        refreshToken: String,
+        deadline: Date?,
+        minimumRemaining: TimeInterval,
+    ) async throws -> KeyboardStoredCredential {
+        // Aligned 1:1 with kwwk WorkBuddyOAuth.refresh. Never self-destruct Keychain solely on local
+        // refreshExpiresAt timestamp (which may suffer from clock skew or stale metadata).
         let extras = credential.kwwkCredentials?.extras ?? [:]
-        if let refreshEnds = extras["refreshExpiresAt"]?.intValue, refreshEnds > 0,
-           Int64(Date.now.timeIntervalSince1970 * 1000) >= Int64(refreshEnds)
-        {
-            throw KeyboardCredentialError.signInExpired
-        }
-        let isChina = (credential.kwwkStoreID == "workbuddy") || (region == "china")
+        let isChina = (region?.lowercased() == "china") || (credential.kwwkStoreID == "workbuddy")
         let base = isChina ? "https://copilot.tencent.com" : "https://www.workbuddy.ai"
         var req = URLRequest(url: URL(string: "\(base)/v2/plugin/auth/token/refresh")!)
         req.httpMethod = "POST"
@@ -850,43 +1048,112 @@ final class KeyboardCredentialManager: @unchecked Sendable {
         req.setValue("WorkBuddy/5.5.6", forHTTPHeaderField: "User-Agent")
         req.setValue(refreshToken, forHTTPHeaderField: "X-Refresh-Token")
         req.setValue("plugin", forHTTPHeaderField: "X-Auth-Refresh-Source")
-        let domain = extras["domain"]?.stringValue ?? URL(string: base)?.host ?? ""
-        req.setValue(domain, forHTTPHeaderField: "X-Domain")
-        if let enterprise = extras["enterpriseId"]?.stringValue, !enterprise.isEmpty {
+        let domain = extras["domain"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedDomain = (domain?.isEmpty == false) ? domain! : (URL(string: base)?.host ?? "")
+        req.setValue(resolvedDomain, forHTTPHeaderField: "X-Domain")
+        if let enterprise = extras["enterpriseId"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !enterprise.isEmpty
+        {
             req.setValue(enterprise, forHTTPHeaderField: "X-Enterprise-Id")
             req.setValue(enterprise, forHTTPHeaderField: "X-Tenant-Id")
         }
         req.httpBody = Data("{}".utf8)
-        let (data, http) = try await httpExecutor(req)
-        guard http.statusCode == 200,
+        let (data, http) = try await executeRefreshRequest(req, deadline: deadline, minimumRemaining: minimumRemaining)
+        guard (200 ..< 300).contains(http.statusCode),
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         else {
             throw Self.classifyRefreshError(status: http.statusCode, data: data)
+        }
+        if let bizCode = Self.parseInt64(root["code"]), bizCode != 0 {
+            // Matching WorkBuddyOAuthProvider: a non-zero business code under HTTP 200 never wipes Keychain.
+            throw KeyboardCredentialError.temporarilyUnavailable
         }
         let payload = (root["data"] as? [String: Any]) ?? root
         guard let access = payload["accessToken"] as? String, !access.isEmpty else {
             throw KeyboardCredentialError.temporarilyUnavailable
         }
         let nowMs = Int64(Date.now.timeIntervalSince1970 * 1000)
-        let expiresAt: Int64 = if let at = payload["expiresAt"] as? Int64, at > 0 {
-            at - Self.expiryMarginMs
-        } else if let sec = payload["expiresIn"] as? Int, sec > 0 {
-            nowMs + Int64(sec) * 1000 - Self.expiryMarginMs
-        } else {
-            nowMs + 55 * 60 * 1000
+        func parseWorkBuddyTimeMs(atKey: String, inKey: String) -> Int64? {
+            if let at = Self.parseInt64(payload[atKey]), at > 0 {
+                return at
+            }
+            if let sec = Self.parseInt64(payload[inKey]), sec > 0 {
+                return nowMs + sec * 1000
+            }
+            return nil
         }
-        let rotated = (payload["refreshToken"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? refreshToken
-        let kwwk = KeyboardOAuthCredentials(access: access, refresh: rotated, expires: expiresAt, extras: extras)
+
+        var updatedExtras = extras
+        for key in ["domain", "tokenType"] {
+            if let value = payload[key] as? String, !value.isEmpty {
+                updatedExtras[key] = .string(value)
+            }
+        }
+        if let refreshEnds = parseWorkBuddyTimeMs(atKey: "refreshExpiresAt", inKey: "refreshExpiresIn") {
+            updatedExtras["refreshExpiresAt"] = .int(Int(clamping: refreshEnds))
+        }
+
+        let expiresAtMs: Int64
+        if let parsed = parseWorkBuddyTimeMs(atKey: "expiresAt", inKey: "expiresIn") {
+            expiresAtMs = parsed - Self.expiryMarginMs
+        } else if let jwtExp = Self.jwtExpiryMillis(access) {
+            expiresAtMs = jwtExp
+        } else {
+            expiresAtMs = nowMs + 60 * 60 * 1000 - Self.expiryMarginMs
+        }
+
+        let rotated = Self.nonEmptyRefreshToken(payload["refreshToken"], fallback: refreshToken)
+        let kwwk = KeyboardOAuthCredentials(
+            access: access,
+            refresh: rotated,
+            expires: expiresAtMs,
+            extras: updatedExtras,
+        )
         return credential.renewed(with: kwwk)
     }
 
-    private func refreshTrae(_ credential: KeyboardStoredCredential, region: String?, refreshToken: String) async throws -> KeyboardStoredCredential {
+    private func refreshTrae(
+        _ credential: KeyboardStoredCredential,
+        region: String?,
+        refreshToken: String,
+        deadline: Date?,
+        minimumRemaining: TimeInterval,
+    ) async throws -> KeyboardStoredCredential {
+        // Aligned 1:1 with kwwk TraeOAuthProvider.refresh.
         let extras = credential.kwwkCredentials?.extras ?? [:]
-        let isChina = (credential.kwwkStoreID == "trae") || (region == "china")
-        let defaultGate = isChina ? "https://api.trae.cn" : "https://grow-normal.trae.ai"
-        let gate = (extras["oauthHost"]?.stringValue?.trimmingCharacters(in: CharacterSet(charactersIn: "/"))) ?? defaultGate
+        let isChina: Bool = if credential.kwwkStoreID == "trae" {
+            true
+        } else if credential.kwwkStoreID == "trae-intl" {
+            false
+        } else {
+            region?.lowercased() == "china"
+        }
+        let allowedOrigins: [String] = isChina
+            ? ["https://api.trae.cn"]
+            : [
+                "https://grow-normal.trae.ai",
+                "https://growsg-normal.trae.ai",
+                "https://grow-normal.traeapi.us",
+                "https://api.marscode.com",
+                "https://api.trae.ai",
+                "https://www.trae.ai",
+            ]
+        let recorded = extras["oauthHost"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let gate: String
+        if recorded.isEmpty {
+            gate = allowedOrigins[0]
+        } else {
+            let normalizedRecorded = recorded.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard let matched = allowedOrigins.first(where: {
+                $0.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/")) == normalizedRecorded
+            }) else {
+                // Never wipe Keychain or leak tokens to an unrecognized host.
+                throw KeyboardCredentialError.temporarilyUnavailable
+            }
+            gate = matched
+        }
         guard let url = URL(string: "\(gate)/cloudide/api/v3/trae/oauth/ExchangeToken") else {
-            throw KeyboardCredentialError.signInExpired
+            throw KeyboardCredentialError.temporarilyUnavailable
         }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -898,65 +1165,233 @@ final class KeyboardCredentialManager: @unchecked Sendable {
             "ClientSecret": "-",
             "UserID": extras["userId"]?.stringValue ?? "",
         ], options: [.sortedKeys])
-        let (data, http) = try await httpExecutor(req)
-        guard http.statusCode == 200,
-              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        else {
-            throw Self.classifyRefreshError(status: http.statusCode, data: data)
-        }
-        let result = (root["Result"] as? [String: Any]) ?? (root["data"] as? [String: Any]) ?? root
-        guard let access = (result["Token"] as? String) ?? (result["access_token"] as? String), !access.isEmpty else {
+        let (data, http) = try await executeRefreshRequest(req, deadline: deadline, minimumRemaining: minimumRemaining)
+        let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        if let root, let gateCode = Self.gateRefusalCode(in: root) {
+            if gateCode == 20101 {
+                throw KeyboardCredentialError.signInExpired
+            }
             throw KeyboardCredentialError.temporarilyUnavailable
         }
-        let rotated = ((result["RefreshToken"] as? String) ?? (result["refresh_token"] as? String)).flatMap { $0.isEmpty ? nil : $0 } ?? refreshToken
-        let nowMs = Int64(Date.now.timeIntervalSince1970 * 1000)
-        let kwwk = KeyboardOAuthCredentials(access: access, refresh: rotated, expires: nowMs + 55 * 60 * 1000, extras: extras)
+        guard http.statusCode == 200, let root else {
+            throw Self.classifyRefreshError(status: http.statusCode, data: data)
+        }
+        let result = (root["Result"] as? [String: Any])
+            ?? (root["result"] as? [String: Any])
+            ?? (root["data"] as? [String: Any])
+            ?? root
+        guard let access = Self.firstNonEmptyString(in: result, keys: ["Token", "token", "AccessToken", "accessToken", "access_token"]) else {
+            throw KeyboardCredentialError.temporarilyUnavailable
+        }
+        let rotated = Self.firstNonEmptyString(in: result, keys: ["RefreshToken", "refreshToken", "refresh_token"]) ?? refreshToken
+        let expiresMs = Self.parseGateExpiryMs(
+            raw: result["TokenExpireAt"] ?? result["tokenExpireAt"] ?? result["ExpiresAt"] ?? result["expiresAt"],
+            expiresInRaw: result["ExpiresIn"] ?? result["expires_in"] ?? result["expiresIn"],
+            access: access,
+        )
+        let kwwk = KeyboardOAuthCredentials(access: access, refresh: rotated, expires: expiresMs, extras: extras)
         return credential.renewed(with: kwwk)
     }
 
-    private func refreshRaccoon(_ credential: KeyboardStoredCredential, refreshToken: String) async throws -> KeyboardStoredCredential {
+    private func refreshRaccoon(
+        _ credential: KeyboardStoredCredential,
+        refreshToken: String,
+        deadline: Date?,
+        minimumRemaining: TimeInterval,
+    ) async throws -> KeyboardStoredCredential {
+        // Aligned 1:1 with kwwk RaccoonOAuthProvider.refresh.
         var req = URLRequest(url: URL(string: "https://xiaohuanxiong.com/api/web/auth/v1/refresh")!)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["refresh_token": refreshToken])
-        let (data, http) = try await httpExecutor(req)
-        guard http.statusCode == 200,
-              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        else {
-            throw Self.classifyRefreshError(status: http.statusCode, data: data)
-        }
-        let payload = (root["data"] as? [String: Any]) ?? root
-        guard let access = (payload["access_token"] as? String) ?? (payload["accessToken"] as? String), !access.isEmpty else {
-            let code = (root["code"] as? Int) ?? 0
-            if [200001, 200003, 200012].contains(code) {
+        let (data, http) = try await executeRefreshRequest(req, deadline: deadline, minimumRemaining: minimumRemaining)
+        let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        if let root, let gateCode = Self.gateRefusalCode(in: root) {
+            if [200001, 200003, 200012].contains(gateCode) {
                 throw KeyboardCredentialError.signInExpired
             }
             throw KeyboardCredentialError.temporarilyUnavailable
         }
-        let rotated = ((payload["refresh_token"] as? String) ?? (payload["refreshToken"] as? String)).flatMap { $0.isEmpty ? nil : $0 } ?? refreshToken
+        guard http.statusCode == 200, let root else {
+            throw Self.classifyRefreshError(status: http.statusCode, data: data)
+        }
+        let payload = ((root["data"] ?? root["Data"]) as? [String: Any]) ?? root
+        guard let access = Self.firstNonEmptyString(in: payload, keys: ["access_token", "accessToken"]) else {
+            throw KeyboardCredentialError.temporarilyUnavailable
+        }
+        let rotated = Self.firstNonEmptyString(in: payload, keys: ["refresh_token", "refreshToken"]) ?? refreshToken
         var extras = credential.kwwkCredentials?.extras ?? [:]
-        if let office = (payload["office_identity"] as? String) ?? (payload["officeIdentity"] as? String), !office.isEmpty {
+        if let office = Self.firstNonEmptyString(in: payload, keys: ["office_identity", "officeIdentity"]) {
             extras["officeIdentity"] = .string(office)
         }
-        let nowMs = Int64(Date.now.timeIntervalSince1970 * 1000)
-        let kwwk = KeyboardOAuthCredentials(access: access, refresh: rotated, expires: nowMs + 55 * 60 * 1000, extras: extras)
+        let expiresMs = Self.parseGateExpiryMs(
+            raw: payload["expires_at"] ?? payload["expiresAt"] ?? payload["exp"],
+            expiresInRaw: payload["expires_in"] ?? payload["expiresIn"],
+            access: access,
+        )
+        let kwwk = KeyboardOAuthCredentials(access: access, refresh: rotated, expires: expiresMs, extras: extras)
         return credential.renewed(with: kwwk)
     }
 
     // MARK: - Helpers
 
-    private static func classifyRefreshError(status: Int, data: Data) -> KeyboardCredentialError {
-        if status == 401 { return .signInExpired }
-        if (400 ..< 500).contains(status), status != 429, status != 408 {
-            if let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-                let code = (((root["error"] as? [String: Any])?["code"] ?? root["error"] ?? root["code"]) as? String)?.lowercased() ?? ""
-                if ["invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused", "unauthorized_client"].contains(code) {
-                    return .signInExpired
-                }
+    /// Classifies non-200 OAuth2 `/token` refresh errors without wiping Keychain on bare HTTP 401/403
+    /// responses lacking an explicit terminal OAuth error code (aligned with `ChatGPTOAuthClient.Refusal.endsSignIn`).
+    static func classifyRefreshError(status: Int, data: Data) -> KeyboardCredentialError {
+        guard (400 ..< 500).contains(status), status != 403, status != 408, status != 429 else {
+            return .temporarilyUnavailable
+        }
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return .temporarilyUnavailable
+        }
+        let errorObj = root["error"] as? [String: Any]
+        let responseMetaErr = (root["ResponseMetadata"] as? [String: Any])?["Error"] as? [String: Any]
+        let candidates: [Any?] = [
+            errorObj?["code"],
+            errorObj?["type"],
+            root["error"],
+            root["code"],
+            responseMetaErr?["Code"],
+        ]
+        let terminalCodes: Set<String> = [
+            "invalid_grant",
+            "invalid_token",
+            "invalid_refresh_token",
+            "unauthorized_client",
+            "access_denied",
+            "revoked",
+            "token_revoked",
+            "expired_token",
+            "token_expired",
+            "refresh_token_expired",
+            "refresh_token_invalidated",
+            "refresh_token_reused",
+        ]
+        for candidate in candidates {
+            guard let text = candidate as? String else { continue }
+            let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if terminalCodes.contains(normalized) {
+                return .signInExpired
             }
         }
         return .temporarilyUnavailable
+    }
+
+    private static func nonEmptyRefreshToken(_ raw: Any?, fallback: String) -> String {
+        guard let text = raw as? String, !text.isEmpty else { return fallback }
+        return text
+    }
+
+    private static func firstNonEmptyString(in object: [String: Any], keys: [String]) -> String? {
+        for key in keys {
+            if let text = object[key] as? String, !text.isEmpty {
+                return text
+            }
+        }
+        return nil
+    }
+
+    static func parseExpiresInSeconds(_ value: Any?, default fallback: TimeInterval) -> TimeInterval {
+        if let number = value as? NSNumber, CFBooleanGetTypeID() != CFGetTypeID(number) {
+            let seconds = number.doubleValue
+            if seconds.isFinite, seconds > 0 { return seconds }
+        }
+        if let text = value as? String,
+           let seconds = Double(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+           seconds.isFinite, seconds > 0
+        {
+            return seconds
+        }
+        return fallback
+    }
+
+    private static func parseInt64(_ value: Any?) -> Int64? {
+        if let number = value as? NSNumber, CFBooleanGetTypeID() != CFGetTypeID(number) {
+            return Int64(number.doubleValue)
+        }
+        if let text = value as? String {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let direct = Int64(trimmed) { return direct }
+            if let dbl = Double(trimmed), dbl.isFinite { return Int64(dbl) }
+        }
+        return nil
+    }
+
+    private static func parseMomentDate(_ value: Any?) -> Date? {
+        if let number = value as? NSNumber, CFBooleanGetTypeID() != CFGetTypeID(number) {
+            let seconds = number.doubleValue
+            if seconds.isFinite, seconds > 0 {
+                return Date(timeIntervalSince1970: seconds)
+            }
+        }
+        if let text = value as? String {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            if let seconds = Double(trimmed), seconds.isFinite, seconds > 0 {
+                return Date(timeIntervalSince1970: seconds)
+            }
+            let fractional = ISO8601DateFormatter()
+            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let date = fractional.date(from: trimmed) ?? ISO8601DateFormatter().date(from: trimmed) {
+                return date
+            }
+        }
+        return nil
+    }
+
+    private static func gateRefusalCode(in root: [String: Any]) -> Int? {
+        let metadata = root["ResponseMetadata"] as? [String: Any]
+        let envelope = (metadata?["Error"] as? [String: Any]) ?? root
+        for key in ["code", "Code", "errCode", "ErrCode"] {
+            if let code = parseInt64(envelope[key]).map(Int.init), code != 0 {
+                return code
+            }
+        }
+        return nil
+    }
+
+    private static func parseGateExpiryMs(raw: Any?, expiresInRaw: Any?, access: String) -> Int64 {
+        func unixMs(_ value: Double) -> Int64 {
+            let whole = Int64(value)
+            return (whole > 1_000_000_000_000 ? whole : whole * 1000) - expiryMarginMs
+        }
+        if let number = raw as? NSNumber, CFBooleanGetTypeID() != CFGetTypeID(number), number.doubleValue > 0 {
+            return unixMs(number.doubleValue)
+        }
+        if let text = raw as? String {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                if let seconds = Double(trimmed), seconds.isFinite, seconds > 0 {
+                    return unixMs(seconds)
+                }
+                let fractional = ISO8601DateFormatter()
+                fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+                if let date = fractional.date(from: trimmed) ?? ISO8601DateFormatter().date(from: trimmed) {
+                    return Int64(date.timeIntervalSince1970 * 1000) - expiryMarginMs
+                }
+            }
+        }
+        if let expiresInRaw {
+            let seconds = parseExpiresInSeconds(expiresInRaw, default: 0)
+            if seconds > 0 {
+                let nowMs = Int64(Date.now.timeIntervalSince1970 * 1000)
+                return nowMs + Int64(seconds * 1000.0) - expiryMarginMs
+            }
+        }
+        return jwtExpiryMillis(access) ?? .max
+    }
+
+    private static func jwtExpiryMillis(_ token: String) -> Int64? {
+        let parts = token.split(separator: ".")
+        guard parts.count == 3,
+              let data = base64URLDecode(String(parts[1])),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return nil }
+        if let number = obj["exp"] as? NSNumber, CFBooleanGetTypeID() != CFGetTypeID(number), number.doubleValue > 0 {
+            return Int64(number.doubleValue * 1000.0) - expiryMarginMs
+        }
+        return nil
     }
 
     private static func formBody(_ params: [String: String]) -> String {

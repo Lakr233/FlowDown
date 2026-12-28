@@ -13,9 +13,17 @@
         private let recoveryStore = KeyboardRecoveryStore()
 
         private var audioEngine: AVAudioEngine?
-        private var wavRecorder: KeyboardWAVRecorder?
         private var latestText = ""
         private var isRecording = false
+        private var hasStartedRecording = false
+        private var isClosed = false
+        private var didActivateAudioSession = false
+        private var startTask: Task<Void, Never>?
+        private var finishTask: Task<Void, Never>?
+
+        private var isControllerActive: Bool {
+            !isClosed && !isBeingDismissed && (presentingViewController != nil || parent != nil)
+        }
 
         private let titleLabel = UILabel()
         private let subtitleLabel = UILabel()
@@ -24,6 +32,11 @@
         private let spinner = UIActivityIndicatorView(style: .medium)
         private let actionButton = UIButton(type: .system)
         private let closeButton = UIButton(type: .system)
+
+        deinit {
+            startTask?.cancel()
+            finishTask?.cancel()
+        }
 
         override func viewDidLoad() {
             super.viewDidLoad()
@@ -35,14 +48,27 @@
 
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
+            guard !hasStartedRecording, !isClosed else { return }
+            hasStartedRecording = true
             startRecording()
         }
 
         override func viewWillDisappear(_ animated: Bool) {
             super.viewWillDisappear(animated)
+            guard isBeingDismissed || isMovingFromParent else { return }
+            teardownOnClose()
+        }
+
+        private func teardownOnClose() {
+            isClosed = true
+            startTask?.cancel()
+            startTask = nil
+            finishTask?.cancel()
+            finishTask = nil
+            let wasRecording = isRecording
+            isRecording = false
             stopAudioEngineOnly()
-            if isRecording {
-                isRecording = false
+            if wasRecording || hasStartedRecording {
                 Task { await transcriber.cancel() }
             }
         }
@@ -127,14 +153,19 @@
         }
 
         private func startRecording() {
-            guard !isRecording else { return }
+            guard !isRecording, !isClosed else { return }
             isRecording = true
             latestText = ""
             statusLabel.text = String(localized: "Recording...")
 
-            Task { @MainActor [weak self] in
+            startTask = Task { @MainActor [weak self] in
                 guard let self else { return }
-                guard await AVAudioApplication.requestRecordPermission() else {
+                let granted = await AVAudioApplication.requestRecordPermission()
+                guard !Task.isCancelled, self.isRecording, self.isControllerActive else {
+                    self.isRecording = false
+                    return
+                }
+                guard granted else {
                     self.isRecording = false
                     self.statusLabel.text = String(localized: "Microphone is not authorized.")
                     self.actionButton.isEnabled = false
@@ -144,45 +175,70 @@
                     let audioSession = AVAudioSession.sharedInstance()
                     try audioSession.setCategory(.record, mode: .measurement, options: .duckOthers)
                     try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
+                    self.didActivateAudioSession = true
 
                     try await self.transcriber.start(locale: SystemSpeechTranscriber.preferredSpeechLocale()) { [weak self] update in
                         Task { @MainActor [weak self] in
-                            guard let self else { return }
+                            guard let self, self.isRecording, self.isControllerActive else { return }
                             self.latestText = update.fullText
                             self.transcriptView.text = update.fullText.isEmpty ? String(localized: "Listening...") : update.fullText
                         }
                     }
 
+                    guard !Task.isCancelled, self.isRecording, self.isControllerActive else {
+                        self.isRecording = false
+                        self.stopAudioEngineOnly()
+                        await self.transcriber.cancel()
+                        return
+                    }
+
                     let engine = AVAudioEngine()
                     let inputFormat = engine.inputNode.outputFormat(forBus: 0)
+                    guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+                        self.isRecording = false
+                        self.stopAudioEngineOnly()
+                        await self.transcriber.cancel()
+                        throw SystemSpeechError.recognizerUnavailable
+                    }
                     engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
                         self?.transcriber.appendAudioBuffer(buffer)
                     }
+                    self.audioEngine = engine
                     engine.prepare()
                     try engine.start()
-                    self.audioEngine = engine
+                } catch is CancellationError {
+                    self.isRecording = false
+                    self.stopAudioEngineOnly()
+                    await self.transcriber.cancel()
                 } catch {
                     self.isRecording = false
                     self.stopAudioEngineOnly()
-                    self.statusLabel.text = error.localizedDescription
+                    await self.transcriber.cancel()
+                    if self.isControllerActive {
+                        self.statusLabel.text = error.localizedDescription
+                    }
                 }
             }
         }
 
         @objc private func handlePrimaryAction() {
             guard isRecording else {
+                teardownOnClose()
                 dismiss(animated: true)
                 return
             }
             isRecording = false
+            startTask?.cancel()
+            startTask = nil
             actionButton.isEnabled = false
             stopAudioEngineOnly()
             spinner.startAnimating()
             statusLabel.text = String(localized: "Processing speech...")
 
-            Task { @MainActor [weak self] in
+            finishTask = Task { @MainActor [weak self] in
                 guard let self else { return }
                 let finalized = await self.transcriber.finish().trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !Task.isCancelled, self.isControllerActive else { return }
                 let rawText = finalized.isEmpty ? self.latestText.trimmingCharacters(in: .whitespacesAndNewlines) : finalized
 
                 var outputText = rawText
@@ -198,6 +254,7 @@
                         audioDurationSeconds: 0,
                         account: account,
                     )
+                    guard !Task.isCancelled, self.isControllerActive else { return }
                     switch outcome {
                     case let .polished(polished):
                         outputText = polished
@@ -206,6 +263,7 @@
                     }
                 }
 
+                guard !Task.isCancelled, self.isControllerActive else { return }
                 self.spinner.stopAnimating()
                 if !outputText.isEmpty {
                     self.recoveryStore.saveFallbackTranscript(outputText)
@@ -223,6 +281,7 @@
         }
 
         @objc private func handleClose() {
+            teardownOnClose()
             dismiss(animated: true)
         }
 
@@ -232,9 +291,10 @@
                 engine.inputNode.removeTap(onBus: 0)
                 audioEngine = nil
             }
-            wavRecorder?.close()
-            wavRecorder = nil
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            if didActivateAudioSession {
+                didActivateAudioSession = false
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
         }
     }
 #endif

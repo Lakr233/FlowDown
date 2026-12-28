@@ -19,8 +19,15 @@ struct KeyboardLayoutMetrics: Equatable, Sendable {
     var topBarHeight: CGFloat { isCompactHeight ? Self.compactTopBarHeight : Self.portraitTopBarHeight }
     var centerStageHeight: CGFloat { isCompactHeight ? Self.compactCenterStageHeight : Self.portraitCenterStageHeight }
     var bottomRowHeight: CGFloat { isCompactHeight ? Self.compactBottomRowHeight : Self.portraitBottomRowHeight }
-    var livePreviewHeight: CGFloat { isCompactHeight ? 42 : 58 }
+    var livePreviewHeight: CGFloat { isCompactHeight ? 50 : 58 }
     var micButtonSize: CGFloat { isCompactHeight ? 62 : 78 }
+    var recCancelSize: CGFloat { isCompactHeight ? 42 : 46 }
+    var recDoneSize: CGFloat { isCompactHeight ? 48 : 54 }
+    var polishDraftMaxHeight: CGFloat { isCompactHeight ? 48 : 58 }
+    var polishPillHeight: CGFloat { isCompactHeight ? 36 : 38 }
+    var noticeCTAHeight: CGFloat { isCompactHeight ? 30 : 34 }
+    var drawerHeaderHeight: CGFloat { isCompactHeight ? 34 : 38 }
+    var disclosureButtonHeight: CGFloat { isCompactHeight ? 32 : 36 }
 }
 
 /// Color palette matching the approved FlowDown v2 Voice Keyboard design in light and dark appearance.
@@ -73,8 +80,8 @@ enum KeyboardPalette {
     )
 
     static let sheetBackground = dynamic(
-        light: UIColor(red: 0xF6 / 255.0, green: 0xF7 / 255.0, blue: 0xFA / 255.0, alpha: 0.98),
-        dark: UIColor(red: 0x22 / 255.0, green: 0x22 / 255.0, blue: 0x25 / 255.0, alpha: 0.98),
+        light: UIColor(red: 0xF6 / 255.0, green: 0xF7 / 255.0, blue: 0xFA / 255.0, alpha: 1.0),
+        dark: UIColor(red: 0x22 / 255.0, green: 0x22 / 255.0, blue: 0x25 / 255.0, alpha: 1.0),
     )
 
     static func dynamic(light: UIColor, dark: UIColor) -> UIColor {
@@ -156,6 +163,8 @@ final class FlowDownKeyboardView: UIView {
         var onOpenSwitcher: () -> Void = {}
         var onCloseSwitcher: () -> Void = {}
         var onSelectSubscription: (KeyboardSubscriptionOption) -> Void = { _ in }
+        var onConfirmCloudDisclosure: () -> Void = {}
+        var onCancelCloudDisclosure: () -> Void = {}
         var onOpenSettings: () -> Void = {}
         var onMicTap: () -> Void = {}
         var onMicHoldStart: () -> Void = {}
@@ -179,19 +188,56 @@ final class FlowDownKeyboardView: UIView {
     private(set) var metrics: KeyboardLayoutMetrics
     private(set) var rootHeightConstraint: NSLayoutConstraint!
     private var topBarHeightConstraint: NSLayoutConstraint!
+    private var topNormalRowTopConstraint: NSLayoutConstraint!
+    private var subscriptionToSettingsTrailing: NSLayoutConstraint!
+    private var subscriptionToTimerTrailing: NSLayoutConstraint!
+    private var subscriptionToActionTrailing: NSLayoutConstraint!
     private var bottomRowHeightConstraint: NSLayoutConstraint!
     private var livePreviewHeightConstraint: NSLayoutConstraint!
     private var micWidthConstraint: NSLayoutConstraint!
     private var micHeightConstraint: NSLayoutConstraint!
     private var micHaloWidthConstraint: NSLayoutConstraint!
     private var micHaloHeightConstraint: NSLayoutConstraint!
+    private var micCaptionTopConstraint: NSLayoutConstraint!
+    private var recordingBottomConstraint: NSLayoutConstraint!
+    private var recCancelBottomConstraint: NSLayoutConstraint!
+    private var recCancelWidthConstraint: NSLayoutConstraint!
+    private var recCancelHeightConstraint: NSLayoutConstraint!
+    private var recDoneWidthConstraint: NSLayoutConstraint!
+    private var recDoneHeightConstraint: NSLayoutConstraint!
+    private var polishingTopConstraint: NSLayoutConstraint!
+    private var polishingBottomConstraint: NSLayoutConstraint!
+    private var polishDraftTopConstraint: NSLayoutConstraint!
+    private var polishDraftMaxHeightConstraint: NSLayoutConstraint!
+    private var polishDraftLabelTopConstraint: NSLayoutConstraint!
+    private var polishDraftLabelBottomConstraint: NSLayoutConstraint!
+    private var polishPillTopConstraint: NSLayoutConstraint!
+    private var polishPillHeightConstraint: NSLayoutConstraint!
+    private var noticeTitleTopConstraint: NSLayoutConstraint!
+    private var noticeDescTopConstraint: NSLayoutConstraint!
+    private var noticeCTATopConstraint: NSLayoutConstraint!
+    private var noticeCTAHeightConstraint: NSLayoutConstraint!
+    private var noticeCTABottomConstraint: NSLayoutConstraint!
+    private var drawerHeaderHeightConstraint: NSLayoutConstraint!
+    private var disclosureTitleTopConstraint: NSLayoutConstraint!
+    private var disclosureBodyTopConstraint: NSLayoutConstraint!
+    private var disclosureButtonsTopConstraint: NSLayoutConstraint!
+    private var disclosureButtonsHeightConstraint: NSLayoutConstraint!
+    private var disclosureButtonsBottomConstraint: NSLayoutConstraint!
 
     private var currentSnapshot = KeyboardViewSnapshot()
     private var micPressStartedAt: Date?
     private var didStartHoldRecording = false
+    private var isBackspacePressed = false
+    private var backspacePressToken: UInt64 = 0
     private var backspaceDelayTimer: Timer?
     private var backspaceRepeatTimer: Timer?
     private var drawerOptionButtons: [UIButton] = []
+    private var lastRenderedDrawerOptions: [KeyboardSubscriptionOption] = []
+    private var lastRenderedDrawerSelectedID: String?
+    private var lastRenderedDrawerOpen = false
+    private var lastRenderedPendingDisclosureID: String?
+    private(set) var testDrawerRebuildCount: Int = 0
 
     // Structural sections
     private let topBorderView = UIView()
@@ -202,6 +248,7 @@ final class FlowDownKeyboardView: UIView {
     // Top bar normal controls
     private let topNormalRow = UIView()
     private let subscriptionPill = UIButton(type: .custom)
+    private let subscriptionPillStack = UIStackView()
     private let subscriptionDot = UIView()
     private let subscriptionTitleLabel = UILabel()
     private let subscriptionChevron = UIImageView()
@@ -252,7 +299,7 @@ final class FlowDownKeyboardView: UIView {
     private let backspaceButton = UIButton(type: .system)
     private let returnButton = UIButton(type: .system)
 
-    // Inline subscription picker overlay (strictly inside root 272 pt bounds)
+    // Inline subscription picker overlay (strictly inside root 272 pt / 216 pt bounds)
     private let drawerOverlay = UIView()
     private let drawerHeader = UIView()
     private let drawerTitleLabel = UILabel()
@@ -260,6 +307,15 @@ final class FlowDownKeyboardView: UIView {
     private let drawerSeparator = UIView()
     private let drawerScrollView = UIScrollView()
     private let drawerListStack = UIStackView()
+
+    // Inline Guideline 5.1.2(i) first-cloud disclosure inside the same opaque drawer bounds
+    private let drawerDisclosureContainer = UIView()
+    private let drawerDisclosureCard = UIView()
+    private let drawerDisclosureTitleLabel = UILabel()
+    private let drawerDisclosureBodyLabel = UILabel()
+    private let drawerDisclosureButtonsStack = UIStackView()
+    private let drawerDisclosureCancelButton = UIButton(type: .system)
+    private let drawerDisclosureContinueButton = UIButton(type: .system)
 
     // Exposed test hooks (read-only accessors for deterministic UI/layout verification)
     var testCommaButton: UIButton { commaButton }
@@ -269,7 +325,14 @@ final class FlowDownKeyboardView: UIView {
     var testReturnButton: UIButton { returnButton }
     var testGlobeButton: UIButton { globeButton }
     var testSubscriptionPill: UIButton { subscriptionPill }
+    var testSubscriptionTitleLabel: UILabel { subscriptionTitleLabel }
+    var testSubscriptionChevron: UIImageView { subscriptionChevron }
+    var testSettingsButton: UIButton { settingsButton }
+    var testTimerPill: UIView { timerPill }
     var testDrawerOverlay: UIView { drawerOverlay }
+    var testDrawerConsentContainer: UIView { drawerDisclosureContainer }
+    var testDrawerConsentCancelButton: UIButton { drawerDisclosureCancelButton }
+    var testDrawerConsentContinueButton: UIButton { drawerDisclosureContinueButton }
     var testLivePreviewTextView: UITextView { livePreviewTextView }
     var testTopActionPill: UIButton { topActionPill }
     var testNoticeCTAButton: UIButton { noticeCTAButton }
@@ -280,6 +343,7 @@ final class FlowDownKeyboardView: UIView {
         super.init(frame: CGRect(x: 0, y: 0, width: 393, height: metrics.totalHeight))
         setupHierarchy()
         setupConstraints()
+        applyCompactMetrics()
         applyPalette()
         apply(snapshot: currentSnapshot)
     }
@@ -292,6 +356,13 @@ final class FlowDownKeyboardView: UIView {
         backspaceRepeatTimer?.invalidate()
     }
 
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil {
+            stopBackspaceTimers()
+        }
+    }
+
     override var intrinsicContentSize: CGSize {
         CGSize(width: UIView.noIntrinsicMetric, height: metrics.totalHeight)
     }
@@ -300,17 +371,65 @@ final class FlowDownKeyboardView: UIView {
         let updated = KeyboardLayoutMetrics(isCompactHeight: isCompact)
         guard updated != metrics else { return }
         metrics = updated
+        applyCompactMetrics()
+        invalidateIntrinsicContentSize()
+    }
+
+    private func applyCompactMetrics() {
+        let compact = metrics.isCompactHeight
         rootHeightConstraint.constant = metrics.totalHeight
         topBarHeightConstraint.constant = metrics.topBarHeight
+        topNormalRowTopConstraint.constant = compact ? 4 : 6
         bottomRowHeightConstraint.constant = metrics.bottomRowHeight
         livePreviewHeightConstraint.constant = metrics.livePreviewHeight
+        livePreviewTextView.textContainerInset = UIEdgeInsets(
+            top: compact ? 5 : 7,
+            left: 8,
+            bottom: compact ? 5 : 7,
+            right: 8,
+        )
         micWidthConstraint.constant = metrics.micButtonSize
         micHeightConstraint.constant = metrics.micButtonSize
         micHaloWidthConstraint.constant = metrics.micButtonSize + 16
         micHaloHeightConstraint.constant = metrics.micButtonSize + 16
         micButton.layer.cornerRadius = metrics.micButtonSize / 2
         micHaloView.layer.cornerRadius = (metrics.micButtonSize + 16) / 2
-        invalidateIntrinsicContentSize()
+        micCaptionTopConstraint.constant = compact ? 8 : 12
+
+        recordingBottomConstraint.constant = compact ? -4 : -8
+        recCancelBottomConstraint.constant = compact ? -4 : -6
+        recCancelWidthConstraint.constant = metrics.recCancelSize
+        recCancelHeightConstraint.constant = metrics.recCancelSize
+        recCancelButton.layer.cornerRadius = metrics.recCancelSize / 2
+        recDoneWidthConstraint.constant = metrics.recDoneSize
+        recDoneHeightConstraint.constant = metrics.recDoneSize
+        recDoneButton.layer.cornerRadius = metrics.recDoneSize / 2
+
+        polishingTopConstraint.constant = compact ? 4 : 6
+        polishingBottomConstraint.constant = compact ? -4 : -8
+        polishDraftTopConstraint.constant = compact ? 2 : 6
+        polishDraftMaxHeightConstraint.constant = metrics.polishDraftMaxHeight
+        polishDraftLabelTopConstraint.constant = compact ? 6 : 8
+        polishDraftLabelBottomConstraint.constant = compact ? -6 : -8
+        polishPillTopConstraint.constant = compact ? 10 : 14
+        polishPillHeightConstraint.constant = metrics.polishPillHeight
+        polishPill.layer.cornerRadius = metrics.polishPillHeight / 2
+
+        noticeTitleTopConstraint.constant = compact ? 8 : 12
+        noticeDescTopConstraint.constant = compact ? 3 : 5
+        noticeCTATopConstraint.constant = compact ? 6 : 9
+        noticeCTAHeightConstraint.constant = metrics.noticeCTAHeight
+        noticeCTAButton.layer.cornerRadius = metrics.noticeCTAHeight / 2
+        noticeCTABottomConstraint.constant = compact ? -8 : -12
+
+        drawerHeaderHeightConstraint.constant = metrics.drawerHeaderHeight
+        disclosureTitleTopConstraint.constant = compact ? 10 : 14
+        disclosureBodyTopConstraint.constant = compact ? 4 : 6
+        disclosureButtonsTopConstraint.constant = compact ? 10 : 14
+        disclosureButtonsHeightConstraint.constant = metrics.disclosureButtonHeight
+        disclosureButtonsBottomConstraint.constant = compact ? -10 : -14
+        drawerDisclosureCancelButton.layer.cornerRadius = metrics.disclosureButtonHeight / 2
+        drawerDisclosureContinueButton.layer.cornerRadius = metrics.disclosureButtonHeight / 2
     }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
@@ -366,7 +485,10 @@ final class FlowDownKeyboardView: UIView {
             timerValueLabel.text = KeyboardStateMachine.formattedDuration(seconds: snapshot.recordingSeconds)
         case .polishing:
             topActionPill.isHidden = false
-            configureTopActionPill(title: String(localized: "Use Original"), isNeutral: true)
+            let title = snapshot.rawDraftText.isEmpty
+                ? String(localized: "Cancel")
+                : String(localized: "Use Original")
+            configureTopActionPill(title: title, isNeutral: true)
         case .done:
             if let insertion = snapshot.lastInsertion {
                 topActionPill.isHidden = false
@@ -384,6 +506,17 @@ final class FlowDownKeyboardView: UIView {
                 ? String(localized: "Voice recording ready from FlowDown")
                 : String(localized: "Interrupted recording found")
         }
+
+        // Constrain subscription pill trailing edge to whichever right-side control is visible (-8 pt)
+        subscriptionToSettingsTrailing.isActive = !settingsButton.isHidden
+        subscriptionToTimerTrailing.isActive = !timerPill.isHidden
+        subscriptionToActionTrailing.isActive = !topActionPill.isHidden
+
+        // Disable subscription switcher pill & hide chevron in .noaccess and non-interactive states
+        let keysInteractive = snapshot.areBottomKeysInteractive
+        let canOpenSwitcher = keysInteractive && snapshot.visualState != .noaccess
+        subscriptionPill.isUserInteractionEnabled = canOpenSwitcher
+        subscriptionChevron.isHidden = !canOpenSwitcher
 
         // Center stage visibility (strictly one active card at a time)
         let showReady = snapshot.visualState == .ready || snapshot.visualState == .done || snapshot.visualState == .recover
@@ -427,7 +560,7 @@ final class FlowDownKeyboardView: UIView {
         // Notice cards (noaccess / fallback)
         if snapshot.visualState == .noaccess {
             noticeTitleLabel.text = String(localized: "Allow Full Access Required")
-            noticeDescLabel.text = String(localized: "Enable Full Access to record in the keyboard and polish with your chosen subscription. Basic keys below work now.")
+            noticeDescLabel.text = String(localized: "Enable Full Access in Settings > General > Keyboard > Keyboards > FlowDown > Allow Full Access to record in the keyboard and polish with your chosen subscription. Basic keys below work now.")
             noticeCTAButton.setTitle(String(localized: "Open Settings"), for: .normal)
         } else if snapshot.visualState == .fallback {
             noticeTitleLabel.text = String(localized: "Keyboard Recording Unavailable")
@@ -436,7 +569,6 @@ final class FlowDownKeyboardView: UIView {
         }
 
         // Bottom editing row (always active in ready, done, noaccess, fallback, recover)
-        let keysInteractive = snapshot.areBottomKeysInteractive
         bottomRowContainer.alpha = keysInteractive ? 1.0 : 0.42
         bottomRowContainer.isUserInteractionEnabled = keysInteractive
         globeButton.isHidden = !snapshot.needsInputModeSwitchKey
@@ -451,9 +583,33 @@ final class FlowDownKeyboardView: UIView {
             returnButton.setTitleColor(.label, for: .normal)
         }
 
-        // Inline subscription drawer (stays strictly within 272 pt bounds)
-        rebuildDrawerOptions(options: snapshot.availableOptions, selected: snapshot.selectedOption)
-        let shouldShowDrawer = snapshot.isSubscriptionDrawerOpen && keysInteractive
+        // Inline 100% opaque subscription drawer (strictly within 272 pt / 216 pt bounds)
+        let shouldShowDrawer = snapshot.isSubscriptionDrawerOpen && canOpenSwitcher
+        if !keysInteractive || shouldShowDrawer {
+            stopBackspaceTimers()
+        }
+
+        if shouldShowDrawer {
+            if lastRenderedDrawerOptions != snapshot.availableOptions
+                || lastRenderedDrawerSelectedID != snapshot.selectedOption.id
+                || drawerOptionButtons.isEmpty
+            {
+                rebuildDrawerOptions(options: snapshot.availableOptions, selected: snapshot.selectedOption)
+                lastRenderedDrawerOptions = snapshot.availableOptions
+                lastRenderedDrawerSelectedID = snapshot.selectedOption.id
+            }
+            let pendingAccount = snapshot.pendingCloudDisclosureAccount
+            if lastRenderedPendingDisclosureID != pendingAccount?.accountID || !lastRenderedDrawerOpen {
+                updateDrawerDisclosureState(pendingAccount: pendingAccount)
+                lastRenderedPendingDisclosureID = pendingAccount?.accountID
+            }
+        }
+        lastRenderedDrawerOpen = shouldShowDrawer
+
+        // Hide underlying keyboard layers while drawer is open so zero ghost controls bleed through.
+        topBarContainer.isHidden = shouldShowDrawer
+        centerStageContainer.isHidden = shouldShowDrawer
+        bottomRowContainer.isHidden = shouldShowDrawer
         drawerOverlay.isHidden = !shouldShowDrawer
         drawerOverlay.alpha = shouldShowDrawer ? 1 : 0
         drawerOverlay.isUserInteractionEnabled = shouldShowDrawer
@@ -492,8 +648,16 @@ final class FlowDownKeyboardView: UIView {
         subscriptionPill.translatesAutoresizingMaskIntoConstraints = false
         subscriptionPill.layer.cornerRadius = 16
         subscriptionPill.layer.borderWidth = 0.5
+        subscriptionPill.setContentHuggingPriority(UILayoutPriority(240), for: .horizontal)
+        subscriptionPill.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         subscriptionPill.addTarget(self, action: #selector(handleSubscriptionPillTap), for: .touchUpInside)
         subscriptionPill.accessibilityLabel = String(localized: "Switch Voice Subscription")
+
+        subscriptionPillStack.translatesAutoresizingMaskIntoConstraints = false
+        subscriptionPillStack.axis = .horizontal
+        subscriptionPillStack.alignment = .center
+        subscriptionPillStack.spacing = 5
+        subscriptionPillStack.isUserInteractionEnabled = false
 
         subscriptionDot.translatesAutoresizingMaskIntoConstraints = false
         subscriptionDot.layer.cornerRadius = 3.5
@@ -503,6 +667,8 @@ final class FlowDownKeyboardView: UIView {
         subscriptionTitleLabel.font = clampedFont(size: 13, weight: .semibold)
         subscriptionTitleLabel.textColor = .label
         subscriptionTitleLabel.lineBreakMode = .byTruncatingTail
+        subscriptionTitleLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        subscriptionTitleLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         subscriptionTitleLabel.isUserInteractionEnabled = false
 
         subscriptionChevron.translatesAutoresizingMaskIntoConstraints = false
@@ -511,7 +677,9 @@ final class FlowDownKeyboardView: UIView {
         subscriptionChevron.contentMode = .scaleAspectFit
         subscriptionChevron.isUserInteractionEnabled = false
 
-        [subscriptionDot, subscriptionTitleLabel, subscriptionChevron].forEach(subscriptionPill.addSubview)
+        [subscriptionDot, subscriptionTitleLabel, subscriptionChevron].forEach(subscriptionPillStack.addArrangedSubview)
+        subscriptionPillStack.setCustomSpacing(6, after: subscriptionDot)
+        subscriptionPill.addSubview(subscriptionPillStack)
 
         // Right controls
         settingsButton.translatesAutoresizingMaskIntoConstraints = false
@@ -524,6 +692,8 @@ final class FlowDownKeyboardView: UIView {
 
         timerPill.translatesAutoresizingMaskIntoConstraints = false
         timerPill.layer.cornerRadius = 15
+        timerPill.setContentCompressionResistancePriority(.required, for: .horizontal)
+        timerPill.setContentHuggingPriority(.required, for: .horizontal)
         timerLiveDot.translatesAutoresizingMaskIntoConstraints = false
         timerLiveDot.layer.cornerRadius = 3.5
         timerLiveDot.backgroundColor = KeyboardPalette.accent
@@ -531,6 +701,8 @@ final class FlowDownKeyboardView: UIView {
         timerValueLabel.font = UIFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
         timerValueLabel.textColor = KeyboardPalette.accentInk
         timerValueLabel.text = "0:00"
+        timerValueLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        timerValueLabel.setContentHuggingPriority(.required, for: .horizontal)
         timerPill.addSubview(timerLiveDot)
         timerPill.addSubview(timerValueLabel)
 
@@ -538,6 +710,8 @@ final class FlowDownKeyboardView: UIView {
         topActionPill.layer.cornerRadius = 15
         topActionPill.titleLabel?.font = clampedFont(size: 13, weight: .semibold)
         topActionPill.contentEdgeInsets = UIEdgeInsets(top: 0, left: 11, bottom: 0, right: 11)
+        topActionPill.setContentCompressionResistancePriority(.required, for: .horizontal)
+        topActionPill.setContentHuggingPriority(.required, for: .horizontal)
         topActionPill.addTarget(self, action: #selector(handleTopActionTap), for: .touchUpInside)
 
         [subscriptionPill, settingsButton, timerPill, topActionPill].forEach(topNormalRow.addSubview)
@@ -549,6 +723,7 @@ final class FlowDownKeyboardView: UIView {
         recoveryBannerLabel.font = clampedFont(size: 12.5, weight: .medium)
         recoveryBannerLabel.textColor = .label
         recoveryBannerLabel.lineBreakMode = .byTruncatingTail
+        recoveryBannerLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         recoveryApplyButton.translatesAutoresizingMaskIntoConstraints = false
         recoveryApplyButton.setTitle(String(localized: "Insert"), for: .normal)
@@ -557,12 +732,16 @@ final class FlowDownKeyboardView: UIView {
         recoveryApplyButton.titleLabel?.font = clampedFont(size: 12, weight: .semibold)
         recoveryApplyButton.layer.cornerRadius = 12
         recoveryApplyButton.contentEdgeInsets = UIEdgeInsets(top: 0, left: 10, bottom: 0, right: 10)
+        recoveryApplyButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        recoveryApplyButton.setContentHuggingPriority(.required, for: .horizontal)
         recoveryApplyButton.addTarget(self, action: #selector(handleRecoveryApply), for: .touchUpInside)
 
         recoveryDismissButton.translatesAutoresizingMaskIntoConstraints = false
         recoveryDismissButton.setImage(UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)), for: .normal)
         recoveryDismissButton.tintColor = .secondaryLabel
         recoveryDismissButton.accessibilityLabel = String(localized: "Discard")
+        recoveryDismissButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        recoveryDismissButton.setContentHuggingPriority(.required, for: .horizontal)
         recoveryDismissButton.addTarget(self, action: #selector(handleRecoveryDismiss), for: .touchUpInside)
 
         [recoveryBannerLabel, recoveryApplyButton, recoveryDismissButton].forEach(recoveryBanner.addSubview)
@@ -692,20 +871,26 @@ final class FlowDownKeyboardView: UIView {
         noticeTitleLabel.textColor = .label
         noticeTitleLabel.textAlignment = .center
         noticeTitleLabel.numberOfLines = 1
+        noticeTitleLabel.lineBreakMode = .byTruncatingTail
+        noticeTitleLabel.setContentCompressionResistancePriority(.required, for: .vertical)
 
         noticeDescLabel.translatesAutoresizingMaskIntoConstraints = false
         noticeDescLabel.font = clampedFont(size: 12.5, weight: .regular)
         noticeDescLabel.textColor = .secondaryLabel
         noticeDescLabel.textAlignment = .center
-        noticeDescLabel.numberOfLines = 3
+        noticeDescLabel.numberOfLines = 4
+        noticeDescLabel.adjustsFontSizeToFitWidth = true
+        noticeDescLabel.minimumScaleFactor = 0.78
         noticeDescLabel.lineBreakMode = .byTruncatingTail
+        noticeDescLabel.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
 
         noticeCTAButton.translatesAutoresizingMaskIntoConstraints = false
         noticeCTAButton.backgroundColor = KeyboardPalette.accent
         noticeCTAButton.setTitleColor(.white, for: .normal)
         noticeCTAButton.titleLabel?.font = clampedFont(size: 14, weight: .semibold)
-        noticeCTAButton.layer.cornerRadius = 18
+        noticeCTAButton.layer.cornerRadius = metrics.noticeCTAHeight / 2
         noticeCTAButton.contentEdgeInsets = UIEdgeInsets(top: 0, left: 18, bottom: 0, right: 18)
+        noticeCTAButton.setContentCompressionResistancePriority(.required, for: .vertical)
         noticeCTAButton.addTarget(self, action: #selector(handleNoticeCTATap), for: .touchUpInside)
 
         [noticeTitleLabel, noticeDescLabel, noticeCTAButton].forEach(noticeCard.addSubview)
@@ -745,7 +930,7 @@ final class FlowDownKeyboardView: UIView {
         backspaceButton.setImage(UIImage(systemName: "delete.left", withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .medium)), for: .normal)
         backspaceButton.accessibilityLabel = String(localized: "Delete")
         backspaceButton.addTarget(self, action: #selector(handleBackspaceTouchDown), for: .touchDown)
-        backspaceButton.addTarget(self, action: #selector(handleBackspaceTouchUp), for: [.touchUpInside, .touchUpOutside, .touchCancel])
+        backspaceButton.addTarget(self, action: #selector(handleBackspaceTouchUp), for: [.touchUpInside, .touchUpOutside, .touchCancel, .touchDragExit])
 
         configureKeyButton(returnButton, isAlt: true)
         returnButton.setTitle(String(localized: "Send"), for: .normal)
@@ -757,6 +942,7 @@ final class FlowDownKeyboardView: UIView {
 
     private func setupSubscriptionDrawer() {
         drawerOverlay.isHidden = true
+        drawerOverlay.isOpaque = true
         drawerOverlay.clipsToBounds = true
 
         drawerHeader.translatesAutoresizingMaskIntoConstraints = false
@@ -771,6 +957,8 @@ final class FlowDownKeyboardView: UIView {
         drawerTitleLabel.text = String(localized: "Select Voice Subscription")
         drawerTitleLabel.font = clampedFont(size: 14, weight: .semibold)
         drawerTitleLabel.textColor = .label
+        drawerTitleLabel.lineBreakMode = .byTruncatingTail
+        drawerTitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         drawerCloseButton.translatesAutoresizingMaskIntoConstraints = false
         drawerCloseButton.setTitle(String(localized: "Done"), for: .normal)
@@ -779,12 +967,68 @@ final class FlowDownKeyboardView: UIView {
         drawerCloseButton.backgroundColor = .secondarySystemFill
         drawerCloseButton.layer.cornerRadius = 13
         drawerCloseButton.contentEdgeInsets = UIEdgeInsets(top: 0, left: 10, bottom: 0, right: 10)
+        drawerCloseButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        drawerCloseButton.setContentHuggingPriority(.required, for: .horizontal)
         drawerCloseButton.addTarget(self, action: #selector(handleCloseDrawer), for: .touchUpInside)
 
         drawerHeader.addSubview(drawerTitleLabel)
         drawerHeader.addSubview(drawerCloseButton)
         drawerScrollView.addSubview(drawerListStack)
-        [drawerHeader, drawerSeparator, drawerScrollView].forEach(drawerOverlay.addSubview)
+
+        // Inline Guideline 5.1.2(i) first-cloud confirmation view (fits inside exact 272 pt / 216 pt bounds)
+        drawerDisclosureContainer.translatesAutoresizingMaskIntoConstraints = false
+        drawerDisclosureContainer.isHidden = true
+
+        drawerDisclosureCard.translatesAutoresizingMaskIntoConstraints = false
+        drawerDisclosureCard.layer.cornerRadius = 16
+        drawerDisclosureCard.layer.borderWidth = 0.5
+
+        drawerDisclosureTitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        drawerDisclosureTitleLabel.font = clampedFont(size: 15, weight: .semibold)
+        drawerDisclosureTitleLabel.textColor = .label
+        drawerDisclosureTitleLabel.textAlignment = .center
+        drawerDisclosureTitleLabel.numberOfLines = 1
+        drawerDisclosureTitleLabel.lineBreakMode = .byTruncatingTail
+        drawerDisclosureTitleLabel.setContentCompressionResistancePriority(.required, for: .vertical)
+
+        drawerDisclosureBodyLabel.translatesAutoresizingMaskIntoConstraints = false
+        drawerDisclosureBodyLabel.font = clampedFont(size: 12.5, weight: .regular)
+        drawerDisclosureBodyLabel.textColor = .secondaryLabel
+        drawerDisclosureBodyLabel.textAlignment = .center
+        drawerDisclosureBodyLabel.numberOfLines = 3
+        drawerDisclosureBodyLabel.adjustsFontSizeToFitWidth = true
+        drawerDisclosureBodyLabel.minimumScaleFactor = 0.80
+        drawerDisclosureBodyLabel.lineBreakMode = .byTruncatingTail
+        drawerDisclosureBodyLabel.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+
+        drawerDisclosureButtonsStack.translatesAutoresizingMaskIntoConstraints = false
+        drawerDisclosureButtonsStack.axis = .horizontal
+        drawerDisclosureButtonsStack.distribution = .fillEqually
+        drawerDisclosureButtonsStack.spacing = 10
+
+        drawerDisclosureCancelButton.translatesAutoresizingMaskIntoConstraints = false
+        drawerDisclosureCancelButton.setTitle(String(localized: "Cancel"), for: .normal)
+        drawerDisclosureCancelButton.setTitleColor(.label, for: .normal)
+        drawerDisclosureCancelButton.titleLabel?.font = clampedFont(size: 14, weight: .semibold)
+        drawerDisclosureCancelButton.layer.cornerRadius = metrics.disclosureButtonHeight / 2
+        drawerDisclosureCancelButton.layer.borderWidth = 0.5
+        drawerDisclosureCancelButton.addTarget(self, action: #selector(handleCancelCloudDisclosure), for: .touchUpInside)
+
+        drawerDisclosureContinueButton.translatesAutoresizingMaskIntoConstraints = false
+        drawerDisclosureContinueButton.setTitle(String(localized: "Continue"), for: .normal)
+        drawerDisclosureContinueButton.setTitleColor(.white, for: .normal)
+        drawerDisclosureContinueButton.backgroundColor = KeyboardPalette.accent
+        drawerDisclosureContinueButton.titleLabel?.font = clampedFont(size: 14, weight: .semibold)
+        drawerDisclosureContinueButton.layer.cornerRadius = metrics.disclosureButtonHeight / 2
+        drawerDisclosureContinueButton.addTarget(self, action: #selector(handleConfirmCloudDisclosure), for: .touchUpInside)
+
+        drawerDisclosureButtonsStack.addArrangedSubview(drawerDisclosureCancelButton)
+        drawerDisclosureButtonsStack.addArrangedSubview(drawerDisclosureContinueButton)
+
+        [drawerDisclosureTitleLabel, drawerDisclosureBodyLabel, drawerDisclosureButtonsStack].forEach(drawerDisclosureCard.addSubview)
+        drawerDisclosureContainer.addSubview(drawerDisclosureCard)
+
+        [drawerHeader, drawerSeparator, drawerScrollView, drawerDisclosureContainer].forEach(drawerOverlay.addSubview)
     }
 
     private func setupConstraints() {
@@ -792,12 +1036,53 @@ final class FlowDownKeyboardView: UIView {
         rootHeightConstraint = heightAnchor.constraint(equalToConstant: metrics.totalHeight)
         rootHeightConstraint.priority = UILayoutPriority(999)
         topBarHeightConstraint = topBarContainer.heightAnchor.constraint(equalToConstant: metrics.topBarHeight)
+        topNormalRowTopConstraint = topNormalRow.topAnchor.constraint(equalTo: topBarContainer.topAnchor, constant: 6)
+        subscriptionToSettingsTrailing = subscriptionPill.trailingAnchor.constraint(lessThanOrEqualTo: settingsButton.leadingAnchor, constant: -8)
+        subscriptionToTimerTrailing = subscriptionPill.trailingAnchor.constraint(lessThanOrEqualTo: timerPill.leadingAnchor, constant: -8)
+        subscriptionToActionTrailing = subscriptionPill.trailingAnchor.constraint(lessThanOrEqualTo: topActionPill.leadingAnchor, constant: -8)
+
+        let chevronWidthConstraint = subscriptionChevron.widthAnchor.constraint(equalToConstant: 11)
+        chevronWidthConstraint.priority = UILayoutPriority(999)
+        let chevronHeightConstraint = subscriptionChevron.heightAnchor.constraint(equalToConstant: 11)
+        chevronHeightConstraint.priority = UILayoutPriority(999)
+        let globeWidthConstraint = globeButton.widthAnchor.constraint(equalToConstant: 42)
+        globeWidthConstraint.priority = UILayoutPriority(999)
         bottomRowHeightConstraint = bottomRowContainer.heightAnchor.constraint(equalToConstant: metrics.bottomRowHeight)
         livePreviewHeightConstraint = livePreviewCard.heightAnchor.constraint(equalToConstant: metrics.livePreviewHeight)
         micWidthConstraint = micButton.widthAnchor.constraint(equalToConstant: metrics.micButtonSize)
         micHeightConstraint = micButton.heightAnchor.constraint(equalToConstant: metrics.micButtonSize)
         micHaloWidthConstraint = micHaloView.widthAnchor.constraint(equalToConstant: metrics.micButtonSize + 16)
         micHaloHeightConstraint = micHaloView.heightAnchor.constraint(equalToConstant: metrics.micButtonSize + 16)
+        micCaptionTopConstraint = micCaptionLabel.topAnchor.constraint(equalTo: micButton.bottomAnchor, constant: 12)
+
+        recordingBottomConstraint = recordingContainer.bottomAnchor.constraint(equalTo: centerStageContainer.bottomAnchor, constant: -8)
+        recCancelBottomConstraint = recCancelButton.bottomAnchor.constraint(equalTo: recordingContainer.bottomAnchor, constant: -6)
+        recCancelWidthConstraint = recCancelButton.widthAnchor.constraint(equalToConstant: metrics.recCancelSize)
+        recCancelHeightConstraint = recCancelButton.heightAnchor.constraint(equalToConstant: metrics.recCancelSize)
+        recDoneWidthConstraint = recDoneButton.widthAnchor.constraint(equalToConstant: metrics.recDoneSize)
+        recDoneHeightConstraint = recDoneButton.heightAnchor.constraint(equalToConstant: metrics.recDoneSize)
+
+        polishingTopConstraint = polishingContainer.topAnchor.constraint(equalTo: centerStageContainer.topAnchor, constant: 6)
+        polishingBottomConstraint = polishingContainer.bottomAnchor.constraint(equalTo: centerStageContainer.bottomAnchor, constant: -8)
+        polishDraftTopConstraint = polishDraftCard.topAnchor.constraint(equalTo: polishingContainer.topAnchor, constant: 6)
+        polishDraftMaxHeightConstraint = polishDraftCard.heightAnchor.constraint(lessThanOrEqualToConstant: metrics.polishDraftMaxHeight)
+        polishDraftLabelTopConstraint = polishDraftLabel.topAnchor.constraint(equalTo: polishDraftCard.topAnchor, constant: 8)
+        polishDraftLabelBottomConstraint = polishDraftLabel.bottomAnchor.constraint(equalTo: polishDraftCard.bottomAnchor, constant: -8)
+        polishPillTopConstraint = polishPill.topAnchor.constraint(equalTo: polishDraftCard.bottomAnchor, constant: 14)
+        polishPillHeightConstraint = polishPill.heightAnchor.constraint(equalToConstant: metrics.polishPillHeight)
+
+        noticeTitleTopConstraint = noticeTitleLabel.topAnchor.constraint(equalTo: noticeCard.topAnchor, constant: 12)
+        noticeDescTopConstraint = noticeDescLabel.topAnchor.constraint(equalTo: noticeTitleLabel.bottomAnchor, constant: 5)
+        noticeCTATopConstraint = noticeCTAButton.topAnchor.constraint(equalTo: noticeDescLabel.bottomAnchor, constant: 9)
+        noticeCTAHeightConstraint = noticeCTAButton.heightAnchor.constraint(equalToConstant: metrics.noticeCTAHeight)
+        noticeCTABottomConstraint = noticeCTAButton.bottomAnchor.constraint(equalTo: noticeCard.bottomAnchor, constant: -12)
+
+        drawerHeaderHeightConstraint = drawerHeader.heightAnchor.constraint(equalToConstant: metrics.drawerHeaderHeight)
+        disclosureTitleTopConstraint = drawerDisclosureTitleLabel.topAnchor.constraint(equalTo: drawerDisclosureCard.topAnchor, constant: 14)
+        disclosureBodyTopConstraint = drawerDisclosureBodyLabel.topAnchor.constraint(equalTo: drawerDisclosureTitleLabel.bottomAnchor, constant: 6)
+        disclosureButtonsTopConstraint = drawerDisclosureButtonsStack.topAnchor.constraint(equalTo: drawerDisclosureBodyLabel.bottomAnchor, constant: 14)
+        disclosureButtonsHeightConstraint = drawerDisclosureButtonsStack.heightAnchor.constraint(equalToConstant: metrics.disclosureButtonHeight)
+        disclosureButtonsBottomConstraint = drawerDisclosureButtonsStack.bottomAnchor.constraint(equalTo: drawerDisclosureCard.bottomAnchor, constant: -14)
 
         NSLayoutConstraint.activate([
             rootHeightConstraint,
@@ -823,7 +1108,7 @@ final class FlowDownKeyboardView: UIView {
             centerStageContainer.bottomAnchor.constraint(equalTo: bottomRowContainer.topAnchor),
 
             // Top bar normal
-            topNormalRow.topAnchor.constraint(equalTo: topBarContainer.topAnchor, constant: 6),
+            topNormalRowTopConstraint,
             topNormalRow.leadingAnchor.constraint(equalTo: topBarContainer.leadingAnchor, constant: 10),
             topNormalRow.trailingAnchor.constraint(equalTo: topBarContainer.trailingAnchor, constant: -10),
             topNormalRow.bottomAnchor.constraint(equalTo: topBarContainer.bottomAnchor, constant: -4),
@@ -831,21 +1116,17 @@ final class FlowDownKeyboardView: UIView {
             subscriptionPill.leadingAnchor.constraint(equalTo: topNormalRow.leadingAnchor),
             subscriptionPill.centerYAnchor.constraint(equalTo: topNormalRow.centerYAnchor),
             subscriptionPill.heightAnchor.constraint(equalToConstant: 32),
-            subscriptionPill.trailingAnchor.constraint(lessThanOrEqualTo: topNormalRow.trailingAnchor, constant: -104),
+            subscriptionToSettingsTrailing,
 
-            subscriptionDot.leadingAnchor.constraint(equalTo: subscriptionPill.leadingAnchor, constant: 10),
-            subscriptionDot.centerYAnchor.constraint(equalTo: subscriptionPill.centerYAnchor),
+            subscriptionPillStack.leadingAnchor.constraint(equalTo: subscriptionPill.leadingAnchor, constant: 10),
+            subscriptionPillStack.trailingAnchor.constraint(equalTo: subscriptionPill.trailingAnchor, constant: -10),
+            subscriptionPillStack.centerYAnchor.constraint(equalTo: subscriptionPill.centerYAnchor),
+
             subscriptionDot.widthAnchor.constraint(equalToConstant: 7),
             subscriptionDot.heightAnchor.constraint(equalToConstant: 7),
 
-            subscriptionTitleLabel.leadingAnchor.constraint(equalTo: subscriptionDot.trailingAnchor, constant: 6),
-            subscriptionTitleLabel.centerYAnchor.constraint(equalTo: subscriptionPill.centerYAnchor),
-
-            subscriptionChevron.leadingAnchor.constraint(equalTo: subscriptionTitleLabel.trailingAnchor, constant: 5),
-            subscriptionChevron.trailingAnchor.constraint(equalTo: subscriptionPill.trailingAnchor, constant: -10),
-            subscriptionChevron.centerYAnchor.constraint(equalTo: subscriptionPill.centerYAnchor),
-            subscriptionChevron.widthAnchor.constraint(equalToConstant: 11),
-            subscriptionChevron.heightAnchor.constraint(equalToConstant: 11),
+            chevronWidthConstraint,
+            chevronHeightConstraint,
 
             settingsButton.trailingAnchor.constraint(equalTo: topNormalRow.trailingAnchor),
             settingsButton.centerYAnchor.constraint(equalTo: topNormalRow.centerYAnchor),
@@ -870,7 +1151,7 @@ final class FlowDownKeyboardView: UIView {
             topActionPill.heightAnchor.constraint(equalToConstant: 30),
 
             // Top bar recovery banner
-            recoveryBanner.topAnchor.constraint(equalTo: topBarContainer.topAnchor, constant: 6),
+            recoveryBanner.centerYAnchor.constraint(equalTo: topBarContainer.centerYAnchor),
             recoveryBanner.leadingAnchor.constraint(equalTo: topBarContainer.leadingAnchor, constant: 10),
             recoveryBanner.trailingAnchor.constraint(equalTo: topBarContainer.trailingAnchor, constant: -10),
             recoveryBanner.heightAnchor.constraint(equalToConstant: 32),
@@ -904,7 +1185,7 @@ final class FlowDownKeyboardView: UIView {
             micHaloWidthConstraint,
             micHaloHeightConstraint,
 
-            micCaptionLabel.topAnchor.constraint(equalTo: micButton.bottomAnchor, constant: 12),
+            micCaptionTopConstraint,
             micCaptionLabel.leadingAnchor.constraint(equalTo: readyContainer.leadingAnchor),
             micCaptionLabel.trailingAnchor.constraint(equalTo: readyContainer.trailingAnchor),
 
@@ -912,7 +1193,7 @@ final class FlowDownKeyboardView: UIView {
             recordingContainer.topAnchor.constraint(equalTo: centerStageContainer.topAnchor, constant: 4),
             recordingContainer.leadingAnchor.constraint(equalTo: centerStageContainer.leadingAnchor, constant: 16),
             recordingContainer.trailingAnchor.constraint(equalTo: centerStageContainer.trailingAnchor, constant: -16),
-            recordingContainer.bottomAnchor.constraint(equalTo: centerStageContainer.bottomAnchor, constant: -8),
+            recordingBottomConstraint,
 
             livePreviewCard.topAnchor.constraint(equalTo: recordingContainer.topAnchor),
             livePreviewCard.leadingAnchor.constraint(equalTo: recordingContainer.leadingAnchor),
@@ -925,14 +1206,14 @@ final class FlowDownKeyboardView: UIView {
             livePreviewTextView.bottomAnchor.constraint(equalTo: livePreviewCard.bottomAnchor),
 
             recCancelButton.leadingAnchor.constraint(equalTo: recordingContainer.leadingAnchor, constant: 4),
-            recCancelButton.bottomAnchor.constraint(equalTo: recordingContainer.bottomAnchor, constant: -6),
-            recCancelButton.widthAnchor.constraint(equalToConstant: 46),
-            recCancelButton.heightAnchor.constraint(equalToConstant: 46),
+            recCancelBottomConstraint,
+            recCancelWidthConstraint,
+            recCancelHeightConstraint,
 
             recDoneButton.trailingAnchor.constraint(equalTo: recordingContainer.trailingAnchor, constant: -4),
             recDoneButton.centerYAnchor.constraint(equalTo: recCancelButton.centerYAnchor),
-            recDoneButton.widthAnchor.constraint(equalToConstant: 54),
-            recDoneButton.heightAnchor.constraint(equalToConstant: 54),
+            recDoneWidthConstraint,
+            recDoneHeightConstraint,
 
             waveformView.leadingAnchor.constraint(equalTo: recCancelButton.trailingAnchor, constant: 12),
             waveformView.trailingAnchor.constraint(equalTo: recDoneButton.leadingAnchor, constant: -12),
@@ -940,26 +1221,27 @@ final class FlowDownKeyboardView: UIView {
             waveformView.heightAnchor.constraint(equalToConstant: 44),
 
             // Polishing stage
-            polishingContainer.topAnchor.constraint(equalTo: centerStageContainer.topAnchor, constant: 6),
+            polishingTopConstraint,
             polishingContainer.leadingAnchor.constraint(equalTo: centerStageContainer.leadingAnchor, constant: 16),
             polishingContainer.trailingAnchor.constraint(equalTo: centerStageContainer.trailingAnchor, constant: -16),
-            polishingContainer.bottomAnchor.constraint(equalTo: centerStageContainer.bottomAnchor, constant: -8),
+            polishingBottomConstraint,
 
-            polishDraftCard.topAnchor.constraint(equalTo: polishingContainer.topAnchor, constant: 6),
+            polishDraftTopConstraint,
             polishDraftCard.leadingAnchor.constraint(equalTo: polishingContainer.leadingAnchor),
             polishDraftCard.trailingAnchor.constraint(equalTo: polishingContainer.trailingAnchor),
-            polishDraftCard.heightAnchor.constraint(lessThanOrEqualToConstant: 58),
+            polishDraftMaxHeightConstraint,
 
-            polishDraftLabel.topAnchor.constraint(equalTo: polishDraftCard.topAnchor, constant: 8),
+            polishDraftLabelTopConstraint,
             polishDraftLabel.leadingAnchor.constraint(equalTo: polishDraftCard.leadingAnchor, constant: 12),
             polishDraftLabel.trailingAnchor.constraint(equalTo: polishDraftCard.trailingAnchor, constant: -12),
-            polishDraftLabel.bottomAnchor.constraint(equalTo: polishDraftCard.bottomAnchor, constant: -8),
+            polishDraftLabelBottomConstraint,
 
-            polishPill.topAnchor.constraint(equalTo: polishDraftCard.bottomAnchor, constant: 14),
+            polishPillTopConstraint,
             polishPill.centerXAnchor.constraint(equalTo: polishingContainer.centerXAnchor),
-            polishPill.heightAnchor.constraint(equalToConstant: 38),
+            polishPillHeightConstraint,
             polishPill.leadingAnchor.constraint(greaterThanOrEqualTo: polishingContainer.leadingAnchor),
             polishPill.trailingAnchor.constraint(lessThanOrEqualTo: polishingContainer.trailingAnchor),
+            polishPill.bottomAnchor.constraint(lessThanOrEqualTo: polishingContainer.bottomAnchor),
 
             polishSpinner.leadingAnchor.constraint(equalTo: polishPill.leadingAnchor, constant: 14),
             polishSpinner.centerYAnchor.constraint(equalTo: polishPill.centerYAnchor),
@@ -972,20 +1254,20 @@ final class FlowDownKeyboardView: UIView {
             noticeCard.centerYAnchor.constraint(equalTo: centerStageContainer.centerYAnchor),
             noticeCard.leadingAnchor.constraint(equalTo: centerStageContainer.leadingAnchor, constant: 16),
             noticeCard.trailingAnchor.constraint(equalTo: centerStageContainer.trailingAnchor, constant: -16),
-            noticeCard.heightAnchor.constraint(lessThanOrEqualTo: centerStageContainer.heightAnchor, constant: -12),
+            noticeCard.heightAnchor.constraint(lessThanOrEqualTo: centerStageContainer.heightAnchor, constant: -8),
 
-            noticeTitleLabel.topAnchor.constraint(equalTo: noticeCard.topAnchor, constant: 12),
+            noticeTitleTopConstraint,
             noticeTitleLabel.leadingAnchor.constraint(equalTo: noticeCard.leadingAnchor, constant: 16),
             noticeTitleLabel.trailingAnchor.constraint(equalTo: noticeCard.trailingAnchor, constant: -16),
 
-            noticeDescLabel.topAnchor.constraint(equalTo: noticeTitleLabel.bottomAnchor, constant: 5),
+            noticeDescTopConstraint,
             noticeDescLabel.leadingAnchor.constraint(equalTo: noticeCard.leadingAnchor, constant: 14),
             noticeDescLabel.trailingAnchor.constraint(equalTo: noticeCard.trailingAnchor, constant: -14),
 
-            noticeCTAButton.topAnchor.constraint(equalTo: noticeDescLabel.bottomAnchor, constant: 9),
+            noticeCTATopConstraint,
             noticeCTAButton.centerXAnchor.constraint(equalTo: noticeCard.centerXAnchor),
-            noticeCTAButton.heightAnchor.constraint(equalToConstant: 34),
-            noticeCTAButton.bottomAnchor.constraint(equalTo: noticeCard.bottomAnchor, constant: -12),
+            noticeCTAHeightConstraint,
+            noticeCTABottomConstraint,
 
             // Bottom utility row
             bottomStack.topAnchor.constraint(equalTo: bottomRowContainer.topAnchor, constant: 4),
@@ -993,13 +1275,13 @@ final class FlowDownKeyboardView: UIView {
             bottomStack.trailingAnchor.constraint(equalTo: bottomRowContainer.trailingAnchor, constant: -6),
             bottomStack.bottomAnchor.constraint(equalTo: bottomRowContainer.bottomAnchor, constant: -6),
 
-            globeButton.widthAnchor.constraint(equalToConstant: 42),
+            globeWidthConstraint,
             commaButton.widthAnchor.constraint(equalToConstant: 42),
             periodButton.widthAnchor.constraint(equalToConstant: 42),
             backspaceButton.widthAnchor.constraint(equalToConstant: 52),
             returnButton.widthAnchor.constraint(equalToConstant: 74),
 
-            // Inline subscription drawer pinned strictly inside 272 pt root container
+            // Inline subscription drawer pinned strictly inside 272 pt / 216 pt root container
             drawerOverlay.topAnchor.constraint(equalTo: topAnchor),
             drawerOverlay.leadingAnchor.constraint(equalTo: leadingAnchor),
             drawerOverlay.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -1008,9 +1290,10 @@ final class FlowDownKeyboardView: UIView {
             drawerHeader.topAnchor.constraint(equalTo: drawerOverlay.topAnchor),
             drawerHeader.leadingAnchor.constraint(equalTo: drawerOverlay.leadingAnchor),
             drawerHeader.trailingAnchor.constraint(equalTo: drawerOverlay.trailingAnchor),
-            drawerHeader.heightAnchor.constraint(equalToConstant: 38),
+            drawerHeaderHeightConstraint,
 
             drawerTitleLabel.leadingAnchor.constraint(equalTo: drawerHeader.leadingAnchor, constant: 14),
+            drawerTitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: drawerCloseButton.leadingAnchor, constant: -8),
             drawerTitleLabel.centerYAnchor.constraint(equalTo: drawerHeader.centerYAnchor),
 
             drawerCloseButton.trailingAnchor.constraint(equalTo: drawerHeader.trailingAnchor, constant: -10),
@@ -1032,6 +1315,31 @@ final class FlowDownKeyboardView: UIView {
             drawerListStack.trailingAnchor.constraint(equalTo: drawerScrollView.contentLayoutGuide.trailingAnchor, constant: -8),
             drawerListStack.bottomAnchor.constraint(equalTo: drawerScrollView.contentLayoutGuide.bottomAnchor, constant: -6),
             drawerListStack.widthAnchor.constraint(equalTo: drawerScrollView.frameLayoutGuide.widthAnchor, constant: -16),
+
+            drawerDisclosureContainer.topAnchor.constraint(equalTo: drawerSeparator.bottomAnchor),
+            drawerDisclosureContainer.leadingAnchor.constraint(equalTo: drawerOverlay.leadingAnchor),
+            drawerDisclosureContainer.trailingAnchor.constraint(equalTo: drawerOverlay.trailingAnchor),
+            drawerDisclosureContainer.bottomAnchor.constraint(equalTo: drawerOverlay.bottomAnchor),
+
+            drawerDisclosureCard.centerYAnchor.constraint(equalTo: drawerDisclosureContainer.centerYAnchor),
+            drawerDisclosureCard.leadingAnchor.constraint(equalTo: drawerDisclosureContainer.leadingAnchor, constant: 14),
+            drawerDisclosureCard.trailingAnchor.constraint(equalTo: drawerDisclosureContainer.trailingAnchor, constant: -14),
+            drawerDisclosureCard.topAnchor.constraint(greaterThanOrEqualTo: drawerDisclosureContainer.topAnchor, constant: 6),
+            drawerDisclosureCard.bottomAnchor.constraint(lessThanOrEqualTo: drawerDisclosureContainer.bottomAnchor, constant: -6),
+
+            disclosureTitleTopConstraint,
+            drawerDisclosureTitleLabel.leadingAnchor.constraint(equalTo: drawerDisclosureCard.leadingAnchor, constant: 14),
+            drawerDisclosureTitleLabel.trailingAnchor.constraint(equalTo: drawerDisclosureCard.trailingAnchor, constant: -14),
+
+            disclosureBodyTopConstraint,
+            drawerDisclosureBodyLabel.leadingAnchor.constraint(equalTo: drawerDisclosureCard.leadingAnchor, constant: 14),
+            drawerDisclosureBodyLabel.trailingAnchor.constraint(equalTo: drawerDisclosureCard.trailingAnchor, constant: -14),
+
+            disclosureButtonsTopConstraint,
+            drawerDisclosureButtonsStack.leadingAnchor.constraint(equalTo: drawerDisclosureCard.leadingAnchor, constant: 14),
+            drawerDisclosureButtonsStack.trailingAnchor.constraint(equalTo: drawerDisclosureCard.trailingAnchor, constant: -14),
+            disclosureButtonsHeightConstraint,
+            disclosureButtonsBottomConstraint,
         ])
     }
 
@@ -1065,6 +1373,10 @@ final class FlowDownKeyboardView: UIView {
 
         drawerOverlay.backgroundColor = KeyboardPalette.sheetBackground
         drawerSeparator.backgroundColor = KeyboardPalette.border
+        drawerDisclosureCard.backgroundColor = KeyboardPalette.surface
+        drawerDisclosureCard.layer.borderColor = KeyboardPalette.border.resolvedColor(with: traitCollection).cgColor
+        drawerDisclosureCancelButton.backgroundColor = KeyboardPalette.pillFill
+        drawerDisclosureCancelButton.layer.borderColor = KeyboardPalette.border.resolvedColor(with: traitCollection).cgColor
 
         let shadowColor = KeyboardPalette.keyShadow.resolvedColor(with: traitCollection).cgColor
         for btn in [commaButton, periodButton, spaceButton] {
@@ -1129,11 +1441,17 @@ final class FlowDownKeyboardView: UIView {
             }
         }
         livePreviewTextView.attributedText = attributed
-        let maxOffset = max(0, livePreviewTextView.contentSize.height - livePreviewTextView.bounds.height)
+        livePreviewTextView.layoutIfNeeded()
+        let fittedHeight = livePreviewTextView.sizeThatFits(
+            CGSize(width: max(1, livePreviewTextView.bounds.width), height: .greatestFiniteMagnitude),
+        ).height
+        let contentHeight = max(livePreviewTextView.contentSize.height, fittedHeight)
+        let maxOffset = max(0, contentHeight - livePreviewTextView.bounds.height)
         livePreviewTextView.setContentOffset(CGPoint(x: 0, y: maxOffset), animated: false)
     }
 
     private func rebuildDrawerOptions(options: [KeyboardSubscriptionOption], selected: KeyboardSubscriptionOption) {
+        testDrawerRebuildCount += 1
         drawerListStack.arrangedSubviews.forEach { view in
             drawerListStack.removeArrangedSubview(view)
             view.removeFromSuperview()
@@ -1145,6 +1463,20 @@ final class FlowDownKeyboardView: UIView {
             let row = makeDrawerOptionRow(option: option, isSelected: isSelected)
             drawerListStack.addArrangedSubview(row)
             drawerOptionButtons.append(row)
+        }
+    }
+
+    private func updateDrawerDisclosureState(pendingAccount: KeyboardSubscriptionAccount?) {
+        let showingDisclosure = pendingAccount != nil
+        drawerScrollView.isHidden = showingDisclosure
+        drawerDisclosureContainer.isHidden = !showingDisclosure
+        if let account = pendingAccount {
+            let providerTitle = account.provider.title
+            drawerDisclosureTitleLabel.text = String(format: String(localized: "Send Speech Data to %@"), providerTitle)
+            drawerDisclosureBodyLabel.text = String(
+                format: String(localized: "When you stop speaking, audio or draft text is sent to %@ for polishing. On-device text is always kept if polishing fails."),
+                providerTitle,
+            )
         }
     }
 
@@ -1247,11 +1579,20 @@ final class FlowDownKeyboardView: UIView {
     // MARK: - Actions
 
     @objc private func handleSubscriptionPillTap() {
+        guard currentSnapshot.areBottomKeysInteractive, currentSnapshot.visualState != .noaccess else { return }
         callbacks.onOpenSwitcher()
     }
 
     @objc private func handleCloseDrawer() {
         callbacks.onCloseSwitcher()
+    }
+
+    @objc private func handleCancelCloudDisclosure() {
+        callbacks.onCancelCloudDisclosure()
+    }
+
+    @objc private func handleConfirmCloudDisclosure() {
+        callbacks.onConfirmCloudDisclosure()
     }
 
     @objc private func handleSettingsTap() {
@@ -1340,18 +1681,45 @@ final class FlowDownKeyboardView: UIView {
     }
 
     @objc private func handleBackspaceTouchDown() {
-        callbacks.onBackspace()
+        guard currentSnapshot.areBottomKeysInteractive else { return }
         stopBackspaceTimers()
-        backspaceDelayTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: false) { [weak self] _ in
+        isBackspacePressed = true
+        backspacePressToken &+= 1
+        let token = backspacePressToken
+        callbacks.onBackspace()
+        let delayTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.backspaceRepeatTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
+                guard let self,
+                      self.backspacePressToken == token,
+                      self.isBackspacePressed,
+                      self.backspaceButton.isHighlighted || !self.backspaceButton.isTracking,
+                      self.currentSnapshot.areBottomKeysInteractive,
+                      self.window != nil
+                else {
+                    self?.stopBackspaceTimers()
+                    return
+                }
+                let repeatTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
                     Task { @MainActor [weak self] in
-                        self?.callbacks.onBackspace()
+                        guard let self,
+                              self.backspacePressToken == token,
+                              self.isBackspacePressed,
+                              self.backspaceButton.isHighlighted || !self.backspaceButton.isTracking,
+                              self.currentSnapshot.areBottomKeysInteractive,
+                              self.window != nil
+                        else {
+                            self?.stopBackspaceTimers()
+                            return
+                        }
+                        self.callbacks.onBackspace()
                     }
                 }
+                RunLoop.main.add(repeatTimer, forMode: .common)
+                self.backspaceRepeatTimer = repeatTimer
             }
         }
+        RunLoop.main.add(delayTimer, forMode: .common)
+        backspaceDelayTimer = delayTimer
     }
 
     @objc private func handleBackspaceTouchUp() {
@@ -1359,6 +1727,8 @@ final class FlowDownKeyboardView: UIView {
     }
 
     private func stopBackspaceTimers() {
+        isBackspacePressed = false
+        backspacePressToken &+= 1
         backspaceDelayTimer?.invalidate()
         backspaceDelayTimer = nil
         backspaceRepeatTimer?.invalidate()
