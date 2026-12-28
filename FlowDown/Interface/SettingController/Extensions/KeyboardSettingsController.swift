@@ -8,7 +8,7 @@
     import UIKit
 
     extension SettingController.SettingContent {
-        /// Settings > General > Keyboard with the same rows as the other settings pages.
+        /// Settings > Extensions > Keyboard with the same rows as the other settings pages.
         final class KeyboardSettingsController: SettingPageController {
             private var cancellables: Set<AnyCancellable> = []
             private var darwinObserver: FileProviderDarwinNotify.Observer?

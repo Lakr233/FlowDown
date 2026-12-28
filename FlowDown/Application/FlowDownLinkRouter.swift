@@ -13,12 +13,13 @@ enum FlowDownURLAction: Equatable {
     enum SettingsRoute: Equatable, Sendable {
         case root
         case general
-        case keyboard
         case inference
         case models
         case addCloudModel
         case downloadLocalModel
         case tools
+        case extensions
+        case keyboard
         case dataControl
         case permission
         case support
@@ -69,12 +70,13 @@ enum FlowDownURLRouting {
         switch segments {
         case []: return .root
         case ["general"]: return .general
-        case ["keyboard"], ["general", "keyboard"]: return .keyboard
         case ["inference"]: return .inference
         case ["models"], ["model"]: return .models
         case ["models", "cloud"], ["model", "cloud"], ["models", "add-cloud"], ["model", "add-cloud"]: return .addCloudModel
         case ["models", "local"], ["model", "local"], ["models", "download-local"], ["model", "download-local"]: return .downloadLocalModel
         case ["tools"]: return .tools
+        case ["extensions"]: return .extensions
+        case ["keyboard"], ["extensions", "keyboard"], ["general", "keyboard"]: return .keyboard
         case ["data"], ["data-control"]: return .dataControl
         case ["permission"], ["permissions"]: return .permission
         case ["support"]: return .support
