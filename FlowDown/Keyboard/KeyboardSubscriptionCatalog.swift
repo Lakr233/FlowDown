@@ -278,13 +278,23 @@ enum KeyboardModelRouter {
             )
 
         case .chatGPT:
-            let codexModels = hasKWWKCredentials ? ["gpt-6-luna", "gpt-5.6-luna"] : []
-            let modelID = pickPreferredModel(
-                in: candidateModels,
-                exactPriority: codexModels + ["gpt-5.4-nano", "gpt-5.4-mini", "gpt-5-nano", "gpt-5-mini", "gpt-4.1-nano", "gpt-4.1-mini", "gpt-4o-mini"],
-                substringPriority: ["nano", "mini"],
-                fallback: candidateModels.first?.identifier ?? codexModels.first ?? "gpt-5-mini",
-            )
+            let luna = ["gpt-6-luna", "gpt-5.6-luna"]
+            let modelID = if hasKWWKCredentials {
+                pickPreferredModel(
+                    in: candidateModels.filter { luna.contains($0.identifier.lowercased()) },
+                    exactPriority: luna,
+                    substringPriority: [],
+                    fallback: luna[0],
+                )
+            } else {
+                // Another device with a new sign-in may have changed the list.
+                pickPreferredModel(
+                    in: candidateModels,
+                    exactPriority: ["gpt-5.4-nano", "gpt-5.4-mini", "gpt-5-nano", "gpt-5-mini", "gpt-4.1-nano", "gpt-4.1-mini", "gpt-4o-mini"],
+                    substringPriority: ["nano", "mini"] + luna,
+                    fallback: "gpt-5-mini",
+                )
+            }
             return KeyboardExecutionPlan(
                 provider: .chatGPT,
                 modelIdentifier: modelID,

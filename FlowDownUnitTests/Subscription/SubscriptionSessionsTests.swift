@@ -135,7 +135,7 @@ struct SubscriptionSessionsTests {
         desk.server.update { $0.tokenTrouble = [.network(.notConnectedToInternet), .refusal(status: 503, code: "invalid_grant"), .refusal(status: 401, code: "invalid_client")] }
         await #expect(throws: URLError.self) { try await desk.sessions.accessToken(for: "ACCOUNT-1") }
         await #expect(throws: SubscriptionError.temporarilyUnavailable(.chatGPT)) { try await desk.sessions.accessToken(for: "ACCOUNT-1") }
-        await #expect(throws: SubscriptionError.signInFailed("invalid_client")) { try await desk.sessions.accessToken(for: "ACCOUNT-1") }
+        await #expect(throws: SubscriptionError.signInFailed("HTTP 401 invalid_client")) { try await desk.sessions.accessToken(for: "ACCOUNT-1") }
         #expect(try desk.stored()?.refresh == old.tokens?.refresh && desk.sessions.state(for: "ACCOUNT-1") == .signedIn)
         #expect(try await desk.sessions.accessToken(for: "ACCOUNT-1") == desk.stored()?.access)
 

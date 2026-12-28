@@ -17,6 +17,8 @@
                 return true
             }()
             private var speechReadinessTask: Task<Void, Never>?
+            /// For tests, which have their own.
+            var sessions = SubscriptionSessions.shared
 
             deinit { speechReadinessTask?.cancel() }
 
@@ -146,7 +148,9 @@
                 let services = chatGPTAccounts(among: accounts) + others.filter { $0.provider == .openRouter } + others.filter { $0.provider != .openRouter }
                 let actions = services.map { account in
                     accountAction(account, isSelected: selection == .account(account)) { [weak self] in
-                        if accounts.contains(account), !account.isFormerChatGPTSignIn {
+                        if account.provider == .chatGPT, selection == .account(account) {
+                            self?.signInAgainIfOver(account)
+                        } else if accounts.contains(account), !account.isFormerChatGPTSignIn {
                             self?.confirm(account, for: .speech) { KeyboardPreferences.setTranscriptionAccountID(account.accountID) }
                         } else {
                             self?.signInToChatGPT(accountID: account.accountID.nilIfEmpty)
@@ -235,11 +239,11 @@
             private func signedInAccounts() -> [KeyboardSubscriptionAccount] {
                 let signedIn: [(ManagedModelFile, KeyboardSubscriptionProvider)] = SubscriptionAccountStore.shared.accounts.value.compactMap { file in
                     guard let provider = KeyboardSubscriptionProvider(rawValue: file.provider),
-                          SubscriptionSessions.shared.state(for: file.objectId) == .signedIn
+                          sessions.state(for: file.objectId) == .signedIn
                     else { return nil }
                     return (file, provider)
                 }
-                return KeyboardSubscriptionScanner.accounts(for: signedIn, isFormerChatGPTSignIn: SubscriptionSessions.shared.isFormerChatGPTSignIn)
+                return KeyboardSubscriptionScanner.accounts(for: signedIn, isFormerChatGPTSignIn: sessions.isFormerChatGPTSignIn)
             }
 
             /// A service that was chosen before, or by default, waits here for the person to agree. People who do not
@@ -268,6 +272,21 @@
                         KeyboardPreferences.setTranscriptionAccountID(signedIn.accountID)
                         refreshUI()
                         confirmPendingServices()
+                    }
+                }
+            }
+
+            /// The keyboard may know that ChatGPT takes the sign-in no longer when the app does not yet. A renewal tells.
+            private func signInAgainIfOver(_ account: KeyboardSubscriptionAccount) {
+                Task { @MainActor [weak self, sessions] in
+                    do {
+                        let token = try await sessions.accessToken(for: account.accountID)
+                        _ = try await sessions.accessToken(for: account.accountID, replacing: token)
+                    } catch SubscriptionError.signInExpired, SubscriptionError.signInRequired {
+                        guard let self, viewIfLoaded?.window != nil else { return }
+                        signInToChatGPT(accountID: account.accountID)
+                    } catch {
+                        // Without an answer the sign-in may be as good as before.
                     }
                 }
             }

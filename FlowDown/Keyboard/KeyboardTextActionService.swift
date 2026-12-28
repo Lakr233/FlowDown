@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 import Security
 
 enum KeyboardServiceFailure: Error, Equatable, Sendable {
@@ -161,7 +162,8 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
     }
 
     func edit(_ text: String, instructions: String, account: KeyboardSubscriptionAccount) async -> Result<String, KeyboardServiceFailure> {
-        await request.run(account: account) { [httpExecutor] credential, remaining in
+        let isModelRefused = OSAllocatedUnfairLock(initialState: false)
+        let result = await request.run(account: account) { [httpExecutor] credential, remaining in
             guard let token = credential.tokens?.access, !token.isEmpty else { return .failure(.signInExpired) }
             let plan = KeyboardModelRouter.selectPlan(for: account, hasKWWKCredentials: credential.kwwkCredentials != nil)
             do {
@@ -175,16 +177,23 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
                 )
                 request.timeoutInterval = remaining
                 let (data, http) = try await httpExecutor(request)
-                guard (200 ..< 300).contains(http.statusCode) else {
-                    return .failure(Self.classify(statusCode: http.statusCode, body: data, provider: account.provider))
+                let failure = (200 ..< 300).contains(http.statusCode)
+                    ? Self.embeddedErrorReason(in: data, wire: plan.wireProtocol)
+                    : Self.classify(statusCode: http.statusCode, body: data, provider: account.provider)
+                if let failure {
+                    if failure == .failed, credential.isFormerChatGPTSignIn, Self.refusesModel(statusCode: http.statusCode, body: data) {
+                        isModelRefused.withLock { $0 = true }
+                    }
+                    return .failure(failure)
                 }
-                if let failure = Self.embeddedErrorReason(in: data, wire: plan.wireProtocol) { return .failure(failure) }
                 let edited = Self.extractText(from: data, wire: plan.wireProtocol)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 return edited.isEmpty ? .failure(.failed) : .success(edited)
             } catch {
                 return .failure(Self.classify(error: error))
             }
         }
+        // Signing in again gets the models, as in the app. Only told here: `run` would renew the sign-in for it.
+        return isModelRefused.withLock { $0 } ? .failure(.signInExpired) : result
     }
 
     // MARK: - Requests
@@ -949,6 +958,20 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
         let isLimit = source == "openrouter_key_limit" || source.hasSuffix("_budget")
             || ["key limit", "credits", "quota"].contains(where: message.contains)
         return isLimit ? .usageLimit : classify(statusCode: statusCode)
+    }
+
+    /// Read as in `SubscriptionRequestFailure`, for a ChatGPT sign-in from before `kwwk`: from an answer or an event of it.
+    private static func refusesModel(statusCode: Int, body: Data) -> Bool {
+        let events = sseEvents(from: String(decoding: body, as: UTF8.self)).map { Data($0.data.utf8) }
+        let errors = ([body] + events).compactMap { data -> [String: Any]? in
+            guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+            let holder = root["response"] as? [String: Any] ?? root
+            return holder["error"] as? [String: Any] ?? holder
+        }
+        let codes = errors.compactMap { $0["code"] as? String }
+        // About the plan, not about the model.
+        guard !codes.contains(where: { $0.hasPrefix("subscription_sharing_") || $0.hasPrefix("chatpass_v2_") }) else { return false }
+        return statusCode == 404 || errors.contains { $0["param"] as? String == "model" } || codes.contains { $0.hasPrefix("model_not") }
     }
 
     static func classify(error: Error) -> KeyboardServiceFailure {

@@ -1,3 +1,4 @@
+import Combine
 @testable import FlowDown
 import Foundation
 import KWWKAI
@@ -214,7 +215,65 @@ struct KeyboardChatGPTTranscriptionTests {
         #expect(desk.openAI.read { $0.tokenRequests.first?["client_id"] } == (isFormer ? "oaiapp_1" : "app_EMoamEEZ73f0CkXaXp7hrann"))
     }
 
+    @Test(arguments: [
+        (["gpt-6.1-sol", "gpt-5.4-nano", "gpt-5.6-luna", "gpt-6-luna"], "gpt-6-luna", "gpt-5.4-nano"),
+        (["gpt-6.1-sol", "gpt-7-mini", "GPT-5.6-Luna"], "GPT-5.6-Luna", "gpt-7-mini"),
+        (["gpt-6.1-sol", "gpt-5.4-mini"], "gpt-6-luna", "gpt-5.4-mini"),
+        (["gpt-6.1-sol", "gpt-5.6-luna", "gpt-6-luna"], "gpt-6-luna", "gpt-6-luna"),
+        (["gpt-6.1-sol", "gpt-5.4"], "gpt-6-luna", "gpt-6.1-sol"),
+        ([], "gpt-6-luna", "gpt-5-mini"),
+    ])
+    func `the new sign-in uses Luna, and a former one the smallest model it has`(models: [String], new: String, former: String) {
+        let account = makeSampleAccount(provider: .chatGPT, models: SubscriptionAccountSourceTests.models(models))
+        #expect(KeyboardModelRouter.selectPlan(for: account, hasKWWKCredentials: true).modelIdentifier == new)
+        #expect(KeyboardModelRouter.selectPlan(for: account, hasKWWKCredentials: false).modelIdentifier == former)
+    }
+
+    private static let modelRefusals = [
+        (404, ""),
+        (400, SubscriptionEvents.errorBody(code: "x", message: "No.", param: "model")),
+        (403, SubscriptionEvents.errorBody(code: "model_not_allowed")),
+        (200, SubscriptionEvents.failed(code: "model_not_found", after: "Half").joined()),
+    ]
+
+    /// As in the app: only a new sign-in gets the models another device put into the list. Not taken for a 401, which would
+    /// renew the sign-in and ask again.
+    @Test(arguments: modelRefusals.indices, [true, false])
+    func `a model a former sign-in may not use asks for a new one`(_ index: Int, isFormer: Bool) async throws {
+        let desk = try Desk { isFormer ? $0.formerCredential() : $0.codexCredential() }
+        let before = try desk.access(), (status, body) = Self.modelRefusals[index], requests = OSAllocatedUnfairLock(initialState: 0)
+        let service = KeyboardTextActionService(credentialManager: desk.manager, timeoutSeconds: 20) { request in
+            requests.withLock { $0 += 1 }
+            return (Data(body.utf8), HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
+        }
+        var account = Self.account
+        account.isFormerChatGPTSignIn = isFormer
+        #expect(await service.edit("tidied", instructions: "Tidy.", account: account) == .failure(isFormer ? .signInExpired : .failed))
+        #expect(try requests.withLock { $0 } == 1 && desk.renewals == 0 && desk.access() == before)
+    }
+
     // MARK: Beside the App
+
+    /// The app ends the sign-in then. The keyboard only says so: the 401 may come from something in front of ChatGPT.
+    @Test(arguments: ["", "<html></html>", #"{"error":"somebody_new"}"#, #"{"error":{"code":"refresh_token_expired"}}"#])
+    func `a renewal answered with 401 is a sign-in that is over, and its tokens stay`(body: String) async throws {
+        let desk = try Desk { $0.codexCredential(expiresIn: -1) }, before = try desk.store.app.credential(for: "account-1")
+        desk.openAI.update { $0.tokenTrouble = [.body(status: 401, body)] }
+        #expect(try await desk.transcribe() == .failure(.signInExpired))
+        #expect(try desk.store.app.credential(for: "account-1") == before && desk.uploads.withLockUnchecked { $0.isEmpty })
+        #expect(try await desk.transcribe() == .success("Hello."))
+    }
+
+    @Test
+    func `the answer to a renewal is not written down`() async throws {
+        let log = SubscriptionSignInTests.followLog(), secret = "keyboard-renewal-secret"
+        for (status, failure) in [(200, KeyboardServiceFailure.failed), (400, .failed), (401, .signInExpired), (429, .failed), (500, .failed)] {
+            let desk = try Desk { $0.codexCredential(expiresIn: -1) }
+            desk.openAI.update { $0.tokenTrouble = [.body(status: status, #"{"access_token":["\#(secret)"],"error":"\#(secret)"}"#)] }
+            #expect(try await desk.transcribe() == .failure(failure), "\(status)")
+        }
+        #expect(try !log().contains(secret))
+    }
 
     /// Each renewal uses up the token before it, so both must not renew with the same one.
     @Test(.timeLimit(.minutes(1)), arguments: [true, false])
@@ -292,6 +351,48 @@ struct KeyboardChatGPTTranscriptionTests {
             #expect(all.map(\.title) == [
                 String(localized: "System Voice"), "ChatGPT", "OpenRouter", "Google AI Ultra", String(localized: "Manage Existing Subscriptions"),
             ], "\(all.map(\.title))")
+        }
+    }
+
+    enum ChosenSignIn: CaseIterable {
+        case good, former, expired
+        /// ChatGPT takes it no longer, which only the keyboard has seen.
+        case refused
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: ChosenSignIn.allCases) @MainActor
+    func `a tap on ChatGPT opens the sign-in unless there is a good one`(_ signIn: ChosenSignIn) async throws {
+        let defaults = AppGroup.sharedDefaults, before = KeyboardPreferences.allKeys.map { ($0, defaults?.object(forKey: $0)) }
+        defer { for (key, value) in before { defaults?.set(value, forKey: key) } }
+        try await SubscriptionAccountSourceTests.with("speech-sign-in") { desk in
+            let shared = SubscriptionAccountSource.shared
+            SubscriptionAccountSource.shared = desk.source
+            defer { SubscriptionAccountSource.shared = shared }
+            let id = signIn == .former ? try await desk.formerAccount() : try await desk.signIn().accountID
+            KeyboardPreferences.accept(.chatGPT, for: .speech)
+            KeyboardPreferences.setTranscriptionAccountID(id)
+            let token = try await desk.sessions.accessToken(for: id)
+            if signIn == .expired || signIn == .refused { desk.server.update { $0.tokenTrouble = [.body(status: 401, "")] } }
+            if signIn == .expired { _ = try? await desk.sessions.accessToken(for: id, replacing: token) }
+            let pages = desk.browser.pages.count, renewals = desk.server.read { $0.tokenRequests.count }
+
+            let controller = SettingController.SettingContent.KeyboardSettingsController()
+            controller.sessions = desk.sessions
+            try await withAsyncWindow(root: controller) { _, _ in
+                let row = Self.rows(controller.speechMenu())[1]
+                #expect(row.title == "ChatGPT" && (row.state == .on) == (signIn == .good || signIn == .refused))
+                row.performWithSender(nil, target: nil)
+                if signIn == .good {
+                    await desk.expectSoon("it was asked") { desk.server.read { $0.tokenRequests.count } == renewals + 1 }
+                    try await Task.sleep(for: .milliseconds(300))
+                    #expect(desk.browser.pages.count == pages)
+                } else {
+                    await desk.expectSoon("the page") { desk.browser.pages.count == pages + 1 }
+                    await desk.expectSoon("signed in") { Self.rows(controller.speechMenu())[1].state == .on && desk.sessions.state(for: id) == .signedIn }
+                }
+                #expect(desk.source.accounts.value.map(\.id) == [id] && !desk.sessions.isFormerChatGPTSignIn(for: id))
+                #expect(KeyboardPreferences.transcriptionAccountID() == id && Self.rows(controller.speechMenu()).count == 3)
+            }
         }
     }
 

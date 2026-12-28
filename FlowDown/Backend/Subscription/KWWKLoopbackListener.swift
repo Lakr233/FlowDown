@@ -16,6 +16,7 @@ final class KWWKLoopbackListener: OAuthLoopbackListener, @unchecked Sendable {
         var boundPort: UInt16?
         var connections: [ObjectIdentifier: NWConnection] = [:]
         var hasCallback = false
+        var isDeniedWithReason = false
         var isStopped = false
     }
 
@@ -44,6 +45,9 @@ final class KWWKLoopbackListener: OAuthLoopbackListener, @unchecked Sendable {
     }
 
     deinit { stop() }
+
+    /// `access_denied` with a description. `kwwk` takes every `access_denied` for a person who went back.
+    var isDeniedWithReason: Bool { state.withLockUnchecked { $0.isDeniedWithReason } }
 
     var redirectURI: String {
         let port = state.withLockUnchecked { $0.boundPort } ?? requestedPort
@@ -195,6 +199,7 @@ final class KWWKLoopbackListener: OAuthLoopbackListener, @unchecked Sendable {
         let taken = state.withLockUnchecked { state -> Bool in
             if state.hasCallback || state.isStopped { return false }
             state.hasCallback = true
+            state.isDeniedWithReason = params["error"] == "access_denied" && params["error_description"]?.nilIfEmpty != nil
             return true
         }
         guard taken else {

@@ -195,6 +195,17 @@ struct SubscriptionSignInTests {
         try await desk.expectNothingLeft()
     }
 
+    /// `kwwk` takes this for somebody who went back, too.
+    @Test(.timeLimit(.minutes(1)))
+    func anAccountThatMayNotSignInIsTold() async throws {
+        let desk = Desk()
+        let server = desk.server
+        desk.browser.use { page in try await ChatGPTTestBrowser.visit(server.deny(page, because: "missing_codex_entitlement")) }
+        await #expect(throws: SubscriptionError.notAllowed(.chatGPT)) { try await desk.signInFirst() }
+        #expect(server.read { $0.tokenRequests.isEmpty })
+        try await desk.expectNothingLeft()
+    }
+
     @Test(.timeLimit(.minutes(1)))
     func withoutAKeychainThereIsNoPage() async throws {
         let desk = Desk()
@@ -245,18 +256,29 @@ struct SubscriptionSignInTests {
     // MARK: Who it is
 
     /// By the address: the same person has another id in the new sign-in.
-    @Test(.timeLimit(.minutes(1)), arguments: ["b@example.com", nil])
-    func somebodyElseDoesNotTakeOverTheAccount(email: String?) async throws {
+    @Test(.timeLimit(.minutes(1)))
+    func somebodyElseDoesNotTakeOverTheAccount() async throws {
         let desk = Desk()
         let former = desk.server.formerCredential()
         try desk.sessions.adopt(former, for: "ACCOUNT-1")
-        desk.server.update { $0.email = email }
+        desk.server.update { $0.email = "b@example.com" }
         let known = ManagedModelFile.Account(subject: "user-1", email: "a+b@example.com", clientID: "oaiapp_1")
         await #expect(throws: SubscriptionError.otherAccount(.chatGPT, email: "a+b@example.com")) {
             try await desk.signIn.signIn(.again(accountID: "ACCOUNT-1", account: known))
         }
         #expect(try desk.store.credential(for: "ACCOUNT-1") == former && desk.sessions.state(for: "ACCOUNT-1") == .signedIn)
         try await desk.expectClosed()
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func aNewSignInWithoutAnAddressIsNotSomebodyElse() async throws {
+        let desk = Desk()
+        try desk.sessions.adopt(desk.server.formerCredential(), for: "ACCOUNT-1")
+        desk.server.update { $0.email = nil }
+        let known = ManagedModelFile.Account(subject: "user-1", email: "a+b@example.com", clientID: "oaiapp_1")
+        let account = try await desk.signIn.signIn(.again(accountID: "ACCOUNT-1", account: known)).account
+        #expect(account.email == "a+b@example.com" && !desk.sessions.isFormerChatGPTSignIn(for: "ACCOUNT-1"))
+        #expect(desk.sessions.state(for: "ACCOUNT-1") == .signedIn)
     }
 
     @Test(.timeLimit(.minutes(1)))
@@ -287,10 +309,62 @@ struct SubscriptionSignInTests {
 
     // MARK: Log
 
-    @Test(.timeLimit(.minutes(1)))
-    func nothingSecretGetsIntoTheLog() async throws {
+    /// What is written to the log from now on.
+    static func followLog() -> () throws -> String {
         let mark = "subscription-log-\(UUID().uuidString)"
         Logger.network.infoFile(mark)
+        return {
+            LogStore.shared.flush()
+            let log = String(decoding: LogStore.shared.readRecent(), as: UTF8.self)
+            return try String(log[#require(log.range(of: mark)).upperBound...])
+        }
+    }
+
+    private static let secret = "answer-secret-1.\(String(repeating: "x", count: 60))"
+
+    /// `kwwk` has all of an answer in its error, and one that cannot be read may have the tokens in it.
+    private static let answers: [(status: Int, body: String, error: SubscriptionError)] = [
+        (200, #"{"access_token":"\#(secret)","refresh_token":"\#(secret)","expires_in":"soon"}"#, .signInFailed("could not decode OAuth token response")),
+        (200, secret, .signInFailed("could not decode OAuth token response")),
+        (400, #"{"error":"invalid_request","error_description":"\#(secret)"}"#, .signInFailed("HTTP 400 invalid_request")),
+        (401, #"{"error":{"code":"\#(secret)","message":"\#(secret)"}}"#, .signInFailed("HTTP 401")),
+        (403, "<html>\(secret)</html>", .signInFailed("HTTP 403")),
+        (429, #"{"detail":"\#(secret)"}"#, .temporarilyUnavailable(.chatGPT)),
+        (500, secret, .temporarilyUnavailable(.chatGPT)),
+        (503, "", .temporarilyUnavailable(.chatGPT)),
+    ]
+
+    @Test(.timeLimit(.minutes(1)))
+    func anAnswerIsNeitherShownNorWrittenDown() async throws {
+        let log = Self.followLog()
+        let desk = Desk()
+        for answer in Self.answers {
+            desk.server.update { $0.tokenTrouble = [.body(status: answer.status, answer.body)] }
+            await #expect(throws: answer.error, "\(answer.status)") { try await desk.signInFirst() }
+            try await desk.expectNothingLeft()
+        }
+        // The page's own words, too.
+        desk.answer { ($0["code"], $0["error"], $0["error_description"]) = (nil, "server_error", Self.secret) }
+        await #expect(throws: SubscriptionError.signInFailed("codex server_error")) { try await desk.signInFirst() }
+        desk.answer { ($0["code"], $0["error"]) = (nil, Self.secret) }
+        await #expect(throws: SubscriptionError.signInFailed("unexpected answer")) { try await desk.signInFirst() }
+
+        // A renewal of either kind.
+        for credential in [desk.server.codexCredential(), desk.server.formerCredential()] {
+            for answer in Self.answers {
+                try desk.sessions.adopt(credential, for: "ACCOUNT-1")
+                desk.server.update { $0.tokenTrouble = [.body(status: answer.status, answer.body)] }
+                let error = await #expect(throws: SubscriptionError.self) { try await desk.sessions.accessToken(for: "ACCOUNT-1", replacing: credential.tokens!.access) }
+                #expect(error?.errorDescription?.contains("answer-secret") == false, "\(answer.status)")
+            }
+        }
+        let written = try log()
+        #expect(written.contains("sign-in ended") && written.contains("HTTP 400 invalid_request") && !written.contains("answer-secret"))
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func nothingSecretGetsIntoTheLog() async throws {
+        let log = Self.followLog()
         let desk = Desk()
         // Other suites write to the same log: whatever must not be in it has a name of its own.
         let email = "mail-secret-1+a@example.com"
@@ -307,11 +381,8 @@ struct SubscriptionSignInTests {
         _ = try? await desk.signIn.signIn(.again(accountID: "ACCOUNT-1", account: account))
         desk.server.update { $0.subject = "subject-secret-2" }
         _ = try? await desk.signIn.signIn(.again(accountID: "ACCOUNT-1", account: account))
-        LogStore.shared.flush()
 
-        let log = String(decoding: LogStore.shared.readRecent(), as: UTF8.self)
-        let lines = try #require(log.range(of: mark)).upperBound
-        let written = String(log[lines...])
+        let written = try log()
         #expect(written.contains("[Subscription]"))
         let queries = desk.server.read { $0.authorizeQueries }
         let secrets = ["code-secret-", "access-secret-", "refresh-secret-", "subject-secret-", "mail-secret-"] + queries.flatMap { [$0["state"], $0["code_challenge"]].compactMap(\.self) } + [used]

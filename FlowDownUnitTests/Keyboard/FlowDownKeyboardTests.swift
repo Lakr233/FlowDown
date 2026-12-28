@@ -265,7 +265,7 @@ struct FlowDownKeyboardTests {
                 makeSampleModel("gpt-5.4-mini"),
             ],
         )
-        let chatGPTPlan = KeyboardModelRouter.selectPlan(for: chatGPTAccount)
+        let chatGPTPlan = KeyboardModelRouter.selectPlan(for: chatGPTAccount, hasKWWKCredentials: false)
         #expect(chatGPTPlan.wireProtocol == .openAIResponses)
         #expect(chatGPTPlan.modelIdentifier == "gpt-5.4-mini")
         #expect(chatGPTPlan.lowReasoningEffort)
@@ -1153,7 +1153,7 @@ struct FlowDownKeyboardTests {
         let chatCred = makeSampleStoredCredential(provider: "chatgpt")
         for nonReasoningModel in ["gpt-4.1-mini", "gpt-4.1-nano", "gpt-4o-mini"] {
             let acct = makeSampleAccount(provider: .chatGPT, models: [makeSampleModel(nonReasoningModel)])
-            let plan = KeyboardModelRouter.selectPlan(for: acct)
+            let plan = KeyboardModelRouter.selectPlan(for: acct, hasKWWKCredentials: false)
             #expect(!plan.lowReasoningEffort)
             let forcedPlan = KeyboardExecutionPlan(
                 provider: .chatGPT,
@@ -1175,7 +1175,7 @@ struct FlowDownKeyboardTests {
         }
         for reasoningModel in ["gpt-5.4-mini", "o3-mini"] {
             let acct = makeSampleAccount(provider: .chatGPT, models: [makeSampleModel(reasoningModel)])
-            let plan = KeyboardModelRouter.selectPlan(for: acct)
+            let plan = KeyboardModelRouter.selectPlan(for: acct, hasKWWKCredentials: false)
             #expect(plan.lowReasoningEffort)
             let req = try KeyboardTextActionService.buildRequest(
                 plan: plan,

@@ -188,7 +188,11 @@ final class SubscriptionSignIn: @unchecked Sendable {
             }
         } else {
             try await withBackgroundTime { [kwwkLogin] in
-                try await kwwkLogin(storeID, callbacks, kimiIdentity, client)
+                do {
+                    return try await kwwkLogin(storeID, callbacks, kimiIdentity, client)
+                } catch OAuthLoginError.cancelled where provider == .chatGPT && activeLoopback.withLock({ $0?.isDeniedWithReason }) == true {
+                    throw SubscriptionError.notAllowed(provider)
+                }
             }
         }
 
@@ -199,8 +203,8 @@ final class SubscriptionSignIn: @unchecked Sendable {
             credentials: credentials,
             client: client,
         )
-        // Only by the address: the ids of older sign-ins are others for the same person.
-        if provider == .chatGPT, let email = known?.email.nilIfEmpty, email.lowercased() != account.email.lowercased() {
+        // Only by the address: the ids of older sign-ins are others for the same person. Without one nobody can tell.
+        if provider == .chatGPT, let email = known?.email.nilIfEmpty, !account.email.isEmpty, email.lowercased() != account.email.lowercased() {
             throw SubscriptionError.otherAccount(.chatGPT, email: email)
         }
         if let known, account.email.isEmpty {
@@ -357,17 +361,29 @@ final class SubscriptionSignIn: @unchecked Sendable {
             switch error {
             case .cancelled: SubscriptionError.cancelled
             case .timedOut: SubscriptionError.signInTimedOut
+            case let .denied(reason) where provider == .chatGPT: failure(reason, of: provider)
             case let .denied(reason): SubscriptionError.signInFailed(reason)
             }
         case let error as OAuthError:
             switch error {
             case .transport: SubscriptionError.temporarilyUnavailable(provider)
-            case let .invalidResponse(detail), let .refreshFailed(detail): SubscriptionError.signInFailed(detail)
-            default: SubscriptionError.signInFailed(error.localizedDescription)
+            case let .invalidResponse(detail), let .refreshFailed(detail): failure(detail, of: provider)
+            default: failure(error.localizedDescription, of: provider)
             }
-        case let refusal as ChatGPTOAuthClient.Refusal:
-            refusal.isTemporary ? SubscriptionError.temporarilyUnavailable(provider) : SubscriptionError.signInFailed(refusal.reason)
+        case let error as OAuthRefreshError: failure(error.localizedDescription, of: provider)
         default: error
         }
+    }
+
+    /// `kwwk` writes "codex exchange 400: " and then the whole answer, which can have a token in it. Only the status and the
+    /// code of the answer are kept, or without a status the words before it.
+    private static func failure(_ text: String, of provider: SubscriptionProvider) -> SubscriptionError {
+        if let match = text.firstMatch(of: #/[ (]([45]\d\d)\)?(?:: |$)/#), let status = Int(match.1) {
+            let refusal = ChatGPTOAuthClient.Refusal(status: status, body: Data(text[match.range.upperBound...].utf8))
+            return refusal.isTemporary ? .temporarilyUnavailable(provider) : .signInFailed(refusal.reason)
+        }
+        let words = text.components(separatedBy: ": ")[0]
+        // No word of `kwwk`'s own is as long as a token.
+        return .signInFailed(words.split(separator: " ").contains { $0.count > 40 } ? "unexpected answer" : words)
     }
 }

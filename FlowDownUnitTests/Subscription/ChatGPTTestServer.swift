@@ -13,6 +13,7 @@ final class ChatGPTTestServer: @unchecked Sendable {
         case refusal(status: Int, code: String)
         /// The code inside an object, as the rest of OpenAI's API has it.
         case nestedRefusal(status: Int, code: String)
+        case body(status: Int, String)
         case hang
     }
 
@@ -117,9 +118,9 @@ final class ChatGPTTestServer: @unchecked Sendable {
         return callback(query, answer)
     }
 
-    func deny(_ page: URL) -> URL {
+    func deny(_ page: URL, because reason: String? = nil) -> URL {
         let query = note(page)
-        return callback(query, ["error": "access_denied", "error_description": "no", "state": query["state"]])
+        return callback(query, ["error": "access_denied", "error_description": reason, "state": query["state"]])
     }
 
     private func note(_ page: URL) -> [String: String] {
@@ -256,6 +257,7 @@ final class ChatGPTTestServer: @unchecked Sendable {
         case let .network(code): .failure(URLError(code))
         case let .refusal(status, code): json(["error": code], status: status)
         case let .nestedRefusal(status, code): json(["error": ["code": code, "message": "no"]], status: status)
+        case let .body(status, text): .answer(status: status, body: Data(text.utf8), delay: 0)
         case .hang: .hang
         }
     }

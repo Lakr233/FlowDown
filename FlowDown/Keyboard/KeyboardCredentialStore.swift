@@ -1047,6 +1047,7 @@ final class KeyboardCredentialManager: @unchecked Sendable {
         tokenURL: String,
         clientID: String,
         headers: [String: String] = [:],
+        unauthorized: KeyboardCredentialError? = nil,
         refreshToken: String,
         deadline: Date?,
         minimumRemaining: TimeInterval,
@@ -1066,6 +1067,7 @@ final class KeyboardCredentialManager: @unchecked Sendable {
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let access = obj["access_token"] as? String, !access.isEmpty
         else {
+            if http.statusCode == 401, let unauthorized { throw unauthorized }
             throw Self.classifyRefreshError(status: http.statusCode, data: data)
         }
         let expiresIn = Self.parseExpiresInSeconds(obj["expires_in"], default: 3600)
@@ -1090,6 +1092,8 @@ final class KeyboardCredentialManager: @unchecked Sendable {
             tokenURL: "https://auth.openai.com/oauth/token",
             clientID: "app_EMoamEEZ73f0CkXaXp7hrann",
             headers: KeyboardTextActionService.chatGPTIdentityHeaders,
+            // Whatever code comes with it, ChatGPT takes the sign-in no longer. `signInExpired` would delete the tokens.
+            unauthorized: .signInRequired,
             refreshToken: refreshToken,
             deadline: deadline,
             minimumRemaining: minimumRemaining,

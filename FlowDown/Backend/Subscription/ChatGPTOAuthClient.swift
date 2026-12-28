@@ -33,6 +33,11 @@ struct ChatGPTOAuthClient: Sendable {
         /// The machine-readable code, `nil` when there was none, for example from a proxy.
         let code: String?
 
+        init(status: Int, body: Data) {
+            self.status = status
+            code = ChatGPTOAuthClient.errorCode(in: body)
+        }
+
         /// The refresh token is worth nothing from now on. Any other refusal can pass.
         var endsSignIn: Bool {
             guard (400 ..< 500).contains(status), let code else { return false }
@@ -40,7 +45,7 @@ struct ChatGPTOAuthClient: Sendable {
         }
 
         var isTemporary: Bool { status >= 500 || status == 429 || status == 408 }
-        var reason: String { code ?? "HTTP \(status)" }
+        var reason: String { ["HTTP \(status)", code].compactMap(\.self).joined(separator: " ") }
     }
 
     let endpoints: Endpoints
@@ -111,8 +116,8 @@ struct ChatGPTOAuthClient: Sendable {
         let (data, response) = try await session.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200 ..< 300).contains(status) else {
-            let refusal = Refusal(status: status, code: Self.errorCode(in: data))
-            Logger.network.errorFile("[Subscription] \(request.url?.lastPathComponent ?? "") answered HTTP \(status) \(refusal.code ?? "")")
+            let refusal = Refusal(status: status, body: data)
+            Logger.network.errorFile("[Subscription] \(request.url?.lastPathComponent ?? "") answered \(refusal.reason)")
             throw refusal
         }
         return data
@@ -126,7 +131,7 @@ struct ChatGPTOAuthClient: Sendable {
 
     /// Only what looks like a code: it ends up in the log and in front of the person.
     static func code(_ text: String?) -> String? {
-        guard let text, !text.isEmpty, text.count <= 64, text.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "_-.".contains($0)) }) else { return nil }
+        guard let text, !text.isEmpty, text.count <= 48, text.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "_-".contains($0)) }) else { return nil }
         return text
     }
 

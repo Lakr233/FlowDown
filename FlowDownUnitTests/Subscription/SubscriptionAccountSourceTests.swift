@@ -236,6 +236,18 @@ struct SubscriptionAccountSourceTests {
         }
     }
 
+    /// Nobody knows yet whether every new sign-in has an address.
+    @Test(.timeLimit(.minutes(1)))
+    func `a new sign-in without an address takes the place of a former one, and the address stays`() async throws {
+        try await Self.with("no-address") { desk in
+            let id = try await desk.formerAccount()
+            desk.server.update { $0.email = nil }
+            #expect(try await desk.signIn(id).accountID == id)
+            #expect(desk.source.accounts.value.map(\.id) == [id] && desk.source.account(id)?.state == .signedIn)
+            #expect(desk.files.account(id: id)?.account.email == "a+b@example.com" && !desk.sessions.isFormerChatGPTSignIn(for: id))
+        }
+    }
+
     /// Each device signs in for itself. One that has not yet done so must not bring the former list back, and is not
     /// signed out by the others.
     @Test(.timeLimit(.minutes(1)))
