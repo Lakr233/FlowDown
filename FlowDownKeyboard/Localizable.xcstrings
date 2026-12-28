@@ -157,6 +157,58 @@
         }
       }
     },
+    "Live dictation with automatic text polishing" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Live dictation with automatic text polishing"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Live-Diktat mit automatischer Textüberarbeitung"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dictado en vivo con pulido automático del texto"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dictée en direct avec amélioration automatique"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "リアルタイム音声入力のあとに自動で文章を整理"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "실시간 받아쓰기 후 자동 문장 다듬기"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "系统实时听写后自动整理标点与口语词"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "系統即時聽寫後自動整理標點與口語詞"
+          }
+        }
+      }
+    },
     "Send" : {
       "localizations" : {
         "en" : {
@@ -885,6 +937,58 @@
         }
       }
     },
+    "Uses the system's speech recognition" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Uses the system's speech recognition"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verwendet die Spracherkennung des Systems"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Usa el reconocimiento de voz del sistema"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Utilise la reconnaissance vocale du système"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "システムの音声認識を使用します"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "시스템 음성 인식을 사용합니다"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用系统自带的语音识别"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用系統內建的語音辨識"
+          }
+        }
+      }
+    },
     "Voice recording ready from FlowDown" : {
       "localizations" : {
         "en" : {
@@ -985,58 +1089,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "偵測到上次中斷的錄音"
-          }
-        }
-      }
-    },
-    "Tap or hold to speak, on-device offline" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Tap or hold to speak, on-device offline"
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Tippen oder halten zum Sprechen, lokal und offline"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Toca o mantén pulsado para hablar sin conexión"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Touchez ou maintenez pour parler hors ligne"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "タップまたは長押しで話す、オフライン対応"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "탭하거나 길게 눌러 말하기, 오프라인 지원"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "轻点或按住说话，本机离线识别"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "輕點或按住說話，本機離線辨識"
           }
         }
       }
@@ -1925,58 +1977,6 @@
         }
       }
     },
-    "Runs fully on this device, works offline" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Runs fully on this device, works offline"
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Läuft vollständig lokal auf diesem Gerät, auch offline"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Se ejecuta por completo en este dispositivo, sin conexión"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Fonctionne entièrement sur cet appareil, hors ligne"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "このデバイス上で完結し、オフラインで動作します"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "이 기기에서 완전히 실행되며 오프라인으로 작동합니다"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "完全在这台设备上运行，无需联网"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "完全在這台裝置上執行，無需連線"
-          }
-        }
-      }
-    },
     "Direct multimodal audio transcription and polishing" : {
       "localizations" : {
         "en" : {
@@ -2025,58 +2025,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "原聲音訊一步轉寫並潤飾，適合中英混排"
-          }
-        }
-      }
-    },
-    "Live on-device dictation with automatic text polishing" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Live on-device dictation with automatic text polishing"
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Lokales Live-Diktat mit automatischer Textüberarbeitung"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Dictado local en vivo con pulido automático del texto"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Dictée locale en direct avec amélioration automatique"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "リアルタイム音声入力のあとに自動で文章を整理"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "실시간 기기 받아쓰기 후 자동 문장 다듬기"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "系统实时听写后自动整理标点与口语词"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "系統即時聽寫後自動整理標點與口語詞"
           }
         }
       }
@@ -2757,58 +2705,6 @@
         }
       }
     },
-    "When you stop speaking, audio or draft text is sent to %@ for polishing. On-device text is always kept if polishing fails." : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "When you stop speaking, audio or draft text is sent to %@ for polishing. On-device text is always kept if polishing fails."
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Wenn du aufhörst zu sprechen, werden Audio oder Entwurfstext zur Überarbeitung an %@ gesendet. Bei Fehlern bleibt der lokale Text stets erhalten."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Al dejar de hablar, el audio o el borrador se envía a %@ para pulirlo. Si falla, siempre se conserva el texto local."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Lorsque vous cessez de parler, l'audio ou le brouillon est envoyé à %@ pour être amélioré. Le texte local est toujours conservé en cas d'échec."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "話し終えると、音声または下書きテキストが整理のため%@へ送信されます。失敗した場合もデバイス上の原文は保持されます。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "말을 마치면 문장 정리를 위해 오디오나 초안 텍스트가 %@(으)로 전송됩니다. 실패해도 기기에서 인식한 원문은 항상 유지됩니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "停止说话后，录音或识别初稿将发送至 %@ 进行整理。若整理失败，将始终保留本机识别原文。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "停止說話後，錄音或辨識初稿將傳送至 %@ 進行整理。若整理失敗，將始終保留本機辨識原文。"
-          }
-        }
-      }
-    },
     "Offline, could not transcribe audio" : {
       "localizations" : {
         "en" : {
@@ -3065,6 +2961,58 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "暫無法轉寫該段語音"
+          }
+        }
+      }
+    },
+    "When you stop speaking, audio or draft text is sent to %@ for polishing. The original text is always kept if polishing fails." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "When you stop speaking, audio or draft text is sent to %@ for polishing. The original text is always kept if polishing fails."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wenn du aufhörst zu sprechen, werden Audio oder Entwurfstext zur Überarbeitung an %@ gesendet. Bei Fehlern bleibt der Originaltext stets erhalten."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Al dejar de hablar, el audio o el borrador se envía a %@ para pulirlo. Si falla, siempre se conserva el texto original."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lorsque vous cessez de parler, l'audio ou le brouillon est envoyé à %@ pour être amélioré. Le texte d'origine est toujours conservé en cas d'échec."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "話し終えると、音声または下書きテキストが整理のため%@へ送信されます。失敗した場合も原文は保持されます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "말을 마치면 문장 정리를 위해 오디오나 초안 텍스트가 %@(으)로 전송됩니다. 실패해도 인식한 원문은 항상 유지됩니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "停止说话后，录音或识别初稿将发送至 %@ 进行整理。若整理失败，将始终保留识别原文。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "停止說話後，錄音或辨識初稿將傳送至 %@ 進行整理。若整理失敗，將始終保留辨識原文。"
           }
         }
       }

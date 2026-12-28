@@ -10,7 +10,6 @@
     enum DebugKeyboardShowcase {
         static let environmentKey = "FLOWDOWN_DEBUG_KEYBOARD_PREVIEW"
         private static weak var activeController: DebugKeyboardShowcaseController?
-        private static weak var activeGuideController: UINavigationController?
 
         static var isEnabled: Bool {
             ProcessInfo.processInfo.environment[environmentKey] == "1"
@@ -30,43 +29,14 @@
                 return host
             }
 
-            if stateName == "setup_guide" || stateName == "setup-guide" {
-                let presentGuide = {
-                    if let existingGuide = activeGuideController, existingGuide.presentingViewController != nil {
-                        return
-                    }
-                    let guideNav = UINavigationController(rootViewController: KeyboardSetupGuideController())
-                    guideNav.modalPresentationStyle = .fullScreen
-                    activeGuideController = guideNav
-                    topmostPresenter(from: presenter).present(guideNav, animated: false)
-                }
-                if let existing = activeController, existing.presentingViewController != nil {
-                    activeController = nil
-                    existing.dismiss(animated: false, completion: presentGuide)
-                } else {
-                    activeController = nil
-                    presentGuide()
-                }
+            if let existing = activeController, existing.presentingViewController != nil {
+                existing.apply(stateName: stateName, forceCompact: forceCompact)
                 return true
             }
-
-            let presentShowcase = {
-                if let existing = activeController, existing.presentingViewController != nil {
-                    existing.apply(stateName: stateName, forceCompact: forceCompact)
-                    return
-                }
-                let controller = DebugKeyboardShowcaseController(initialState: stateName, forceCompact: forceCompact)
-                controller.modalPresentationStyle = .fullScreen
-                activeController = controller
-                topmostPresenter(from: presenter).present(controller, animated: false)
-            }
-            if let existingGuide = activeGuideController, existingGuide.presentingViewController != nil {
-                activeGuideController = nil
-                existingGuide.dismiss(animated: false, completion: presentShowcase)
-            } else {
-                activeGuideController = nil
-                presentShowcase()
-            }
+            let controller = DebugKeyboardShowcaseController(initialState: stateName, forceCompact: forceCompact)
+            controller.modalPresentationStyle = .fullScreen
+            activeController = controller
+            topmostPresenter(from: presenter).present(controller, animated: false)
             return true
         }
     }

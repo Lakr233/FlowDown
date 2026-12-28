@@ -41,6 +41,15 @@ protocol KeyboardSpeechTranscribing: AnyObject, Sendable {
 /// `DictationTranscriber` fallback for unsupported locales) and falls back cleanly to `SFSpeechRecognizer`
 /// on iOS 17 to 25 or when modern speech assets are not installed.
 final class SystemSpeechTranscriber: KeyboardSpeechTranscribing, @unchecked Sendable {
+    /// Audio stays on this device whenever the recognizer can work here. Where it cannot, Apple's servers may be used.
+    nonisolated static func makeLegacyRequest(supportsOnDeviceRecognition: Bool) -> SFSpeechAudioBufferRecognitionRequest {
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        request.addsPunctuation = true
+        request.requiresOnDeviceRecognition = supportsOnDeviceRecognition
+        return request
+    }
+
     enum BackendKind: Equatable, Sendable {
         case speechAnalyzer
         case dictationAnalyzer
@@ -717,6 +726,104 @@ private protocol InternalSpeechBackend: AnyObject, Sendable {
     }
 #endif
 
+// MARK: - Segments of the SFSpeechRecognizer Backend
+
+/// Joins what `SFSpeechRecognizer` hears before and after a pause. On-device recognition starts over after a pause of
+/// a second or two and leaves the earlier words out of its next results; recognition over the network repeats them.
+struct LegacySpeechTranscript: Equatable, Sendable {
+    private var segments: [String] = []
+    private var current = ""
+    /// The current segment did not start with the settled text, so it is not the whole text so far.
+    private var isSeparateSegment = false
+
+    var update: SpeechTranscriptUpdate {
+        let settled = settledText
+        return SpeechTranscriptUpdate(stableText: settled, volatileText: Self.separator(between: settled, and: current) + current)
+    }
+
+    var fullText: String { update.fullText }
+
+    private var settledText: String { segments.reduce("") { $0 + Self.separator(between: $0, and: $1) + $1 } }
+
+    mutating func receive(_ result: String, endsSegment: Bool, isFinal: Bool) {
+        let text = result.trimmingCharacters(in: .whitespacesAndNewlines)
+        let words = Self.words(in: text)
+        defer { if endsSegment || isFinal { settle() } }
+        guard !words.isEmpty else { return }
+
+        if let last = segments.last {
+            let known = Self.words(in: settledText) + (isSeparateSegment ? Self.words(in: current) : [])
+            if words.starts(with: known), !isSeparateSegment || !current.isEmpty {
+                // The whole text so far.
+                segments = []
+                current = text
+                isSeparateSegment = false
+                return
+            }
+            if isFinal, current.isEmpty, words.starts(with: Self.words(in: last)) {
+                // The segment that was just settled, again.
+                segments[segments.count - 1] = text
+                return
+            }
+            isSeparateSegment = true
+        }
+        if Self.startsOver(words, after: Self.words(in: current)) {
+            settle()
+            isSeparateSegment = true
+        }
+        current = text
+    }
+
+    private mutating func settle() {
+        guard !current.isEmpty else { return }
+        segments.append(current)
+        current = ""
+        isSeparateSegment = false
+    }
+
+    /// Whether `new` is another segment although the end of `old` was never announced: much shorter, with another
+    /// beginning. A correction keeps about the same length, except numbers ("two thousand and six" to "2006").
+    private static func startsOver(_ new: [String], after old: [String]) -> Bool {
+        guard let first = new.first, let oldFirst = old.first, first != oldFirst else { return false }
+        guard new.joined().count * 2 <= old.joined().count else { return false }
+        let isNumber = first.allSatisfy(\.isNumber)
+        return !(isNumber && old.suffix(new.count - 1) == new.dropFirst())
+    }
+
+    /// Lowercase and without punctuation. Chinese and Japanese have no spaces: each character counts as a word.
+    private static func words(in text: String) -> [String] {
+        var words: [String] = []
+        var word = ""
+        for character in text.lowercased() {
+            let isWordCharacter = character.isLetter || character.isNumber
+            if isWordCharacter, !isChineseOrJapanese(character) {
+                word.append(character)
+                continue
+            }
+            if !word.isEmpty { words.append(word) }
+            word = ""
+            if isWordCharacter { words.append(String(character)) }
+        }
+        if !word.isEmpty { words.append(word) }
+        return words
+    }
+
+    private static func separator(between left: String, and right: String) -> String {
+        guard let last = left.last, let first = right.first else { return "" }
+        if last.isWhitespace || first.isWhitespace { return "" }
+        return isChineseOrJapanese(last) && isChineseOrJapanese(first) ? "" : " "
+    }
+
+    /// Characters and punctuation.
+    private static func isChineseOrJapanese(_ character: Character) -> Bool {
+        guard let scalar = character.unicodeScalars.first?.value else { return false }
+        return switch scalar {
+        case 0x3000 ... 0x30FF, 0x31F0 ... 0x31FF, 0x3400 ... 0x4DBF, 0x4E00 ... 0x9FFF, 0xF900 ... 0xFAFF, 0xFF00 ... 0xFF9F, 0x20000 ... 0x3FFFF: true
+        default: false
+        }
+    }
+}
+
 // MARK: - iOS 17–25 & Fallback SFSpeechRecognizer Backend
 
 private final class LegacySFSpeechBackend: InternalSpeechBackend, @unchecked Sendable {
@@ -727,7 +834,8 @@ private final class LegacySFSpeechBackend: InternalSpeechBackend, @unchecked Sen
     private struct State {
         var request: SFSpeechAudioBufferRecognitionRequest?
         var task: SFSpeechRecognitionTask?
-        var latestText: String = ""
+        var transcript = LegacySpeechTranscript()
+        var latestText: String { transcript.fullText }
         var isCompleted: Bool = false
         var finalContinuation: CheckedContinuation<String, Never>?
     }
@@ -758,14 +866,12 @@ private final class LegacySFSpeechBackend: InternalSpeechBackend, @unchecked Sen
             throw SystemSpeechError.recognizerUnavailable
         }
 
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        request.shouldReportPartialResults = true
-        request.addsPunctuation = true
+        let request = SystemSpeechTranscriber.makeLegacyRequest(supportsOnDeviceRecognition: recognizer.supportsOnDeviceRecognition)
 
         lock.withLock {
             $0.request = request
             $0.task = nil
-            $0.latestText = ""
+            $0.transcript = LegacySpeechTranscript()
             $0.isCompleted = false
         }
 
@@ -773,22 +879,18 @@ private final class LegacySFSpeechBackend: InternalSpeechBackend, @unchecked Sen
             guard let self else { return }
             if let result {
                 let text = result.bestTranscription.formattedString
+                let endsSegment = result.speechRecognitionMetadata != nil
                 let isFinal = result.isFinal
-                let continuationToResume: CheckedContinuation<String, Never>? = self.lock.withLock { state in
-                    state.latestText = text
-                    if isFinal {
-                        state.isCompleted = true
-                        let cont = state.finalContinuation
-                        state.finalContinuation = nil
-                        return cont
-                    }
-                    return nil
+                let (update, continuationToResume) = self.lock.withLock { state -> (SpeechTranscriptUpdate, CheckedContinuation<String, Never>?) in
+                    state.transcript.receive(text, endsSegment: endsSegment, isFinal: isFinal)
+                    guard isFinal else { return (state.transcript.update, nil) }
+                    state.isCompleted = true
+                    let cont = state.finalContinuation
+                    state.finalContinuation = nil
+                    return (state.transcript.update, cont)
                 }
-                onUpdate(SpeechTranscriptUpdate(
-                    stableText: isFinal ? text : "",
-                    volatileText: isFinal ? "" : text,
-                ))
-                continuationToResume?.resume(returning: text)
+                onUpdate(update)
+                continuationToResume?.resume(returning: update.fullText)
             } else if error != nil {
                 let (text, cont) = self.lock.withLock { state -> (String, CheckedContinuation<String, Never>?) in
                     state.isCompleted = true
