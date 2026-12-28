@@ -18,9 +18,10 @@ enum SubscriptionHTTPDefaults {
     static func providerScope(for id: String) -> String { "fd.\(id)" }
 }
 
-/// Says that FlowDown is asking: `kwwk` sends no User-Agent, and signs in and renews without an originator.
+/// Aligns ChatGPT Codex OAuth and API requests with `codex_cli_rs` (matching Codex CLI and `kwwk`'s Codex endpoints).
 struct ChatGPTHTTPClient: HTTPClient {
-    static let originator = "flowdown"
+    static let originator = "codex_cli_rs"
+    static let userAgent = "codex_cli_rs"
 
     let inner: any HTTPClient
 
@@ -46,7 +47,7 @@ struct ChatGPTHTTPClient: HTTPClient {
 
     private static func named(_ headers: [String: String]) -> [String: String] {
         var headers = headers.filter { !["user-agent", "originator"].contains($0.key.lowercased()) }
-        headers["User-Agent"] = SubscriptionIdentity.userAgent
+        headers["User-Agent"] = userAgent
         headers["originator"] = originator
         return headers
     }

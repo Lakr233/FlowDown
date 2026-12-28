@@ -127,8 +127,8 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
         return "FlowDown/\(version)"
     }
 
-    /// As the app's `ChatGPTHTTPClient` has them.
-    static var chatGPTIdentityHeaders: [String: String] { ["User-Agent": appUserAgent, "originator": "flowdown"] }
+    /// As the app's `ChatGPTHTTPClient` has them, matching Codex CLI (`codex_cli_rs`).
+    static let chatGPTIdentityHeaders: [String: String] = ["User-Agent": "codex_cli_rs", "originator": "codex_cli_rs"]
 
     private let request: KeyboardAuthorizedRequest
     private let httpExecutor: HTTPExecutor
