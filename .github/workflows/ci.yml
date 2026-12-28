@@ -10,6 +10,7 @@ on:
       - "FlowDown.xcodeproj/**"
       - "FlowDown.xcworkspace/**"
       - ".github/workflows/ci.yml"
+      - ".github/actions/**"
       - "ci_scripts/**"
       - "Makefile"
       - "Package.resolved"
@@ -42,29 +43,7 @@ jobs:
           submodules: recursive
 
       - name: Build
-        uses: owngoal-dev/xcodebuild-linux-action-arm64@0e217dab9b4aa8656b2f12c4d65c9d89686805cb # v1.3.0
+        uses: ./.github/actions/xcodebuild-linux
         with:
-          free-disk-space: "false"
-          toolchain-sha256: c04a30720cd197c880d288b67346fccc023b634e8106d0053c4f115c22db745d
-          toolchain-extras-sha256: d3fcf4389ee0edd6821f0884a521d584800cf27ec87fbd7c8c39c7f52e9a3576
-          prepare-swiftpm: "true"
-          timeout: "4500"
-          command: |
-            sysctl hw.ncpu hw.memsize
-            git config --global --add safe.directory '*'
-            xcodebuild \
-              -workspace FlowDown.xcworkspace \
-              -scheme FlowDown \
-              -configuration Release \
-              -destination '${{ matrix.destination }}' \
-              -derivedDataPath /work/DerivedData \
-              -clonedSourcePackagesDirPath /work/SourcePackages \
-              -disableAutomaticPackageResolution \
-              -skipPackageUpdates \
-              -skipMacroValidation \
-              -skipPackagePluginValidation \
-              -showBuildTimingSummary \
-              CODE_SIGNING_ALLOWED=NO \
-              CODE_SIGNING_REQUIRED=NO \
-              CODE_SIGN_IDENTITY="" \
-              build
+          destination: ${{ matrix.destination }}
+          arguments: build

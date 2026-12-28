@@ -1,0 +1,51 @@
+name: xcodebuild on Linux
+description: Run Apple's xcodebuild for the FlowDown scheme (Release, unsigned) on an ubuntu-24.04-arm runner.
+
+inputs:
+  destination:
+    description: The xcodebuild destination.
+    required: true
+  arguments:
+    description: The xcodebuild action and its own options.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # The action takes iDroid's newest commit unless a checkout is already there.
+    - name: Get iDroid
+      shell: bash
+      env:
+        IDROID_COMMIT: adfd42943a4b0324bbbbcceb77a906b60a5ec1a3
+      run: |
+        git init -q /tmp/idroid-work/iDroid
+        git -C /tmp/idroid-work/iDroid fetch -q --depth 1 https://github.com/tiann/iDroid.git "$IDROID_COMMIT"
+        git -C /tmp/idroid-work/iDroid checkout -q FETCH_HEAD
+
+    # Both archives were compared file by file with Apple's Xcode 27.3 (27C47); look again before changing a digest.
+    - name: Run xcodebuild
+      uses: owngoal-dev/xcodebuild-linux-action-arm64@0e217dab9b4aa8656b2f12c4d65c9d89686805cb # v1.3.0
+      with:
+        free-disk-space: "false"
+        toolchain-sha256: c04a30720cd197c880d288b67346fccc023b634e8106d0053c4f115c22db745d
+        toolchain-extras-sha256: d3fcf4389ee0edd6821f0884a521d584800cf27ec87fbd7c8c39c7f52e9a3576
+        prepare-swiftpm: "true"
+        timeout: "4500"
+        command: |
+          # The guest is root; the checkout belongs to the runner's user.
+          git config --global --add safe.directory '*'
+          xcodebuild \
+            -workspace FlowDown.xcworkspace \
+            -scheme FlowDown \
+            -configuration Release \
+            -destination '${{ inputs.destination }}' \
+            -derivedDataPath /work/DerivedData \
+            -clonedSourcePackagesDirPath /work/SourcePackages \
+            -disableAutomaticPackageResolution \
+            -skipPackageUpdates \
+            -skipMacroValidation \
+            -skipPackagePluginValidation \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ${{ inputs.arguments }}
