@@ -166,49 +166,49 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Die FlowDown-Tastatur nutzt dein Mikrofon zur Spracheingabe. Bei „Nur Systemsprache“ bleiben alle Audiodaten auf dem Gerät; bei Wahl eines Abonnements werden sie nur an den von dir gewählten Anbieter gesendet."
+            "value" : "Die FlowDown-Tastatur nutzt dein Mikrofon zur Spracheingabe. Audiodaten werden nur dann an einen Abonnementanbieter gesendet, wenn du einen auswählst."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "FlowDown Keyboard uses your microphone to capture speech for dictation. Audio stays on device when System Voice Only is selected, or is sent only to your chosen subscription provider when enabled."
+            "value" : "FlowDown Keyboard uses your microphone to capture speech for dictation. Audio is sent to a subscription provider only when you choose one."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "El teclado de FlowDown usa el micrófono para el dictado por voz. Con «Solo voz del sistema», el audio permanece en el dispositivo; si eliges una suscripción, solo se envía al proveedor seleccionado."
+            "value" : "El teclado de FlowDown usa el micrófono para el dictado por voz. El audio solo se envía al proveedor de una suscripción si eliges una."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Le clavier FlowDown utilise le microphone pour la dictée vocale. Avec « Voix système uniquement », l'audio reste sur l'appareil ; si vous choisissez un abonnement, il est envoyé uniquement au fournisseur sélectionné."
+            "value" : "Le clavier FlowDown utilise le microphone pour la dictée vocale. L'audio n'est envoyé au fournisseur d'un abonnement que si vous en choisissez un."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "FlowDown キーボードは音声入力のためにマイクを使用します。「システム音声のみ」を選択している場合、音声はデバイス内で処理され、サブスクリプションを選択した場合のみ指定したプロバイダに送信されます。"
+            "value" : "FlowDown キーボードは音声入力のためにマイクを使用します。サブスクリプションを選択した場合のみ、音声がその提供元に送信されます。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "FlowDown 키보드는 음성 받아쓰기를 위해 마이크를 사용합니다. 시스템 음성만 선택하면 오디오는 기기에만 머무르며, 구독을 선택한 경우에만 해당 제공자로 전송됩니다."
+            "value" : "FlowDown 키보드는 음성 받아쓰기를 위해 마이크를 사용합니다. 구독을 선택한 경우에만 오디오가 해당 제공자로 전송됩니다."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "浮望键盘需要使用麦克风采集语音进行听写。选择「仅系统语音」时全程在本机完成，仅在你主动选择云端订阅时才会发送至所选服务商。"
+            "value" : "浮望键盘需要使用麦克风采集语音进行听写。仅在你选择订阅时，语音才会发送至所选服务商。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "浮望鍵盤需要使用麥克風擷取語音以進行聽寫。選擇「僅系統語音」時全程在本機完成，僅在你主動選擇雲端訂閱時才會傳送至所選服務供應商。"
+            "value" : "浮望鍵盤需要使用麥克風擷取語音以進行聽寫。僅在你選擇訂閱時，語音才會傳送至所選服務供應商。"
           }
         }
       }
@@ -219,37 +219,37 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Die FlowDown-Tastatur verwendet die geräteinterne Spracherkennung, um deine Sprache in Text umzuwandeln."
+            "value" : "Die FlowDown-Tastatur verwendet Spracherkennung, um deine Sprache in Text umzuwandeln."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "FlowDown Keyboard uses on-device speech recognition to transcribe your voice into text."
+            "value" : "FlowDown Keyboard uses speech recognition to transcribe your voice into text."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "El teclado de FlowDown usa el reconocimiento de voz en el dispositivo para convertir tu voz en texto."
+            "value" : "El teclado de FlowDown usa el reconocimiento de voz para convertir tu voz en texto."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Le clavier FlowDown utilise la reconnaissance vocale sur l'appareil pour transcrire votre voix en texte."
+            "value" : "Le clavier FlowDown utilise la reconnaissance vocale pour transcrire votre voix en texte."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "FlowDown キーボードはデバイス上の音声認識を使用して音声をテキストに変換します。"
+            "value" : "FlowDown キーボードは音声認識を使用して音声をテキストに変換します。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "FlowDown 키보드는 기기 내 음성 인식을 사용하여 음성을 텍스트로 변환합니다."
+            "value" : "FlowDown 키보드는 음성 인식을 사용하여 음성을 텍스트로 변환합니다."
           }
         },
         "zh-Hans" : {

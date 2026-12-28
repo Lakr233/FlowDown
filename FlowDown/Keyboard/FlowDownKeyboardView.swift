@@ -533,9 +533,7 @@ final class FlowDownKeyboardView: UIView {
         }
 
         // Ready caption
-        micCaptionLabel.text = snapshot.selectedOption.isSystemOnly
-            ? String(localized: "Tap or hold to speak, on-device offline")
-            : String(localized: "Tap or hold to speak")
+        micCaptionLabel.text = String(localized: "Tap or hold to speak")
 
         // Recording live preview (strictly fixed 2-line box scrolling to tail)
         if snapshot.visualState == .recording {
@@ -1474,7 +1472,7 @@ final class FlowDownKeyboardView: UIView {
             let providerTitle = account.provider.title
             drawerDisclosureTitleLabel.text = String(format: String(localized: "Send Speech Data to %@"), providerTitle)
             drawerDisclosureBodyLabel.text = String(
-                format: String(localized: "When you stop speaking, audio or draft text is sent to %@ for polishing. On-device text is always kept if polishing fails."),
+                format: String(localized: "When you stop speaking, audio or draft text is sent to %@ for polishing. The original text is always kept if polishing fails."),
                 providerTitle,
             )
         }
@@ -1540,11 +1538,11 @@ final class FlowDownKeyboardView: UIView {
     private static func drawerMetaText(for option: KeyboardSubscriptionOption) -> String {
         switch option.processingMode {
         case .systemOnly:
-            String(localized: "Runs fully on this device, works offline")
+            String(localized: "Uses the system's speech recognition")
         case .nativeAudio:
             String(localized: "Direct multimodal audio transcription and polishing")
         case .textPolish:
-            String(localized: "Live on-device dictation with automatic text polishing")
+            String(localized: "Live dictation with automatic text polishing")
         }
     }
 

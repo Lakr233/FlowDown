@@ -41,6 +41,15 @@ protocol KeyboardSpeechTranscribing: AnyObject, Sendable {
 /// `DictationTranscriber` fallback for unsupported locales) and falls back cleanly to `SFSpeechRecognizer`
 /// on iOS 17 to 25 or when modern speech assets are not installed.
 final class SystemSpeechTranscriber: KeyboardSpeechTranscribing, @unchecked Sendable {
+    /// Audio stays on this device whenever the recognizer can work here. Where it cannot, Apple's servers may be used.
+    nonisolated static func makeLegacyRequest(supportsOnDeviceRecognition: Bool) -> SFSpeechAudioBufferRecognitionRequest {
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        request.addsPunctuation = true
+        request.requiresOnDeviceRecognition = supportsOnDeviceRecognition
+        return request
+    }
+
     enum BackendKind: Equatable, Sendable {
         case speechAnalyzer
         case dictationAnalyzer
@@ -758,9 +767,7 @@ private final class LegacySFSpeechBackend: InternalSpeechBackend, @unchecked Sen
             throw SystemSpeechError.recognizerUnavailable
         }
 
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        request.shouldReportPartialResults = true
-        request.addsPunctuation = true
+        let request = SystemSpeechTranscriber.makeLegacyRequest(supportsOnDeviceRecognition: recognizer.supportsOnDeviceRecognition)
 
         lock.withLock {
             $0.request = request

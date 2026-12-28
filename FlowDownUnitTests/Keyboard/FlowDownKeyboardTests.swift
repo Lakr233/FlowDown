@@ -5,6 +5,7 @@ import Foundation
 import KWWKAI
 import os
 import Security
+import Speech
 import Storage
 import Testing
 import UIKit
@@ -2845,5 +2846,25 @@ struct FlowDownKeyboardTests {
 
         #expect(caught == .signInRequired)
         #expect(try store.credential(for: "acct-early-signout") == nil)
+    }
+
+    @Test
+    func `System speech stays on the device whenever the recognizer can`() {
+        #expect(SystemSpeechTranscriber.makeLegacyRequest(supportsOnDeviceRecognition: true).requiresOnDeviceRecognition)
+        #expect(!SystemSpeechTranscriber.makeLegacyRequest(supportsOnDeviceRecognition: false).requiresOnDeviceRecognition)
+    }
+
+    @Test
+    func `Keyboard settings row says what is left to do`() {
+        func value(added: Bool, fullAccess: Bool, opened: Bool) -> String {
+            SettingController.SettingContent.KeyboardSettingsController.keyboardValue(
+                for: KeyboardSetupStatus(isMicrophoneAuthorized: true, isKeyboardAdded: added, hasFullAccess: fullAccess),
+                hasBeenOpened: opened,
+            )
+        }
+        #expect(value(added: false, fullAccess: false, opened: false) == String(localized: "Set Up"))
+        #expect(value(added: true, fullAccess: false, opened: false) == String(localized: "Added"))
+        #expect(value(added: true, fullAccess: false, opened: true) == String(localized: "Set Up"))
+        #expect(value(added: true, fullAccess: true, opened: true) == String(localized: "Ready"))
     }
 }
