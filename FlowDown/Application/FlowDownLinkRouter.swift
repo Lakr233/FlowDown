@@ -13,6 +13,7 @@ enum FlowDownURLAction: Equatable {
     enum SettingsRoute: Equatable, Sendable {
         case root
         case general
+        case keyboard
         case inference
         case models
         case addCloudModel
@@ -26,6 +27,7 @@ enum FlowDownURLAction: Equatable {
     case openConversation(ConversationLink.Target)
     case openSettings(SettingsRoute)
     case newConversation(text: String, sendsImmediately: Bool)
+    case keyboardRecord
     /// A `flowdown://` link tapped inside the app that would do more than open a conversation or Settings; it is ignored.
     case refused
 }
@@ -40,8 +42,20 @@ enum FlowDownURLRouting {
         if let target = ConversationLink.target(from: url) { return .openConversation(target) }
         if let route = settingsRoute(from: url) { return .openSettings(route) }
         guard source == .external else { return .refused }
+        if isKeyboardRecordURL(url) { return .keyboardRecord }
         guard url.host()?.lowercased() == "new", let message = SceneDelegate.newConversationMessage(from: url) else { return nil }
         return .newConversation(text: message, sendsImmediately: !message.isEmpty)
+    }
+
+    static func isKeyboardRecordURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == ConversationLink.scheme,
+              url.host()?.lowercased() == "keyboard"
+        else { return false }
+        let segments = url.pathComponents
+            .filter { $0 != "/" }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        return segments == ["record"]
     }
 
     static func settingsRoute(from url: URL) -> FlowDownURLAction.SettingsRoute? {
@@ -55,6 +69,7 @@ enum FlowDownURLRouting {
         switch segments {
         case []: return .root
         case ["general"]: return .general
+        case ["keyboard"], ["general", "keyboard"]: return .keyboard
         case ["inference"]: return .inference
         case ["models"], ["model"]: return .models
         case ["models", "cloud"], ["model", "cloud"], ["models", "add-cloud"], ["model", "add-cloud"]: return .addCloudModel
@@ -87,7 +102,7 @@ enum FlowDownLinkRouter {
         case let .openSettings(route):
             openSettings(route, referencingView: referencingView, dismissingOnOpen: sheet)
             return true
-        case .newConversation, .refused:
+        case .newConversation, .keyboardRecord, .refused:
             Logger.ui.infoFile("ignored in-app flowdown link that does not open a conversation or settings")
             Indicator.present(title: "Link Not Supported", preset: .error, referencingView: referencingView)
             return true

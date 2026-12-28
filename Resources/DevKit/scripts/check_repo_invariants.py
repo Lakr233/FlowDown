@@ -89,6 +89,7 @@ API_KEY_LITERAL_RE = re.compile(rf"\bapi\s+keys?\b|{API_KEY_TRANSLATED_PATTERN}"
 INTERFACE_CODE_PREFIXES = (
     "FlowDown/",
     "FlowDownFileProvider/",
+    "FlowDownKeyboard/",
     "FlowDownTranslationProvider/",
     "FlowDownWidgets/",
 )
@@ -1539,6 +1540,7 @@ def check_english_code_text(root: Path, tracked_files: list[str]) -> list[str]:
     violations: list[str] = []
     prefixes = (
         "FlowDown/",
+        "FlowDownKeyboard/",
         "FlowDownTranslationProvider/",
         "FlowDownWidgets/",
         "Resources/DevKit/scripts/",
@@ -1648,7 +1650,11 @@ def check_menu_unification_guards(
     for rel in tracked_files:
         if not rel.endswith(".swift"):
             continue
-        if not (rel.startswith("FlowDown/") or rel.startswith("FlowDownTranslationProvider/")):
+        if not (
+            rel.startswith("FlowDown/")
+            or rel.startswith("FlowDownKeyboard/")
+            or rel.startswith("FlowDownTranslationProvider/")
+        ):
             continue
         if rel.startswith(("Frameworks/", "FlowDownUnitTests/")):
             continue
@@ -1730,7 +1736,7 @@ def check_log_privacy(root: Path, tracked_files: list[str]) -> list[str]:
     """A person sends the log with a report: no error's own text and no name a person gave to a conversation's file."""
     violations: list[str] = []
     for rel in tracked_files:
-        if not (rel.startswith(("FlowDown/", "FlowDownFileProvider/", "Frameworks/Storage/Sources/")) and rel.endswith(".swift")):
+        if not (rel.startswith(("FlowDown/", "FlowDownFileProvider/", "FlowDownKeyboard/", "Frameworks/Storage/Sources/")) and rel.endswith(".swift")):
             continue
         path = root / rel
         if not path.is_file():

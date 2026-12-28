@@ -20,6 +20,10 @@ struct FlowDownURLRoutingTests {
         ("FlowDown://Settings/", .root),
         ("flowdown://settings/general", .general),
         ("flowdown://SETTINGS/GENERAL/", .general),
+        ("flowdown://settings/keyboard", .keyboard),
+        ("flowdown://SETTINGS/KEYBOARD/", .keyboard),
+        ("flowdown://settings/general/keyboard", .keyboard),
+        ("flowdown://SETTINGS/GENERAL/KEYBOARD/", .keyboard),
         ("flowdown://settings/inference", .inference),
         ("flowdown://settings/Inference/", .inference),
         ("flowdown://settings/models", .models),
@@ -66,6 +70,10 @@ struct FlowDownURLRoutingTests {
         let newEmpty = try #require(URL(string: "flowdown://new/%20"))
         #expect(FlowDownURLRouting.action(for: newEmpty, source: .external) == .newConversation(text: "", sendsImmediately: false))
         #expect(FlowDownURLRouting.action(for: newEmpty, source: .inApp) == .refused)
+
+        let keyboardFallback = try #require(URL(string: "flowdown://keyboard/record"))
+        #expect(FlowDownURLRouting.action(for: keyboardFallback, source: .external) == .keyboardRecord)
+        #expect(FlowDownURLRouting.action(for: keyboardFallback, source: .inApp) == .refused)
 
         for raw in [
             "flowdown://new",
@@ -163,7 +171,21 @@ struct FlowDownURLRoutingTests {
                 #expect(type(of: nav.viewControllers[1]) == expectedType)
             }
 
-            // 6. Navigate back to Settings root via in-app URL router (as tapped in Markdown).
+            // 6. Navigate to General > Keyboard (nested stack on iOS; General on Mac Catalyst).
+            FlowDownLinkRouter.openSettings(.keyboard, from: presenter, animated: false)
+            #expect(presenter.presentedViewController === settings)
+            #if targetEnvironment(macCatalyst)
+                #expect(nav.viewControllers.count == 2)
+                #expect(nav.viewControllers[0] is SettingController.SettingContent)
+                #expect(nav.viewControllers[1] is SettingController.SettingContent.GeneralController)
+            #else
+                #expect(nav.viewControllers.count == 3)
+                #expect(nav.viewControllers[0] is SettingController.SettingContent)
+                #expect(nav.viewControllers[1] is SettingController.SettingContent.GeneralController)
+                #expect(nav.viewControllers[2] is SettingController.SettingContent.KeyboardSettingsController)
+            #endif
+
+            // 7. Navigate back to Settings root via in-app URL router (as tapped in Markdown).
             let rootURL = try #require(URL(string: "flowdown://settings"))
             #expect(FlowDownLinkRouter.openInApp(rootURL, referencingView: presenter.view))
             try await ConvTest.waitUntil { nav.viewControllers.count == 1 }

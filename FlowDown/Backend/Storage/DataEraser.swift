@@ -441,6 +441,13 @@ final class DataEraser: @unchecked Sendable {
         if let appGroupLocks = DataMaintenance.appGroupSubscriptionLocksURL() {
             DataMaintenance.removeContents(of: appGroupLocks, notNewerThan: time)
         }
+        if let appGroupKeyboard = DataMaintenance.appGroupKeyboardURL() {
+            DataMaintenance.removeContents(of: appGroupKeyboard, notNewerThan: time)
+        }
+        KeyboardPreferences.reset(in: DataMaintenance.appGroupKeyboardDefaults())
+        #if !targetEnvironment(macCatalyst)
+            FileProviderDarwinNotify.post(name: AppGroup.keyboardSettingsDidChangeNotification)
+        #endif
     }
 
     private func eraseSmallFilesOnQueue(_ run: Run, names: [String]) throws {

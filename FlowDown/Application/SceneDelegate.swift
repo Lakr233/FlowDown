@@ -9,6 +9,9 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     var cancellables = Set<AnyCancellable>()
     lazy var mainController = MainController()
     private static var lookedInInbox = false
+    #if !targetEnvironment(macCatalyst)
+        private var isPresentingKeyboardFallbackRecorder = false
+    #endif
 
     func scene(_ scene: UIScene, willConnectTo _: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
         guard let windowScene = scene as? UIWindowScene else { return }
@@ -171,6 +174,9 @@ private extension SceneDelegate {
         let source = FlowDownURLSource(sourceApplication: sourceApplication)
         #if DEBUG
             if DebugExternalPackageOps.handleIfEnabled(url, source: source) { return }
+            #if !targetEnvironment(macCatalyst)
+                if DebugKeyboardShowcase.handleIfEnabled(url, source: source, presenter: mainController) { return }
+            #endif
         #endif
         let action = FlowDownURLRouting.action(for: url, source: source)
         switch action {
@@ -181,6 +187,11 @@ private extension SceneDelegate {
         case let .openSettings(route):
             // Runs after scene connection finishes so mainController has a window and launch checks can resolve.
             Task { @MainActor [weak self] in await self?.openSettingsWhenReady(route) }
+            return
+        case .keyboardRecord:
+            #if !targetEnvironment(macCatalyst)
+                Task { @MainActor [weak self] in await self?.presentKeyboardFallbackRecorderWhenReady() }
+            #endif
             return
         case .refused:
             // The app handed this link to the system itself, so it came from a reply or a tool and may only open a conversation or Settings.
@@ -209,6 +220,46 @@ private extension SceneDelegate {
         guard mainController.viewIfLoaded?.window != nil else { return }
         FlowDownLinkRouter.openSettings(route, from: mainController)
     }
+
+    #if !targetEnvironment(macCatalyst)
+        private func hasPresentedKeyboardFallbackRecorder() -> Bool {
+            var current: UIViewController? = mainController
+            while let controller = current {
+                if !controller.isBeingDismissed {
+                    if controller is KeyboardFallbackRecordController {
+                        return true
+                    }
+                    if let nav = controller as? UINavigationController,
+                       nav.viewControllers.contains(where: { $0 is KeyboardFallbackRecordController })
+                    {
+                        return true
+                    }
+                }
+                current = controller.presentedViewController
+            }
+            return false
+        }
+
+        func presentKeyboardFallbackRecorderWhenReady() async {
+            guard !RecoveryMode.isActivated else { return }
+            guard !isPresentingKeyboardFallbackRecorder, !hasPresentedKeyboardFallbackRecorder() else { return }
+            isPresentingKeyboardFallbackRecorder = true
+            defer { isPresentingKeyboardFallbackRecorder = false }
+            let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            for _ in 0 ..< 50 {
+                let hasWindow = mainController.viewIfLoaded?.window != nil
+                let migrationResolved = isRunningTests || DataAreaMigrationCoordinator.shared.launchDecision.value != .pending
+                if hasWindow, migrationResolved { break }
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            guard mainController.viewIfLoaded?.window != nil else { return }
+            guard !FlowDownLinkRouter.isBlockedByUpgradeOrRecovery else { return }
+            guard !hasPresentedKeyboardFallbackRecorder() else { return }
+            let recorder = KeyboardFallbackRecordController()
+            recorder.modalPresentationStyle = .pageSheet
+            _ = mainController.presentOnTop(recorder, animated: true)
+        }
+    #endif
 }
 
 extension SceneDelegate {

@@ -35,6 +35,14 @@ extension SettingController.SettingContent {
             ])
 
             #if !targetEnvironment(macCatalyst)
+                addHeader("Keyboard")
+                addRow(ConfigurableObject(
+                    icon: "keyboard",
+                    title: "Keyboard",
+                    explain: "Configure the FlowDown voice keyboard and select the subscription used for speech polishing.",
+                    ephemeralAnnotation: .page { KeyboardSettingsController() },
+                ).createView())
+
                 addHeader("Translation")
                 addRow(TranslationSettings.structuredTranslationConfigurableObject.createView())
             #endif

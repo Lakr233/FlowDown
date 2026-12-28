@@ -17,6 +17,8 @@
 		50433ED12F0D6A8300445939 /* FlowDownWidgetsExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 50433EBF2F0D6A8200445939 /* FlowDownWidgetsExtension.appex */; platformFilter = ios; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		F5440A012F10000000000008 /* FlowDownFileProvider.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = F5440A012F10000000000002 /* FlowDownFileProvider.appex */; platformFilter = ios; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		F5440A012F1000000000000F /* Storage in Frameworks */ = {isa = PBXBuildFile; productRef = F5440A012F1000000000000E /* Storage */; };
+		F5440B012F20000000000008 /* FlowDownKeyboard.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = F5440B012F20000000000002 /* FlowDownKeyboard.appex */; platformFilter = ios; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		F5440B012F2000000000000F /* Storage in Frameworks */ = {isa = PBXBuildFile; productRef = F5440B012F2000000000000E /* Storage */; };
 		5053972E2EED55AF00655FF7 /* ChatClientKit in Frameworks */ = {isa = PBXBuildFile; productRef = 5053972D2EED55AF00655FF7 /* ChatClientKit */; };
 		505535BC2D72F38900F54B28 /* AlignedCollectionViewFlowLayout in Frameworks */ = {isa = PBXBuildFile; productRef = 505535BB2D72F38900F54B28 /* AlignedCollectionViewFlowLayout */; };
 		505742472E1B8B8100A26090 /* DpkgVersion in Frameworks */ = {isa = PBXBuildFile; productRef = 505742462E1B8B8100A26090 /* DpkgVersion */; };
@@ -92,6 +94,13 @@
 			remoteGlobalIDString = F5440A012F10000000000001;
 			remoteInfo = FlowDownFileProvider;
 		};
+		F5440B012F20000000000009 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 503498B52D23053D004672BD /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = F5440B012F20000000000001;
+			remoteInfo = FlowDownKeyboard;
+		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -114,6 +123,7 @@
 			files = (
 				50433ED12F0D6A8300445939 /* FlowDownWidgetsExtension.appex in Embed Foundation Extensions */,
 				F5440A012F10000000000008 /* FlowDownFileProvider.appex in Embed Foundation Extensions */,
+				F5440B012F20000000000008 /* FlowDownKeyboard.appex in Embed Foundation Extensions */,
 			);
 			name = "Embed Foundation Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -154,6 +164,7 @@
 		50433EC22F0D6A8200445939 /* SwiftUI.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SwiftUI.framework; path = System/Library/Frameworks/SwiftUI.framework; sourceTree = SDKROOT; };
 		50D757BA2EC10A4400AEC087 /* FlowDownUnitTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = FlowDownUnitTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		F5440A012F10000000000002 /* FlowDownFileProvider.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = FlowDownFileProvider.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		F5440B012F20000000000002 /* FlowDownKeyboard.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = FlowDownKeyboard.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -196,6 +207,13 @@
 			);
 			target = F5440A012F10000000000001 /* FlowDownFileProvider */;
 		};
+		F5440B012F20000000000007 /* Exceptions for "FlowDownKeyboard" folder in "FlowDownKeyboard" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+			);
+			target = F5440B012F20000000000001 /* FlowDownKeyboard */;
+		};
 /* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -234,6 +252,14 @@
 				F5440A012F10000000000007 /* Exceptions for "FlowDownFileProvider" folder in "FlowDownFileProvider" target */,
 			);
 			path = FlowDownFileProvider;
+			sourceTree = "<group>";
+		};
+		F5440B012F20000000000006 /* FlowDownKeyboard */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				F5440B012F20000000000007 /* Exceptions for "FlowDownKeyboard" folder in "FlowDownKeyboard" target */,
+			);
+			path = FlowDownKeyboard;
 			sourceTree = "<group>";
 		};
 /* End PBXFileSystemSynchronizedRootGroup section */
@@ -319,6 +345,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		F5440B012F20000000000004 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F5440B012F2000000000000F /* Storage in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -339,6 +373,7 @@
 				5017A3E92EED53FD0023F420 /* FlowDownTranslationProvider */,
 				50433EC42F0D6A8200445939 /* FlowDownWidgets */,
 				F5440A012F10000000000006 /* FlowDownFileProvider */,
+				F5440B012F20000000000006 /* FlowDownKeyboard */,
 				503498BE2D23053D004672BD /* Products */,
 				502BCBCF2D43DB2B00500180 /* Frameworks */,
 			);
@@ -352,6 +387,7 @@
 				5017A3E82EED53FD0023F420 /* FlowDownTranslationProvider.appex */,
 				50433EBF2F0D6A8200445939 /* FlowDownWidgetsExtension.appex */,
 				F5440A012F10000000000002 /* FlowDownFileProvider.appex */,
+				F5440B012F20000000000002 /* FlowDownKeyboard.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -405,6 +441,7 @@
 				5017A3EE2EED53FD0023F420 /* PBXTargetDependency */,
 				50433ECF2F0D6A8300445939 /* PBXTargetDependency */,
 				F5440A012F1000000000000A /* PBXTargetDependency */,
+				F5440B012F2000000000000A /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				509EB03B2EE5411B00553C8A /* FlowDown */,
@@ -518,6 +555,29 @@
 			productReference = F5440A012F10000000000002 /* FlowDownFileProvider.appex */;
 			productType = "com.apple.product-type.app-extension";
 		};
+		F5440B012F20000000000001 /* FlowDownKeyboard */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F5440B012F2000000000000D /* Build configuration list for PBXNativeTarget "FlowDownKeyboard" */;
+			buildPhases = (
+				F5440B012F20000000000003 /* Sources */,
+				F5440B012F20000000000004 /* Frameworks */,
+				F5440B012F20000000000005 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				F5440B012F20000000000006 /* FlowDownKeyboard */,
+			);
+			name = FlowDownKeyboard;
+			packageProductDependencies = (
+				F5440B012F2000000000000E /* Storage */,
+			);
+			productName = FlowDownKeyboard;
+			productReference = F5440B012F20000000000002 /* FlowDownKeyboard.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -538,6 +598,9 @@
 						CreatedOnToolsVersion = 26.2;
 					};
 					F5440A012F10000000000001 = {
+						CreatedOnToolsVersion = 27.3;
+					};
+					F5440B012F20000000000001 = {
 						CreatedOnToolsVersion = 27.3;
 					};
 					50D757B92EC10A4400AEC087 = {
@@ -597,6 +660,7 @@
 				5017A3E72EED53FD0023F420 /* FlowDownTranslationProvider */,
 				50433EBE2F0D6A8200445939 /* FlowDownWidgetsExtension */,
 				F5440A012F10000000000001 /* FlowDownFileProvider */,
+				F5440B012F20000000000001 /* FlowDownKeyboard */,
 				50D757B92EC10A4400AEC087 /* FlowDownUnitTests */,
 			);
 		};
@@ -632,6 +696,13 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		F5440A012F10000000000005 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F5440B012F20000000000005 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -676,6 +747,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		F5440B012F20000000000003 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -701,6 +779,12 @@
 			platformFilter = ios;
 			target = F5440A012F10000000000001 /* FlowDownFileProvider */;
 			targetProxy = F5440A012F10000000000009 /* PBXContainerItemProxy */;
+		};
+		F5440B012F2000000000000A /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			platformFilter = ios;
+			target = F5440B012F20000000000001 /* FlowDownKeyboard */;
+			targetProxy = F5440B012F20000000000009 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -1254,6 +1338,76 @@
 			};
 			name = Release;
 		};
+		F5440B012F2000000000000B /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReferenceAnchor = 509EB03B2EE5411B00553C8A /* FlowDown */;
+			baseConfigurationReferenceRelativePath = Configuration/Development.xcconfig;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = FlowDownKeyboard/Entitlements.entitlements;
+				CODE_SIGN_IDENTITY = "$(inherited)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = "$(inherited)";
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = FlowDownKeyboard/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = FlowDown;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = "$(inherited)";
+				PRODUCT_BUNDLE_IDENTIFIER = wiki.qaq.flow.FlowDownKeyboard;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) APP_EXTENSION";
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		F5440B012F2000000000000C /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReferenceAnchor = 509EB03B2EE5411B00553C8A /* FlowDown */;
+			baseConfigurationReferenceRelativePath = Configuration/Release.xcconfig;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = FlowDownKeyboard/Entitlements.entitlements;
+				CODE_SIGN_IDENTITY = "$(inherited)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = "$(inherited)";
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = FlowDownKeyboard/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = FlowDown;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = "$(inherited)";
+				PRODUCT_BUNDLE_IDENTIFIER = wiki.qaq.flow.FlowDownKeyboard;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) APP_EXTENSION";
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -1307,6 +1461,15 @@
 			buildConfigurations = (
 				F5440A012F1000000000000B /* Debug */,
 				F5440A012F1000000000000C /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		F5440B012F2000000000000D /* Build configuration list for PBXNativeTarget "FlowDownKeyboard" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F5440B012F2000000000000B /* Debug */,
+				F5440B012F2000000000000C /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
@@ -1698,6 +1861,10 @@
 			productName = KWWKAI;
 		};
 		F5440A012F1000000000000E /* Storage */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = Storage;
+		};
+		F5440B012F2000000000000E /* Storage */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = Storage;
 		};

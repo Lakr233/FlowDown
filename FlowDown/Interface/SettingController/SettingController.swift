@@ -111,6 +111,7 @@ extension SettingController {
 
     enum EntryPage: Equatable {
         case general
+        case keyboard
         case inference
         case modelManagement
         case addCloudModel
@@ -170,6 +171,20 @@ extension SettingController {
             if nav.viewControllers.count == 2, nav.viewControllers[1] is SettingContent.GeneralController {
                 return
             }
+        case .keyboard:
+            WelcomeExperience.discardBlankPendingCloudModel()
+            #if !targetEnvironment(macCatalyst)
+                if nav.viewControllers.count == 3,
+                   nav.viewControllers[1] is SettingContent.GeneralController,
+                   nav.viewControllers[2] is SettingContent.KeyboardSettingsController
+                {
+                    return
+                }
+            #else
+                if nav.viewControllers.count == 2, nav.viewControllers[1] is SettingContent.GeneralController {
+                    return
+                }
+            #endif
         case .inference:
             WelcomeExperience.discardBlankPendingCloudModel()
             if nav.viewControllers.count == 2, nav.viewControllers[1] is SettingContent.InferenceController {
@@ -262,6 +277,7 @@ extension FlowDownURLAction.SettingsRoute {
         switch self {
         case .root: nil
         case .general: .general
+        case .keyboard: .keyboard
         case .inference: .inference
         case .models: .modelManagement
         case .addCloudModel: .addCloudModel

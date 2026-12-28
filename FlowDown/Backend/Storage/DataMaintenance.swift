@@ -44,6 +44,8 @@ enum DataMaintenance {
         var appGroupCloudModelsURL: @Sendable () -> URL? = { AppGroup.sharedCloudModelsURL }
         var appGroupSubscriptionAccountsURL: @Sendable () -> URL? = { AppGroup.sharedSubscriptionAccountsURL }
         var appGroupSubscriptionLocksURL: @Sendable () -> URL? = { AppGroup.sharedSubscriptionLocksURL }
+        var appGroupKeyboardURL: @Sendable () -> URL? = { AppGroup.sharedKeyboardDirectoryURL }
+        var appGroupKeyboardDefaults: @Sendable () -> UserDefaults? = { AppGroup.sharedDefaults }
         var localModelDirProvider: @Sendable () -> URL = { ModelManager.shared.localModelDir }
         var localModelDownloadTempDirProvider: @Sendable () -> URL = { ModelManager.shared.localModelDownloadTempDir }
         var evaluationDeleteHandler: @Sendable (_ notNewerThan: Int64?) throws -> Void = { try EvaluationSessionManager.shared.deleteAll(notNewerThan: $0) }
@@ -74,6 +76,16 @@ enum DataMaintenance {
     static var appGroupSubscriptionLocksURL: @Sendable () -> URL? {
         get { hooks.withLock { $0.appGroupSubscriptionLocksURL } }
         set { hooks.withLock { $0.appGroupSubscriptionLocksURL = newValue } }
+    }
+
+    static var appGroupKeyboardURL: @Sendable () -> URL? {
+        get { hooks.withLock { $0.appGroupKeyboardURL } }
+        set { hooks.withLock { $0.appGroupKeyboardURL = newValue } }
+    }
+
+    static var appGroupKeyboardDefaults: @Sendable () -> UserDefaults? {
+        get { hooks.withLock { $0.appGroupKeyboardDefaults } }
+        set { hooks.withLock { $0.appGroupKeyboardDefaults = newValue } }
     }
 
     static var localModelDirProvider: @Sendable () -> URL {
@@ -429,6 +441,10 @@ enum DataMaintenance {
             if let appGroupSubscriptionLocks = appGroupSubscriptionLocksURL() {
                 removeContents(of: appGroupSubscriptionLocks)
             }
+            if let appGroupKeyboard = appGroupKeyboardURL() {
+                removeContents(of: appGroupKeyboard)
+            }
+            KeyboardPreferences.reset(in: appGroupKeyboardDefaults())
             // The old database first: when the app is closed halfway, the next launch would move all of it again.
             if let targets {
                 AppEnvironment.current.legacyDatabase.close()
