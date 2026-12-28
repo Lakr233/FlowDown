@@ -42,8 +42,18 @@ jobs:
         with:
           submodules: recursive
 
+      # Most of the time goes into the packages, which only change with these files.
+      - name: Compilation Cache
+        uses: actions/cache@v4
+        with:
+          path: BuildArtifacts/CompilationCache
+          key: compile-${{ matrix.target }}-${{ hashFiles('.github/actions/xcodebuild-linux/action.yml', 'FlowDown.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+
       - name: Build
         uses: ./.github/actions/xcodebuild-linux
         with:
           destination: ${{ matrix.destination }}
-          arguments: build
+          arguments: >-
+            build
+            COMPILATION_CACHE_ENABLE_CACHING=YES
+            COMPILATION_CACHE_CAS_PATH=/work/workspace/BuildArtifacts/CompilationCache

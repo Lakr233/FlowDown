@@ -34,6 +34,8 @@ runs:
         command: |
           # The guest is root; the checkout belongs to the runner's user.
           git config --global --add safe.directory '*'
+          # With the default size, iDroid runs out of memory when it opens Xcode's compilation cache.
+          export LLVM_CAS_MAX_MAPPING_SIZE=8589934592
           xcodebuild \
             -workspace FlowDown.xcworkspace \
             -scheme FlowDown \
