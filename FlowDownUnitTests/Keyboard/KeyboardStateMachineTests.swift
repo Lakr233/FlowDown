@@ -155,6 +155,67 @@ struct KeyboardStateMachineTests {
     }
 
     @Test
+    func `A long text is left alone once its hidden part may have changed`() {
+        let spoken = "This is a long text that somebody said without a break, so that the app hands out only the last part of it."
+        proxy.contextLimit = 50
+        machine.insertSpoken(spoken, using: proxy)
+        // What the keyboard itself did arrives late.
+        proxy.buffer = ""
+        machine.documentDidChange(proxy)
+        proxy.buffer = spoken
+        machine.documentDidChange(proxy)
+        #expect(machine.snapshot.canEdit)
+
+        // The person goes to the start and removes a word there.
+        let later = Date.now + 5
+        proxy.buffer = ""
+        machine.documentDidChange(proxy, now: later)
+        proxy.buffer = "Dear Ann. " + spoken.dropFirst(10)
+        machine.documentDidChange(proxy, now: later)
+        #expect(!machine.snapshot.canEdit)
+        #expect(machine.beginEditing(.tidy, using: proxy) == nil)
+
+        // Where the app shows all of it, it is still the same text.
+        proxy.contextLimit = .max
+        proxy.buffer = "Dear Ann. " + spoken
+        machine.documentDidChange(proxy, now: later)
+        #expect(machine.beginEditing(.tidy, using: proxy) == spoken)
+    }
+
+    @Test
+    func `A long text is left alone after the keyboard was away`() {
+        proxy.contextLimit = 50
+        machine.insertSpoken("This is a long text that somebody said without a break, so that only the last part is there.", using: proxy)
+        machine.keyboardDidDisappear()
+        machine.syncDocument(proxy)
+        #expect(!machine.snapshot.canEdit)
+        machine.insertSpoken("And a new one.", using: proxy)
+        #expect(machine.beginEditing(.tidy, using: proxy) == " And a new one.")
+    }
+
+    @Test
+    func `White space around the text stays`() {
+        proxy.buffer = "Hi Ann,"
+        machine.insertSpoken("um see you", using: proxy)
+        edit(into: "See you.")
+        #expect(proxy.buffer == "Hi Ann, See you.")
+        machine.undo(using: proxy)
+        #expect(proxy.buffer == "Hi Ann, um see you")
+
+        proxy.selectedText = "\n  old words \n\n"
+        #expect(machine.beginEditing(.translate, using: proxy) == "\n  old words \n\n")
+        machine.finishEditing(with: "new words\n", using: proxy)
+        #expect(proxy.buffer == "Hi Ann, um see you\n  new words \n\n")
+    }
+
+    @Test
+    func `There is nothing to edit in selected white space`() {
+        proxy.selectedText = " \n"
+        machine.syncDocument(proxy)
+        #expect(!machine.snapshot.canEdit)
+    }
+
+    @Test
     func `A few characters are not enough to recognize a long text`() {
         machine.insertSpoken("This is a long text that somebody said.", using: proxy)
         proxy.contextLimit = 5

@@ -453,7 +453,7 @@ final class KeyboardCredentialManager: @unchecked Sendable {
             self.httpExecutor = httpExecutor
         } else {
             let config = URLSessionConfiguration.ephemeral
-            config.timeoutIntervalForRequest = 8
+            config.timeoutIntervalForRequest = 12
             config.timeoutIntervalForResource = 12
             config.httpCookieAcceptPolicy = .never
             config.httpShouldSetCookies = false
@@ -504,11 +504,7 @@ final class KeyboardCredentialManager: @unchecked Sendable {
             lockTimeout = KeyboardCrossProcessLock.defaultTimeout
         }
 
-        return try await KeyboardCrossProcessLock.withAccountLock(
-            accountID: accountID,
-            directory: lockDirectory,
-            timeout: lockTimeout,
-        ) {
+        return try await holdingLock(accountID: accountID, timeout: lockTimeout, deadline: deadline) {
             if let deadline, deadline.timeIntervalSinceNow <= floor {
                 throw URLError(.timedOut)
             }
@@ -599,6 +595,58 @@ final class KeyboardCredentialManager: @unchecked Sendable {
         }
     }
 
+    /// Runs `renewal` under the lock of the account. A refresh token works only once, so a renewal that has begun goes on
+    /// until its answer is saved, and keeps the lock until then. Whoever is cancelled or reaches `deadline` just stops waiting.
+    private func holdingLock(
+        accountID: String,
+        timeout: Duration,
+        deadline: Date?,
+        renewal: @escaping @Sendable () async throws -> KeyboardStoredCredential,
+    ) async throws -> KeyboardStoredCredential {
+        try Task.checkCancellation()
+        let (answers, answer) = AsyncThrowingStream<KeyboardStoredCredential, any Error>.makeStream()
+        let work = Task { [lockDirectory] in
+            do {
+                let credential = try await Self.withBackgroundTime {
+                    try await KeyboardCrossProcessLock.withAccountLock(accountID: accountID, directory: lockDirectory, timeout: timeout) {
+                        // A task of its own: cancelling `work` ends only the wait for the lock.
+                        try await Task { try await renewal() }.value
+                    }
+                }
+                answer.yield(credential)
+                answer.finish()
+            } catch {
+                answer.finish(throwing: error)
+            }
+        }
+        let clock = Task {
+            guard let deadline else { return }
+            try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow)))
+            answer.finish(throwing: URLError(.timedOut))
+        }
+        defer {
+            work.cancel()
+            clock.cancel()
+        }
+        for try await credential in answers {
+            return credential
+        }
+        throw CancellationError()
+    }
+
+    /// iOS suspends the keyboard soon after it is closed. This asks it to wait for `work`.
+    private static func withBackgroundTime(
+        _ work: @Sendable () async throws -> KeyboardStoredCredential,
+    ) async throws -> KeyboardStoredCredential {
+        let isDone = DispatchSemaphore(value: 0)
+        defer { isDone.signal() }
+        ProcessInfo.processInfo.performExpiringActivity(withReason: "wiki.qaq.flowdown.subscription") { isExpired in
+            // When the time is up iOS calls this again while the first call still waits.
+            if isExpired { isDone.signal() } else { isDone.wait() }
+        }
+        return try await work()
+    }
+
     /// Marks the credential expired only if the current Keychain entry still matches the rejected refresh/access token.
     /// Returns a newer credential if another login or refresh replaced it concurrently; throws `.signInRequired` if
     /// the account was signed out (never resurrecting a deleted Keychain entry).
@@ -627,37 +675,15 @@ final class KeyboardCredentialManager: @unchecked Sendable {
         return nil
     }
 
+    /// The deadline only decides whether the request is sent. Then it has the time of its session: an answer that is
+    /// never read costs the sign-in.
     private func executeRefreshRequest(
         _ request: URLRequest,
         deadline: Date?,
         minimumRemaining: TimeInterval,
     ) async throws -> (Data, HTTPURLResponse) {
-        guard let deadline else {
-            return try await httpExecutor(request)
-        }
-        let remaining = deadline.timeIntervalSinceNow
-        guard remaining > minimumRemaining else { throw URLError(.timedOut) }
-        let boundedRequest: URLRequest = {
-            var copy = request
-            copy.timeoutInterval = max(0.05, remaining)
-            return copy
-        }()
-        let timeoutNanos = UInt64(max(0.01, remaining) * 1_000_000_000)
-        let executor = httpExecutor
-        return try await withThrowingTaskGroup(of: (Data, HTTPURLResponse).self) { group in
-            group.addTask {
-                try await executor(boundedRequest)
-            }
-            group.addTask {
-                try await Task.sleep(nanoseconds: timeoutNanos)
-                throw URLError(.timedOut)
-            }
-            defer { group.cancelAll() }
-            guard let first = try await group.next() else {
-                throw URLError(.timedOut)
-            }
-            return first
-        }
+        if let deadline, deadline.timeIntervalSinceNow <= minimumRemaining { throw URLError(.timedOut) }
+        return try await httpExecutor(request)
     }
 
     // MARK: - Provider Refresh Implementations

@@ -1,5 +1,6 @@
 import AVFAudio
 import Foundation
+import Network
 import Speech
 import UIKit
 
@@ -42,12 +43,12 @@ enum SystemSpeechLanguages {
 
 struct SpokenText: Equatable, Sendable {
     var text = ""
-    /// 0 to 1, the average over all characters.
+    /// 0 to 1, the average over all characters that have one. Spaces and punctuation may have none.
     private(set) var confidence: Double = 0
     private var weight = 0
 
-    mutating func addConfidence(_ value: Double, characters: Int) {
-        guard characters > 0 else { return }
+    mutating func addConfidence(_ value: Double?, characters: Int) {
+        guard let value, characters > 0 else { return }
         confidence = (confidence * Double(weight) + value * Double(characters)) / Double(weight + characters)
         weight += characters
     }
@@ -63,28 +64,43 @@ struct SpokenText: Equatable, Sendable {
     }
 }
 
+/// What came of listening in one language.
+enum SpeechOutcome: Equatable, Sendable {
+    /// Heard to the end. The text is empty when nobody spoke.
+    case heard(SpokenText)
+    /// There is no recognizer for this language.
+    case unavailable
+    case failed(KeyboardServiceFailure)
+
+    /// "No speech detected" is a normal end. After any other error the rest of the recording was not heard.
+    init(_ spoken: SpokenText, endedBy error: NSError?) {
+        let isNormalEnd = error.map { $0.domain == "kAFAssistantErrorDomain" && $0.code == 1110 } ?? true
+        self = isNormalEnd ? .heard(spoken) : .failed(.failed)
+    }
+}
+
 protocol KeyboardSystemTranscribing: Sendable {
     func prepare(_ locales: [Locale]) async
     func transcribe(_ recording: URL, in locales: [Locale]) async -> Result<String, KeyboardServiceFailure>
 }
 
-/// System Voice of the keyboard: hears the finished recording once per language and keeps the surer result. All
-/// languages go through the same recognizer, because the confidence of different ones does not compare.
+/// System Voice of the keyboard: hears the finished recording once per language and keeps the surer result.
 struct SystemSpeechFileTranscriber: KeyboardSystemTranscribing {
     static let timeoutSeconds: TimeInterval = 45
 
     /// Asks the system to download the languages it does not have yet.
     func prepare(_ locales: [Locale]) async {
         guard #available(iOS 26.0, macCatalyst 26.0, *) else { return }
-        for locale in locales {
-            for recognizer in ModernSpeechFileRecognizer.Kind.allCases {
-                guard let module = await recognizer.module(for: locale) else { continue }
-                if await AssetInventory.status(forModules: [module.speechModule]) != .installed {
-                    try? await AssetInventory.assetInstallationRequest(supporting: [module.speechModule])?.downloadAndInstall()
-                }
-                break
-            }
+        let modules = await ModernSpeechFileRecognizer.modules(for: locales)
+        for module in locales.compactMap({ modules[$0] }) {
+            try? await AssetInventory.assetInstallationRequest(supporting: [module.speechModule])?.downloadAndInstall()
         }
+    }
+
+    /// Whether a language is not installed, so that hearing all of them takes the speech recognition permission.
+    static func needsPermission(for locales: [Locale]) async -> Bool {
+        guard #available(iOS 26.0, macCatalyst 26.0, *) else { return true }
+        return await ModernSpeechFileRecognizer.modules(for: locales, installedOnly: true).count < locales.count
     }
 
     func transcribe(_ recording: URL, in locales: [Locale]) async -> Result<String, KeyboardServiceFailure> {
@@ -101,27 +117,69 @@ struct SystemSpeechFileTranscriber: KeyboardSystemTranscribing {
     }
 
     private static func recognize(_ recording: URL, in locales: [Locale]) async -> Result<String, KeyboardServiceFailure> {
-        var heard: [SpokenText] = []
+        var installed: [Locale] = []
+        var onDevice: (Locale) async -> SpeechOutcome = { _ in .unavailable }
         if #available(iOS 26.0, macCatalyst 26.0, *) {
-            for kind in ModernSpeechFileRecognizer.Kind.allCases where heard.isEmpty {
-                heard = await ModernSpeechFileRecognizer.recognize(recording, in: locales, with: kind) ?? []
+            let modules = await ModernSpeechFileRecognizer.modules(for: locales, installedOnly: true)
+            installed = locales.filter { modules[$0] != nil }
+            onDevice = { locale in
+                guard let module = modules[locale] else { return .unavailable }
+                let spoken = try? await ModernSpeechFileRecognizer.recognize(recording, with: module)
+                return spoken.map(SpeechOutcome.heard) ?? .failed(.failed)
             }
         }
-        if heard.isEmpty {
-            guard await isLegacyAuthorized() else { return .failure(.failed) }
-            for locale in locales {
-                if let text = await LegacySpeechFileRecognizer.recognize(recording, in: locale) { heard.append(text) }
+        return await hear(
+            locales,
+            installed: installed,
+            isAllowed: await isLegacyAllowed(asking: installed.count < locales.count),
+            onDevice: onDevice,
+            legacy: { await LegacySpeechFileRecognizer.recognize(recording, in: $0) },
+        )
+    }
+
+    /// All languages go through the same recognizer, because the confidence of different ones does not compare. If one is
+    /// not installed or fails on the device, the earlier recognizer hears them all. Where that is not allowed, the
+    /// installed languages have to do.
+    static func hear(
+        _ locales: [Locale],
+        installed: [Locale],
+        isAllowed: Bool,
+        onDevice: (Locale) async -> SpeechOutcome,
+        legacy: (Locale) async -> SpeechOutcome,
+    ) async -> Result<String, KeyboardServiceFailure> {
+        if installed.count == locales.count || !isAllowed {
+            guard !installed.isEmpty else { return .failure(.speechNotAllowed) }
+            let result = await surest(of: installed, heardBy: onDevice)
+            // The person may have spoken the language that is missing.
+            if installed.count < locales.count, result == .failure(.nothingHeard) { return .failure(.speechNotAllowed) }
+            guard isAllowed, case let .failure(failure) = result, failure != .nothingHeard else { return result }
+        }
+        return await surest(of: locales, heardBy: legacy)
+    }
+
+    /// A language without a recognizer is left out. One that failed may be the one that was spoken, so then there is no
+    /// result and the recording stays.
+    private static func surest(
+        of locales: [Locale],
+        heardBy recognizer: (Locale) async -> SpeechOutcome,
+    ) async -> Result<String, KeyboardServiceFailure> {
+        var heard: [SpokenText] = []
+        for locale in locales {
+            switch await recognizer(locale) {
+            case let .heard(spoken): heard.append(spoken)
+            case .unavailable: continue
+            case let .failed(failure): return .failure(failure)
             }
         }
-        guard !heard.isEmpty, !Task.isCancelled else { return .failure(.failed) }
+        guard !heard.isEmpty else { return .failure(.failed) }
         guard let best = SpokenText.best(of: heard) else { return .failure(.nothingHeard) }
         return .success(best.text.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
-    private static func isLegacyAuthorized() async -> Bool {
-        guard SFSpeechRecognizer.authorizationStatus() == .notDetermined else {
-            return SFSpeechRecognizer.authorizationStatus() == .authorized
-        }
+    /// Only FlowDown can ask. A keyboard cannot show the question.
+    private static func isLegacyAllowed(asking: Bool) async -> Bool {
+        let status = SFSpeechRecognizer.authorizationStatus()
+        guard asking, status == .notDetermined, Bundle.main.bundleURL.pathExtension != "appex" else { return status == .authorized }
         return await withCheckedContinuation { continuation in
             SFSpeechRecognizer.requestAuthorization { @Sendable in continuation.resume(returning: $0 == .authorized) }
         }
@@ -129,6 +187,16 @@ struct SystemSpeechFileTranscriber: KeyboardSystemTranscribing {
 }
 
 // MARK: - iOS 26 and later
+
+@available(iOS 26.0, macCatalyst 26.0, *)
+extension SpokenText {
+    mutating func add(_ recognized: AttributedString) {
+        text += String(recognized.characters)
+        for run in recognized.runs {
+            addConfidence(run.transcriptionConfidence, characters: recognized[run.range].characters.count)
+        }
+    }
+}
 
 @available(iOS 26.0, macCatalyst 26.0, *)
 enum ModernSpeechFileRecognizer {
@@ -145,17 +213,11 @@ enum ModernSpeechFileRecognizer {
 
         func collect() async throws -> SpokenText {
             var spoken = SpokenText()
-            func add(_ text: AttributedString) {
-                spoken.text += String(text.characters)
-                for run in text.runs {
-                    spoken.addConfidence(run.transcriptionConfidence ?? 0, characters: text[run.range].characters.count)
-                }
-            }
             switch self {
             case let .speech(module):
-                for try await result in module.results where result.isFinal { add(result.text) }
+                for try await result in module.results where result.isFinal { spoken.add(result.text) }
             case let .dictation(module):
-                for try await result in module.results where result.isFinal { add(result.text) }
+                for try await result in module.results where result.isFinal { spoken.add(result.text) }
             }
             return spoken
         }
@@ -188,24 +250,23 @@ enum ModernSpeechFileRecognizer {
         }
     }
 
-    /// `nil` unless every language is installed and works.
-    static func recognize(_ recording: URL, in locales: [Locale], with kind: Kind) async -> [SpokenText]? {
-        var modules: [Module] = []
-        for locale in locales {
-            guard let module = await kind.module(for: locale),
-                  await AssetInventory.status(forModules: [module.speechModule]) == .installed
-            else { return nil }
-            modules.append(module)
+    /// One kind for all languages: the first that supports the most of them, or has the most of them installed. Both are
+    /// the same once `prepare` has downloaded everything.
+    static func modules(for locales: [Locale], installedOnly: Bool = false) async -> [Locale: Module] {
+        var best: [Locale: Module] = [:]
+        for kind in Kind.allCases {
+            var modules: [Locale: Module] = [:]
+            for locale in locales {
+                guard let module = await kind.module(for: locale) else { continue }
+                if installedOnly, await AssetInventory.status(forModules: [module.speechModule]) != .installed { continue }
+                modules[locale] = module
+            }
+            if modules.count > best.count { best = modules }
         }
-        var heard: [SpokenText] = []
-        for module in modules {
-            guard let text = try? await recognize(recording, with: module) else { return nil }
-            heard.append(text)
-        }
-        return heard
+        return best
     }
 
-    private static func recognize(_ recording: URL, with module: Module) async throws -> SpokenText {
+    static func recognize(_ recording: URL, with module: Module) async throws -> SpokenText {
         let file = try AVAudioFile(forReading: recording, commonFormat: .pcmFormatInt16, interleaved: true)
         let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [module.speechModule], considering: file.processingFormat)
             ?? file.processingFormat
@@ -261,11 +322,11 @@ private enum LegacySpeechFileRecognizer {
     private final class Session: @unchecked Sendable {
         private let lock = NSLock()
         private var task: SFSpeechRecognitionTask?
-        private var continuation: CheckedContinuation<SpokenText?, Never>?
+        private var continuation: CheckedContinuation<SpeechOutcome, Never>?
         private var transcript = LegacySpeechTranscript()
         private var spoken = SpokenText()
 
-        func run(_ request: SFSpeechURLRecognitionRequest, with recognizer: SFSpeechRecognizer) async -> SpokenText? {
+        func run(_ request: SFSpeechURLRecognitionRequest, with recognizer: SFSpeechRecognizer) async -> SpeechOutcome {
             await withTaskCancellationHandler {
                 await withCheckedContinuation { continuation in
                     lock.withLock { self.continuation = continuation }
@@ -277,46 +338,49 @@ private enum LegacySpeechFileRecognizer {
         }
 
         private func receive(_ result: SFSpeechRecognitionResult?, error: Error?) {
-            guard let result else {
-                guard let error = error as NSError? else { return }
-                let isSilence = error.domain == "kAFAssistantErrorDomain" && error.code == 1110
-                return finish(isUsable: isSilence || lock.withLock { !transcript.fullText.isEmpty })
-            }
-            let isOver = lock.withLock {
-                // After a pause the recognizer starts over; only the end of each part has confidence values.
-                let isPartEnd = result.speechRecognitionMetadata != nil || result.isFinal
-                transcript.receive(result.bestTranscription.formattedString, endsSegment: result.speechRecognitionMetadata != nil, isFinal: result.isFinal)
-                if isPartEnd {
-                    for segment in result.bestTranscription.segments where segment.confidence > 0 {
-                        spoken.addConfidence(Double(segment.confidence), characters: segment.substring.count)
+            if let result {
+                lock.withLock {
+                    // After a pause the recognizer starts over; only the end of each part has confidence values.
+                    let isPartEnd = result.speechRecognitionMetadata != nil || result.isFinal
+                    transcript.receive(result.bestTranscription.formattedString, endsSegment: result.speechRecognitionMetadata != nil, isFinal: result.isFinal)
+                    if isPartEnd {
+                        for segment in result.bestTranscription.segments where segment.confidence > 0 {
+                            spoken.addConfidence(Double(segment.confidence), characters: segment.substring.count)
+                        }
                     }
                 }
-                return result.isFinal
             }
-            if isOver { finish(isUsable: true) }
+            if error != nil || result?.isFinal == true { finish(error: error as NSError?) }
         }
 
         private func cancel() {
             lock.withLock { task }?.cancel()
-            finish(isUsable: false)
+            finish(error: CancellationError() as NSError)
         }
 
-        private func finish(isUsable: Bool) {
+        private func finish(error: NSError?) {
             let (continuation, spoken) = lock.withLock {
                 defer { self.continuation = nil }
                 self.spoken.text = transcript.fullText
                 return (self.continuation, self.spoken)
             }
-            continuation?.resume(returning: isUsable ? spoken : nil)
+            continuation?.resume(returning: SpeechOutcome(spoken, endedBy: error))
         }
     }
 
-    static func recognize(_ recording: URL, in locale: Locale) async -> SpokenText? {
-        guard let recognizer = SFSpeechRecognizer(locale: locale), recognizer.isAvailable else { return nil }
+    static func recognize(_ recording: URL, in locale: Locale) async -> SpeechOutcome {
+        guard let recognizer = SFSpeechRecognizer(locale: locale) else { return .unavailable }
+        if !recognizer.supportsOnDeviceRecognition, await isOffline() { return .failed(.offline) }
+        guard recognizer.isAvailable else { return .failed(.failed) }
         let request = SFSpeechURLRecognitionRequest(url: recording)
         request.shouldReportPartialResults = true
         request.addsPunctuation = true
         request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
         return await Session().run(request, with: recognizer)
+    }
+
+    private static func isOffline() async -> Bool {
+        for await path in NWPathMonitor() { return path.status == .unsatisfied }
+        return false
     }
 }

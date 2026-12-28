@@ -7,6 +7,8 @@ enum KeyboardServiceFailure: Error, Equatable, Sendable {
     case timedOut
     case signInExpired
     case usageLimit
+    /// iOS may not recognise speech for FlowDown: the person has to allow it.
+    case speechNotAllowed
     case nothingHeard
     case failed
 }
@@ -168,7 +170,9 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
                 )
                 request.timeoutInterval = remaining
                 let (data, http) = try await httpExecutor(request)
-                guard (200 ..< 300).contains(http.statusCode) else { return .failure(Self.classify(statusCode: http.statusCode)) }
+                guard (200 ..< 300).contains(http.statusCode) else {
+                    return .failure(Self.classify(statusCode: http.statusCode, body: data, provider: account.provider))
+                }
                 if let failure = Self.embeddedErrorReason(in: data, wire: plan.wireProtocol) { return .failure(failure) }
                 let edited = Self.extractText(from: data, wire: plan.wireProtocol)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 return edited.isEmpty ? .failure(.failed) : .success(edited)
@@ -180,9 +184,9 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
 
     // MARK: - Requests
 
-    /// Room for a translation that is longer than the text, within what every model accepts.
+    /// Room for a translation that is longer than the text and for models that think first, within what every model accepts.
     static func outputTokenLimit(for text: String) -> Int {
-        min(8192, max(1024, text.count * 3))
+        min(8192, max(4096, text.count * 3))
     }
 
     static func buildRequest(
@@ -254,7 +258,6 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
             if plan.provider == .kimiCode, plan.lowReasoningEffort {
                 // Aligned 1:1 with kwwk AnthropicProvider + kimi-coding forceAdaptiveThinking:
                 // adaptive thinking with low effort and max_tokens >= 2048 avoids budget_tokens == max_tokens 400s.
-                payload["max_tokens"] = max(4096, outputLimit)
                 payload["thinking"] = ["type": "adaptive", "display": "summarized"]
                 payload["output_config"] = ["effort": "low"]
             }
@@ -527,6 +530,21 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
 
     // MARK: - Response Parsing
 
+    /// Why Chat Completions, Messages, and Trae stop before the answer is whole.
+    private static let cutOffReasons: Set<String> = [
+        "length", "max_tokens", "model_context_window_exceeded", "content_filter", "sensitive", "refusal", "network_error", "error",
+    ]
+
+    private static func isCutOff(_ reason: Any?) -> Bool {
+        cutOffReasons.contains((reason as? String ?? "").lowercased())
+    }
+
+    /// Responses and Google Interactions have a `status` instead.
+    private static func isCompleted(_ answer: [String: Any]) -> Bool {
+        (answer["status"] as? String ?? "completed").lowercased() == "completed"
+    }
+
+    /// Nil for an answer that is not whole.
     static func extractText(from data: Data, wire: KeyboardExecutionPlan.WireProtocol) -> String? {
         switch wire {
         case .googleInteractions:
@@ -644,6 +662,7 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
         return .failed
     }
 
+    /// Empty when the answer is complete and has no words.
     private static func parseGoogleInteractionsSSE(_ data: Data) -> String? {
         let raw = String(decoding: data, as: UTF8.self)
         var collected = ""
@@ -666,30 +685,22 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
                     collected += text
                 }
             case "interaction.completed", "interaction.complete":
-                if let interaction = obj["interaction"] as? [String: Any],
-                   let extracted = extractGoogleInteractionOutputs(interaction)
-                {
-                    completedText = extracted
-                } else if let extracted = extractGoogleInteractionOutputs(obj) {
-                    completedText = extracted
-                }
+                let interaction = obj["interaction"] as? [String: Any] ?? obj
+                guard isCompleted(interaction) else { return nil }
+                completedText = extractGoogleInteractionOutputs(interaction) ?? ""
             case "error":
                 return nil
             default:
                 break
             }
         }
-        if !collected.isEmpty { return collected }
-        if let completedText, !completedText.isEmpty { return completedText }
+        if let completedText { return collected.isEmpty ? completedText : collected }
         // Non-streaming JSON fallback
         if let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
             if let rawError = root["error"], !(rawError is NSNull) { return nil }
-            if let interaction = root["interaction"] as? [String: Any],
-               let extracted = extractGoogleInteractionOutputs(interaction)
-            {
-                return extracted
-            }
-            return extractGoogleInteractionOutputs(root)
+            let interaction = root["interaction"] as? [String: Any] ?? root
+            guard interaction["status"] != nil, isCompleted(interaction) else { return nil }
+            return extractGoogleInteractionOutputs(interaction) ?? ""
         }
         return nil
     }
@@ -732,6 +743,7 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
     private static func parseAnthropicResponse(_ data: Data) -> String? {
         guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               (root["error"] == nil || root["error"] is NSNull),
+              !isCutOff(root["stop_reason"]),
               let content = root["content"] as? [[String: Any]]
         else { return nil }
         let pieces = content.compactMap { block -> String? in
@@ -745,6 +757,7 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
         let raw = String(decoding: data, as: UTF8.self)
         var deltas = ""
         var completedText: String?
+        var isComplete = false
         for event in sseEvents(from: raw) {
             guard let obj = (try? JSONSerialization.jsonObject(with: Data(event.data.utf8))) as? [String: Any],
                   let type = (obj["type"] as? String) ?? (event.event.isEmpty ? nil : event.event)
@@ -753,18 +766,19 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
                 deltas += delta
             } else if type == "response.output_text.done", let text = obj["text"] as? String, deltas.isEmpty {
                 completedText = text
-            } else if type == "response.completed", let response = obj["response"] as? [String: Any] {
-                if let extracted = extractResponsesObjectText(response) {
-                    completedText = extracted
-                }
-            } else if type == "response.failed" || type == "response.error" || type == "error" {
+            } else if type == "response.completed" {
+                let response = obj["response"] as? [String: Any] ?? [:]
+                guard isCompleted(response) else { return nil }
+                isComplete = true
+                completedText = extractResponsesObjectText(response) ?? completedText
+            } else if type == "response.incomplete" || type == "response.failed" || type == "response.error" || type == "error" {
                 return nil
             }
         }
-        if !deltas.isEmpty { return deltas }
-        if let completedText, !completedText.isEmpty { return completedText }
+        if isComplete { return deltas.isEmpty ? completedText : deltas }
         if let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
             if let rawError = root["error"], !(rawError is NSNull) { return nil }
+            guard isCompleted(root) else { return nil }
             return extractResponsesObjectText(root)
         }
         return nil
@@ -790,7 +804,7 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
             if let choices = root["choices"] as? [[String: Any]],
                let first = choices.first
             {
-                if (first["finish_reason"] as? String) == "error" { return nil }
+                if isCutOff(first["finish_reason"]) { return nil }
                 if let message = first["message"] as? [String: Any] {
                     if let text = message["content"] as? String { return text }
                     if let parts = message["content"] as? [[String: Any]] {
@@ -802,6 +816,7 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
         }
         let raw = String(decoding: data, as: UTF8.self)
         var deltas = ""
+        var isComplete = false
         for event in sseEvents(from: raw) {
             guard let obj = (try? JSONSerialization.jsonObject(with: Data(event.data.utf8))) as? [String: Any] else {
                 continue
@@ -810,14 +825,18 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
             guard let choices = obj["choices"] as? [[String: Any]],
                   let first = choices.first
             else { continue }
-            if (first["finish_reason"] as? String) == "error" { return nil }
+            // WorkBuddy sends an empty reason with every piece.
+            if let reason = first["finish_reason"] as? String, !reason.isEmpty {
+                if isCutOff(reason) { return nil }
+                isComplete = true
+            }
             if let delta = first["delta"] as? [String: Any],
                let content = delta["content"] as? String
             {
                 deltas += content
             }
         }
-        return deltas.isEmpty ? nil : deltas
+        return isComplete && !deltas.isEmpty ? deltas : nil
     }
 
     private static func parseTraeUtilsChatSSE(_ data: Data) -> String? {
@@ -839,15 +858,15 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
                     collected += text
                 }
             case "done":
-                return collected.isEmpty ? nil : collected
+                return isCutOff(obj["finish_reason"]) || collected.isEmpty ? nil : collected
             default:
                 break
             }
         }
-        if !collected.isEmpty { return collected }
         if let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
             if let status = (root["statusCodeValue"] as? NSNumber)?.intValue, status != 200 { return nil }
             if let rawError = root["error"], !(rawError is NSNull) { return nil }
+            if isCutOff(root["finish_reason"]) { return nil }
             if let text = root["response"] as? String, !text.isEmpty { return text }
         }
         return nil
@@ -902,6 +921,21 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
         case 408, 504: .timedOut
         default: .failed
         }
+    }
+
+    /// OpenRouter answers a request over the limit of the key with a 403. `limit_source` is read as in
+    /// `SubscriptionRequestFailure`, and the message for answers without one.
+    static func classify(statusCode: Int, body: Data, provider: KeyboardSubscriptionProvider) -> KeyboardServiceFailure {
+        guard statusCode == 403, provider == .openRouter,
+              let root = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
+              let error = root["error"] as? [String: Any]
+        else { return classify(statusCode: statusCode) }
+        let metadata = error["metadata"] as? [String: Any]
+        let source = (metadata?["limit_source"] as? String ?? error["limit_source"] as? String ?? "").lowercased()
+        let message = (error["message"] as? String ?? "").lowercased()
+        let isLimit = source == "openrouter_key_limit" || source.hasSuffix("_budget")
+            || ["key limit", "credits", "quota"].contains(where: message.contains)
+        return isLimit ? .usageLimit : classify(statusCode: statusCode)
     }
 
     static func classify(error: Error) -> KeyboardServiceFailure {

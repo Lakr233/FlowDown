@@ -2342,6 +2342,58 @@
         }
       }
     },
+    "Allow Speech Recognition to speak. Tap to open Settings." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Allow Speech Recognition to speak. Tap to open Settings."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zum Sprechen Spracherkennung erlauben. Tippen öffnet die Einstellungen."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Permite el reconocimiento de voz para dictar. Toca para abrir los ajustes."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Autorisez la reconnaissance vocale pour dicter. Touchez pour ouvrir les réglages."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "音声入力には音声認識の許可が必要です。タップして設定を開きます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "음성 입력에는 음성 인식 허용이 필요합니다. 탭하면 설정이 열립니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "需要允许语音识别，请轻点前往设置"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "需要允許語音辨識，請輕點前往設定"
+          }
+        }
+      }
+    },
     "Allows LLM to access your current location information." : {
       "localizations" : {
         "de" : {

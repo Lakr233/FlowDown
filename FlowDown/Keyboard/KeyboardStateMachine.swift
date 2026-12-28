@@ -4,6 +4,8 @@ import UIKit
 /// The part of `UITextDocumentProxy` the keyboard uses, so tests can stand in for the app being typed in.
 @MainActor
 protocol KeyboardTextDocumentProxy: AnyObject {
+    /// Another one after the person went to another text field.
+    var documentIdentifier: UUID? { get }
     var documentContextBeforeInput: String? { get }
     var selectedText: String? { get }
     var hasText: Bool { get }
@@ -23,6 +25,13 @@ final class UITextDocumentProxyAdapter: KeyboardTextDocumentProxy {
         self.proxyProvider = proxyProvider
     }
 
+    /// Not read as a Swift property, which crashes while there is no document.
+    var documentIdentifier: UUID? {
+        let getter = #selector(getter: UITextDocumentProxy.documentIdentifier)
+        guard let proxy = proxyProvider() as? NSObject, proxy.responds(to: getter) else { return nil }
+        return proxy.perform(getter)?.takeUnretainedValue() as? UUID
+    }
+
     var documentContextBeforeInput: String? { proxyProvider()?.documentContextBeforeInput }
     var selectedText: String? { proxyProvider()?.selectedText }
     var hasText: Bool { proxyProvider()?.hasText ?? false }
@@ -35,6 +44,8 @@ final class UITextDocumentProxyAdapter: KeyboardTextDocumentProxy {
 struct KeyboardSpokenText: Equatable, Sendable {
     /// The first is what was said, the last is what the document contains now.
     private(set) var versions: [String] = []
+    /// The cursor was elsewhere, or the keyboard was away. What an app does not show may have changed since then.
+    var wasLeft = false
 
     var current: String { versions.last ?? "" }
     var canUndo: Bool { versions.count > 1 }
@@ -43,16 +54,17 @@ struct KeyboardSpokenText: Equatable, Sendable {
     /// Speaking again right after belongs to the same text, in every version of it.
     mutating func append(_ text: String) {
         versions = versions.isEmpty ? [text] : versions.map { $0 + text }
+        wasLeft = false
     }
 
     mutating func replace(with text: String) { versions.append(text) }
     mutating func undo() { if canUndo { versions.removeLast() } }
 
     /// Whether the text still stands directly before the cursor. Apps may hand out only the end of a long text; then
-    /// that end has to match, and be long enough not to match something else.
+    /// that end has to match, be long enough not to match something else, and never have been out of sight.
     func isBefore(cursorContext context: String?) -> Bool {
         guard !current.isEmpty, let context, !context.isEmpty else { return false }
-        return context.hasSuffix(current) || (context.count >= 12 && current.hasSuffix(context))
+        return context.hasSuffix(current) || (!wasLeft && context.count >= 12 && current.hasSuffix(context))
     }
 }
 
@@ -153,6 +165,7 @@ struct KeyboardViewSnapshot: Equatable, Sendable {
         case .offline: String(localized: "No network. Tap to try again.")
         case .signInExpired: String(localized: "Sign-in has expired. Tap to open FlowDown.")
         case .usageLimit: String(localized: "The usage limit has been reached.")
+        case .speechNotAllowed: String(localized: "Allow Speech Recognition to speak. Tap to open Settings.")
         case .nothingHeard: String(localized: "Nothing was heard. Tap to try again.")
         case .timedOut, .failed: String(localized: "Transcription failed. Tap to try again.")
         }
@@ -171,6 +184,9 @@ final class KeyboardStateMachine {
     }
 
     private(set) var spokenText = KeyboardSpokenText()
+    /// Apps report a change of the keyboard's own a moment later, and step by step.
+    static let ownChangeDuration: TimeInterval = 1
+    private var lastOwnChange = Date.distantPast
     /// Set while Tidy or Translate works on text the person selected instead of on the spoken text.
     private var selection: String?
 
@@ -203,11 +219,23 @@ final class KeyboardStateMachine {
     func syncDocument(_ proxy: any KeyboardTextDocumentProxy) {
         var next = snapshot
         next.returnKeyType = proxy.returnKeyType
-        let hasSelection = !(proxy.selectedText ?? "").isEmpty
-        next.canEdit = hasSelection || spokenText.isBefore(cursorContext: proxy.documentContextBeforeInput)
-        next.canUndo = !hasSelection && spokenText.canUndo
+        let selected = proxy.selectedText ?? ""
+        next.canEdit = selected.isEmpty
+            ? spokenText.isBefore(cursorContext: proxy.documentContextBeforeInput)
+            : selected.contains { !$0.isWhitespace }
+        next.canUndo = selected.isEmpty && spokenText.canUndo
         snapshot = next
     }
+
+    /// The person or the app changed the text, or moved the cursor.
+    func documentDidChange(_ proxy: any KeyboardTextDocumentProxy, now: Date = .now) {
+        if now.timeIntervalSince(lastOwnChange) > Self.ownChangeDuration,
+           !spokenText.isBefore(cursorContext: proxy.documentContextBeforeInput)
+        { spokenText.wasLeft = true }
+        syncDocument(proxy)
+    }
+
+    func keyboardDidDisappear() { spokenText.wasLeft = true }
 
     // MARK: - Speaking
 
@@ -243,6 +271,7 @@ final class KeyboardStateMachine {
         if hasSelection || !spokenText.isBefore(cursorContext: context) { spokenText = KeyboardSpokenText() }
         let inserted = (hasSelection ? "" : Self.space(between: context, and: text)) + text
         proxy.insertText(inserted)
+        lastOwnChange = .now
         spokenText.append(inserted)
         enter(.ready)
         syncDocument(proxy)
@@ -270,11 +299,13 @@ final class KeyboardStateMachine {
     }
 
     /// Replaces the text only if it is still where it was.
-    func finishEditing(with text: String, using proxy: any KeyboardTextDocumentProxy) {
+    func finishEditing(with answer: String, using proxy: any KeyboardTextDocumentProxy) {
         guard case .editing = snapshot.state else { return }
+        let text = Self.keepingEdges(of: selection ?? spokenText.current, around: answer)
         if let selection {
             if proxy.selectedText == selection {
                 proxy.insertText(text)
+                lastOwnChange = .now
                 spokenText = KeyboardSpokenText()
                 spokenText.append(selection)
                 spokenText.replace(with: text)
@@ -283,6 +314,13 @@ final class KeyboardStateMachine {
             spokenText.replace(with: text)
         }
         endEditing(using: proxy)
+    }
+
+    /// Models answer without the white space around a text, which separates it from the rest of the document.
+    static func keepingEdges(of original: String, around text: String) -> String {
+        let start = original.prefix(while: \.isWhitespace)
+        let end = original.reversed().prefix(while: \.isWhitespace).reversed()
+        return String(start) + text.trimmingCharacters(in: .whitespacesAndNewlines) + String(end)
     }
 
     func failEditing(_ notice: KeyboardNotice?, using proxy: any KeyboardTextDocumentProxy) {
@@ -309,6 +347,7 @@ final class KeyboardStateMachine {
         else { return false }
         for _ in spokenText.current { proxy.deleteBackward() }
         proxy.insertText(text)
+        lastOwnChange = .now
         return true
     }
 

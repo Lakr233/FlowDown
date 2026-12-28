@@ -62,6 +62,7 @@ func waitUntil(
 /// characters.
 @MainActor
 final class MockKeyboardTextProxy: KeyboardTextDocumentProxy {
+    var documentIdentifier: UUID? = UUID()
     var buffer: String
     var selectedText: String?
     var contextLimit = Int.max

@@ -72,7 +72,7 @@ class FlowDownKeyboardInputViewController: UIInputViewController {
 
     override func textDidChange(_ textInput: (any UITextInput)?) {
         super.textDidChange(textInput)
-        coordinator?.syncDocument()
+        coordinator?.documentDidChange()
     }
 
     private func configureSelfSizingInputView() {

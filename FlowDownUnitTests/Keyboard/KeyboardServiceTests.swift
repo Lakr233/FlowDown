@@ -2,6 +2,7 @@ import CryptoKit
 @testable import FlowDown
 import Foundation
 import os
+import Speech
 import Testing
 
 /// Answers requests with `answers`, one after another, and remembers what it got.
@@ -308,8 +309,8 @@ struct KeyboardTextActionServiceTests {
 
     @Test
     func `A long text gets room for a long answer`() {
-        #expect(KeyboardTextActionService.outputTokenLimit(for: "Hello") == 1024)
-        #expect(KeyboardTextActionService.outputTokenLimit(for: String(repeating: "a", count: 1000)) == 3000)
+        #expect(KeyboardTextActionService.outputTokenLimit(for: "Hello") == 4096)
+        #expect(KeyboardTextActionService.outputTokenLimit(for: String(repeating: "a", count: 2000)) == 6000)
         #expect(KeyboardTextActionService.outputTokenLimit(for: String(repeating: "a", count: 100_000)) == 8192)
     }
 
@@ -511,5 +512,116 @@ struct KeyboardSpeechLanguageTests {
         spoken.addConfidence(0.4, characters: 1)
         spoken.addConfidence(1, characters: 0)
         #expect(abs(spoken.confidence - 0.85) < 0.0001)
+    }
+
+    /// Otherwise a language that writes spaces would look less sure than Chinese.
+    @available(iOS 26.0, macCatalyst 26.0, *)
+    @Test
+    func `Spaces and punctuation without a confidence do not count`() {
+        func piece(_ text: String, _ confidence: Double?) -> AttributedString {
+            var piece = AttributedString(text)
+            piece.transcriptionConfidence = confidence
+            return piece
+        }
+        var spoken = SpokenText()
+        spoken.add(piece("Hello", 0.9) + piece(" ", nil) + piece("world", 0.7) + piece(".", nil))
+        #expect(spoken.text == "Hello world.")
+        #expect(abs(spoken.confidence - 0.8) < 0.0001)
+    }
+
+    // MARK: Several languages
+
+    private static let english = Locale(identifier: "en-US")
+    private static let chinese = Locale(identifier: "zh-CN")
+
+    /// Listens in English and Chinese. Asking a recognizer for a language without an outcome is a mistake.
+    private func hear(
+        installed: [Locale],
+        isAllowed: Bool,
+        onDevice: [Locale: SpeechOutcome] = [:],
+        legacy: [Locale: SpeechOutcome] = [:],
+    ) async -> Result<String, KeyboardServiceFailure> {
+        func outcome(for locale: Locale, in outcomes: [Locale: SpeechOutcome]) -> SpeechOutcome {
+            if let outcome = outcomes[locale] { return outcome }
+            Issue.record("Nobody should listen in \(locale.identifier) here")
+            return .unavailable
+        }
+        return await SystemSpeechFileTranscriber.hear(
+            [Self.english, Self.chinese],
+            installed: installed,
+            isAllowed: isAllowed,
+            onDevice: { outcome(for: $0, in: onDevice) },
+            legacy: { outcome(for: $0, in: legacy) },
+        )
+    }
+
+    @Test
+    func `A language that is not installed does not stop the other one`() async {
+        let hello = SpeechOutcome.heard(spoken("Hello", 0.8))
+        let nihao = SpeechOutcome.heard(spoken("你好", 0.9))
+
+        // Without the permission the installed language has to do.
+        #expect(await hear(installed: [Self.english], isAllowed: false, onDevice: [Self.english: hello]) == .success("Hello"))
+        #expect(await hear(installed: [Self.chinese], isAllowed: false, onDevice: [Self.chinese: nihao]) == .success("你好"))
+        #expect(await hear(installed: [], isAllowed: false) == .failure(.speechNotAllowed))
+        // Silence may be the other language, so the recording stays.
+        #expect(await hear(installed: [Self.english], isAllowed: false, onDevice: [Self.english: .heard(SpokenText())]) == .failure(.speechNotAllowed))
+
+        // With it the earlier recognizer hears both, also before iOS 26.
+        #expect(await hear(installed: [Self.english], isAllowed: true, legacy: [Self.english: hello, Self.chinese: nihao]) == .success("你好"))
+        #expect(await hear(installed: [], isAllowed: true, legacy: [Self.english: hello, Self.chinese: nihao]) == .success("你好"))
+        #expect(await hear(installed: [], isAllowed: true, legacy: [Self.english: hello, Self.chinese: .unavailable]) == .success("Hello"))
+
+        // It is not needed when both are installed.
+        for isAllowed in [true, false] {
+            #expect(await hear(
+                installed: [Self.english, Self.chinese],
+                isAllowed: isAllowed,
+                onDevice: [Self.english: hello, Self.chinese: nihao],
+            ) == .success("你好"))
+        }
+    }
+
+    /// Anything but silence keeps the recording.
+    @Test(arguments: ["", "knee how"], [KeyboardServiceFailure.offline, .failed])
+    func `A language that failed is not silence`(other: String, failure: KeyboardServiceFailure) async {
+        let both = [Self.english, Self.chinese]
+        for failed in both {
+            let outcomes = Dictionary(uniqueKeysWithValues: both.map { ($0, $0 == failed ? SpeechOutcome.failed(failure) : .heard(spoken(other, 0.3))) })
+            #expect(await hear(installed: [], isAllowed: true, legacy: outcomes) == .failure(failure))
+            #expect(await hear(installed: both, isAllowed: false, onDevice: outcomes) == .failure(failure))
+        }
+    }
+
+    @Test
+    func `Nothing was heard when every language ran to the end without a word`() async {
+        let silence = [Self.english: SpeechOutcome.heard(SpokenText()), Self.chinese: .heard(spoken("。", 1))]
+        #expect(await hear(installed: [], isAllowed: true, legacy: silence) == .failure(.nothingHeard))
+        #expect(await hear(installed: [Self.english, Self.chinese], isAllowed: true, onDevice: silence) == .failure(.nothingHeard))
+    }
+
+    @Test
+    func `The earlier recognizer helps out when the one on the device fails`() async {
+        let both = [Self.english, Self.chinese]
+        let failed = [Self.english: SpeechOutcome.failed(.failed)]
+        let legacy = [Self.english: SpeechOutcome.heard(spoken("Hello", 0.8)), Self.chinese: .heard(SpokenText())]
+        #expect(await hear(installed: both, isAllowed: true, onDevice: failed, legacy: legacy) == .success("Hello"))
+        #expect(await hear(installed: both, isAllowed: false, onDevice: failed) == .failure(.failed))
+    }
+
+    @Test
+    func `A recognition that broke off is a failure, even with some text`() async {
+        let part = spoken("Let us meet at", 0.9)
+        #expect(SpeechOutcome(part, endedBy: nil) == .heard(part))
+        #expect(SpeechOutcome(part, endedBy: NSError(domain: "kAFAssistantErrorDomain", code: 1110)) == .heard(part))
+        for error in [
+            NSError(domain: "kAFAssistantErrorDomain", code: 203),
+            NSError(domain: "kLSRErrorDomain", code: 1110),
+            NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost),
+        ] {
+            let outcome = SpeechOutcome(part, endedBy: error)
+            #expect(outcome == .failed(.failed))
+            #expect(await hear(installed: [], isAllowed: true, legacy: [Self.english: outcome, Self.chinese: .heard(SpokenText())]) == .failure(.failed))
+        }
     }
 }

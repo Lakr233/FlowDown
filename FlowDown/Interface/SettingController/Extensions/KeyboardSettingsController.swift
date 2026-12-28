@@ -17,12 +17,8 @@
                 return true
             }()
             private var speechReadinessTask: Task<Void, Never>?
-            private var speechAssetsTask: Task<Void, Never>?
 
-            deinit {
-                speechReadinessTask?.cancel()
-                speechAssetsTask?.cancel()
-            }
+            deinit { speechReadinessTask?.cancel() }
 
             init() {
                 super.init(title: "Keyboard")
@@ -53,7 +49,11 @@
                 super.viewWillAppear(animated)
                 KeyboardPreferences.migrateFormerSelection(accounts: signedInAccounts().map { ($0.accountID, $0.provider) })
                 refresh()
-                speechAssetsTask = Task { await SystemSpeechFileTranscriber().prepare(SystemSpeechLanguages.candidates) }
+                // The download goes on when this page is closed.
+                Task { [weak self] in
+                    await SystemSpeechFileTranscriber().prepare(SystemSpeechLanguages.candidates)
+                    self?.refreshSpeechReadiness()
+                }
             }
 
             override func viewDidAppear(_ animated: Bool) {
@@ -63,11 +63,15 @@
 
             private func refresh() {
                 refreshUI()
+                refreshSpeechReadiness()
+            }
+
+            private func refreshSpeechReadiness() {
                 speechReadinessTask?.cancel()
                 speechReadinessTask = Task { @MainActor [weak self] in
-                    let modernReady = await Self.isModernSpeechAnalyzerReady()
-                    guard !Task.isCancelled, let self, needsLegacySpeechAuthorization == modernReady else { return }
-                    needsLegacySpeechAuthorization = !modernReady
+                    let needsPermission = await SystemSpeechFileTranscriber.needsPermission(for: SystemSpeechLanguages.candidates)
+                    guard !Task.isCancelled, let self, needsLegacySpeechAuthorization != needsPermission else { return }
+                    needsLegacySpeechAuthorization = needsPermission
                     refreshUI()
                 }
             }
@@ -190,9 +194,8 @@
                         self.refresh()
                         return
                     }
-                    let modernReady = await Self.isModernSpeechAnalyzerReady()
-                    self.needsLegacySpeechAuthorization = !modernReady
-                    if !modernReady {
+                    self.needsLegacySpeechAuthorization = await SystemSpeechFileTranscriber.needsPermission(for: SystemSpeechLanguages.candidates)
+                    if self.needsLegacySpeechAuthorization {
                         let speechStatus = SFSpeechRecognizer.authorizationStatus()
                         if speechStatus == .denied || speechStatus == .restricted {
                             self.refresh()
@@ -209,41 +212,6 @@
                     }
                     self.refresh()
                 }
-            }
-
-            private static func isModernSpeechAnalyzerReady() async -> Bool {
-                if #available(iOS 26.0, *) {
-                    let locale = SystemSpeechTranscriber.preferredSpeechLocale()
-                    if SpeechTranscriber.isAvailable,
-                       let resolved = await SpeechTranscriber.supportedLocale(equivalentTo: locale)
-                    {
-                        let transcriber = SpeechTranscriber(
-                            locale: resolved,
-                            transcriptionOptions: [],
-                            reportingOptions: [.volatileResults, .fastResults],
-                            attributeOptions: [],
-                        )
-                        if await AssetInventory.status(forModules: [transcriber]) == .installed {
-                            return true
-                        }
-                    }
-                    if let dictLocale = await DictationTranscriber.supportedLocale(equivalentTo: locale),
-                       !(await DictationTranscriber.installedLocales).isEmpty
-                    {
-                        let dictation = DictationTranscriber(
-                            locale: dictLocale,
-                            contentHints: [.shortForm],
-                            transcriptionOptions: [.punctuation],
-                            reportingOptions: [.volatileResults, .frequentFinalization],
-                            attributeOptions: [],
-                        )
-                        if await AssetInventory.status(forModules: [dictation]) == .installed {
-                            return true
-                        }
-                    }
-                    return false
-                }
-                return false
             }
 
             private func signedInAccounts() -> [KeyboardSubscriptionAccount] {

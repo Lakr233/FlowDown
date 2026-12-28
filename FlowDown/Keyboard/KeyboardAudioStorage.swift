@@ -225,6 +225,8 @@ struct KeyboardRecoveryStore: Sendable {
 
     static let maxRecordingAge: TimeInterval = 24 * 60 * 60
     static let maxTranscriptAge: TimeInterval = 30 * 60
+    /// Longer than any transcription takes: a file untouched for this long is not in use, in the keyboard or in FlowDown.
+    static let maxTranscriptionDuration: TimeInterval = 10 * 60
 
     let directoryURL: URL?
 
@@ -234,6 +236,12 @@ struct KeyboardRecoveryStore: Sendable {
 
     var recordingURL: URL? {
         directoryURL?.appendingPathComponent("recovery.wav", isDirectory: false)
+    }
+
+    /// Tells one recording from the next, because the keyboard and FlowDown write to the same place.
+    var recordingID: Int? {
+        guard let recordingURL, let attributes = try? FileManager.default.attributesOfItem(atPath: recordingURL.path) else { return nil }
+        return (attributes[.systemFileNumber] as? NSNumber)?.intValue
     }
 
     private var transcriptURL: URL? {
@@ -272,9 +280,50 @@ struct KeyboardRecoveryStore: Sendable {
         return .recording(recordingURL)
     }
 
+    /// False once the keyboard has transcribed this recording or begun another one. Looks at `id` first, because
+    /// `loadPending()` removes a recording that has only just begun.
+    func isPending(_ id: Int?) -> Bool {
+        guard id == recordingID, case .recording = loadPending() else { return false }
+        return true
+    }
+
+    /// Called when FlowDown starts. Goes by age only, because the keyboard may be recording or transcribing right now.
+    func removeExpired() {
+        for (url, age) in [(recordingURL, Self.maxRecordingAge), (formerDraftURL, Self.maxRecordingAge), (transcriptURL, Self.maxTranscriptAge)] {
+            url?.removeFile(olderThan: age + Self.maxTranscriptionDuration)
+        }
+    }
+
     func clear() {
         for url in [recordingURL, transcriptURL, formerDraftURL].compactMap(\.self) {
             try? FileManager.default.removeItem(at: url)
         }
+    }
+}
+
+/// The copy of a recording that is uploaded to a transcription service.
+enum KeyboardUploadCopy {
+    private static let prefix = "transcription-"
+
+    static func makeURL(in directory: URL) -> URL {
+        removeAbandoned(in: directory)
+        return directory.appendingPathComponent(prefix + UUID().uuidString, isDirectory: false)
+    }
+
+    /// A transcription removes its copy itself, unless the system ended the keyboard or FlowDown before that.
+    static func removeAbandoned(in directory: URL = FileManager.default.temporaryDirectory) {
+        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        for file in files where file.lastPathComponent.hasPrefix(prefix) {
+            file.removeFile(olderThan: KeyboardRecoveryStore.maxTranscriptionDuration)
+        }
+    }
+}
+
+private extension URL {
+    func removeFile(olderThan age: TimeInterval) {
+        guard let modified = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date,
+              Date.now.timeIntervalSince(modified) > age
+        else { return }
+        try? FileManager.default.removeItem(at: self)
     }
 }

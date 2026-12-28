@@ -826,6 +826,95 @@ struct FlowDownKeyboardTests {
         }
     }
 
+    /// Whoever waits may leave, but the refresh token is used up as soon as it is sent.
+    @Test(arguments: [nil, 1] as [TimeInterval?])
+    func `a renewal that was sent is saved once under the lock although the caller is cancelled or out of time`(limit: TimeInterval?) async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fd-kb-renewal-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let keychain = MockKeyboardKeychainOperations()
+        let store = KeyboardKeychainCredentialStore(keychain: keychain)
+        try store.save(
+            makeSampleStoredCredential(provider: "anthropic", refresh: "old-refresh", expiresAt: Date.now.addingTimeInterval(-60)),
+            for: "acct-renewal",
+        )
+
+        let isSent = AsyncLatch()
+        let mayAnswer = OSAllocatedUnfairLock(initialState: false)
+        let persisted = OSAllocatedUnfairLock(initialState: 0)
+        let manager = KeyboardCredentialManager(
+            store: store,
+            lockDirectory: directory,
+            httpExecutor: { request in
+                isSent.signal()
+                // Like a real request, this ends when its task is cancelled.
+                while !mayAnswer.withLock({ $0 }) {
+                    try await Task.sleep(for: .milliseconds(5))
+                }
+                let json = #"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}"#
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(json.utf8), resp)
+            },
+            onStatePersisted: { persisted.withLock { $0 += 1 } },
+        )
+
+        let caller = Task {
+            try await manager.validCredential(
+                for: "acct-renewal",
+                provider: .claude,
+                deadline: limit.map { Date.now.addingTimeInterval($0) },
+            )
+        }
+        await isSent.wait()
+        if limit == nil { caller.cancel() }
+        await #expect(throws: (any Error).self) {
+            _ = try await caller.value
+        }
+
+        // Nobody else gets to the old refresh token before the new one is saved.
+        await #expect(throws: URLError.self) {
+            try await KeyboardCrossProcessLock.withAccountLock(accountID: "acct-renewal", directory: directory, timeout: .milliseconds(50)) {}
+        }
+        mayAnswer.withLock { $0 = true }
+        try await KeyboardCrossProcessLock.withAccountLock(accountID: "acct-renewal", directory: directory) {}
+
+        let saved = try #require(try store.credential(for: "acct-renewal"))
+        #expect(saved.tokens?.access == "new-access")
+        #expect(saved.tokens?.refresh == "new-refresh")
+        #expect(keychain.updateCount == 1)
+        #expect(persisted.withLock { $0 } == 1)
+    }
+
+    @Test
+    func `a caller that is cancelled while it waits for the lock sends no refresh token`() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fd-kb-renewal-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = KeyboardMemoryCredentialStore()
+        try store.save(makeSampleStoredCredential(provider: "anthropic", expiresAt: Date.now.addingTimeInterval(-60)), for: "acct-waiting")
+        let requests = OSAllocatedUnfairLock(initialState: 0)
+        let manager = KeyboardCredentialManager(
+            store: store,
+            lockDirectory: directory,
+            httpExecutor: { _ in
+                requests.withLock { $0 += 1 }
+                throw URLError(.notConnectedToInternet)
+            },
+            onStatePersisted: {},
+        )
+
+        try await KeyboardCrossProcessLock.withAccountLock(accountID: "acct-waiting", directory: directory) {
+            let caller = Task { try await manager.validCredential(for: "acct-waiting", provider: .claude) }
+            try await Task.sleep(for: .milliseconds(50))
+            caller.cancel()
+            await #expect(throws: CancellationError.self) {
+                _ = try await caller.value
+            }
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(requests.withLock { $0 } == 0)
+    }
+
     @Test
     func `Google AI Ultra missing local config returns temporarilyUnavailable and never wipes Keychain or DPoP private key`() async throws {
         let privKey = P256.Signing.PrivateKey()
@@ -987,11 +1076,11 @@ struct FlowDownKeyboardTests {
 
             let samplePayload: Data = switch plan.wireProtocol {
             case .googleInteractions:
-                Data("event: content.delta\ndata: {\"event_type\":\"content.delta\",\"delta\":{\"type\":\"text\",\"text\":\"OK \(provider.rawValue)\"}}\n\n".utf8)
+                Data("event: content.delta\ndata: {\"event_type\":\"content.delta\",\"delta\":{\"type\":\"text\",\"text\":\"OK \(provider.rawValue)\"}}\n\nevent: interaction.completed\ndata: {}\n\n".utf8)
             case .anthropicMessages:
                 Data("{\"content\":[{\"type\":\"text\",\"text\":\"OK \(provider.rawValue)\"}]}".utf8)
             case .openAIResponses:
-                Data("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"OK \(provider.rawValue)\"}\n\n".utf8)
+                Data("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"OK \(provider.rawValue)\"}\n\nevent: response.completed\ndata: {}\n\n".utf8)
             case .openAIChatCompletions:
                 Data("{\"choices\":[{\"message\":{\"content\":\"OK \(provider.rawValue)\"}}]}".utf8)
             case .traeUtilsChat:
@@ -1129,6 +1218,9 @@ struct FlowDownKeyboardTests {
 
         event: content.delta
         data: {"event_type":"content.delta","delta":{"type":"text","text":"Content."}}
+
+        event: interaction.completed
+        data: {"event_type":"interaction.completed","interaction":{"status":"completed"}}
 
         """.utf8)
         #expect(KeyboardTextActionService.extractText(from: stepDeltaSSE, wire: .googleInteractions) == "Step Content.")

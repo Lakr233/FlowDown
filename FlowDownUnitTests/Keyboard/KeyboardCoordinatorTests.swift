@@ -203,6 +203,71 @@ struct KeyboardCoordinatorTests {
         #expect(keyboard.notice == nil)
     }
 
+    @Test
+    func `Speaking before the microphone was ready is not ignored`() async {
+        let keyboard = Keyboard()
+        defer { keyboard.close() }
+        keyboard.view.callbacks.onPress()
+        try? await Task.sleep(for: .seconds(FlowDownKeyboardView.holdDuration + 0.1))
+        keyboard.view.callbacks.onRelease(true)
+        #expect(keyboard.state == .ready)
+        #expect(keyboard.notice == .nothingHeard)
+
+        keyboard.view.callbacks.onPress()
+        keyboard.view.callbacks.onRelease(false)
+        keyboard.tap()
+        #expect(keyboard.state == .ready)
+        #expect(keyboard.notice == nil)
+    }
+
+    @Test
+    func `Lifting the finger does nothing when the circle meanwhile says something else`() async {
+        let keyboard = Keyboard()
+        defer { keyboard.close() }
+        let latch = AsyncLatch()
+        keyboard.systemVoice.latch = latch
+        keyboard.systemVoice.answers = [.success("Hello"), .failure(.offline)]
+        keyboard.speak()
+        keyboard.view.callbacks.onPress()
+        latch.signal()
+        #expect(await keyboard.reaches(.ready))
+        keyboard.view.callbacks.onRelease(true)
+        #expect(keyboard.state == .ready)
+        #expect(keyboard.microphone.startCount == 1)
+
+        keyboard.systemVoice.latch = nil
+        keyboard.speak()
+        keyboard.view.callbacks.onPress()
+        #expect(await keyboard.reaches(.retry(.offline)))
+        keyboard.view.callbacks.onRelease(false)
+        #expect(keyboard.state == .retry(.offline))
+        #expect(keyboard.systemVoice.recordings.count == 2)
+    }
+
+    @Test
+    func `Text waits for a tap when the person went to another text field`() async {
+        let keyboard = Keyboard()
+        defer { keyboard.close() }
+        let latch = AsyncLatch()
+        keyboard.systemVoice.latch = latch
+        keyboard.systemVoice.answers = [.success("A secret")]
+        keyboard.speak()
+        keyboard.proxy.documentIdentifier = UUID()
+        keyboard.proxy.buffer = "Search"
+        latch.signal()
+        #expect(await keyboard.reaches(.transcript))
+        #expect(keyboard.proxy.buffer == "Search")
+        #expect(keyboard.hasRecording)
+
+        keyboard.proxy.documentIdentifier = UUID()
+        keyboard.proxy.buffer = ""
+        keyboard.tap()
+        #expect(keyboard.proxy.buffer == "A secret")
+        #expect(keyboard.state == .ready)
+        #expect(!keyboard.hasRecording)
+        #expect(keyboard.store.loadPending() == nil)
+    }
+
     // MARK: - A recording never gets lost
 
     @Test

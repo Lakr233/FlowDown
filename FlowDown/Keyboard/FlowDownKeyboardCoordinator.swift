@@ -28,6 +28,11 @@ final class FlowDownKeyboardCoordinator {
     private var work: Task<Void, Never>?
     private var noticeTimeout: Task<Void, Never>?
     private var didPressStartRecording = false
+    /// What the circle said when it was touched. Lifting the finger does nothing else than that.
+    private var touched: KeyboardViewSnapshot?
+    private var recordingStartedAt = Date.distantPast
+    /// Where the text being transcribed belongs.
+    private var documentIdentifier: UUID?
 
     private var state: KeyboardVisualState { stateMachine.snapshot.state }
 
@@ -120,9 +125,15 @@ final class FlowDownKeyboardCoordinator {
         stateMachine.syncDocument(textProxy)
     }
 
+    func documentDidChange() {
+        stateMachine.documentDidChange(textProxy)
+    }
+
     /// Dismissing the keyboard ends everything it was doing. A recording waits for the next time.
     func disappear() {
         didPressStartRecording = false
+        touched = nil
+        stateMachine.keyboardDidDisappear()
         switch state {
         case .recording: keepRecording()
         case .transcribing:
@@ -139,6 +150,7 @@ final class FlowDownKeyboardCoordinator {
 
     /// Recording starts with the touch, so that no word is lost. Everything else waits until the finger is lifted.
     func press() {
+        touched = stateMachine.snapshot
         didPressStartRecording = startsRecordingWhenTapped
         if didPressStartRecording { startRecording() }
     }
@@ -147,9 +159,10 @@ final class FlowDownKeyboardCoordinator {
         if didPressStartRecording {
             didPressStartRecording = false
             if wasHeld, state == .recording { finishRecording() }
-        } else {
+        } else if let touched, touched.state == state, touched.notice == stateMachine.snapshot.notice {
             activate()
         }
+        touched = nil
     }
 
     private var startsRecordingWhenTapped: Bool {
@@ -173,7 +186,7 @@ final class FlowDownKeyboardCoordinator {
             }
         case .recording: finishRecording()
         case .transcribing, .editing: break
-        case .retry(.signInExpired): open("flowdown://settings/keyboard")
+        case .retry(.signInExpired), .retry(.speechNotAllowed): open("flowdown://settings/keyboard")
         case .retry, .unfinished: transcribe()
         case .transcript:
             if case let .transcript(text) = recoveryStore.loadPending() { stateMachine.insertSpoken(text, using: textProxy) }
@@ -199,6 +212,7 @@ final class FlowDownKeyboardCoordinator {
         recorder = recoveryStore.recordingURL.flatMap { try? KeyboardWAVRecorder(fileURL: $0) }
         guard recorder != nil else { return stateMachine.enter(.unavailable) }
         audioLevel = 0
+        recordingStartedAt = .now
         stateMachine.beginRecording()
         begin { [audioCapture] in
             let result = await audioCapture.startCapture()
@@ -252,8 +266,12 @@ final class FlowDownKeyboardCoordinator {
 
     private func finishRecording() {
         stopRecording()
-        // Nothing is left of a touch that was too short to say anything.
-        guard case .recording = recoveryStore.loadPending() else { return stateMachine.enter(.ready) }
+        guard case .recording = recoveryStore.loadPending() else {
+            stateMachine.enter(.ready)
+            // A touch too short to say anything needs no answer. After a longer one the microphone was not ready in time.
+            if Date.now.timeIntervalSince(recordingStartedAt) > FlowDownKeyboardView.holdDuration { show(.nothingHeard) }
+            return
+        }
         transcribe()
     }
 
@@ -288,10 +306,12 @@ final class FlowDownKeyboardCoordinator {
 
     private func transcribe() {
         guard case let .recording(recording) = recoveryStore.loadPending() else {
-            stateMachine.enter(.ready)
+            // FlowDown may have transcribed it in the meantime.
+            stateMachine.enter(recoveryStore.loadPending() == nil ? .ready : .transcript)
             return syncDocument()
         }
         stateMachine.enter(.transcribing)
+        documentIdentifier = textProxy.documentIdentifier
         let choice = KeyboardServiceSelection.transcription(among: accountsProvider(), in: sharedDefaults)
         begin { [transcriber] in
             let result = await transcriber.transcribe(recording, with: choice)
@@ -302,6 +322,10 @@ final class FlowDownKeyboardCoordinator {
     private func finishTranscription(with result: Result<String, KeyboardServiceFailure>) {
         guard state == .transcribing else { return }
         switch result {
+        case let .success(text) where textProxy.documentIdentifier != documentIdentifier:
+            // The person went to another text field, where nothing goes in by itself.
+            recoveryStore.saveTranscript(text)
+            if case .transcript = recoveryStore.loadPending() { stateMachine.enter(.transcript) } else { stateMachine.enter(.unfinished) }
         case let .success(text):
             stateMachine.insertSpoken(text, using: textProxy)
             recoveryStore.clear()

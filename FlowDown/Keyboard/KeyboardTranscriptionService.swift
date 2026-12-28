@@ -41,7 +41,7 @@ final class KeyboardTranscriptionService: KeyboardTranscribing, @unchecked Senda
 
     func transcribe(_ recording: URL, using account: KeyboardSubscriptionAccount) async -> Result<String, KeyboardServiceFailure> {
         guard account.provider.canTranscribe else { return .failure(.failed) }
-        let body = temporaryDirectory.appendingPathComponent("transcription-\(UUID().uuidString)", isDirectory: false)
+        let body = KeyboardUploadCopy.makeURL(in: temporaryDirectory)
         defer { try? FileManager.default.removeItem(at: body) }
         let contentType: String
         let plan = KeyboardModelRouter.selectPlan(for: account)
@@ -66,7 +66,7 @@ final class KeyboardTranscriptionService: KeyboardTranscribing, @unchecked Senda
             do {
                 let (data, http) = try await uploader(request, body)
                 guard (200 ..< 300).contains(http.statusCode) else {
-                    return .failure(KeyboardTextActionService.classify(statusCode: http.statusCode))
+                    return .failure(KeyboardTextActionService.classify(statusCode: http.statusCode, body: data, provider: account.provider))
                 }
                 return Self.transcript(in: data, wire: plan.wireProtocol)
             } catch {
@@ -88,9 +88,8 @@ final class KeyboardTranscriptionService: KeyboardTranscribing, @unchecked Senda
     private static func transcript(in data: Data, wire: KeyboardExecutionPlan.WireProtocol) -> Result<String, KeyboardServiceFailure> {
         if let failure = KeyboardTextActionService.embeddedErrorReason(in: data, wire: wire) { return .failure(failure) }
         if wire == .googleInteractions {
-            if let text = KeyboardTextActionService.extractText(from: data, wire: wire) { return heard(text) }
             // Only an answer that is complete and has no words means silence, which deletes the recording.
-            return .failure(data.range(of: Data("interaction.complete".utf8)) == nil ? .failed : .nothingHeard)
+            return KeyboardTextActionService.extractText(from: data, wire: wire).map(heard) ?? .failure(.failed)
         }
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let text = object["text"] as? String

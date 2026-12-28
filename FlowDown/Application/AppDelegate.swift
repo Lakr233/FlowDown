@@ -95,6 +95,12 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         if !isRunningTests {
             ConversationManager.shared.sweepOrphanedStagedLargeTextFiles()
             PublicFolder.prepare()
+            #if !targetEnvironment(macCatalyst)
+                Task.detached(priority: .utility) {
+                    KeyboardRecoveryStore().removeExpired()
+                    KeyboardUploadCopy.removeAbandoned()
+                }
+            #endif
             #if DEBUG
                 PublicFolder.saveDebugGeneratedImageIfRequested()
             #endif
