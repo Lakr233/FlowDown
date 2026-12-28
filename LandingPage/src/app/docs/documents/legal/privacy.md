@@ -12,6 +12,7 @@ FlowDown respects and protects your privacy. This policy explains our principles
 - **Data Stays on Your Device**: The content and configurations you create stay on your device unless you turn on iCloud Sync or send content to a model service or tool yourself.
 - **Optional iCloud Sync**: iCloud Sync is off by default. When it is on, your conversations with their images and files, your model and MCP server settings, and your chat templates are stored in your own iCloud. We cannot access them. You can turn it off in Settings at any time.
 - **API Keys**: API keys are stored in the system Keychain. If you use iCloud Keychain, Apple syncs them to your other devices, whether or not iCloud Sync is on. In FlowDown 5 and earlier, API keys are saved with the model on your device and, if iCloud sync is on, in your own iCloud.
+- **FlowDown Keyboard**: The keyboard records only while you dictate. By default, the system's speech recognition turns your recording into text; for languages that are not available on your device, Apple may process the audio. If you choose ChatGPT for speech to text, the recording is sent directly from your device to OpenAI. When you tap Tidy or Translate, that text is sent directly to the model you chose. With Apple Intelligence on your device, it stays on your device. A recording that could not be turned into text stays on your device so that you can try again. The keyboard does not send anything else you type.
 - **Log export**: logs stay on your device unless you export and share them. Remove sensitive info before sharing.
 - **Crash reports**: if you opt into system-level crash sharing, Apple forwards reports; we do not add extra uploads.
 
@@ -51,4 +52,4 @@ We update this policy periodically and will announce changes in the app or on th
 
 If you have questions or suggestions, please contact us through in-app feedback.
 
-_Last updated: December 27, 2026_
+_Last updated: December 28, 2026_
