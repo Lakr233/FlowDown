@@ -24,6 +24,9 @@ struct FlowDownURLRoutingTests {
         ("flowdown://SETTINGS/KEYBOARD/", .keyboard),
         ("flowdown://settings/general/keyboard", .keyboard),
         ("flowdown://SETTINGS/GENERAL/KEYBOARD/", .keyboard),
+        ("flowdown://settings/extensions/keyboard", .keyboard),
+        ("flowdown://settings/extensions", .extensions),
+        ("flowdown://SETTINGS/EXTENSIONS/", .extensions),
         ("flowdown://settings/inference", .inference),
         ("flowdown://settings/Inference/", .inference),
         ("flowdown://settings/models", .models),
@@ -155,7 +158,7 @@ struct FlowDownURLRoutingTests {
             #expect(nav.viewControllers[2] is HubModelDownloadController)
 
             // 5. Navigate across all remaining single-page routes while reusing the exact same SettingController instance.
-            let singlePageRoutes: [(FlowDownURLAction.SettingsRoute, AnyClass)] = [
+            var singlePageRoutes: [(FlowDownURLAction.SettingsRoute, AnyClass)] = [
                 (.general, SettingController.SettingContent.GeneralController.self),
                 (.inference, SettingController.SettingContent.InferenceController.self),
                 (.tools, SettingController.SettingContent.ToolsController.self),
@@ -163,6 +166,9 @@ struct FlowDownURLRoutingTests {
                 (.permission, SettingController.SettingContent.PermissionController.self),
                 (.support, SettingController.SettingContent.SupportController.self),
             ]
+            #if !targetEnvironment(macCatalyst)
+                singlePageRoutes.append((.extensions, SettingController.SettingContent.ExtensionsController.self))
+            #endif
             for (route, expectedType) in singlePageRoutes {
                 FlowDownLinkRouter.openSettings(route, from: presenter, animated: false)
                 #expect(presenter.presentedViewController === settings)
@@ -171,21 +177,30 @@ struct FlowDownURLRoutingTests {
                 #expect(type(of: nav.viewControllers[1]) == expectedType)
             }
 
-            // 6. Navigate to General > Keyboard (nested stack on iOS; General on Mac Catalyst).
-            FlowDownLinkRouter.openSettings(.keyboard, from: presenter, animated: false)
-            #expect(presenter.presentedViewController === settings)
+            // 6. Navigate to Extensions > Keyboard. Mac Catalyst has neither page and lands on Settings root.
             #if targetEnvironment(macCatalyst)
-                #expect(nav.viewControllers.count == 2)
-                #expect(nav.viewControllers[0] is SettingController.SettingContent)
-                #expect(nav.viewControllers[1] is SettingController.SettingContent.GeneralController)
+                for route in [FlowDownURLAction.SettingsRoute.extensions, .keyboard] {
+                    FlowDownLinkRouter.openSettings(.general, from: presenter, animated: false)
+                    FlowDownLinkRouter.openSettings(route, from: presenter, animated: false)
+                    #expect(presenter.presentedViewController === settings)
+                    #expect(nav.viewControllers.count == 1)
+                    #expect(nav.viewControllers[0] is SettingController.SettingContent)
+                }
             #else
+                FlowDownLinkRouter.openSettings(.keyboard, from: presenter, animated: false)
+                #expect(presenter.presentedViewController === settings)
                 #expect(nav.viewControllers.count == 3)
                 #expect(nav.viewControllers[0] is SettingController.SettingContent)
-                #expect(nav.viewControllers[1] is SettingController.SettingContent.GeneralController)
+                #expect(nav.viewControllers[1] is SettingController.SettingContent.ExtensionsController)
                 #expect(nav.viewControllers[2] is SettingController.SettingContent.KeyboardSettingsController)
+                nav.popViewController(animated: false)
+                #expect(nav.topViewController is SettingController.SettingContent.ExtensionsController)
+                nav.popViewController(animated: false)
+                #expect(nav.topViewController is SettingController.SettingContent)
             #endif
 
             // 7. Navigate back to Settings root via in-app URL router (as tapped in Markdown).
+            FlowDownLinkRouter.openSettings(.general, from: presenter, animated: false)
             let rootURL = try #require(URL(string: "flowdown://settings"))
             #expect(FlowDownLinkRouter.openInApp(rootURL, referencingView: presenter.view))
             try await ConvTest.waitUntil { nav.viewControllers.count == 1 }

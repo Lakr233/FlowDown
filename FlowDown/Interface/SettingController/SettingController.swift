@@ -111,12 +111,15 @@ extension SettingController {
 
     enum EntryPage: Equatable {
         case general
-        case keyboard
         case inference
         case modelManagement
         case addCloudModel
         case downloadLocalModel
         case tools
+        #if !targetEnvironment(macCatalyst)
+            case extensions
+            case keyboard
+        #endif
         case dataControl
         case permission
         case support
@@ -171,20 +174,6 @@ extension SettingController {
             if nav.viewControllers.count == 2, nav.viewControllers[1] is SettingContent.GeneralController {
                 return
             }
-        case .keyboard:
-            WelcomeExperience.discardBlankPendingCloudModel()
-            #if !targetEnvironment(macCatalyst)
-                if nav.viewControllers.count == 3,
-                   nav.viewControllers[1] is SettingContent.GeneralController,
-                   nav.viewControllers[2] is SettingContent.KeyboardSettingsController
-                {
-                    return
-                }
-            #else
-                if nav.viewControllers.count == 2, nav.viewControllers[1] is SettingContent.GeneralController {
-                    return
-                }
-            #endif
         case .inference:
             WelcomeExperience.discardBlankPendingCloudModel()
             if nav.viewControllers.count == 2, nav.viewControllers[1] is SettingContent.InferenceController {
@@ -236,6 +225,21 @@ extension SettingController {
             if nav.viewControllers.count == 2, nav.viewControllers[1] is SettingContent.ToolsController {
                 return
             }
+        #if !targetEnvironment(macCatalyst)
+            case .extensions:
+                WelcomeExperience.discardBlankPendingCloudModel()
+                if nav.viewControllers.count == 2, nav.viewControllers[1] is SettingContent.ExtensionsController {
+                    return
+                }
+            case .keyboard:
+                WelcomeExperience.discardBlankPendingCloudModel()
+                if nav.viewControllers.count == 3,
+                   nav.viewControllers[1] is SettingContent.ExtensionsController,
+                   nav.viewControllers[2] is SettingContent.KeyboardSettingsController
+                {
+                    return
+                }
+        #endif
         case .dataControl:
             WelcomeExperience.discardBlankPendingCloudModel()
             if nav.viewControllers.count == 2, nav.viewControllers[1] is SettingContent.DataControlController {
@@ -277,12 +281,18 @@ extension FlowDownURLAction.SettingsRoute {
         switch self {
         case .root: nil
         case .general: .general
-        case .keyboard: .keyboard
         case .inference: .inference
         case .models: .modelManagement
         case .addCloudModel: .addCloudModel
         case .downloadLocalModel: .downloadLocalModel
         case .tools: .tools
+        #if targetEnvironment(macCatalyst)
+            // The Mac has neither page, so these links open Settings itself.
+            case .extensions, .keyboard: nil
+        #else
+            case .extensions: .extensions
+            case .keyboard: .keyboard
+        #endif
         case .dataControl: .dataControl
         case .permission: .permission
         case .support: .support

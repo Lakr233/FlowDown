@@ -12,15 +12,23 @@ extension SettingController {
             }
         #endif
 
-        nonisolated(unsafe) let objects: [ConfigurableObject] = [
-            .init(icon: "gear", title: "General", explain: "Change the behavior of the application, adjust text sizes, tuning editor behavior.", ephemeralAnnotation: .page { GeneralController() }),
-            .init(icon: "bolt", title: "Inference", explain: "Configure global prompt, adjust parameters when inferencing.", ephemeralAnnotation: .page { InferenceController() }),
-            .init(icon: "doc.text.magnifyingglass", title: "Model", explain: "Manage language model providers or download local models.", ephemeralAnnotation: .page { ModelController() }),
-            .init(icon: "hammer", title: "Tools", explain: "Choose which tools models can use and manage MCP servers.", ephemeralAnnotation: .page { ToolsController() }),
-            .init(icon: "lock.shield", title: "Data", explain: "Get control of your data, configure cloud sync, or reset the app.", ephemeralAnnotation: .page { DataControlController() }),
-            .init(icon: "key", title: "Permission", explain: "Manage permissions for the application. Your privacy is important to us.", ephemeralAnnotation: .page { PermissionController() }),
-            .init(icon: "envelope", title: "Support", explain: "Have any questions or just wanna keep in touch? Contact us.", ephemeralAnnotation: .page { SupportController() }),
-        ]
+        nonisolated(unsafe) let objects: [ConfigurableObject] = {
+            var objects: [ConfigurableObject] = [
+                .init(icon: "gear", title: "General", explain: "Change the behavior of the application, adjust text sizes, tuning editor behavior.", ephemeralAnnotation: .page { GeneralController() }),
+                .init(icon: "bolt", title: "Inference", explain: "Configure global prompt, adjust parameters when inferencing.", ephemeralAnnotation: .page { InferenceController() }),
+                .init(icon: "doc.text.magnifyingglass", title: "Model", explain: "Manage language model providers or download local models.", ephemeralAnnotation: .page { ModelController() }),
+                .init(icon: "hammer", title: "Tools", explain: "Choose which tools models can use and manage MCP servers.", ephemeralAnnotation: .page { ToolsController() }),
+            ]
+            #if !targetEnvironment(macCatalyst)
+                objects.append(.init(icon: "puzzlepiece.extension", title: "Extensions", explain: "Set up the FlowDown keyboard and system translation.", ephemeralAnnotation: .page { ExtensionsController() }))
+            #endif
+            objects += [
+                .init(icon: "lock.shield", title: "Data", explain: "Get control of your data, configure cloud sync, or reset the app.", ephemeralAnnotation: .page { DataControlController() }),
+                .init(icon: "key", title: "Permission", explain: "Manage permissions for the application. Your privacy is important to us.", ephemeralAnnotation: .page { PermissionController() }),
+                .init(icon: "envelope", title: "Support", explain: "Have any questions or just wanna keep in touch? Contact us.", ephemeralAnnotation: .page { SupportController() }),
+            ]
+            return objects
+        }()
 
         init() { super.init(title: "Settings") }
 
@@ -125,15 +133,6 @@ extension SettingController.EntryPage {
         switch self {
         case .general:
             return [SettingController.SettingContent.GeneralController()]
-        case .keyboard:
-            #if !targetEnvironment(macCatalyst)
-                return [
-                    SettingController.SettingContent.GeneralController(),
-                    SettingController.SettingContent.KeyboardSettingsController(),
-                ]
-            #else
-                return [SettingController.SettingContent.GeneralController()]
-            #endif
         case .inference:
             return [SettingController.SettingContent.InferenceController()]
         case .modelManagement:
@@ -153,6 +152,15 @@ extension SettingController.EntryPage {
             ]
         case .tools:
             return [SettingController.SettingContent.ToolsController()]
+        #if !targetEnvironment(macCatalyst)
+            case .extensions:
+                return [SettingController.SettingContent.ExtensionsController()]
+            case .keyboard:
+                return [
+                    SettingController.SettingContent.ExtensionsController(),
+                    SettingController.SettingContent.KeyboardSettingsController(),
+                ]
+        #endif
         case .dataControl:
             return [SettingController.SettingContent.DataControlController()]
         case .permission:

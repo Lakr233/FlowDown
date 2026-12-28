@@ -210,6 +210,30 @@ struct SettingsAndInterfaceScopeTests {
         #expect(texts.contains(String(localized: "Parameters")))
     }
 
+    @Test
+    func keyboardAndTranslation_areInExtensionsAndNotInGeneral() {
+        let keyboard = String(localized: "Keyboard")
+        let translation = String(localized: "Structured Translation")
+        let general = SettingController.SettingContent.GeneralController()
+        general.loadViewIfNeeded()
+        let generalTexts = orderedTexts(in: general.stackView)
+        #expect(!generalTexts.contains(keyboard))
+        #expect(!generalTexts.contains(translation))
+
+        let root = SettingController.SettingContent()
+        root.loadViewIfNeeded()
+        let pages = [String(localized: "Tools"), String(localized: "Extensions"), String(localized: "Data")]
+        let shown = orderedTexts(in: root.stackView).filter(pages.contains)
+        #if targetEnvironment(macCatalyst)
+            #expect(shown == [pages[0], pages[2]])
+        #else
+            #expect(shown == pages)
+            let extensions = SettingController.SettingContent.ExtensionsController()
+            extensions.loadViewIfNeeded()
+            #expect(orderedTexts(in: extensions.stackView).filter([keyboard, translation].contains) == [keyboard, translation])
+        #endif
+    }
+
     #if !targetEnvironment(macCatalyst)
         @Test
         func settingController_usesSystemNavigationControllerAndFormSheet() {
