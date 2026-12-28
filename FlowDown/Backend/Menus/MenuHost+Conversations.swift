@@ -318,8 +318,7 @@ struct ConversationMenuExecutor {
             Indicator.progress(title: "Export Conversation File", controller: presenter) { report, completion in
                 let zip = try await ConversationManager.shared.exportConversationFile(identifier: ref.id, report: report)
                 await completion {
-                    // Larger and more private than a document: no copy in Exports.
-                    let exporter = DisposableExporter(deletableItems: [zip], cleanupURLs: [zip.deletingLastPathComponent()], title: "Export Conversation File", keepsPublicCopy: false)
+                    let exporter = DisposableExporter(deletableItems: [zip], cleanupURLs: [zip.deletingLastPathComponent()], title: "Export Conversation File")
                     if let anchor { exporter.run(anchor: anchor) }
                 }
             }

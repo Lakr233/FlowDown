@@ -9,7 +9,7 @@ import Testing
 
 /// Slice 1: Cloud model secret sanitization (`token`, `headers`, URL userinfo, URL query params, `bodyFields`),
 /// endpoint-origin binding, fail-closed `hasPlaintextSecrets`, Keychain write failure preservation, URL redaction,
-/// hand-edit `modifiedMs` bump, conflict resolution, `DataAreaMerger` both directions, migration, and `PublicFolder`.
+/// hand-edit `modifiedMs` bump, conflict resolution, `DataAreaMerger` both directions, and migration.
 @Suite(.serialized, .globalAppState)
 struct CloudModelSecretSanitizerTests {
     typealias F = DataAreaFixtures
@@ -678,7 +678,7 @@ struct CloudModelSecretSanitizerTests {
         }
     }
 
-    // MARK: 5. Conflict Resolution, Manual Hand-Edit Bump, DataAreaMerger, Migration & PublicFolder
+    // MARK: 5. Conflict Resolution, Manual Hand-Edit Bump, DataAreaMerger & Migration
 
     @Test
     func `conflict resolution never writes raw plaintext secrets and hand edits bump modifiedMs`() throws {
@@ -823,40 +823,6 @@ struct CloudModelSecretSanitizerTests {
             #expect(CloudModelSecretSanitizer.hasPlaintextSecrets(in: localCopiedData) == false)
             #expect(secrets.readModelSecret(for: icloudModelId)?.token == "SWITCH_ICLOUD_TOK")
         }
-    }
-
-    @Test
-    func `PublicFolder excludes credential-bearing .fdmodel and .fdmcp exports while keeping safe exports`() throws {
-        let local = try PublicFolderTests.temporaryFolder()
-        let container = try PublicFolderTests.temporaryFolder()
-        let source = try PublicFolderTests.temporaryFolder()
-        defer { for url in [local, container, source] { try? FileManager.default.removeItem(at: url) } }
-
-        let modelExport = source.appendingPathComponent("Export-Secret.fdmodel")
-        let mcpExport = source.appendingPathComponent("Export-Server.fdmcp")
-        let safeExport = source.appendingPathComponent("Conversation.md")
-        try Data("CANARY_EXPORT_SECRET".utf8).write(to: modelExport)
-        try Data("CANARY_MCP_SECRET".utf8).write(to: mcpExport)
-        try Data("# Safe conversation".utf8).write(to: safeExport)
-
-        // Files on iPhone and iPad, iCloud Drive on a Mac.
-        for root in [local, PublicFolder.documentsURL(in: container)] {
-            let writtenModelOnly = PublicFolder.saveExport([modelExport, mcpExport], into: root)
-            #expect(writtenModelOnly.isEmpty, ".fdmodel and .fdmcp exports must never be copied into public Exports")
-
-            let writtenMixed = PublicFolder.saveExport([modelExport, safeExport, mcpExport], into: root)
-            #expect(writtenMixed.map(\.lastPathComponent) == ["Conversation.md"])
-        }
-
-        // Ensure DisposableExporter created with keepsPublicCopy: false does not save public copies.
-        let modelExporter = DisposableExporter(
-            data: Data("CANARY_EXPORT_SECRET".utf8),
-            name: "Export-Test",
-            pathExtension: "fdmodel",
-            title: "Export Model",
-            keepsPublicCopy: false,
-        )
-        #expect(!modelExporter.savesPublicCopy(mode: .file))
     }
 
     @Test

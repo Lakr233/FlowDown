@@ -302,7 +302,6 @@ extension ConversationSession {
                 markAsAttachmentHolder(holder)
                 let stored = await Task.detached(priority: .userInitiated) { ImageAttachmentProcessor.sendablePayload(for: imageContent.data)?.data ?? imageContent.data }.value
                 addAttachments([.init(type: .image, name: name, previewImage: stored, imageRepresentation: stored, textRepresentation: "", storageSuffix: UUID().uuidString)], to: holder)
-                PublicFolder.saveGeneratedImage(stored)
                 await requestUpdate()
             }
             if !message.document.isEmpty { stopThinking(for: message.objectId) } else if !message.reasoningContent.isEmpty { startThinking(for: message.objectId) }

@@ -586,19 +586,18 @@ enum MessageMenuExecutor {
         }
     }
 
-    /// Saves the file where the user picks, and nowhere else: no copy in Exports.
+    /// Saves the file where the user picks.
     static func exporter(for attachment: AttachmentsBar.Item, fullFileURL: URL? = nil) -> DisposableExporter? {
         if attachment.type == .text, attachment.isTruncated, let fullFileURL,
            let streaming = DisposableExporter.make(
                copyingFileAt: fullFileURL,
                displayName: attachment.name,
                title: "Export Document",
-               keepsPublicCopy: false,
            )
         {
             return streaming
         }
-        return exportFile(for: attachment).flatMap { DisposableExporter.make(files: [$0], title: "Export Document", keepsPublicCopy: false) }
+        return exportFile(for: attachment).flatMap { DisposableExporter.make(files: [$0], title: "Export Document") }
     }
 
     static func shareExporter(for attachment: AttachmentsBar.Item, fullFileURL: URL? = nil) -> DisposableExporter? {

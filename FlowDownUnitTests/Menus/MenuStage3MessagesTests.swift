@@ -853,7 +853,7 @@ struct MenuStage3MessagesTests {
         for item in [pdfWithTxtSuffix, pdfWithLegacySuffix, pdfWithoutSuffix] {
             let exported = try #require(MessageMenuExecutor.exportFile(for: item))
             #expect(exported.pathExtension == "txt")
-            #expect(DisposableExporter.make(files: [exported], title: "Export Document", keepsPublicCopy: false) != nil)
+            #expect(DisposableExporter.make(files: [exported], title: "Export Document") != nil)
         }
 
         // Model-written extensionless file (e.g. Makefile) still preserves empty extension, and long dotted title exports as `.txt`.

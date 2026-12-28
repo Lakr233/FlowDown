@@ -382,8 +382,7 @@ enum ModelActions {
             }
             guard let url else { throw NSError() }
             await completion {
-                // A local model package (the MLX weights) is not copied into Exports (`PublicFolder`).
-                DisposableExporter(deletableItem: url, title: "Export Model", keepsPublicCopy: false)
+                DisposableExporter(deletableItem: url, title: "Export Model")
                     .run(anchor: barItem, fallback: controller.navigationController?.view ?? controller.view, presenter: controller)
             }
         }
@@ -398,7 +397,6 @@ enum ModelActions {
                 name: "Export-\(model.modelDisplayName.sanitizedFileName)\(suffix)",
                 pathExtension: ModelManager.flowdownModelConfigurationExtension,
                 title: "Export Model",
-                keepsPublicCopy: false,
             ).run(anchor: barItem, fallback: controller.view, presenter: controller)
         } catch { Logger.model.errorFile("failed to export model: \(error.logCode)") }
     }
