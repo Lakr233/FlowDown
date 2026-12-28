@@ -26,6 +26,27 @@ enum ShortcutEnvironmentGuard {
         }
         await ConversationManager.shared.conversationFilesListed()
     }
+
+    /// Waits for `.fdmodel` and `.fdmm` initial off-main loading and Keychain state refresh on cold launch.
+    static func modelsLoaded() async throws {
+        try ensureBootstrapped()
+        try await SmallFilesCoordinator.shared.waitForInitialLoad(
+            kinds: [.model, .managedModel],
+            checkReady: ensureBootstrapped,
+        )
+        SubscriptionSessions.shared.reloadStates()
+        try ensureBootstrapped()
+    }
+
+    /// Waits for `.fdtemplate` initial off-main loading on cold launch.
+    static func templatesLoaded() async throws {
+        try ensureBootstrapped()
+        try await SmallFilesCoordinator.shared.waitForInitialLoad(
+            kinds: [.template],
+            checkReady: ensureBootstrapped,
+        )
+        try ensureBootstrapped()
+    }
 }
 
 /// Coordinates deterministic auto-send handoff from `ShowAndSendConversationIntent` to `ChatView`.

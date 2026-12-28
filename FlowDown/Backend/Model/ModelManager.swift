@@ -315,6 +315,55 @@ class ModelManager: NSObject {
         }
     }
 
+    func dumpEligibleSubscriptionAccountsToAppGroup() {
+        guard SubscriptionAccountStore.shared.hasLoaded, FDConvSession.rootState() != .opening else { return }
+        guard let dir = AppGroup.sharedSubscriptionAccountsURL else {
+            return Logger.model.errorFile("unable to determine app group location, skipping subscription account sync")
+        }
+        dumpEligibleSubscriptionAccountsToAppGroup(into: dir, accounts: subscriptionAccounts())
+    }
+
+    /// Synchronizes sanitized non-secret `.fdmm` account metadata atomically into `dir` without wiping first, so
+    /// concurrent reads by `FlowDownTranslationProvider` never observe a transient empty directory.
+    func dumpEligibleSubscriptionAccountsToAppGroup(into dir: URL, accounts: [ManagedModelFile]? = nil) {
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch {
+            return Logger.model.errorFile("unable to prepare subscription app group directory: \(error.logCode)")
+        }
+
+        let sourceAccounts = accounts ?? subscriptionAccounts()
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .xml
+        var activeFileNames: Set<String> = []
+
+        for account in sourceAccounts where SubscriptionProvider(rawValue: account.provider) != nil && SmallFileKind.isValidObjectId(account.objectId) {
+            guard let raw = try? encoder.encode(account),
+                  let validated = FilesManagedModelFile.withoutCredentials(raw)
+            else {
+                Logger.model.errorFile("refused to sync invalid or credential-bearing subscription account \(account.objectId)")
+                continue
+            }
+            let fileName = "\(account.objectId).\(SmallFileKind.managedModel.fileExtension)"
+            activeFileNames.insert(fileName.lowercased())
+            let destination = dir.appendingPathComponent(fileName, isDirectory: false)
+            if let existing = try? Data(contentsOf: destination), existing == validated {
+                continue
+            }
+            do {
+                try validated.write(to: destination, options: .atomic)
+            } catch {
+                Logger.model.errorFile("unable to write subscription account metadata: \(error.logCode)")
+            }
+        }
+
+        for entry in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [] {
+            guard !activeFileNames.contains(entry.lastPathComponent.lowercased()) else { continue }
+            try? fm.removeItem(at: entry)
+        }
+    }
+
     private func syncToAppGroup(_ url: URL?, label: String, write: (URL) throws -> Void) {
         guard let url else { return Logger.model.errorFile("unable to determine app group location, skipping \(label) sync") }
         do { try write(url) } catch { Logger.model.errorFile("unable to write \(label) on \(url.path) with error \(error.logCode)") }

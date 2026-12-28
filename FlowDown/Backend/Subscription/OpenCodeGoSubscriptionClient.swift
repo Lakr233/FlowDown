@@ -1,4 +1,5 @@
 import Foundation
+import Logger
 import Storage
 
 /// OpenCode Go token verification, entitlement check, and live model catalog.

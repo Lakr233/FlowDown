@@ -1,5 +1,8 @@
+import Foundation
 import os
-import UIKit
+#if !APP_EXTENSION
+    import UIKit
+#endif
 
 /// A result that comes once: what comes after the first one is ignored. Cancelling who waits for it ends the wait.
 final class OneShotResult<Value: Sendable>: Sendable {
@@ -68,30 +71,36 @@ func withTimeLimit<Value: Sendable>(
 /// Keeps the app running until `work` is done when the person leaves it in the middle. The provider takes a refresh
 /// token once: an answer that is never read costs the sign-in.
 func withBackgroundTime<Value: Sendable>(_ work: @Sendable () async throws -> Value) async rethrows -> Value {
-    let time = await BackgroundTime()
-    do {
-        let value = try await work()
-        await time.end()
-        return value
-    } catch {
-        await time.end()
-        throw error
-    }
+    #if APP_EXTENSION
+        return try await work()
+    #else
+        let time = await BackgroundTime()
+        do {
+            let value = try await work()
+            await time.end()
+            return value
+        } catch {
+            await time.end()
+            throw error
+        }
+    #endif
 }
 
-@MainActor
-private final class BackgroundTime {
-    private var id = UIBackgroundTaskIdentifier.invalid
+#if !APP_EXTENSION
+    @MainActor
+    private final class BackgroundTime {
+        private var id = UIBackgroundTaskIdentifier.invalid
 
-    init() {
-        id = UIApplication.shared.beginBackgroundTask(withName: "wiki.qaq.flowdown.subscription") { [weak self] in
-            MainActor.assumeIsolated { self?.end() }
+        init() {
+            id = UIApplication.shared.beginBackgroundTask(withName: "wiki.qaq.flowdown.subscription") { [weak self] in
+                MainActor.assumeIsolated { self?.end() }
+            }
+        }
+
+        func end() {
+            guard id != .invalid else { return }
+            UIApplication.shared.endBackgroundTask(id)
+            id = .invalid
         }
     }
-
-    func end() {
-        guard id != .invalid else { return }
-        UIApplication.shared.endBackgroundTask(id)
-        id = .invalid
-    }
-}
+#endif

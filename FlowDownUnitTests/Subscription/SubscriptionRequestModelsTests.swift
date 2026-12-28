@@ -188,8 +188,10 @@ struct SubscriptionRequestModelsTests {
         try await T.with { manager in
             ID.defaultModelForConversation = ""
             var snapshot = ShortcutsModelCatalog.Snapshot.live()
-            let entity = try #require(ShortcutsModelCatalog.availableModels(from: snapshot, source: .cloud).first { $0.id == T.chat })
-            #expect(entity.displayName == "gpt-6.1-sol@ChatGPT" && entity.matches("GPT-6.1 Sol"))
+            #expect(!ShortcutsModelCatalog.availableModels(from: snapshot, source: .cloud).contains { $0.id == T.chat })
+            let entity = try #require(ShortcutsModelCatalog.availableModels(from: snapshot, source: .subscription).first { $0.id == T.chat })
+            #expect(entity.displayName == "GPT-6.1 Sol" && entity.source == .subscription && entity.providerLabel == "ChatGPT")
+            #expect(entity.matches("GPT-6.1 Sol") && entity.matches("chatgpt") && entity.matches("subscription"))
             #expect(!ShortcutsModelCatalog.isModelAvailable(T.off, in: snapshot) && !ShortcutsModelCatalog.availableModels(from: snapshot, source: .local).contains { $0.id == T.chat })
             #expect(try ShortcutsModelCatalog.resolveModelIdentifier(explicit: entity, in: snapshot) == T.chat)
 

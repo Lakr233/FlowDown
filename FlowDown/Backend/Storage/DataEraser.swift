@@ -356,7 +356,11 @@ final class DataEraser: @unchecked Sendable {
             guard !newer.contains(name.lowercased()), let file = SmallFileKind.parseMarkerName(name) else { return false }
             return !EraseRecord.wasChanged(file.kind, at: file.kind.fileURL(in: run.area, id: file.id), after: erasedAt)
         }
-        eraseWithoutListOnQueue(notNewerThan: erasedAt, models: Self.ids(.model, in: names))
+        eraseWithoutListOnQueue(
+            notNewerThan: erasedAt,
+            models: Self.ids(.model, in: names),
+            accounts: Self.ids(.managedModel, in: names),
+        )
         try Self.eraseIncoming(of: run.record)
         try eraseSmallFilesOnQueue(run, names: names)
         try checkAccount(run)
@@ -408,9 +412,9 @@ final class DataEraser: @unchecked Sendable {
         }
     }
 
-    /// `time`: nothing that was made or went on since. `models` are erased, by their lowercased ids: what other apps get to know
-    /// of them is written again with every change of the list.
-    private func eraseWithoutListOnQueue(notNewerThan time: Int64? = nil, models: Set<String> = []) {
+    /// `time`: nothing that was made or went on since. `models` and `accounts` are erased, by their lowercased ids: what
+    /// other apps get to know of them is written again with every change of the list.
+    private func eraseWithoutListOnQueue(notNewerThan time: Int64? = nil, models: Set<String> = [], accounts: Set<String> = []) {
         try? DataMaintenance.evaluationDeleteHandler(time)
         HubModelDownloader.removeUnfinishedDownloads(in: DataMaintenance.localModelDownloadTempDirProvider(), notNewerThan: time)
         if let time {
@@ -418,12 +422,24 @@ final class DataEraser: @unchecked Sendable {
         } else {
             LargeTextAttachmentStaging.removeAll()
         }
-        guard let appGroupModels = DataMaintenance.appGroupCloudModelsURL() else { return }
-        DataMaintenance.removeContents(of: appGroupModels, notNewerThan: time)
-        for file in (try? FileManager.default.contentsOfDirectory(at: appGroupModels, includingPropertiesForKeys: nil)) ?? []
-            where models.contains(file.deletingPathExtension().lastPathComponent.lowercased())
-        {
-            try? FileManager.default.removeItem(at: file)
+        if let appGroupModels = DataMaintenance.appGroupCloudModelsURL() {
+            DataMaintenance.removeContents(of: appGroupModels, notNewerThan: time)
+            for file in (try? FileManager.default.contentsOfDirectory(at: appGroupModels, includingPropertiesForKeys: nil)) ?? []
+                where models.contains(file.deletingPathExtension().lastPathComponent.lowercased())
+            {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
+        if let appGroupSubscriptions = DataMaintenance.appGroupSubscriptionAccountsURL() {
+            DataMaintenance.removeContents(of: appGroupSubscriptions, notNewerThan: time)
+            for file in (try? FileManager.default.contentsOfDirectory(at: appGroupSubscriptions, includingPropertiesForKeys: nil)) ?? []
+                where accounts.contains(file.deletingPathExtension().lastPathComponent.lowercased())
+            {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
+        if let appGroupLocks = DataMaintenance.appGroupSubscriptionLocksURL() {
+            DataMaintenance.removeContents(of: appGroupLocks, notNewerThan: time)
         }
     }
 

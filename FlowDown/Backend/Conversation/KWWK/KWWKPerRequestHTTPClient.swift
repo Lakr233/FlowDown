@@ -19,23 +19,33 @@ import KWWKAI
 /// cannot read it may give, send the request again; what it learns about a server ends with the client, here with the
 /// request, so such a server would be asked twice every time.
 struct KWWKPerRequestHTTPClient: HTTPClient {
+    let requestTimeout: TimeInterval
+    let resourceTimeout: TimeInterval
     /// Tests watch each request's session.
     let opened: (@Sendable (URLSession) -> Void)?
 
-    init(opened: (@Sendable (URLSession) -> Void)? = nil) {
+    init(
+        requestTimeout: TimeInterval = SubscriptionHTTPDefaults.streamingTimeout,
+        resourceTimeout: TimeInterval = SubscriptionHTTPDefaults.streamingTimeout,
+        opened: (@Sendable (URLSession) -> Void)? = nil,
+    ) {
+        self.requestTimeout = requestTimeout
+        self.resourceTimeout = resourceTimeout
         self.opened = opened
     }
 
     /// Today's streaming session (`EventSource.DataTask.events()`): the default configuration (system proxy, cellular
     /// allowed, the shared cookie storage, credential storage and cache, as today), the same three headers (a request's
-    /// own header wins over them, as today), and `ModelManager.streamingTimeout`, as the app's other streaming requests,
-    /// both for the request (no byte for that long) and for the whole of it (a reply streaming for longer ends with a
-    /// timeout).
-    static func configuration() -> URLSessionConfiguration {
+    /// own header wins over them, as today), and configurable request/resource timeouts (defaulting to
+    /// `SubscriptionHTTPDefaults.streamingTimeout`).
+    static func configuration(
+        requestTimeout: TimeInterval = SubscriptionHTTPDefaults.streamingTimeout,
+        resourceTimeout: TimeInterval = SubscriptionHTTPDefaults.streamingTimeout,
+    ) -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.default
         configuration.httpAdditionalHeaders = ["Accept": "text/event-stream", "Cache-Control": "no-store", "Last-Event-ID": ""]
-        configuration.timeoutIntervalForRequest = ModelManager.streamingTimeout
-        configuration.timeoutIntervalForResource = ModelManager.streamingTimeout
+        configuration.timeoutIntervalForRequest = requestTimeout
+        configuration.timeoutIntervalForResource = resourceTimeout
         return configuration
     }
 
@@ -54,7 +64,7 @@ struct KWWKPerRequestHTTPClient: HTTPClient {
     /// A client on a new session. `URLSessionHTTPClient` takes only a session's configuration (it makes its own session,
     /// with its delegate): the session handed to it is invalidated at once, unused.
     private func client() -> URLSessionHTTPClient {
-        let donor = URLSession(configuration: Self.configuration())
+        let donor = URLSession(configuration: Self.configuration(requestTimeout: requestTimeout, resourceTimeout: resourceTimeout))
         defer { donor.invalidateAndCancel() }
         let client = URLSessionHTTPClient(session: donor, compressRequestBodies: false)
         opened?(client.session)

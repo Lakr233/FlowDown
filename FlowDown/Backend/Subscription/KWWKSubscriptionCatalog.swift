@@ -319,7 +319,7 @@ enum KWWKSubscriptionCatalog {
             model = KWWKAI.Model(
                 id: identifier,
                 name: identifier,
-                api: KWWKModelFactory.completionsAPI,
+                api: SubscriptionHTTPDefaults.completionsAPI,
                 provider: providerScope,
             )
         }

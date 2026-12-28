@@ -8,5 +8,9 @@
 	<array>
 		<string>group.wiki.qaq</string>
 	</array>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)wiki.qaq.flow.subscription</string>
+	</array>
 </dict>
 </plist>

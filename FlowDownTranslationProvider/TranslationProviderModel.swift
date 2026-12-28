@@ -2,6 +2,7 @@ import ChatClientKit
 import Combine
 import Foundation
 import FoundationModels
+import KWWKAI
 @preconcurrency import Storage
 
 #if compiler(>=6.4)
@@ -72,17 +73,25 @@ final class TranslationProviderModel: ObservableObject {
 
     private let serviceFactory: ServiceFactory?
     private let eventSourceFactory: (any EventSourceProducing)?
+    private let subscriptionTokens: (any SubscriptionTokenProviding)?
+    private let httpClient: (any HTTPClient)?
     private let additionalPromptProvider: AdditionalPromptProvider
     private let structuredTranslationProvider: StructuredTranslationProvider
     private var translationTask: Task<Void, Never>?
     private var segmentAccumulator = TranslationSegmentStreamAccumulator()
 
     init(
-        serviceFactory: ServiceFactory? = nil, eventSourceFactory: (any EventSourceProducing)? = nil,
-        additionalPromptProvider: AdditionalPromptProvider? = nil, structuredTranslationProvider: StructuredTranslationProvider? = nil
+        serviceFactory: ServiceFactory? = nil,
+        eventSourceFactory: (any EventSourceProducing)? = nil,
+        subscriptionTokens: (any SubscriptionTokenProviding)? = nil,
+        httpClient: (any HTTPClient)? = nil,
+        additionalPromptProvider: AdditionalPromptProvider? = nil,
+        structuredTranslationProvider: StructuredTranslationProvider? = nil,
     ) {
         self.serviceFactory = serviceFactory
         self.eventSourceFactory = eventSourceFactory
+        self.subscriptionTokens = subscriptionTokens
+        self.httpClient = httpClient
         self.additionalPromptProvider = additionalPromptProvider ?? { AppGroup.readText(from: AppGroup.sharedAdditionalPromptURL) }
         self.structuredTranslationProvider = structuredTranslationProvider ?? { readSharedStructuredTranslationEnabled() }
     }
@@ -136,7 +145,7 @@ final class TranslationProviderModel: ObservableObject {
             case let .text(value) where !useStructured && !value.isEmpty:
                 translationPlainResult += value
                 stateDidChange.send()
-            case let .tool(call) where useStructured && call.name.lowercased() == Self.outputTranslationToolName:
+            case let .tool(call) where useStructured && Self.matchesOutputTranslationTool(call.name):
                 if segmentAccumulator.reconcile(callID: call.id, arguments: call.args) {
                     translationSegmentedResult = segmentAccumulator.segments
                     stateDidChange.send()
@@ -160,7 +169,8 @@ final class TranslationProviderModel: ObservableObject {
             translationPlainResult = normalized
             stateDidChange.send()
         }
-        if normalized.isEmpty, !receivedReasoning {
+        let collectedError = service.collectedErrors?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if normalized.isEmpty, !collectedError.isEmpty || !receivedReasoning {
             throw Self.makeTranslationError(code: -1, service: service, fallback: String(localized: "Failed to generate text."))
         }
     }
@@ -227,11 +237,19 @@ final class TranslationProviderModel: ObservableObject {
             instruction += "\n\nIMPORTANT: Structured translation mode is enabled.\n- Do NOT output normal assistant text before or after tool calls.\n- You MUST output EVERY translation chunk strictly by calling the tool `\(Self.outputTranslationToolName)`.\n- Provide ordered `{input, translated}` pairs in `segments` corresponding to the source chunks or lines, preserving any Markdown formatting inside both fields."
         }
         let leading: ChatRequestBody.Message = model.usesDeveloperRole ? .developer(content: .text(instruction)) : .system(content: .text(instruction))
+        let toolChoice: ChatRequestBody.ToolChoice? = (useStructured && !model.omitsForcedToolChoice)
+            ? .function(name: Self.outputTranslationToolName)
+            : nil
         return ChatRequestBody(
             model: model.requestModelIdentifier, messages: [leading, .user(content: .parts([.text(inputText)]))],
             stream: true, tools: useStructured ? [Self.outputTranslationTool] : nil,
-            toolChoice: useStructured ? .function(name: Self.outputTranslationToolName) : nil
+            toolChoice: toolChoice
         )
+    }
+
+    private static func matchesOutputTranslationTool(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower == Self.outputTranslationToolName || lower.hasSuffix(".\(Self.outputTranslationToolName)")
     }
 
     nonisolated static func decodeTranslationSegments(from arguments: String) -> [TranslationSegment] {
@@ -277,6 +295,65 @@ final class TranslationProviderModel: ObservableObject {
                 if #available(iOS 27.0, macCatalyst 27.0, *) { return PrivateCloudComputeChatClient(configuration: .init(reasoningDepth: .deep)) }
             #endif
             throw PrivateCloudComputeUnavailableError(reason: .operatingSystemTooOld)
+        case let .subscription(sub):
+            let sessionID = UUID().uuidString.lowercased()
+            let tokens = subscriptionTokens ?? SubscriptionSessions.shared
+            let client = httpClient ?? SubscriptionRequestClient.httpClient
+            let usesKWWKNative = sub.provider.isKWWKNative
+                && !(sub.provider == .kimiCode && !tokens.hasKWWKCredentials(for: sub.accountID))
+            if usesKWWKNative {
+                let kwwkModel = KWWKSubscriptionCatalog.kwwkModel(
+                    identifier: sub.modelIdentifier,
+                    provider: sub.provider,
+                    region: sub.region,
+                    providerScope: SubscriptionHTTPDefaults.providerScope(for: sub.id),
+                )
+                let apiProvider = KWWKSubscriptionAPIProvider(
+                    api: kwwkModel.api,
+                    accountID: sub.accountID,
+                    provider: sub.provider,
+                    region: sub.region,
+                    sessionID: sessionID,
+                    tokens: tokens,
+                    httpClient: client,
+                )
+                var toolCallHandler: KWWKChatServiceAdapter.ToolCallEventHandler?
+                if useStructured {
+                    toolCallHandler = { @Sendable [weak self] events in
+                        await self?.applyStreamedToolEvents(events, forRevision: revision)
+                    }
+                }
+                return KWWKChatServiceAdapter(
+                    model: kwwkModel,
+                    provider: apiProvider,
+                    sessionID: sessionID,
+                    targetToolName: useStructured ? Self.outputTranslationToolName : nil,
+                    onToolCallEvents: toolCallHandler,
+                )
+            }
+            let requestClient = SubscriptionRequestClient(
+                accountID: sub.accountID,
+                provider: sub.provider,
+                responseFormat: sub.responseFormat,
+                sessionID: sessionID,
+                tokens: tokens,
+                inner: client,
+            )
+            let endpoint = resolveEndpointComponents(from: sub.endpoint)
+            var dependencies = RemoteClientDependencies.live
+            dependencies.requestSanitizer = EmptyRequestSanitizer()
+            let base: any EventSourceProducing = eventSourceFactory ?? SubscriptionEventSourceFactory(client: requestClient)
+            dependencies.eventSourceFactory = useStructured
+                ? ToolCallArgumentTapEventSourceFactory(base: base, targetToolName: Self.outputTranslationToolName) { [weak self] events in
+                    await self?.applyStreamedToolEvents(events, forRevision: revision)
+                }
+                : base
+            return switch sub.responseFormat {
+            case .chatCompletions:
+                RemoteCompletionsChatClient(model: sub.modelIdentifier, baseURL: endpoint.baseURL, path: endpoint.path, apiKey: "", additionalHeaders: [:], additionalBodyField: [:], dependencies: dependencies)
+            case .responses:
+                RemoteResponsesChatClient(model: sub.modelIdentifier, baseURL: endpoint.baseURL, path: endpoint.path, apiKey: "", additionalHeaders: [:], additionalBodyField: [:], dependencies: dependencies)
+            }
         case let .cloud(cloudModel):
             let endpoint = resolveEndpointComponents(from: cloudModel.endpoint)
             let body = try resolveBodyFields(cloudModel.bodyFields)

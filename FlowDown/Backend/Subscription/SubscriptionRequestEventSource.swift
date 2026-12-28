@@ -26,7 +26,7 @@ struct SubscriptionEventStreamTask: EventStreamTask {
                     ) { $0 }
                     continuation.yield(.open)
                     for try await message in messages {
-                        PromptCacheUsage.log(message.data)
+                        SubscriptionPromptCache.log(message.data)
                         continuation.yield(.event(ServerSentEvent(id: message.id, event: message.event, data: message.data)))
                     }
                 } catch {

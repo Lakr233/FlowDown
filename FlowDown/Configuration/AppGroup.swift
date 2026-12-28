@@ -9,9 +9,21 @@ enum AppGroup {
     }
 
     static var sharedCloudModelsURL: URL? { path("Models", "Cloud") }
+    static var sharedSubscriptionAccountsURL: URL? { path("Models", "Subscriptions") }
+    static var sharedSubscriptionLocksURL: URL? { path("Locks") }
     static var sharedAdditionalPromptURL: URL? { path("Prompts", "Additional.txt") }
     static var sharedPrivateCloudComputeEnabledURL: URL? { path("Models", "PrivateCloudComputeEnabled.txt") }
     static var sharedStructuredTranslationEnabledURL: URL? { path("Translation", "StructuredTranslationEnabled.txt") }
+
+    static let subscriptionStateDidChangeNotification = "wiki.qaq.flowdown.subscription.stateDidChange"
+
+    static func ensureDirectoryExcludedFromBackup(_ url: URL) throws {
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        var target = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? target.setResourceValues(values)
+    }
 
     static func readText(from url: URL?) -> String {
         guard let url, let data = try? Data(contentsOf: url) else { return "" }

@@ -29,8 +29,6 @@ class SidebarDraggerView: UIView {
     let handlerView = UIView().with {
         $0.backgroundColor = .label.withAlphaComponent(0.5)
         $0.clipsToBounds = true
-        $0.layer.cornerRadius = 2
-        $0.layer.cornerCurve = .continuous
         $0.alpha = 0
     }
 

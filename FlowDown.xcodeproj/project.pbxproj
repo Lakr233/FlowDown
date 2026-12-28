@@ -60,6 +60,7 @@
 		5A1C0D132F9B000100A0B1C2 /* ScriptRuntime in Embed Frameworks */ = {isa = PBXBuildFile; productRef = 5A1C0D122F9B000100A0B1C2 /* ScriptRuntime */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
 		5FD6A0012FE1000000000004 /* KWWKAI in Frameworks */ = {isa = PBXBuildFile; productRef = 5FD6A0012FE1000000000002 /* KWWKAI */; };
 		5FD6A0012FE1000000000005 /* KWWKAgent in Frameworks */ = {isa = PBXBuildFile; productRef = 5FD6A0012FE1000000000003 /* KWWKAgent */; };
+		5FD6A0012FE1000000000007 /* KWWKAI in Frameworks */ = {isa = PBXBuildFile; productRef = 5FD6A0012FE1000000000006 /* KWWKAI */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -248,6 +249,7 @@
 				5071B0032F91A00100EBF35F /* MarkdownView in Frameworks */,
 				5071B0052F91A00100EBF35F /* Litext in Frameworks */,
 				5071B0072F91A00100EBF35F /* LitextAnimation in Frameworks */,
+				5FD6A0012FE1000000000007 /* KWWKAI in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -380,6 +382,7 @@
 				5071B0042F91A00100EBF35F /* MarkdownView */,
 				5071B0062F91A00100EBF35F /* Litext */,
 				5071B0082F91A00100EBF35F /* LitextAnimation */,
+				5FD6A0012FE1000000000006 /* KWWKAI */,
 			);
 			productName = FlowDownTranslationProvider;
 			productReference = 5017A3E82EED53FD0023F420 /* FlowDownTranslationProvider.appex */;
@@ -726,6 +729,7 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) APP_EXTENSION";
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
@@ -758,6 +762,7 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) APP_EXTENSION";
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
@@ -1686,6 +1691,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 5FD6A0012FE1000000000001 /* XCRemoteSwiftPackageReference "kwwk" */;
 			productName = KWWKAgent;
+		};
+		5FD6A0012FE1000000000006 /* KWWKAI */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 5FD6A0012FE1000000000001 /* XCRemoteSwiftPackageReference "kwwk" */;
+			productName = KWWKAI;
 		};
 		F5440A012F1000000000000E /* Storage */ = {
 			isa = XCSwiftPackageProductDependency;

@@ -277,7 +277,10 @@ struct ToolCallSSEExtractor: Sendable {
         if let name, !name.isEmpty {
             if !mergeName || state.name.isEmpty || name.hasPrefix(state.name) { state.name = name } else { state.name.append(name) }
         }
-        if !state.matched, state.name.lowercased() == targetToolName { state.matched = true }
+        if !state.matched {
+            let lowerName = state.name.lowercased()
+            if lowerName == targetToolName || lowerName.hasSuffix(".\(targetToolName)") { state.matched = true }
+        }
         if let delta, !delta.isEmpty {
             state.accumulated.append(delta)
             if state.matched || state.name.isEmpty { state.pending.append(delta) }

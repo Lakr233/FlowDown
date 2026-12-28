@@ -139,7 +139,10 @@ struct SubscriptionRequestChatTests {
 
     @Test(arguments: SubscriptionRequestClientTests.Refusal.all) @MainActor
     func `every refusal is shown in FlowDown's words, before a reply and in the middle of one`(_ refusal: SubscriptionRequestClientTests.Refusal) async throws {
-        let code = try #require(refusal.code), text = try #require(refusal.error.errorDescription)
+        let code = try #require(refusal.code), rawText = try #require(refusal.error.errorDescription)
+        let text = code == SubscriptionContextOverflow.overflowProviderCode
+            ? KWWKContextPolicy.formattedOverflowError(rawDetail: rawText)
+            : rawText
         let before: [SubscriptionServer.Answer] = Array(repeating: .status(refusal.status, refusal.body), count: refusal.status == 401 ? 2 : 1)
         let server = SubscriptionServer(before + [.events(Events.failed(code: code, after: "Half an answer"))])
         try await Self.run(server: server) { h in

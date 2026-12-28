@@ -102,6 +102,9 @@ private func performGenerate(
     saveToConversation: Bool,
     allowsImages: Bool,
 ) async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
+    if template != nil, systemPrompt?.nilIfEmpty == nil {
+        try await ShortcutEnvironmentGuard.templatesLoaded()
+    }
     let promptMode = try await MainActor.run {
         try InferenceIntentHandler.resolveConversationalPromptMode(customSystemPrompt: systemPrompt, templateEntity: template)
     }
