@@ -14,6 +14,12 @@ on:
       - "ci_scripts/**"
       - "Makefile"
       - "Package.resolved"
+  # Stores the compilation cache every pull request starts from; other changes to main do not touch it.
+  push:
+    branches: [main]
+    paths:
+      - ".github/actions/xcodebuild-linux/action.yml"
+      - "FlowDown.xcworkspace/xcshareddata/swiftpm/Package.resolved"
   workflow_dispatch:
 
 concurrency:
