@@ -104,8 +104,8 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
 private extension SceneDelegate {
     func handleIncomingURL(_ url: URL, sourceApplication: String?) {
-        if url.scheme == "flowdown" { return handleFlowDownURL(url, sourceApplication: sourceApplication) }
-        guard url.scheme == "file" else { return }
+        if url.scheme?.lowercased() == ConversationLink.scheme { return handleFlowDownURL(url, sourceApplication: sourceApplication) }
+        guard url.scheme?.lowercased() == "file" else { return }
         switch url.pathExtension.lowercased() {
         case "fdmodel", "plist": importModel(from: url)
         case LocalModel.packageExtension: mainController.importOpenedPackage(from: url)
@@ -178,8 +178,12 @@ private extension SceneDelegate {
             // Runs after scene connection finishes so a cold launch has a window for the not-found notice.
             Task { @MainActor [weak self] in FlowDownLinkRouter.open(target, referencingView: self?.window) }
             return
+        case let .openSettings(route):
+            // Runs after scene connection finishes so mainController has a window and launch checks can resolve.
+            Task { @MainActor [weak self] in await self?.openSettingsWhenReady(route) }
+            return
         case .refused:
-            // The app handed this link to the system itself, so it came from a reply or a tool and may only open a conversation.
+            // The app handed this link to the system itself, so it came from a reply or a tool and may only open a conversation or Settings.
             Logger.app.infoFile("ignored a flowdown link the app opened itself")
             return
         case .newConversation, nil:
@@ -191,6 +195,19 @@ private extension SceneDelegate {
         }
         guard case let .newConversation(message, sendsImmediately) = action else { return }
         mainController.queueNewConversation(text: message, shouldSend: sendsImmediately)
+    }
+
+    func openSettingsWhenReady(_ route: FlowDownURLAction.SettingsRoute) async {
+        guard !RecoveryMode.isActivated else { return }
+        let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        for _ in 0 ..< 50 {
+            let hasWindow = mainController.viewIfLoaded?.window != nil
+            let migrationResolved = isRunningTests || DataAreaMigrationCoordinator.shared.launchDecision.value != .pending
+            if hasWindow, migrationResolved { break }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        guard mainController.viewIfLoaded?.window != nil else { return }
+        FlowDownLinkRouter.openSettings(route, from: mainController)
     }
 }
 

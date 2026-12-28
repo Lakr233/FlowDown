@@ -14,6 +14,26 @@ class ConversationManager: NSObject {
         set { UserDefaults.standard.set(newValue, forKey: "ShowGuideMessage") }
     }
 
+    static var welcomeGuideMessage: String {
+        String(localized:
+            """
+            **Welcome to FlowDown🐦**, a blazing fast and smooth client app for LLMs with respect of your privacy.
+
+            Use Apple Intelligence or [run local models](flowdown://settings/models/local) on supported devices. You can also [configure cloud models](flowdown://settings/models/cloud) with your own provider.
+
+            💡 For more information, check out [our wiki](https://flowdown.ai/docs/).
+
+            ---
+            **What to do next?**
+
+            1. Select or [add a new model](flowdown://settings/models), and **create a new conversation**.
+            2. Later, you can go to [Settings](flowdown://settings) to customize your experience.
+            3. For any issues, feel free to [contact us](https://discord.gg/UHKMRyJcgc).
+
+            ✨ **Enjoy your FlowDown experience!**
+            """)
+    }
+
     @TypedStorage(key: "wiki.qaq.conversation.editor.objects", defaultValue: [:])
     private var _temporaryEditorObjects: [Conversation.ID: RichEditorView.Object] { didSet { assert(!Thread.isMainThread) } }
     var temporaryEditorObjects: [Conversation.ID: RichEditorView.Object] = [:] {
@@ -346,23 +366,7 @@ class ConversationManager: NSObject {
         let session = ConversationSessionManager.shared.session(for: object.id)
 
         if ConversationManager.shouldShowGuideMessage, conversations.value.count <= 1 {
-            let guide = String(localized:
-                """
-                **Welcome to FlowDown🐦**, a blazing fast and smooth client app for LLMs with respect of your privacy.
-
-                Use Apple Intelligence or _run local models_ on supported devices. You can also _configure cloud models_ with your own provider.
-
-                💡 For more information, check out [our wiki](https://flowdown.ai/docs/).
-
-                ---
-                **What to do next?**
-
-                1. Select or _add a new model_, and **create a new conversation**.
-                2. Later, you can go to **Settings** to customize your experience.
-                3. For any issues, feel free to [contact us](https://discord.gg/UHKMRyJcgc).
-
-                ✨ **Enjoy your FlowDown experience!**
-                """)
+            let guide = Self.welcomeGuideMessage
             session.appendNewMessage(role: .assistant) { $0.update(\.document, to: guide) }
             session.save()
             session.notifyMessagesDidChange()

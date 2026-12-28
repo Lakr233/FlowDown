@@ -2,7 +2,7 @@ import MarkdownView
 import UIKit
 
 /// What a tap on a link in rendered Markdown does anywhere in the app.
-/// Conversation links open that conversation, other `flowdown://` links are turned away with a notice,
+/// Conversation and Settings links open inside the app, other `flowdown://` links are turned away with a notice,
 /// web links ask before opening in the browser, and anything else offers to copy the link text.
 @MainActor
 enum MarkdownLinkTapHandler {

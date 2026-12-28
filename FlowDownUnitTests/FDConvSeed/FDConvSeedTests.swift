@@ -553,23 +553,7 @@ final class FDSeedPipeline {
     }
 
     /// The guide ConversationManager.createNewConversation writes into the first conversation of a fresh install.
-    static let guideText = String(localized:
-        """
-        **Welcome to FlowDown🐦**, a blazing fast and smooth client app for LLMs with respect of your privacy.
-
-        Use Apple Intelligence or _run local models_ on supported devices. You can also _configure cloud models_ with your own provider.
-
-        💡 For more information, check out [our wiki](https://flowdown.ai/docs/).
-
-        ---
-        **What to do next?**
-
-        1. Select or _add a new model_, and **create a new conversation**.
-        2. Later, you can go to **Settings** to customize your experience.
-        3. For any issues, feel free to [contact us](https://discord.gg/UHKMRyJcgc).
-
-        ✨ **Enjoy your FlowDown experience!**
-        """)
+    static var guideText: String { ConversationManager.welcomeGuideMessage }
 
     /// The guide only appears when the app has at most one conversation, so a guide the host app wrote at launch is taken
     /// when it is still as written; otherwise the same steps run here in the same order.
