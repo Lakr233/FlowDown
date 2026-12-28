@@ -40,6 +40,7 @@ struct CloudModelProviderPreset: Equatable, Sendable {
         .init(id: "cohere", name: "Cohere", endpoint: "https://api.cohere.ai/compatibility/v1/chat/completions"),
         .init(id: "perplexity", name: "Perplexity", endpoint: "https://api.perplexity.ai/chat/completions"),
         .init(id: "openrouter", name: "OpenRouter", endpoint: "https://openrouter.ai/api/v1/chat/completions"),
+        .init(id: "trustedrouter", name: "TrustedRouter", endpoint: "https://api.trustedrouter.com/v1/chat/completions"),
         .init(id: "vercel-ai-gateway", name: "Vercel AI Gateway", endpoint: "https://ai-gateway.vercel.sh/v1/chat/completions"),
         .init(id: "fireworks-ai", name: "Fireworks AI", endpoint: "https://api.fireworks.ai/inference/v1/chat/completions"),
         .init(id: "together-ai", name: "Together AI", endpoint: "https://api.together.ai/v1/chat/completions"),

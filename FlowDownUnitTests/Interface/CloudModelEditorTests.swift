@@ -225,9 +225,9 @@ struct CloudModelProviderPresetTests {
     @Test
     func allPresets_validateCatalogFormatsModelsCopyAndMenus() throws {
         let presets = CloudModelProviderPreset.all
-        #expect(presets.count == 20 && Set(presets.map(\.id)).count == 20 && Set(presets.map(\.name)).count == 20 && Set(presets.map(\.endpoint)).count == 20)
+        #expect(presets.count == 21 && Set(presets.map(\.id)).count == 21 && Set(presets.map(\.name)).count == 21 && Set(presets.map(\.endpoint)).count == 21)
 
-        let required = ["OpenAI", "Anthropic", "Google Gemini", "xAI", "DeepSeek", "Kimi", "MiniMax", "GLM", "Qwen", "Mistral AI", "Cohere", "Perplexity", "OpenRouter", "Vercel AI Gateway", "Fireworks AI", "Together AI", "Groq", "Cerebras", "DeepInfra", "SiliconFlow"]
+        let required = ["OpenAI", "Anthropic", "Google Gemini", "xAI", "DeepSeek", "Kimi", "MiniMax", "GLM", "Qwen", "Mistral AI", "Cohere", "Perplexity", "OpenRouter", "TrustedRouter", "Vercel AI Gateway", "Fireworks AI", "Together AI", "Groq", "Cerebras", "DeepInfra", "SiliconFlow"]
         let names = Set(presets.map(\.name))
         for name in required { #expect(names.contains(name), "Missing required preset: \(name)") }
 
@@ -270,7 +270,7 @@ struct CloudModelProviderPresetTests {
         let externalMenu = try #require(cloudMenu.children[1] as? UIMenu)
         #expect(externalMenu.title == String(localized: "External Provider") && externalMenu.image == UIImage(systemName: "cloud") && !externalMenu.options.contains(.displayInline))
         let providerActions = try externalMenu.children.map { try #require($0 as? UIAction) }
-        #expect(providerActions.count == 20 && providerActions.map(\.title) == presets.map(\.name) && providerActions.allSatisfy { $0.image == nil })
+        #expect(providerActions.count == 21 && providerActions.map(\.title) == presets.map(\.name) && providerActions.allSatisfy { $0.image == nil })
         let subscriptionMenu = try #require(cloudMenu.children.last as? UIMenu)
         #expect(subscriptionMenu.title == String(localized: "Use Existing Subscription") && subscriptionMenu.image == UIImage(systemName: "person.crop.circle"))
         let subscriptionActions = try subscriptionMenu.children.map { try #require($0 as? UIAction) }
