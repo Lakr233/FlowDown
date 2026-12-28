@@ -80,7 +80,7 @@ struct ChatGPTOAuthClient: Sendable {
         var request = URLRequest(url: endpoints.revokeCodex)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue(SubscriptionIdentity.userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(ChatGPTHTTPClient.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue(ChatGPTHTTPClient.originator, forHTTPHeaderField: "originator")
         request.httpBody = try JSONEncoder().encode([
             "token": refreshToken, "token_type_hint": "refresh_token", "client_id": Self.codexClientID,

@@ -5,7 +5,7 @@ import KWWKAI
 @testable import Storage
 import Testing
 
-/// Requests of somebody who signed in to ChatGPT the way Codex does: what goes out is what Codex sends, in FlowDown's name.
+/// Requests of somebody who signed in to ChatGPT the way Codex does: aligned with Codex CLI (`codex_cli_rs`) and `kwwk`.
 /// The tokens come from the app's own sessions, which renew them.
 @Suite(.serialized, .globalAppState)
 struct ChatGPTCodexTests {
@@ -36,9 +36,9 @@ struct ChatGPTCodexTests {
         let headers = Dictionary(request.headers.map { ($0.key.lowercased(), $0.value) }) { $1 }, body = request.body
         #expect(request.url.absoluteString == "https://chatgpt.com/backend-api/codex/responses" && request.method == "POST", sourceLocation: sourceLocation)
         #expect(headers["authorization"] == "Bearer \(token)" && headers["chatgpt-account-id"] == "workspace-1", sourceLocation: sourceLocation)
-        // Never as Codex.
-        #expect(headers["user-agent"] == SubscriptionIdentity.userAgent && headers["originator"] == "flowdown", "\(headers.keys)", sourceLocation: sourceLocation)
-        #expect(headers["user-agent"]?.hasPrefix("FlowDown/") == true && !headers.values.contains { $0.contains("codex_cli_rs") }, sourceLocation: sourceLocation)
+        // Aligned with Codex CLI (`codex_cli_rs`), not FlowDown app identity.
+        #expect(headers["user-agent"] == ChatGPTHTTPClient.userAgent && headers["originator"] == ChatGPTHTTPClient.originator, "\(headers.keys)", sourceLocation: sourceLocation)
+        #expect(headers["user-agent"] == "codex_cli_rs" && headers["originator"] == "codex_cli_rs", sourceLocation: sourceLocation)
         #expect(headers["openai-beta"]?.isEmpty == false, sourceLocation: sourceLocation)
         #expect(body["model"] as? String == "gpt-6.1-sol" && body["store"] as? Bool == false && body["stream"] as? Bool == true, sourceLocation: sourceLocation)
         for refused in ["max_output_tokens", "temperature", "top_p", "metadata"] { #expect(body[refused] == nil, "\(refused)", sourceLocation: sourceLocation) }
@@ -126,7 +126,7 @@ struct ChatGPTCodexTests {
             for (request, token) in zip(requests, [first, second]) { Self.expectAccepted(request, token: token) }
             let (renewals, headers) = desk.openAI.read { ($0.tokenRequests, $0.tokenHeaders) }
             #expect(renewals.map { $0["grant_type"] } == ["refresh_token"] && renewals.first?["client_id"] == "app_EMoamEEZ73f0CkXaXp7hrann")
-            #expect(headers.first?["User-Agent"] == SubscriptionIdentity.userAgent && headers.first?["originator"] == "flowdown")
+            #expect(headers.first?["User-Agent"] == ChatGPTHTTPClient.userAgent && headers.first?["originator"] == ChatGPTHTTPClient.originator)
 
             try await Chat.send("Again.", in: h)
             #expect(server.requests.count == 4 && desk.openAI.read { $0.tokenRequests.count } == 2)
@@ -300,8 +300,8 @@ struct ChatGPTCodexTests {
         #expect(await desk.sessions.signOut(T.accountID))
         let (sent, headers) = desk.openAI.read { ($0.revocations, $0.revocationHeaders) }
         #expect(sent == [["token": refresh, "token_type_hint": "refresh_token", "client_id": "app_EMoamEEZ73f0CkXaXp7hrann"]])
-        #expect(headers.first?["Content-Type"] == "application/json" && headers.first?["User-Agent"] == SubscriptionIdentity.userAgent, "\(headers)")
-        #expect(headers.first?["originator"] == "flowdown", "\(headers)")
+        #expect(headers.first?["Content-Type"] == "application/json" && headers.first?["User-Agent"] == ChatGPTHTTPClient.userAgent, "\(headers)")
+        #expect(headers.first?["originator"] == ChatGPTHTTPClient.originator, "\(headers)")
         #expect(try desk.store.accountIDs().isEmpty)
 
         let offline = try Desk()

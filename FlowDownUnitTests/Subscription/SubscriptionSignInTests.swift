@@ -80,7 +80,7 @@ struct SubscriptionSignInTests {
         let (exchanges, headers) = desk.server.read { ($0.tokenRequests, $0.tokenHeaders) }
         try #require(exchanges.count == 1)
         #expect(Set(exchanges[0].keys) == ["grant_type", "client_id", "code", "code_verifier", "redirect_uri"])
-        #expect(headers.first?["User-Agent"]?.hasPrefix("FlowDown/") == true && headers.first?["originator"] == "flowdown")
+        #expect(headers.first?["User-Agent"] == ChatGPTHTTPClient.userAgent && headers.first?["originator"] == ChatGPTHTTPClient.originator)
 
         let kept = try #require(try desk.store.credential(for: "account-1"))
         #expect(kept.kwwkStoreID == "openai-codex" && kept.resolvedProvider == .chatGPT && kept.clientID == "" && kept.subject == "workspace-1:user-1")

@@ -96,16 +96,16 @@ struct KeyboardChatGPTTranscriptionTests {
     // MARK: Speech to Text
 
     @Test
-    func `a recording goes to ChatGPT in one field, in FlowDown's name`() async throws {
+    func `a recording goes to ChatGPT in one field, aligned with Codex`() async throws {
         let desk = try Desk([.reply(200, #"{"text":"Hello, 世界."}"#)])
         #expect(try await desk.transcribe() == .success("Hello, 世界."))
         let upload = try #require(desk.uploads.withLockUnchecked { $0 }.first), headers = upload.request.allHTTPHeaderFields ?? [:], token = try desk.access()
         #expect(upload.request.url?.absoluteString == "https://chatgpt.com/backend-api/transcribe" && upload.request.httpMethod == "POST")
         #expect(headers["Authorization"] == "Bearer \(token)" && headers["chatgpt-account-id"] == "workspace-1", "\(headers.keys)")
-        #expect(headers["User-Agent"]?.hasPrefix("FlowDown/") == true && headers["originator"] == "flowdown")
+        #expect(headers["User-Agent"] == "codex_cli_rs" && headers["originator"] == "codex_cli_rs")
 
         let boundary = try #require(headers["Content-Type"]?.components(separatedBy: "multipart/form-data; boundary=").last)
-        let head = Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"recording.wav\"\r\nContent-Type: audio/wav\r\n\r\n".utf8)
+        let head = Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n".utf8)
         let tail = Data("\r\n--\(boundary)--\r\n".utf8)
         #expect(upload.body.starts(with: head) && upload.body.suffix(tail.count) == tail, "one part and nothing else")
         let recording = upload.body.dropFirst(head.count).dropLast(tail.count)
@@ -160,7 +160,7 @@ struct KeyboardChatGPTTranscriptionTests {
         #expect(sent.count == 2 && sent[0].body.count == sent[1].body.count && old != new)
         let (form, headers) = desk.openAI.read { ($0.tokenRequests.last ?? [:], $0.tokenHeaders.last ?? [:]) }
         #expect(form["client_id"] == "app_EMoamEEZ73f0CkXaXp7hrann" && form["grant_type"] == "refresh_token")
-        #expect(headers["User-Agent"]?.hasPrefix("FlowDown/") == true && headers["originator"] == "flowdown", "\(headers)")
+        #expect(headers["User-Agent"] == "codex_cli_rs" && headers["originator"] == "codex_cli_rs", "\(headers)")
     }
 
     /// It cannot be used for this, and nothing is sent with it.
@@ -211,6 +211,8 @@ struct KeyboardChatGPTTranscriptionTests {
         #expect(body["store"] as? Bool == false && body["max_output_tokens"] == nil && body["instructions"] is String)
         #expect(requests[1].url?.absoluteString == (isFormer ? "https://api.openai.com/v1/responses" : "https://chatgpt.com/backend-api/codex/responses"))
         #expect(requests[1].value(forHTTPHeaderField: "chatgpt-account-id") == (isFormer ? nil : "workspace-1"))
+        #expect(requests[1].value(forHTTPHeaderField: "User-Agent") == (isFormer ? nil : "codex_cli_rs"))
+        #expect(requests[1].value(forHTTPHeaderField: "originator") == (isFormer ? nil : "codex_cli_rs"))
         #expect((requests[1].value(forHTTPHeaderField: "openai-beta") != nil) == !isFormer)
         #expect(desk.openAI.read { $0.tokenRequests.first?["client_id"] } == (isFormer ? "oaiapp_1" : "app_EMoamEEZ73f0CkXaXp7hrann"))
     }

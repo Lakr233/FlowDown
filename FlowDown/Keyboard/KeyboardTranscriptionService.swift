@@ -121,21 +121,26 @@ final class KeyboardTranscriptionService: KeyboardTranscribing, @unchecked Senda
     /// ChatGPT finds the model and the language itself.
     private static func writeChatGPTBody(recording: URL, to file: URL) throws -> String {
         guard let filled = try KeyboardWAVRecorder.filledToOneSecond(recording) else {
-            return try writeFormBody(recording: recording, fields: [:], to: file)
+            return try writeFormBody(recording: recording, fields: [:], filename: "audio.wav", to: file)
         }
         // Has the name of `file`, so `KeyboardUploadCopy` finds it as well when it is left behind.
         let copy = file.appendingPathExtension("wav")
         defer { try? FileManager.default.removeItem(at: copy) }
         try filled.write(to: copy)
-        return try writeFormBody(recording: copy, fields: [:], to: file)
+        return try writeFormBody(recording: copy, fields: [:], filename: "audio.wav", to: file)
     }
 
-    private static func writeFormBody(recording: URL, fields: [String: String], to file: URL) throws -> String {
+    private static func writeFormBody(
+        recording: URL,
+        fields: [String: String],
+        filename: String = "recording.wav",
+        to file: URL,
+    ) throws -> String {
         let boundary = "FlowDown-\(UUID().uuidString)"
         let fields = fields.sorted { $0.key < $1.key }.map { name, value in
             "--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n"
         }.joined()
-        let head = fields + "--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"recording.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+        let head = fields + "--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\(filename)\"\r\nContent-Type: audio/wav\r\n\r\n"
         try write(head: head, recording: recording, tail: "\r\n--\(boundary)--\r\n", to: file) { $0 }
         return "multipart/form-data; boundary=\(boundary)"
     }
