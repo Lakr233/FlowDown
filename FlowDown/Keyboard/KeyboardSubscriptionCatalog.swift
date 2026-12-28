@@ -39,11 +39,6 @@ enum KeyboardSubscriptionProvider: String, CaseIterable, Sendable {
         }
     }
 
-    /// Has an API that turns a recording into text with the same sign-in.
-    var canTranscribe: Bool {
-        self == .chatGPT || self == .openRouter || self == .googleAIUltra
-    }
-
     var isRefreshingOAuth: Bool {
         switch self {
         case .claude, .chatGPT, .googleAIUltra, .kimiCode, .githubCopilot, .xai, .workBuddy, .trae, .raccoon:
@@ -151,6 +146,12 @@ enum KeyboardSubscriptionScanner {
         return files.sorted { ($0.creation, $0.objectId) < ($1.creation, $1.objectId) }
     }
 
+    /// The cloud models the person set up, with their keys.
+    static func cloudModels(in directory: URL? = AppGroup.sharedCloudModelsURL) -> [CloudModelFile] {
+        guard let directory, let entries = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return [] }
+        return entries.compactMap { try? CloudModelFile.decode(from: Data(contentsOf: directory.appendingPathComponent($0))) }
+    }
+
     /// Mirrors `SubscriptionModels.hostLabel(for:among:)` so multi-account labels match the main app.
     static func hostLabel(
         for account: ManagedModelFile,
@@ -209,283 +210,44 @@ enum KeyboardSubscriptionScanner {
     }
 }
 
-/// Internal auto-best-model execution plan resolved strictly from the chosen subscription account.
-/// Zero model IDs, temperatures, or reasoning controls are exposed in the keyboard UI.
-struct KeyboardExecutionPlan: Equatable, Sendable {
-    enum WireProtocol: Equatable, Sendable {
-        case googleInteractions
-        case anthropicMessages
-        case openAIResponses
-        case openAIChatCompletions
-        case traeUtilsChat
-    }
-
-    let provider: KeyboardSubscriptionProvider
-    let modelIdentifier: String
-    let wireProtocol: WireProtocol
-    let lowReasoningEffort: Bool
+/// How a service wants its requests written.
+enum KeyboardWireProtocol: Equatable, Sendable {
+    case googleInteractions
+    case anthropicMessages
+    case openAIResponses
+    case openAIChatCompletions
+    case traeUtilsChat
 }
 
 enum KeyboardModelRouter {
-    /// The model for the text actions: the fastest one of the account.
-    static func selectPlan(
-        for account: KeyboardSubscriptionAccount,
+    /// Goes by the model: GitHub Copilot and OpenCode have a format for each maker. The gateway of OpenCode Zen takes
+    /// the makers that are not named here as Chat Completions.
+    static func wireProtocol(
+        for model: ManagedModelFile.Model,
+        of provider: KeyboardSubscriptionProvider,
         hasKWWKCredentials: Bool = true,
-    ) -> KeyboardExecutionPlan {
-        let enabledModels = account.models.filter { $0.isEnabled && !$0.identifier.isEmpty }
-        let candidateModels = enabledModels.isEmpty ? account.models.filter { !$0.identifier.isEmpty } : enabledModels
-
-        switch account.provider {
-        case .googleAIUltra:
-            let modelID = pickPreferredModel(
-                in: candidateModels,
-                exactPriority: ["gemini-3.5-flash-lite", "gemini-4-carbon", "gemini-3.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-flash"],
-                substringPriority: ["flash-lite", "carbon", "flash"],
-                fallback: "gemini-3.5-flash-lite",
-            )
-            return KeyboardExecutionPlan(
-                provider: .googleAIUltra,
-                modelIdentifier: modelID,
-                wireProtocol: .googleInteractions,
-                lowReasoningEffort: Self.supportsGoogleThinkingLevel(modelID),
-            )
-
-        case .openRouter:
-            let modelID = pickFastTextModel(
-                in: candidateModels,
-                exactPriority: ["google/gemini-2.5-flash-lite", "google/gemini-2.5-flash", "anthropic/claude-haiku-4.5", "openai/gpt-5-nano", "openai/gpt-4.1-mini"],
-                fallback: "google/gemini-2.5-flash-lite",
-            )
-            return KeyboardExecutionPlan(
-                provider: .openRouter,
-                modelIdentifier: modelID,
-                wireProtocol: .openAIChatCompletions,
-                lowReasoningEffort: false,
-            )
-
-        case .claude:
-            let modelID = pickPreferredModel(
-                in: candidateModels,
-                exactPriority: ["claude-haiku-4-5", "claude-haiku-4-5-20251001", "claude-3-5-haiku-latest"],
-                substringPriority: ["haiku"],
-                fallback: "claude-haiku-4-5",
-            )
-            return KeyboardExecutionPlan(
-                provider: .claude,
-                modelIdentifier: modelID,
-                wireProtocol: .anthropicMessages,
-                lowReasoningEffort: false,
-            )
-
-        case .chatGPT:
-            let luna = ["gpt-6-luna", "gpt-5.6-luna"]
-            let modelID = if hasKWWKCredentials {
-                pickPreferredModel(
-                    in: candidateModels.filter { luna.contains($0.identifier.lowercased()) },
-                    exactPriority: luna,
-                    substringPriority: [],
-                    fallback: luna[0],
-                )
-            } else {
-                // Another device with a new sign-in may have changed the list.
-                pickPreferredModel(
-                    in: candidateModels,
-                    exactPriority: ["gpt-5.4-nano", "gpt-5.4-mini", "gpt-5-nano", "gpt-5-mini", "gpt-4.1-nano", "gpt-4.1-mini", "gpt-4o-mini"],
-                    substringPriority: ["nano", "mini"] + luna,
-                    fallback: "gpt-5-mini",
-                )
-            }
-            return KeyboardExecutionPlan(
-                provider: .chatGPT,
-                modelIdentifier: modelID,
-                wireProtocol: .openAIResponses,
-                lowReasoningEffort: Self.isOpenAIReasoningModel(modelID),
-            )
-
-        case .kimiCode:
-            let modelID = pickPreferredModel(
-                in: candidateModels,
-                exactPriority: ["k3.2-flash", "kimi-for-coding-highspeed", "kimi-for-coding"],
-                substringPriority: ["flash", "highspeed"],
-                fallback: "k3.2-flash",
-            )
-            return KeyboardExecutionPlan(
-                provider: .kimiCode,
-                modelIdentifier: modelID,
-                wireProtocol: hasKWWKCredentials ? .anthropicMessages : .openAIResponses,
-                lowReasoningEffort: hasKWWKCredentials,
-            )
-
-        case .githubCopilot:
-            let modelID = pickFastTextModel(
-                in: candidateModels,
-                exactPriority: ["gpt-4.1", "gpt-4o-mini", "gemini-4-carbon", "claude-haiku-4.5", "claude-haiku-5.5", "gemini-2.5-flash", "gpt-5-mini"],
-                fallback: candidateModels.first?.identifier ?? "gpt-4o-mini",
-            )
-            let wire: KeyboardExecutionPlan.WireProtocol = if modelID.lowercased().hasPrefix("claude") {
-                .anthropicMessages
-            } else if Self.isOpenAIReasoningModel(modelID) {
-                .openAIResponses
-            } else {
-                .openAIChatCompletions
-            }
-            return KeyboardExecutionPlan(
-                provider: .githubCopilot,
-                modelIdentifier: modelID,
-                wireProtocol: wire,
-                lowReasoningEffort: wire == .openAIResponses,
-            )
-
-        case .xai:
-            let modelID = pickFastTextModel(
-                in: candidateModels,
-                exactPriority: ["grok-4-fast-non-reasoning", "grok-3-mini-fast", "grok-3-mini", "grok-4-fast"],
-                fallback: candidateModels.first?.identifier ?? "grok-3-mini",
-            )
-            return KeyboardExecutionPlan(
-                provider: .xai,
-                modelIdentifier: modelID,
-                wireProtocol: .openAIChatCompletions,
-                lowReasoningEffort: false,
-            )
-
-        case .openCodeGo:
-            let picked = pickFastTextModelRecord(in: candidateModels)
-            let modelID = picked?.identifier ?? "glm-5.3"
-            let wire: KeyboardExecutionPlan.WireProtocol = picked?.wireFormat == "responses"
-                ? .openAIResponses
-                : .openAIChatCompletions
-            return KeyboardExecutionPlan(
-                provider: .openCodeGo,
-                modelIdentifier: modelID,
-                wireProtocol: wire,
-                lowReasoningEffort: false,
-            )
-
-        case .openCodeZen:
-            let modelID = pickFastTextModel(
-                in: candidateModels,
-                exactPriority: ["claude-haiku-4-5", "gemini-2.5-flash", "gpt-5-mini"],
-                fallback: candidateModels.first?.identifier ?? "claude-sonnet-5",
-            )
-            let wire: KeyboardExecutionPlan.WireProtocol = modelID.lowercased().hasPrefix("claude")
-                ? .anthropicMessages
-                : .openAIChatCompletions
-            return KeyboardExecutionPlan(
-                provider: .openCodeZen,
-                modelIdentifier: modelID,
-                wireProtocol: wire,
-                lowReasoningEffort: false,
-            )
-
-        case .zai:
-            let modelID = pickFastTextModel(
-                in: candidateModels,
-                exactPriority: ["glm-4.5-air", "glm-4.5-flash", "glm-4-flash", "glm-5.3"],
-                fallback: candidateModels.first?.identifier ?? "glm-5.3",
-            )
-            return KeyboardExecutionPlan(
-                provider: .zai,
-                modelIdentifier: modelID,
-                wireProtocol: .openAIChatCompletions,
-                lowReasoningEffort: false,
-            )
-
-        case .trae:
-            let modelID = pickFastTextModel(
-                in: candidateModels,
-                exactPriority: ["auto", "Doubao-Seed-2.1-Turbo", "DeepSeek-V4-Flash-Official", "Doubao-Seed-Evolving"],
-                fallback: candidateModels.first?.identifier ?? "auto",
-            )
-            return KeyboardExecutionPlan(
-                provider: .trae,
-                modelIdentifier: modelID,
-                wireProtocol: .traeUtilsChat,
-                lowReasoningEffort: false,
-            )
-
-        case .workBuddy, .raccoon:
-            let modelID = pickFastTextModel(
-                in: candidateModels,
-                exactPriority: [],
-                fallback: candidateModels.first?.identifier ?? "auto",
-            )
-            return KeyboardExecutionPlan(
-                provider: account.provider,
-                modelIdentifier: modelID,
-                wireProtocol: .openAIChatCompletions,
-                lowReasoningEffort: false,
-            )
-
-        case .fireworksNexus:
-            let modelID = pickFastTextModel(
-                in: candidateModels,
-                exactPriority: ["auto"],
-                fallback: candidateModels.first?.identifier ?? "auto",
-            )
-            let wire: KeyboardExecutionPlan.WireProtocol = modelID == "auto"
-                ? .anthropicMessages
-                : .openAIChatCompletions
-            return KeyboardExecutionPlan(
-                provider: .fireworksNexus,
-                modelIdentifier: modelID,
-                wireProtocol: wire,
-                lowReasoningEffort: false,
-            )
+    ) -> KeyboardWireProtocol {
+        let name = model.identifier.lowercased()
+        switch provider {
+        case .googleAIUltra: return .googleInteractions
+        case .claude: return .anthropicMessages
+        case .chatGPT: return .openAIResponses
+        case .kimiCode: return hasKWWKCredentials ? .anthropicMessages : .openAIResponses
+        case .githubCopilot, .openCodeZen:
+            if name.hasPrefix("claude") { return .anthropicMessages }
+            let usesResponses = isOpenAIReasoningModel(name) || ["grok-", "mai-", "muse-", "subq-"].contains(where: name.hasPrefix)
+            return usesResponses ? .openAIResponses : .openAIChatCompletions
+        case .openCodeGo: return model.wireFormat == "responses" ? .openAIResponses : .openAIChatCompletions
+        case .trae: return .traeUtilsChat
+        case .fireworksNexus: return name == "auto" ? .anthropicMessages : .openAIChatCompletions
+        case .openRouter, .xai, .zai, .workBuddy, .raccoon: return .openAIChatCompletions
         }
     }
 
-    private static func pickPreferredModel(
-        in models: [ManagedModelFile.Model],
-        exactPriority: [String],
-        substringPriority: [String],
-        fallback: String,
-    ) -> String {
-        for exact in exactPriority {
-            if let match = models.first(where: { $0.identifier.caseInsensitiveCompare(exact) == .orderedSame }) {
-                return match.identifier
-            }
-        }
-        for sub in substringPriority {
-            if let match = models.first(where: {
-                let lower = $0.identifier.lowercased()
-                return lower.contains(sub) && !isHeavyReasoningName(lower)
-            }) {
-                return match.identifier
-            }
-        }
-        return models.first?.identifier ?? fallback
-    }
-
-    private static func pickFastTextModel(
-        in models: [ManagedModelFile.Model],
-        exactPriority: [String],
-        fallback: String,
-    ) -> String {
-        for exact in exactPriority {
-            if let match = models.first(where: { $0.identifier.caseInsensitiveCompare(exact) == .orderedSame }) {
-                return match.identifier
-            }
-        }
-        return pickFastTextModelRecord(in: models)?.identifier ?? fallback
-    }
-
-    private static func pickFastTextModelRecord(in models: [ManagedModelFile.Model]) -> ManagedModelFile.Model? {
-        let fastTokens = ["flash-lite", "nano", "haiku", "flash", "mini", "air", "lite", "fast", "instant", "highspeed", "small"]
-        let nonMandatory = models.filter { $0.mandatoryReasoning != true }
-        let pool = nonMandatory.isEmpty ? models : nonMandatory
-        for token in fastTokens {
-            if let match = pool.first(where: {
-                let lower = $0.identifier.lowercased()
-                return lower.contains(token) && !isHeavyReasoningName(lower)
-            }) {
-                return match
-            }
-        }
-        if let light = pool.first(where: { !isHeavyReasoningName($0.identifier.lowercased()) }) {
-            return light
-        }
-        return pool.first ?? models.first
+    /// The least effort the model takes. Nil for a model that cannot be told.
+    static func openAIReasoningEffort(for modelID: String) -> String? {
+        guard isOpenAIReasoningModel(modelID) else { return nil }
+        return modelID.lowercased().contains("-pro") ? "medium" : "low"
     }
 
     static func isOpenAIReasoningModel(_ modelID: String) -> Bool {
@@ -527,10 +289,5 @@ enum KeyboardModelRouter {
             return "low"
         }
         return "minimal"
-    }
-
-    private static func isHeavyReasoningName(_ lower: String) -> Bool {
-        let heavyTokens = ["opus", "reasoner", "thinking", "-r1", "/r1", "o1-", "o3-", "deep-research"]
-        return heavyTokens.contains { lower.contains($0) }
     }
 }

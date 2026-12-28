@@ -92092,6 +92092,58 @@
           }
         }
       }
+    },
+    "FlowDown uses your microphone for dictation. Audio is processed by the system, and is sent to another service only when you choose one." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDown uses your microphone for dictation. Audio is processed by the system, and is sent to another service only when you choose one."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDown verwendet dein Mikrofon zum Diktieren. Die Audiodaten werden vom System verarbeitet und nur dann an einen anderen Dienst gesendet, wenn du einen auswählst."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDown usa el micrófono para el dictado. El sistema procesa el audio, que solo se envía a otro servicio si eliges uno."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDown utilise votre micro pour la dictée. L’audio est traité par le système et n’est envoyé à un autre service que si vous en choisissez un."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDownは音声入力のためにマイクを使用します。音声はシステムで処理され、ほかのサービスを選択した場合にのみ、そのサービスに送信されます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDown은 받아쓰기에 마이크를 사용합니다. 오디오는 시스템에서 처리되며, 다른 서비스를 선택한 경우에만 해당 서비스로 전송됩니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "浮望需要使用麦克风进行听写。语音由系统处理，仅在你选择其他服务时，才会发送至该服务商。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "浮望需要使用麥克風進行聽寫。語音由系統處理，僅在你選擇其他服務時，才會傳送至該服務商。"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

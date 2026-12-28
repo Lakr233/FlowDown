@@ -1,4 +1,5 @@
 import Foundation
+import Storage
 
 enum KeyboardTranscriptionChoice: Equatable, Sendable {
     case systemVoice
@@ -7,43 +8,64 @@ enum KeyboardTranscriptionChoice: Equatable, Sendable {
     case signedOut
 }
 
+/// A model for Tidy and Translate.
+enum KeyboardTextModel: Equatable, Sendable {
+    case apple
+    case subscription(ManagedModelFile.Model, KeyboardSubscriptionAccount)
+    case cloud(CloudModelFile)
+
+    /// The id the model has everywhere in FlowDown. For a subscription as `SubscriptionModelID` makes it.
+    var id: String {
+        switch self {
+        case .apple: KeyboardAppleModel.identifier
+        case let .subscription(model, account): "fdmm.\(account.accountID).\(model.identifier)"
+        case let .cloud(model): model.objectId
+        }
+    }
+}
+
 /// Who transcribes and who handles Tidy and Translate, as chosen in Settings > Extensions > Keyboard.
 enum KeyboardServiceSelection {
     static func transcription(
         among accounts: [KeyboardSubscriptionAccount],
         in defaults: UserDefaults? = AppGroup.sharedDefaults,
     ) -> KeyboardTranscriptionChoice {
-        guard let id = KeyboardPreferences.transcriptionAccountID(in: defaults) else { return .systemVoice }
-        guard let account = accounts.first(where: { $0.accountID.caseInsensitiveCompare(id) == .orderedSame }) else { return .signedOut }
-        guard account.provider.canTranscribe,
-              KeyboardPreferences.hasAccepted(account.provider, for: .speech, in: defaults)
+        guard let id = KeyboardPreferences.transcriptionAccountID(in: defaults),
+              KeyboardPreferences.hasAccepted(KeyboardSubscriptionProvider.chatGPT.rawValue, for: .speech, in: defaults)
         else { return .systemVoice }
+        guard let account = accounts.first(where: { $0.accountID.caseInsensitiveCompare(id) == .orderedSame }) else { return .signedOut }
+        guard account.provider == .chatGPT else { return .systemVoice }
         return account.isFormerChatGPTSignIn ? .signedOut : .account(account)
     }
 
-    /// The chosen account whether or not the person agreed to send text to it.
-    static func chosenTextActionAccount(
+    /// Nil when nothing was chosen or the chosen model is gone. No other cloud model ever takes its place.
+    static func chosenTextModel(
         among accounts: [KeyboardSubscriptionAccount],
+        cloudModels: [CloudModelFile],
         in defaults: UserDefaults? = AppGroup.sharedDefaults,
-    ) -> KeyboardSubscriptionAccount? {
-        switch KeyboardPreferences.textActionAccount(in: defaults) {
-        case .automatic: accounts.first
-        case .none: nil
-        case let .account(id): accounts.first { $0.accountID.caseInsensitiveCompare(id) == .orderedSame }
+    ) -> KeyboardTextModel? {
+        guard let id = KeyboardPreferences.textModelID(in: defaults) else { return nil }
+        let subscriptions = accounts.lazy.flatMap { account in
+            account.models.lazy.filter(\.isEnabled).map { KeyboardTextModel.subscription($0, account) }
         }
+        return subscriptions.first { $0.id.caseInsensitiveCompare(id) == .orderedSame }
+            ?? cloudModels.first { $0.objectId == id }.map(KeyboardTextModel.cloud)
     }
 
-    static func textActionAccount(
-        among accounts: [KeyboardSubscriptionAccount],
-        in defaults: UserDefaults? = AppGroup.sharedDefaults,
-    ) -> KeyboardSubscriptionAccount? {
-        chosenTextActionAccount(among: accounts, in: defaults).flatMap {
-            KeyboardPreferences.hasAccepted($0.provider, for: .text, in: defaults) ? $0 : nil
-        }
+    /// The chosen model, or else Apple Intelligence where there is one. Reads files and the Keychain and asks the
+    /// system, so it stays off the main thread.
+    static func textModel() async -> KeyboardTextModel? {
+        await Task.detached(priority: .userInitiated) {
+            if let chosen = chosenTextModel(among: KeyboardSubscriptionScanner.scanAccounts().accounts, cloudModels: KeyboardSubscriptionScanner.cloudModels()) {
+                return chosen
+            }
+            guard AppGroup.readBool(from: AppGroup.sharedAppleIntelligenceEnabledURL, default: true) else { return nil }
+            return KeyboardAppleModel.isAvailable ? .apple : nil
+        }.value
     }
 }
 
-/// Turns a recording into text with the chosen service, in the keyboard and in FlowDown alike.
+/// Turns a recording into text with System Voice or ChatGPT, in the keyboard and in FlowDown alike.
 struct KeyboardRecordingTranscriber: Sendable {
     var systemVoice: any KeyboardSystemTranscribing = SystemSpeechFileTranscriber()
     var service: any KeyboardTranscribing = KeyboardTranscriptionService()

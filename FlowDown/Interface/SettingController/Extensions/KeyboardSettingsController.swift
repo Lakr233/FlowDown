@@ -23,7 +23,7 @@
             deinit { speechReadinessTask?.cancel() }
 
             init() {
-                super.init(title: "Keyboard")
+                super.init(title: "FlowDown Keyboard")
             }
 
             override func viewDidLoad() {
@@ -49,18 +49,12 @@
 
             override func viewWillAppear(_ animated: Bool) {
                 super.viewWillAppear(animated)
-                KeyboardPreferences.migrateFormerSelection(accounts: signedInAccounts().map { ($0.accountID, $0.provider) })
                 refresh()
                 // The download goes on when this page is closed.
                 Task { [weak self] in
                     await SystemSpeechFileTranscriber().prepare(SystemSpeechLanguages.candidates)
                     self?.refreshSpeechReadiness()
                 }
-            }
-
-            override func viewDidAppear(_ animated: Bool) {
-                super.viewDidAppear(animated)
-                confirmPendingServices()
             }
 
             private func refresh() {
@@ -116,7 +110,7 @@
                     icon: "sparkles",
                     title: "Model",
                     description: "Used when you tap Tidy or Translate.",
-                    value: KeyboardServiceSelection.textActionAccount(among: accounts)?.displayName ?? String(localized: "None"),
+                    value: textModelID().map(ModelManager.shared.modelName) ?? String(localized: "None"),
                     menu: { [weak self] _ in self?.textActionMenu() ?? [] },
                 )
             }
@@ -136,7 +130,7 @@
                 }
             }
 
-            /// System Voice, ChatGPT, OpenRouter, then the others in the order of the accounts.
+            /// System Voice, then ChatGPT with each of its accounts.
             func speechMenu() -> [UIMenuElement] {
                 let accounts = signedInAccounts()
                 let selection = KeyboardServiceSelection.transcription(among: accounts)
@@ -144,20 +138,23 @@
                     KeyboardPreferences.setTranscriptionAccountID(nil)
                     self?.refreshUI()
                 }
-                let others = accounts.filter { $0.provider.canTranscribe && $0.provider != .chatGPT }
-                let services = chatGPTAccounts(among: accounts) + others.filter { $0.provider == .openRouter } + others.filter { $0.provider != .openRouter }
-                let actions = services.map { account in
-                    accountAction(account, isSelected: selection == .account(account)) { [weak self] in
-                        if account.provider == .chatGPT, selection == .account(account) {
+                let actions = chatGPTAccounts(among: accounts).map { account in
+                    UIAction(
+                        title: account.displayName,
+                        subtitle: account.displayName == account.provider.title ? account.accountLabel.nilIfEmpty : nil,
+                        image: UIImage(systemName: "sparkles"),
+                        state: selection == .account(account) ? .on : .off,
+                    ) { [weak self] _ in
+                        if selection == .account(account) {
                             self?.signInAgainIfOver(account)
                         } else if accounts.contains(account), !account.isFormerChatGPTSignIn {
-                            self?.confirm(account, for: .speech) { KeyboardPreferences.setTranscriptionAccountID(account.accountID) }
+                            self?.askForChatGPT { self?.transcribe(with: account.accountID) }
                         } else {
                             self?.signInToChatGPT(accountID: account.accountID.nilIfEmpty)
                         }
                     }
                 }
-                return [inlineMenu([system] + actions), inlineMenu([manageSubscriptionsAction()])]
+                return [inlineMenu([system] + actions)]
             }
 
             /// ChatGPT can always be chosen: signed out here, or for somebody without an account, that signs in first.
@@ -171,29 +168,38 @@
                 }
             }
 
-            private func textActionMenu() -> [UIMenuElement] {
-                let accounts = signedInAccounts()
-                let selected = KeyboardServiceSelection.textActionAccount(among: accounts)
-                let services = accounts.map { account in
-                    accountAction(account, isSelected: account == selected) { [weak self] in
-                        self?.confirm(account, for: .text) { KeyboardPreferences.setTextActionAccount(.account(account.accountID)) }
-                    }
+            /// The models of the chat's menu that the keyboard can use.
+            func textActionMenu() -> [UIMenuElement] {
+                let models = ModelManager.shared.buildModelSelectionMenu(currentSelection: textModelID(), presenter: self, forKeyboard: true) { [weak self] id in
+                    self?.chooseTextModel(id)
                 }
-                return [inlineMenu(services), inlineMenu([manageSubscriptionsAction()])]
+                let manage = menuAction("Manage Existing Subscriptions", icon: "person.crop.circle") { [weak self] in
+                    self?.navigationController?.pushViewController(SettingController.SettingContent.ModelController(), animated: true)
+                }
+                return models + [inlineMenu([manage])]
             }
 
-            private func accountAction(_ account: KeyboardSubscriptionAccount, isSelected: Bool, handler: @escaping () -> Void) -> UIAction {
-                UIAction(
-                    title: account.displayName,
-                    subtitle: account.displayName == account.provider.title ? account.accountLabel.nilIfEmpty : nil,
-                    image: UIImage(systemName: "sparkles"),
-                    state: isSelected ? .on : .off,
-                ) { _ in handler() }
+            /// What the keyboard uses, as `KeyboardServiceSelection.textModel()` finds it there.
+            private func textModelID() -> ModelManager.ModelIdentifier? {
+                let cloudModels = ModelManager.shared.cloudModels.value.map { CloudModelFile(cloudModel: $0) }
+                if let chosen = KeyboardServiceSelection.chosenTextModel(among: signedInAccounts(), cloudModels: cloudModels) { return chosen.id }
+                let isAppleAvailable = ModelManager.shared.appleIntelligenceEnabled && PrivateCloudComputeCenter.shared.isOnDeviceModelAvailable
+                return isAppleAvailable ? KeyboardTextModel.apple.id : nil
             }
 
-            private func manageSubscriptionsAction() -> UIAction {
-                menuAction("Manage Existing Subscriptions", icon: "person.crop.circle") { [weak self] in
-                    self?.openSubscriptionsManagement()
+            /// Apple Intelligence stays on the device. Everything else is asked about once per service.
+            func chooseTextModel(_ id: ModelManager.ModelIdentifier) {
+                let choose = { [weak self] in
+                    KeyboardPreferences.setTextModelID(id)
+                    self?.refreshUI()
+                }
+                guard let model = ModelManager.shared.cloudModel(identifier: id) else { return choose() }
+                let provider = model.subscriptionProvider
+                let name = provider?.title ?? model.inferenceHost.nilIfEmpty ?? model.modelDisplayName
+                let service = provider?.rawValue ?? name
+                ask(service, named: name, for: .text) {
+                    KeyboardPreferences.accept(service, for: .text)
+                    choose()
                 }
             }
 
@@ -246,32 +252,22 @@
                 return KeyboardSubscriptionScanner.accounts(for: signedIn, isFormerChatGPTSignIn: sessions.isFormerChatGPTSignIn)
             }
 
-            /// A service that was chosen before, or by default, waits here for the person to agree. People who do not
-            /// use the keyboard are not asked.
-            private func confirmPendingServices() {
-                guard KeyboardSetupStatus.current().isKeyboardAdded, view.window != nil, presentedViewController == nil else { return }
-                let accounts = signedInAccounts()
-                if let id = KeyboardPreferences.transcriptionAccountID(),
-                   let account = accounts.first(where: { $0.accountID.caseInsensitiveCompare(id) == .orderedSame }),
-                   account.provider.canTranscribe, !KeyboardPreferences.hasAccepted(account.provider, for: .speech)
-                {
-                    confirm(account, for: .speech, onCancel: { KeyboardPreferences.setTranscriptionAccountID(nil) }) {}
-                } else if let account = KeyboardServiceSelection.chosenTextActionAccount(among: accounts),
-                          !KeyboardPreferences.hasAccepted(account.provider, for: .text)
-                {
-                    confirm(account, for: .text, onCancel: { KeyboardPreferences.setTextActionAccount(.none) }) {}
-                }
+            private func askForChatGPT(onContinue: @escaping () -> Void) {
+                ask(KeyboardSubscriptionProvider.chatGPT.rawValue, named: KeyboardSubscriptionProvider.chatGPT.title, for: .speech, onContinue: onContinue)
+            }
+
+            private func transcribe(with accountID: String) {
+                KeyboardPreferences.accept(KeyboardSubscriptionProvider.chatGPT.rawValue, for: .speech)
+                KeyboardPreferences.setTranscriptionAccountID(accountID)
+                refreshUI()
             }
 
             /// Nothing changes, the consent included, unless the sign-in succeeds. An older one is replaced by it.
             private func signInToChatGPT(accountID: String?) {
-                ask(.chatGPT, for: .speech) {
+                askForChatGPT {
                     Task { @MainActor [weak self] in
                         guard let self, let signedIn = await SubscriptionAccountSource.shared.signIn(to: .chatGPT, accountID: accountID, from: self) else { return }
-                        KeyboardPreferences.accept(.chatGPT, for: .speech)
-                        KeyboardPreferences.setTranscriptionAccountID(signedIn.accountID)
-                        refreshUI()
-                        confirmPendingServices()
+                        transcribe(with: signedIn.accountID)
                     }
                 }
             }
@@ -291,57 +287,28 @@
                 }
             }
 
-            /// Asks once per service and purpose, then runs `choose`.
-            private func confirm(
-                _ account: KeyboardSubscriptionAccount,
-                for purpose: KeyboardPreferences.Purpose,
-                onCancel: @escaping () -> Void = {},
-                choose: @escaping () -> Void,
-            ) {
-                let finish: (@escaping () -> Void) -> Void = { [weak self] change in
-                    change()
-                    self?.refreshUI()
-                    self?.confirmPendingServices()
-                }
-                ask(account.provider, for: purpose, onCancel: { finish(onCancel) }) {
-                    finish {
-                        KeyboardPreferences.accept(account.provider, for: purpose)
-                        choose()
-                    }
-                }
-            }
-
-            /// Runs `onContinue` at once for a service the person agreed to before.
+            /// Asks once per service and purpose. Runs `onContinue` at once for a service the person agreed to before.
             private func ask(
-                _ provider: KeyboardSubscriptionProvider,
+                _ service: String,
+                named name: String,
                 for purpose: KeyboardPreferences.Purpose,
-                onCancel: @escaping () -> Void = {},
                 onContinue: @escaping () -> Void,
             ) {
-                guard !KeyboardPreferences.hasAccepted(provider, for: purpose) else { return onContinue() }
-                let service = provider.title
+                guard !KeyboardPreferences.hasAccepted(service, for: purpose) else { return onContinue() }
                 let alert = AlertViewController(
-                    title: purpose == .speech ? "Send Recordings to \(service)" : "Send Text to \(service)",
+                    title: purpose == .speech ? "Send Recordings to \(name)" : "Send Text to \(name)",
                     message: purpose == .speech
-                        ? "After you finish speaking, your recording is sent to \(service) to be turned into text. You can switch back to System Voice at any time."
-                        : "When you tap Tidy or Translate, that text is sent to \(service).",
+                        ? "After you finish speaking, your recording is sent to \(name) to be turned into text. You can switch back to System Voice at any time."
+                        : "When you tap Tidy or Translate, that text is sent to \(name).",
                 ) { context in
                     context.addAction(title: "Cancel") {
-                        context.dispose { onCancel() }
+                        context.dispose {}
                     }
                     context.addAction(title: "Continue", attribute: .accent) {
                         context.dispose { onContinue() }
                     }
                 }
                 presentOnTop(alert, animated: true)
-            }
-
-            private func openSubscriptionsManagement() {
-                if let settings = FlowDownLinkRouter.existingSettingController(from: self) {
-                    settings.navigate(to: .modelManagement, animated: true)
-                } else {
-                    navigationController?.pushViewController(SettingController.SettingContent.ModelController(), animated: true)
-                }
             }
         }
     }

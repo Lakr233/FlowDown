@@ -16,6 +16,7 @@ enum AppGroup {
     static var sharedKeyboardDirectoryURL: URL? { path("Keyboard") }
     static var sharedAdditionalPromptURL: URL? { path("Prompts", "Additional.txt") }
     static var sharedPrivateCloudComputeEnabledURL: URL? { path("Models", "PrivateCloudComputeEnabled.txt") }
+    static var sharedAppleIntelligenceEnabledURL: URL? { path("Models", "AppleIntelligenceEnabled.txt") }
     static var sharedStructuredTranslationEnabledURL: URL? { path("Translation", "StructuredTranslationEnabled.txt") }
 
     static let subscriptionStateDidChangeNotification = "wiki.qaq.flowdown.subscription.stateDidChange"

@@ -1,9 +1,11 @@
 import AVFAudio
-import CryptoKit
+import ChatClientKit
 @testable import FlowDown
 import Foundation
+import KWWKAI
 import os
 import Speech
+import Storage
 import Testing
 
 /// Answers requests with `answers`, one after another, and remembers what it got.
@@ -45,225 +47,6 @@ private func jsonObject(_ data: Data) throws -> [String: Any] {
     try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
 }
 
-// MARK: - Transcription
-
-@Suite(.serialized)
-struct KeyboardTranscriptionServiceTests {
-    typealias Answer = Result<String, KeyboardServiceFailure>
-
-    /// A signed-in account, a recording, and the folder for request bodies.
-    private final class Session {
-        let account: KeyboardSubscriptionAccount
-        let credentials = KeyboardMemoryCredentialStore()
-        let signIn: FakeServer
-        let recording: Data
-        private let directory = FileManager.default.temporaryDirectory.appendingPathComponent("fd-kb-transcription-\(UUID().uuidString)", isDirectory: true)
-        private var recordingURL: URL { directory.appendingPathComponent("recovery.wav") }
-        private var uploadDirectory: URL { directory.appendingPathComponent("uploads", isDirectory: true) }
-
-        init(_ provider: KeyboardSubscriptionProvider, signIn: FakeServer = FakeServer()) throws {
-            account = makeSampleAccount(provider: provider)
-            self.signIn = signIn
-            // Longer than several pieces, and no multiple of three.
-            recording = Data((0 ..< 500_002).map { UInt8(truncatingIfNeeded: $0 &* 31 >> 3) })
-            try FileManager.default.createDirectory(at: directory.appendingPathComponent("uploads"), withIntermediateDirectories: true)
-            try recording.write(to: directory.appendingPathComponent("recovery.wav"))
-            let key = P256.Signing.PrivateKey()
-            let publicKey = key.publicKey.rawRepresentation
-            try credentials.save(
-                makeSampleStoredCredential(provider: provider.rawValue, access: "old-token", refresh: provider.isRefreshingOAuth ? "refresh" : nil, kwwkExtras: [
-                    "clientId": .string("client"),
-                    "clientSecret": .string("secret"),
-                    "dpopKey": .object([
-                        "kty": .string("EC"),
-                        "crv": .string("P-256"),
-                        "x": .string(KeyboardCredentialManager.base64URLEncode(publicKey.prefix(32))),
-                        "y": .string(KeyboardCredentialManager.base64URLEncode(publicKey.suffix(32))),
-                        "d": .string(KeyboardCredentialManager.base64URLEncode(key.rawRepresentation)),
-                    ]),
-                ]),
-                for: account.accountID,
-            )
-        }
-
-        deinit { try? FileManager.default.removeItem(at: directory) }
-
-        /// Whatever happens, the recording stays as it is and no request body is left behind.
-        func transcribe(with server: FakeServer, timeout: TimeInterval = 10) async throws -> Answer {
-            let signIn = signIn
-            let service = KeyboardTranscriptionService(
-                credentialManager: KeyboardCredentialManager(
-                    store: credentials,
-                    lockDirectory: nil,
-                    httpExecutor: { try await signIn.answer($0) },
-                    onStatePersisted: {},
-                ),
-                timeoutSeconds: timeout,
-                temporaryDirectory: uploadDirectory,
-                uploader: { try await server.answer($0, body: Data(contentsOf: $1)) },
-            )
-            let answer = await service.transcribe(recordingURL, using: account)
-            #expect(try Data(contentsOf: recordingURL) == recording)
-            #expect(try FileManager.default.contentsOfDirectory(atPath: uploadDirectory.path).isEmpty)
-            return answer
-        }
-
-        func removeRecording() throws { try FileManager.default.removeItem(at: recordingURL) }
-    }
-
-    private static let services = [KeyboardSubscriptionProvider.openRouter, .googleAIUltra]
-
-    /// How `provider` answers with `text`.
-    private static func answer(_ text: String, from provider: KeyboardSubscriptionProvider) throws -> FakeServer.Answer {
-        func json(_ object: Any) throws -> String {
-            try String(decoding: JSONSerialization.data(withJSONObject: object), as: UTF8.self)
-        }
-        guard provider == .googleAIUltra else { return try .status(200, json(["text": text])) }
-        let delta = try json(["event_type": "content.delta", "delta": ["type": "text", "text": text]] as [String: Any])
-        let end = #"{"event_type":"interaction.completed","interaction":{"status":"completed"}}"#
-        return .status(200, "event: content.delta\ndata: \(delta)\n\nevent: interaction.completed\ndata: \(end)\n\n")
-    }
-
-    @Test
-    func `OpenRouter gets the recording as a form`() async throws {
-        let session = try Session(.openRouter)
-        let server = try FakeServer(Self.answer("Hello", from: .openRouter))
-        #expect(try await session.transcribe(with: server) == .success("Hello"))
-
-        let request = try #require(server.requests.first)
-        #expect(server.requests.count == 1)
-        #expect(request.httpMethod == "POST")
-        #expect(request.url?.absoluteString == "https://openrouter.ai/api/v1/audio/transcriptions")
-        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer old-token")
-        #expect(request.value(forHTTPHeaderField: "X-OpenRouter-Title") == "FlowDown")
-        let contentType = try #require(request.value(forHTTPHeaderField: "Content-Type"))
-        #expect(contentType.hasPrefix("multipart/form-data; boundary="))
-        let boundary = try #require(contentType.components(separatedBy: "boundary=").last)
-
-        // Every part is "--boundary", a head, an empty line, the content, and a line break.
-        let body = server.bodies[0]
-        let end = Data("--\(boundary)--\r\n".utf8)
-        #expect(body.suffix(end.count) == end)
-        let delimiter = Data("--\(boundary)\r\n".utf8)
-        var parts: [(head: String, content: Data)] = []
-        var rest = body.dropLast(end.count)
-        while let start = rest.range(of: delimiter, options: .backwards) {
-            let part = rest[start.upperBound...]
-            let emptyLine = try #require(part.range(of: Data("\r\n\r\n".utf8)))
-            #expect(part.suffix(2) == Data("\r\n".utf8))
-            parts.insert((String(decoding: part[..<emptyLine.lowerBound], as: UTF8.self), Data(part[emptyLine.upperBound...].dropLast(2))), at: 0)
-            rest = rest[..<start.lowerBound]
-        }
-        #expect(rest.isEmpty)
-        // Nothing else, so no language either.
-        #expect(parts.count == 3)
-        func content(of name: String) -> Data? { parts.first { $0.head.contains("name=\"\(name)\"") }?.content }
-        #expect(content(of: "model") == Data("openai/gpt-transcribe".utf8))
-        #expect(content(of: "response_format") == Data("json".utf8))
-        #expect(content(of: "file") == session.recording)
-        #expect(parts.contains { $0.head.contains("filename=\"recording.wav\"") && $0.head.contains("Content-Type: audio/wav") })
-    }
-
-    @Test
-    func `Google gets the recording as Base64 with the verbatim instructions`() async throws {
-        let session = try Session(.googleAIUltra)
-        let server = try FakeServer(Self.answer("Hello", from: .googleAIUltra))
-        #expect(try await session.transcribe(with: server) == .success("Hello"))
-
-        let request = try #require(server.requests.first)
-        #expect(request.httpMethod == "POST")
-        #expect(request.url?.absoluteString == "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota")
-        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer old-token")
-        #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/json")
-
-        let body = try jsonObject(server.bodies[0])
-        #expect(body["system_instruction"] as? String == "Transcribe the audio verbatim in the language or languages spoken. Keep every word, including mixed languages. Add punctuation only. Do not translate, summarize, rephrase, or answer. Output only the transcript. If there is no speech, output nothing.")
-        #expect((body["model"] as? String)?.hasPrefix("gemini-") == true)
-        #expect(body["store"] as? Bool == false)
-        let input = try #require(body["input"] as? [[String: Any]])
-        let content = try #require(input.first?["content"] as? [[String: Any]])
-        #expect(input.count == 1 && content.count == 1)
-        #expect(content[0]["type"] as? String == "audio")
-        #expect(content[0]["mime_type"] as? String == "audio/wav")
-        #expect(try Data(base64Encoded: #require(content[0]["data"] as? String)) == session.recording)
-    }
-
-    @Test(arguments: services)
-    func `The words stay as they are`(provider: KeyboardSubscriptionProvider) async throws {
-        let server = try FakeServer(Self.answer(" \num,  so \"3 PM\" , 你好。\nBye .\n", from: provider))
-        #expect(try await Session(provider).transcribe(with: server) == .success("um,  so \"3 PM\" , 你好。\nBye ."))
-    }
-
-    @Test(arguments: services, ["", " \n", ".", "。", "…"])
-    func `Silence is not a text`(provider: KeyboardSubscriptionProvider, text: String) async throws {
-        let server = try FakeServer(Self.answer(text, from: provider))
-        #expect(try await Session(provider).transcribe(with: server) == .failure(.nothingHeard))
-    }
-
-    @Test(arguments: services, [
-        (402, .usageLimit), (429, .usageLimit), (403, .failed), (500, .failed), (504, .timedOut),
-    ] as [(Int, KeyboardServiceFailure)])
-    func `An error status says what is wrong`(provider: KeyboardSubscriptionProvider, answer: (status: Int, failure: KeyboardServiceFailure)) async throws {
-        let session = try Session(provider)
-        let server = FakeServer(.status(answer.status, "{}"))
-        #expect(try await session.transcribe(with: server) == .failure(answer.failure))
-        #expect(server.requests.count == 1)
-        #expect(session.signIn.requests.isEmpty)
-    }
-
-    @Test
-    func `An answer without a transcript is a failure, not silence`() async throws {
-        #expect(try await Session(.openRouter).transcribe(with: FakeServer(.status(200, "<html></html>"))) == .failure(.failed))
-        #expect(try await Session(.openRouter).transcribe(with: FakeServer(.status(200, #"{"error":{"code":402,"message":"Insufficient credits"}}"#))) == .failure(.usageLimit))
-    }
-
-    /// Silence deletes the recording, so it must not be taken for one.
-    @Test
-    func `An unreadable answer from Google is a failure, not silence`() async throws {
-        #expect(try await Session(.googleAIUltra).transcribe(with: FakeServer(.status(200, "<html></html>"))) == .failure(.failed))
-    }
-
-    @Test(arguments: services)
-    func `Offline and too slow are told apart`(provider: KeyboardSubscriptionProvider) async throws {
-        #expect(try await Session(provider).transcribe(with: FakeServer(.error(.notConnectedToInternet))) == .failure(.offline))
-        #expect(try await Session(provider).transcribe(with: FakeServer(.error(.timedOut))) == .failure(.timedOut))
-        #expect(try await Session(provider).transcribe(with: FakeServer(.never), timeout: 0.3) == .failure(.timedOut))
-    }
-
-    @Test
-    func `A rejected sign-in is renewed once`() async throws {
-        let renewal = #"{"access_token":"new-token","expires_in":3600}"#
-
-        let renewed = try Session(.googleAIUltra, signIn: FakeServer(.status(200, renewal)))
-        let server = try FakeServer(.status(401, "{}"), Self.answer("Hello", from: .googleAIUltra))
-        #expect(try await renewed.transcribe(with: server) == .success("Hello"))
-        #expect(renewed.signIn.requests.count == 1)
-        #expect(server.requests.map { $0.value(forHTTPHeaderField: "Authorization") } == ["Bearer old-token", "Bearer new-token"])
-        #expect(server.bodies[0] == server.bodies[1])
-
-        let rejected = try Session(.googleAIUltra, signIn: FakeServer(.status(200, renewal)))
-        let strictServer = FakeServer(.status(401, "{}"), .status(401, "{}"))
-        #expect(try await rejected.transcribe(with: strictServer) == .failure(.signInExpired))
-        #expect(rejected.signIn.requests.count == 1)
-        #expect(strictServer.requests.count == 2)
-
-        // The token of OpenRouter cannot be renewed.
-        let openRouter = try Session(.openRouter)
-        let openRouterServer = FakeServer(.status(401, "{}"))
-        #expect(try await openRouter.transcribe(with: openRouterServer) == .failure(.signInExpired))
-        #expect(openRouterServer.requests.count == 1)
-    }
-
-    @Test
-    func `Without a sign-in nothing is sent`() async throws {
-        let session = try Session(.openRouter)
-        session.credentials.removeCredential(for: session.account.accountID)
-        let server = FakeServer()
-        #expect(try await session.transcribe(with: server) == .failure(.signInExpired))
-        #expect(server.requests.isEmpty)
-    }
-}
-
 // MARK: - Text actions
 
 @Suite(.serialized)
@@ -276,7 +59,7 @@ struct KeyboardTextActionServiceTests {
             credentialManager: KeyboardCredentialManager(store: store, lockDirectory: nil),
             httpExecutor: { try await server.answer($0) },
         )
-        return await service.edit(text, instructions: instructions, account: account)
+        return await service.edit(text, instructions: instructions, model: makeSampleTextModel(account))
     }
 
     @Test
@@ -353,13 +136,129 @@ struct KeyboardTextActionServiceTests {
     }
 }
 
+// MARK: - Request formats
+
+struct KeyboardModelFormatTests {
+    /// What the app's own catalogue says about every model, but Trae, whose format the app has in code.
+    @Test(arguments: KeyboardSubscriptionProvider.allCases.filter { $0 != .trae })
+    func `Every model is asked in the format the app uses`(provider: KeyboardSubscriptionProvider) throws {
+        let wires: [String: KeyboardWireProtocol] = [
+            "anthropic-messages": .anthropicMessages, "openai-responses": .openAIResponses, "chatgpt-codex": .openAIResponses,
+            "openai-completions": .openAIChatCompletions, GoogleInteractionsProvider.apiName: .googleInteractions,
+        ]
+        // These two gateways take each of their models as Chat Completions as well.
+        let isTranslated = provider == .openCodeZen || provider == .fireworksNexus
+        let appProvider = try #require(SubscriptionProvider(rawValue: provider.rawValue))
+        let storeID = KWWKSubscriptionCatalog.storeID(for: appProvider, region: .global) ?? provider.rawValue
+        for bundled in KWWKSubscriptionCatalog.bundledModels(for: appProvider, storeID: storeID) {
+            // The app writes the format of these into the account.
+            if provider == .openCodeGo { continue }
+            let model = KWWKSubscriptionCatalog.kwwkModel(identifier: bundled.id, provider: appProvider, region: .global, providerScope: "test")
+            let wire = KeyboardModelRouter.wireProtocol(for: makeSampleModel(bundled.id), of: provider)
+            #expect(wire == wires[model.api] || (isTranslated && wire == .openAIChatCompletions), "\(bundled.id): \(model.api)")
+            if wire == .openAIResponses || provider == .openRouter, let effort = KeyboardModelRouter.openAIReasoningEffort(for: bundled.id), let level = model.thinkingLevelMap?[effort] {
+                #expect(level == effort, "\(bundled.id) does not take \(effort)")
+            }
+        }
+    }
+
+    @Test
+    func `OpenCode Go goes by what the app wrote into the account`() {
+        var model = makeSampleModel("gpt-6")
+        #expect(KeyboardModelRouter.wireProtocol(for: model, of: .openCodeGo) == .openAIChatCompletions)
+        model.wireFormat = "responses"
+        #expect(KeyboardModelRouter.wireProtocol(for: model, of: .openCodeGo) == .openAIResponses)
+    }
+
+    @Test
+    func `OpenRouter is told to think less for models that always think`() throws {
+        func reasoning(_ model: String) throws -> [String: String]? {
+            let account = makeSampleAccount(provider: .openRouter, models: [makeSampleModel(model)])
+            let request = try makeSampleRequest(account: account, credential: makeSampleStoredCredential(provider: "openrouter"))
+            return try jsonObject(#require(request.httpBody))["reasoning"] as? [String: String]
+        }
+        #expect(try reasoning("openai/gpt-6") == ["effort": "low"])
+        #expect(try reasoning("openai/gpt-5.5-pro") == ["effort": "medium"])
+        #expect(try reasoning("anthropic/claude-haiku-4.5") == nil)
+    }
+}
+
+// MARK: - A model of the person's own
+
+struct KeyboardOwnModelTests {
+    private func model(
+        _ format: CloudModel.ResponseFormat = .chatCompletions,
+        endpoint: String = "http://192.168.1.2:8080/v1/chat/completions",
+        bodyFields: String = "",
+        capabilities: Set<ModelCapabilities> = [],
+    ) -> CloudModelFile {
+        CloudModelFile(
+            cloudModel: CloudModel(
+                deviceId: "device", objectId: "own", model_identifier: "llama", endpoint: endpoint, token: " key ",
+                headers: ["X-Title": "FlowDown"], bodyFields: bodyFields, capabilities: capabilities, response_format: format,
+            ),
+            stripSecrets: false,
+        )
+    }
+
+    private func edit(_ model: CloudModelFile, with server: FakeServer) async -> Result<String, KeyboardServiceFailure> {
+        let service = KeyboardTextActionService(httpExecutor: { try await server.answer($0) })
+        return await service.edit("um hello", instructions: "instructions", model: .cloud(model))
+    }
+
+    @Test
+    func `It is asked at its address with its key, headers and extra fields`() async throws {
+        let answer = #"data: {"choices":[{"delta":{"content":"<think>\nHm.\n</think>\n\nHello."}}]}"# + "\n\n" + #"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"# + "\n\ndata: [DONE]\n\n"
+        let server = FakeServer(.status(200, answer), .status(200, #"{"choices":[{"message":{"content":"Hello."}}]}"#))
+        #expect(await edit(model(bodyFields: #"{"temperature":0.2}"#), with: server) == .success("Hello."))
+        let request = try #require(server.requests.first), body = try jsonObject(server.bodies[0])
+        #expect(request.url?.absoluteString == "http://192.168.1.2:8080/v1/chat/completions")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer key")
+        #expect(request.value(forHTTPHeaderField: "X-Title") == "FlowDown")
+        #expect(body["model"] as? String == "llama" && body["temperature"] as? Double == 0.2)
+        #expect(body["messages"] as? [[String: String]] == [["role": "system", "content": "instructions"], ["role": "user", "content": "um hello"]])
+
+        #expect(await edit(model(capabilities: [.developerRole]), with: server) == .success("Hello."))
+        #expect(try (jsonObject(server.bodies[1])["messages"] as? [[String: String]])?.first?["role"] == "developer")
+    }
+
+    @Test
+    func `It can answer in the Responses format`() async throws {
+        let server = FakeServer(.status(200, #"{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Hello."}]}]}"#))
+        #expect(await edit(model(.responses, endpoint: "https://example.com/v1/responses"), with: server) == .success("Hello."))
+        let body = try jsonObject(server.bodies[0])
+        #expect(body["instructions"] as? String == "instructions" && body["messages"] == nil)
+    }
+
+    @Test
+    func `A refused key is not taken for a sign-in, and a broken setup sends nothing`() async {
+        #expect(await edit(model(), with: FakeServer(.status(401, "{}"))) == .failure(.failed))
+        #expect(await edit(model(), with: FakeServer(.status(429, "{}"))) == .failure(.usageLimit))
+        #expect(await edit(model(), with: FakeServer(.error(.cannotConnectToHost))) == .failure(.offline))
+        let server = FakeServer()
+        #expect(await edit(model(endpoint: ""), with: server) == .failure(.failed))
+        #expect(await edit(model(bodyFields: "{"), with: server) == .failure(.failed))
+        #expect(server.requests.isEmpty)
+    }
+
+    /// The app writes the models into the folder it shares.
+    @Test @MainActor
+    func `The keyboard reads what the app shares`() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("fd-kb-models-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let shared = CloudModel(deviceId: "device", objectId: "own", model_identifier: "llama", endpoint: "https://example.com", token: "key")
+        try PropertyListEncoder().encode(shared).write(to: directory.appendingPathComponent("own.plist"))
+        let models = KeyboardSubscriptionScanner.cloudModels(in: directory)
+        #expect(models.map(\.objectId) == ["own"] && models.first?.token == "key")
+    }
+}
+
 // MARK: - Choosing
 
 @Suite(.serialized)
 struct KeyboardServiceSelectionTests {
     private let name = "fd-kb-selection-\(UUID().uuidString)"
-    private let claude = makeSampleAccount(id: "acct-claude", provider: .claude)
-    private let openRouter = makeSampleAccount(id: "acct-openrouter", provider: .openRouter)
 
     private func withDefaults(_ body: (UserDefaults) throws -> Void) throws {
         let defaults = try #require(UserDefaults(suiteName: name))
@@ -367,89 +266,40 @@ struct KeyboardServiceSelectionTests {
         try body(defaults)
     }
 
-    @Test(arguments: [
-        (.openRouter, true), (.googleAIUltra, true), (.claude, false), (.chatGPT, false),
-    ] as [(KeyboardSubscriptionProvider, Bool)])
-    func `The former subscription keeps text, and speech when it can transcribe`(provider: KeyboardSubscriptionProvider, transcribes: Bool) throws {
-        try withDefaults { defaults in
-            let account = makeSampleAccount(id: "acct-former", provider: provider)
-            let accounts = [claude, account]
-            defaults.set("ACCT-FORMER", forKey: KeyboardPreferences.formerAccountIDKey)
-            defaults.set(true, forKey: KeyboardPreferences.formerConsentKey)
-            KeyboardPreferences.migrateFormerSelection(accounts: accounts.map { ($0.accountID, $0.provider) }, in: defaults)
-
-            #expect(KeyboardPreferences.transcriptionAccountID(in: defaults) == (transcribes ? "acct-former" : nil))
-            #expect(KeyboardPreferences.textActionAccount(in: defaults) == .account("acct-former"))
-            #expect(defaults.object(forKey: KeyboardPreferences.formerAccountIDKey) == nil)
-
-            // The former consent was for something else.
-            #expect(KeyboardServiceSelection.transcription(among: accounts, in: defaults) == .systemVoice)
-            #expect(KeyboardServiceSelection.textActionAccount(among: accounts, in: defaults) == nil)
-            #expect(KeyboardServiceSelection.chosenTextActionAccount(among: accounts, in: defaults) == account)
-
-            KeyboardPreferences.accept(provider, for: .speech, in: defaults)
-            #expect(KeyboardServiceSelection.transcription(among: accounts, in: defaults) == (transcribes ? .account(account) : .systemVoice))
-            #expect(KeyboardServiceSelection.textActionAccount(among: accounts, in: defaults) == nil)
-            KeyboardPreferences.accept(provider, for: .text, in: defaults)
-            #expect(KeyboardServiceSelection.textActionAccount(among: accounts, in: defaults) == account)
-        }
-    }
-
     @Test
-    func `A later choice is not undone by the former one`() throws {
+    func `Only the chosen model is used, and nothing in the cloud takes its place`() throws {
         try withDefaults { defaults in
-            // Not signed in at the moment: the choice waits.
-            defaults.set("acct-former", forKey: KeyboardPreferences.formerAccountIDKey)
-            KeyboardPreferences.migrateFormerSelection(accounts: [(claude.accountID, .claude)], in: defaults)
-            #expect(KeyboardPreferences.textActionAccount(in: defaults) == .automatic)
-
-            KeyboardPreferences.setTextActionAccount(.account(claude.accountID), in: defaults)
-            KeyboardPreferences.setTranscriptionAccountID(openRouter.accountID, in: defaults)
-            KeyboardPreferences.migrateFormerSelection(accounts: [(claude.accountID, .claude), ("acct-former", .googleAIUltra)], in: defaults)
-            #expect(KeyboardPreferences.textActionAccount(in: defaults) == .account(claude.accountID))
-            #expect(KeyboardPreferences.transcriptionAccountID(in: defaults) == openRouter.accountID)
-        }
-    }
-
-    @Test
-    func `Without a choice System Voice listens and the first subscription handles text`() throws {
-        try withDefaults { defaults in
-            let accounts = [claude, openRouter]
-            #expect(KeyboardServiceSelection.transcription(among: accounts, in: defaults) == .systemVoice)
-            #expect(KeyboardServiceSelection.textActionAccount(among: accounts, in: defaults) == nil)
-            KeyboardPreferences.accept(.claude, for: .text, in: defaults)
-            #expect(KeyboardServiceSelection.textActionAccount(among: accounts, in: defaults) == claude)
-
-            KeyboardPreferences.setTextActionAccount(.none, in: defaults)
-            #expect(KeyboardServiceSelection.textActionAccount(among: accounts, in: defaults) == nil)
-            #expect(KeyboardServiceSelection.textActionAccount(among: [], in: defaults) == nil)
+            let on = makeSampleModel("gpt-6"), off = makeSampleModel("gpt-6-pro", isEnabled: false)
+            let account = makeSampleAccount(id: "acct-A", provider: .githubCopilot, models: [on, off])
+            let own = CloudModelFile(cloudModel: CloudModel(deviceId: "device", objectId: "own-model", model_identifier: "llama"))
+            func chosen(_ id: String, among accounts: [KeyboardSubscriptionAccount], _ cloudModels: [CloudModelFile]) -> KeyboardTextModel? {
+                KeyboardPreferences.setTextModelID(id, in: defaults)
+                return KeyboardServiceSelection.chosenTextModel(among: accounts, cloudModels: cloudModels, in: defaults)
+            }
+            #expect(KeyboardServiceSelection.chosenTextModel(among: [account], cloudModels: [own], in: defaults) == nil)
+            let id = SubscriptionModelID(accountID: "acct-a", modelIdentifier: "gpt-6").id
+            #expect(chosen(id, among: [account], [own]) == .subscription(on, account))
+            #expect(KeyboardTextModel.subscription(on, account).id == SubscriptionModelID(accountID: "acct-A", modelIdentifier: "gpt-6").id)
+            #expect(chosen(id, among: [], [own]) == nil)
+            #expect(chosen(SubscriptionModelID(accountID: "acct-A", modelIdentifier: "gpt-6-pro").id, among: [account], [own]) == nil)
+            #expect(chosen("own-model", among: [account], [own]) == .cloud(own))
+            #expect(chosen("own-model", among: [account], []) == nil)
         }
     }
 
     @Test
     func `Consent counts for one service and one purpose`() throws {
         try withDefaults { defaults in
-            KeyboardPreferences.accept(.openRouter, for: .speech, in: defaults)
-            for provider in KeyboardSubscriptionProvider.allCases {
-                for purpose in KeyboardPreferences.Purpose.allCases {
-                    #expect(KeyboardPreferences.hasAccepted(provider, for: purpose, in: defaults) == (provider == .openRouter && purpose == .speech))
-                }
-            }
+            KeyboardPreferences.accept("openrouter", for: .text, in: defaults)
+            #expect(KeyboardPreferences.hasAccepted("openrouter", for: .text, in: defaults))
+            #expect(!KeyboardPreferences.hasAccepted("openrouter", for: .speech, in: defaults))
+            #expect(!KeyboardPreferences.hasAccepted("api.example.com", for: .text, in: defaults))
         }
     }
 
-    @Test
-    func `A chosen account without a sign-in is not replaced`() throws {
-        try withDefaults { defaults in
-            KeyboardPreferences.accept(.openRouter, for: .speech, in: defaults)
-            KeyboardPreferences.accept(.openRouter, for: .text, in: defaults)
-            KeyboardPreferences.accept(.claude, for: .text, in: defaults)
-            KeyboardPreferences.setTranscriptionAccountID(openRouter.accountID, in: defaults)
-            KeyboardPreferences.setTextActionAccount(.account(openRouter.accountID), in: defaults)
-            #expect(KeyboardServiceSelection.transcription(among: [claude], in: defaults) == .signedOut)
-            #expect(KeyboardServiceSelection.textActionAccount(among: [claude], in: defaults) == nil)
-            #expect(KeyboardServiceSelection.transcription(among: [claude, openRouter], in: defaults) == .account(openRouter))
-        }
+    @available(iOS 26.0, macCatalyst 26.0, *) @Test
+    func `Apple Intelligence has the same id as in the app`() {
+        #expect(KeyboardTextModel.apple.id == AppleIntelligenceModel.shared.modelIdentifier)
     }
 
     @Test

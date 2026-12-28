@@ -10,21 +10,16 @@ enum KeyboardPreferences {
     static let keyboardBundleIdentifier = "wiki.qaq.flow.FlowDownKeyboard"
 
     static let transcriptionAccountIDKey = "Keyboard.TranscriptionAccountID"
-    static let textActionAccountIDKey = "Keyboard.TextActionAccountID"
+    static let textModelIDKey = "Keyboard.TextModelID"
     static let acceptedServicesKey = "Keyboard.AcceptedServices"
-    /// Up to build 723 one subscription did everything, after one consent for all of them.
-    static let formerAccountIDKey = "Keyboard.SelectedSubscriptionAccountID"
-    static let formerConsentKey = "Keyboard.CloudDisclosureAccepted"
     static let lastKnownFullAccessKey = "Keyboard.LastKnownHasFullAccess"
     static let lastActiveTimestampKey = "Keyboard.LastActiveTimestamp"
     static let speechHintShownKey = "Keyboard.SpeechRecognitionHintShown"
 
     static let allKeys: [String] = [
         transcriptionAccountIDKey,
-        textActionAccountIDKey,
+        textModelIDKey,
         acceptedServicesKey,
-        formerAccountIDKey,
-        formerConsentKey,
         lastKnownFullAccessKey,
         lastActiveTimestampKey,
         speechHintShownKey,
@@ -36,13 +31,6 @@ enum KeyboardPreferences {
         case text
     }
 
-    enum TextActionAccount: Equatable, Sendable {
-        /// Nothing was chosen yet: the first signed-in subscription.
-        case automatic
-        case none
-        case account(String)
-    }
-
     /// `nil` is System Voice.
     static func transcriptionAccountID(in defaults: UserDefaults? = AppGroup.sharedDefaults) -> String? {
         guard let id = defaults?.string(forKey: transcriptionAccountIDKey), !id.isEmpty else { return nil }
@@ -51,62 +39,37 @@ enum KeyboardPreferences {
 
     static func setTranscriptionAccountID(_ id: String?, in defaults: UserDefaults? = AppGroup.sharedDefaults) {
         defaults?.set(id, forKey: transcriptionAccountIDKey)
-        defaults?.removeObject(forKey: formerAccountIDKey)
         postChange()
     }
 
-    static func textActionAccount(in defaults: UserDefaults? = AppGroup.sharedDefaults) -> TextActionAccount {
-        guard let id = defaults?.string(forKey: textActionAccountIDKey) else { return .automatic }
-        return id.isEmpty ? .none : .account(id)
+    /// `nil` until a model was chosen.
+    static func textModelID(in defaults: UserDefaults? = AppGroup.sharedDefaults) -> String? {
+        defaults?.string(forKey: textModelIDKey)
     }
 
-    static func setTextActionAccount(_ account: TextActionAccount, in defaults: UserDefaults? = AppGroup.sharedDefaults) {
-        switch account {
-        case .automatic: defaults?.removeObject(forKey: textActionAccountIDKey)
-        case .none: defaults?.set("", forKey: textActionAccountIDKey)
-        case let .account(id): defaults?.set(id, forKey: textActionAccountIDKey)
-        }
-        defaults?.removeObject(forKey: formerAccountIDKey)
+    static func setTextModelID(_ id: String, in defaults: UserDefaults? = AppGroup.sharedDefaults) {
+        defaults?.set(id, forKey: textModelIDKey)
         postChange()
     }
 
+    /// `service` is a subscription or, for a model of the person's own, its server.
     static func hasAccepted(
-        _ provider: KeyboardSubscriptionProvider,
+        _ service: String,
         for purpose: Purpose,
         in defaults: UserDefaults? = AppGroup.sharedDefaults,
     ) -> Bool {
-        defaults?.stringArray(forKey: acceptedServicesKey)?.contains(acceptedValue(provider, purpose)) ?? false
+        defaults?.stringArray(forKey: acceptedServicesKey)?.contains("\(purpose.rawValue):\(service)") ?? false
     }
 
     static func accept(
-        _ provider: KeyboardSubscriptionProvider,
+        _ service: String,
         for purpose: Purpose,
         in defaults: UserDefaults? = AppGroup.sharedDefaults,
     ) {
-        guard let defaults, !hasAccepted(provider, for: purpose, in: defaults) else { return }
+        guard let defaults, !hasAccepted(service, for: purpose, in: defaults) else { return }
         let accepted = defaults.stringArray(forKey: acceptedServicesKey) ?? []
-        defaults.set(accepted + [acceptedValue(provider, purpose)], forKey: acceptedServicesKey)
+        defaults.set(accepted + ["\(purpose.rawValue):\(service)"], forKey: acceptedServicesKey)
         postChange()
-    }
-
-    private static func acceptedValue(_ provider: KeyboardSubscriptionProvider, _ purpose: Purpose) -> String {
-        "\(purpose.rawValue):\(provider.rawValue)"
-    }
-
-    /// The one subscription of build 723 and earlier keeps handling text, and speech when it can transcribe.
-    /// Nothing is sent before the person agrees to the new description in Settings.
-    static func migrateFormerSelection(
-        accounts: [(id: String, provider: KeyboardSubscriptionProvider)],
-        in defaults: UserDefaults? = AppGroup.sharedDefaults,
-    ) {
-        guard let defaults, let former = defaults.string(forKey: formerAccountIDKey), !former.isEmpty,
-              let account = accounts.first(where: { $0.id.caseInsensitiveCompare(former) == .orderedSame })
-        else { return }
-        // ChatGPT was chosen for its text then.
-        if account.provider.canTranscribe, account.provider != .chatGPT { defaults.set(account.id, forKey: transcriptionAccountIDKey) }
-        defaults.set(account.id, forKey: textActionAccountIDKey)
-        defaults.removeObject(forKey: formerAccountIDKey)
-        defaults.removeObject(forKey: formerConsentKey)
     }
 
     private static func postChange() {

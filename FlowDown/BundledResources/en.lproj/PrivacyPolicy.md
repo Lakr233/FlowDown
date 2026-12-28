@@ -11,6 +11,7 @@ FlowDown respects your privacy and is committed to protecting your personal info
 - **Optional iCloud Sync**: iCloud Sync is off by default. When it is on, your conversations with their images and files, your model and MCP server settings, your connected subscription model choices, and your chat templates are stored in your own iCloud. We cannot access them. You can turn it off in Settings at any time.
 - **API Keys**: API keys for custom cloud models are stored in the system Keychain. If you use iCloud Keychain, Apple syncs them to your other devices, whether or not iCloud Sync is on.
 - **Connected Accounts and Subscriptions**: When you connect an existing account or subscription (such as ChatGPT, OpenRouter, Kimi Code, or OpenCode Go), sign-in tokens and authorization tokens are stored only in this device's Keychain and are never synced to iCloud. If iCloud Sync is on, only your non-secret account label and enabled model choices sync to your other devices, where you sign in or enter your token again.
+- **FlowDown Keyboard**: The keyboard records only while you dictate. By default, the system's speech recognition turns your recording into text; for languages that are not available on your device, Apple may process the audio. If you choose ChatGPT for speech to text, the recording is sent directly from your device to OpenAI. When you tap Tidy or Translate, that text is sent directly to the model you chose. If you have not chosen a model, or chose Apple Intelligence on your device, the text does not leave your device. A recording that could not be turned into text stays on your device so that you can try again. It is deleted when you cancel it, record again, or open the keyboard or FlowDown after 24 hours. The keyboard does not send anything else you type.
 - **No Telemetry**: We do not track your usage, behavior patterns, or any other analytical data.
 - **No Crash Reports**: We do not collect crash reports or any diagnostic information.
 
@@ -29,4 +30,4 @@ We may update this privacy policy from time to time. Updates will be posted in t
 
 If you have any questions or suggestions regarding this privacy policy, please contact us through the application.
 
-_Last updated: December 27, 2026_
+_Last updated: December 29, 2026_

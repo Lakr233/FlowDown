@@ -127,6 +127,7 @@ final class FakeKeyboardService: KeyboardSystemTranscribing, KeyboardTranscribin
         var recordings: [Data?] = []
         var texts: [String] = []
         var accounts: [KeyboardSubscriptionAccount] = []
+        var models: [KeyboardTextModel] = []
         var answeredCount = 0
     }
 
@@ -160,6 +161,7 @@ final class FakeKeyboardService: KeyboardSystemTranscribing, KeyboardTranscribin
     var recordings: [Data?] { state.withLock { $0.recordings } }
     var texts: [String] { state.withLock { $0.texts } }
     var accounts: [KeyboardSubscriptionAccount] { state.withLock { $0.accounts } }
+    var models: [KeyboardTextModel] { state.withLock { $0.models } }
     var answeredCount: Int { state.withLock { $0.answeredCount } }
 
     func prepare(_: [Locale]) async {}
@@ -183,10 +185,10 @@ final class FakeKeyboardService: KeyboardSystemTranscribing, KeyboardTranscribin
         return await answer()
     }
 
-    func edit(_ text: String, instructions _: String, account: KeyboardSubscriptionAccount) async -> Answer {
+    func edit(_ text: String, instructions _: String, model: KeyboardTextModel) async -> Answer {
         state.withLock {
             $0.texts.append(text)
-            $0.accounts.append(account)
+            $0.models.append(model)
         }
         return await answer()
     }
@@ -360,5 +362,29 @@ func makeSampleAccount(
         accountLabel: "user@example.com",
         region: region,
         models: models,
+    )
+}
+
+/// The first model of `account`.
+func makeSampleTextModel(_ account: KeyboardSubscriptionAccount) -> KeyboardTextModel {
+    .subscription(account.models.first ?? makeSampleModel("model"), account)
+}
+
+/// What Tidy and Translate send to the first model of `account`.
+func makeSampleRequest(
+    account: KeyboardSubscriptionAccount,
+    credential: KeyboardStoredCredential,
+    token: String = "token",
+    text: String = "text",
+) throws -> URLRequest {
+    let model = account.models.first ?? makeSampleModel("model")
+    return try KeyboardTextActionService.buildRequest(
+        modelID: model.identifier,
+        wire: KeyboardModelRouter.wireProtocol(for: model, of: account.provider, hasKWWKCredentials: credential.kwwkCredentials != nil),
+        account: account,
+        credential: credential,
+        token: token,
+        instructions: "instructions",
+        text: text,
     )
 }
