@@ -23,77 +23,48 @@ jobs:
   build:
     if: ${{ github.event_name != 'pull_request' || !startsWith(github.head_ref, 'housekeeping/') }}
     name: Build (${{ matrix.target }})
-    runs-on: macos-26
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: ios
-            scheme: FlowDown
             destination: "generic/platform=iOS"
-            archive_path: BuildArtifacts/ios.xcarchive
           - target: macos
-            scheme: FlowDown
             destination: "generic/platform=macOS,variant=Mac Catalyst"
-            archive_path: BuildArtifacts/macos.xcarchive
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      - name: Select Newest Xcode
-        run: |
-          chmod +x Resources/DevKit/scripts/select_newest_xcode.sh
-          ./Resources/DevKit/scripts/select_newest_xcode.sh
-
-      - name: Resolve Packages (${{ matrix.target }})
-        run: |
-          set -o pipefail
-          xcodebuild -downloadComponent MetalToolchain
-          xcodebuild \
-            -workspace FlowDown.xcworkspace \
-            -scheme "${{ matrix.scheme }}" \
-            -resolvePackageDependencies \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            | xcbeautify --is-ci --disable-colored-output --disable-logging
-
-      - name: Archive (${{ matrix.target }})
-        run: |
-          set -o pipefail
-          xcodebuild -downloadComponent MetalToolchain
-          mkdir -p BuildArtifacts
-          xcodebuild \
-            -workspace FlowDown.xcworkspace \
-            -scheme "${{ matrix.scheme }}" \
-            -configuration Release \
-            -destination '${{ matrix.destination }}' \
-            archive \
-            -archivePath "${{ matrix.archive_path }}" \
-            -resultBundlePath "BuildArtifacts/${{ matrix.target }}.xcresult" \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            | xcbeautify --is-ci --disable-colored-output --disable-logging
-
-      - name: Compress Archive (${{ matrix.target }})
-        run: |
-          ditto -c -k --sequesterRsrc --keepParent "${{ matrix.archive_path }}" "BuildArtifacts/${{ matrix.target }}.xcarchive.zip"
-
-      - name: Upload Build Artifact (${{ matrix.target }})
-        uses: actions/upload-artifact@v4
+      - name: Build
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@0e217dab9b4aa8656b2f12c4d65c9d89686805cb # v1.3.0
         with:
-          name: ${{ matrix.target }}-xcresult
-          path: BuildArtifacts/${{ matrix.target }}.xcresult
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Upload Archive Artifact (${{ matrix.target }})
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.target }}-xcarchive
-          path: BuildArtifacts/${{ matrix.target }}.xcarchive.zip
-          if-no-files-found: error
-          retention-days: 7
+          free-disk-space: "false"
+          toolchain-sha256: c04a30720cd197c880d288b67346fccc023b634e8106d0053c4f115c22db745d
+          toolchain-extras-sha256: d3fcf4389ee0edd6821f0884a521d584800cf27ec87fbd7c8c39c7f52e9a3576
+          prepare-swiftpm: "true"
+          timeout: "4500"
+          command: |
+            sysctl hw.ncpu hw.memsize
+            git config --global --add safe.directory '*'
+            xcodebuild \
+              -workspace FlowDown.xcworkspace \
+              -scheme FlowDown \
+              -configuration Release \
+              -destination '${{ matrix.destination }}' \
+              -derivedDataPath /work/DerivedData \
+              -clonedSourcePackagesDirPath /work/SourcePackages \
+              -disableAutomaticPackageResolution \
+              -skipPackageUpdates \
+              -skipMacroValidation \
+              -skipPackagePluginValidation \
+              -showBuildTimingSummary \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              build
