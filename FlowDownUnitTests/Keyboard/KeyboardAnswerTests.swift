@@ -23,7 +23,7 @@ struct KeyboardAnswerTests {
             credentialManager: Self.credentials(for: account),
             httpExecutor: { Self.respond(to: $0, status: status, body: body) },
         )
-        return await service.edit("Hello", instructions: "instructions", account: account)
+        return await service.edit("Hello", instructions: "instructions", model: makeSampleTextModel(account))
     }
 
     // MARK: - Cut off

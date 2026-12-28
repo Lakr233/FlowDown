@@ -14,6 +14,7 @@ final class FlowDownKeyboardCoordinator {
     private let textActionService: any KeyboardTextActing
     private let recoveryStore: KeyboardRecoveryStore
     private let accountsProvider: () -> [KeyboardSubscriptionAccount]
+    private let textModelProvider: @MainActor () async -> KeyboardTextModel?
     private let sharedDefaults: UserDefaults?
     private let textProxy: any KeyboardTextDocumentProxy
     private let hasFullAccess: () -> Bool
@@ -43,6 +44,7 @@ final class FlowDownKeyboardCoordinator {
         textActionService: any KeyboardTextActing = KeyboardTextActionService(),
         recoveryStore: KeyboardRecoveryStore = KeyboardRecoveryStore(),
         accountsProvider: @escaping () -> [KeyboardSubscriptionAccount] = { KeyboardSubscriptionScanner.scanAccounts().accounts },
+        textModelProvider: @escaping @MainActor () async -> KeyboardTextModel? = { await KeyboardServiceSelection.textModel() },
         sharedDefaults: UserDefaults? = AppGroup.sharedDefaults,
         textProxy: any KeyboardTextDocumentProxy,
         hasFullAccess: @escaping () -> Bool,
@@ -56,6 +58,7 @@ final class FlowDownKeyboardCoordinator {
         self.textActionService = textActionService
         self.recoveryStore = recoveryStore
         self.accountsProvider = accountsProvider
+        self.textModelProvider = textModelProvider
         self.sharedDefaults = sharedDefaults
         self.textProxy = textProxy
         self.hasFullAccess = hasFullAccess
@@ -365,19 +368,17 @@ final class FlowDownKeyboardCoordinator {
     // MARK: - Tidy and Translate
 
     private func edit(_ action: KeyboardTextAction) {
-        guard state == .ready else { return }
-        guard let account = KeyboardServiceSelection.textActionAccount(among: accountsProvider(), in: sharedDefaults) else {
-            return show(.chooseModel)
-        }
         guard let text = stateMachine.beginEditing(action, using: textProxy) else { return }
         let instructions = action.instructions()
-        begin { [textActionService] in
-            let result = await textActionService.edit(text, instructions: instructions, account: account)
+        begin { [textActionService, textModelProvider] in
+            guard let model = await textModelProvider() else { return { $0.finishEditing(action, with: nil) } }
+            let result = await textActionService.edit(text, instructions: instructions, model: model)
             return { $0.finishEditing(action, with: result) }
         }
     }
 
-    private func finishEditing(_ action: KeyboardTextAction, with result: Result<String, KeyboardServiceFailure>) {
+    /// Without a model there is no result.
+    private func finishEditing(_ action: KeyboardTextAction, with result: Result<String, KeyboardServiceFailure>?) {
         guard case .editing = state else { return }
         switch result {
         case let .success(text):
@@ -385,6 +386,9 @@ final class FlowDownKeyboardCoordinator {
         case let .failure(failure):
             stateMachine.failEditing(nil, using: textProxy)
             show(.editFailed(action, failure))
+        case nil:
+            stateMachine.failEditing(nil, using: textProxy)
+            show(.chooseModel)
         }
     }
 

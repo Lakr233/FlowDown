@@ -46,7 +46,6 @@ final class KeyboardTranscriptionService: KeyboardTranscribing, @unchecked Senda
         let body = KeyboardUploadCopy.makeURL(in: temporaryDirectory)
         defer { try? FileManager.default.removeItem(at: body) }
         let contentType: String
-        let plan = KeyboardModelRouter.selectPlan(for: account)
         do {
             contentType = try Self.writeChatGPTBody(recording: recording, to: body)
         } catch {
@@ -58,7 +57,7 @@ final class KeyboardTranscriptionService: KeyboardTranscribing, @unchecked Senda
             var request = URLRequest(url: Self.endpoint)
             request.httpMethod = "POST"
             request.timeoutInterval = remaining
-            for (key, value) in KeyboardTextActionService.providerHeaders(for: plan, account: account, credential: credential, token: token) {
+            for (key, value) in KeyboardTextActionService.providerHeaders(for: .openAIResponses, account: account, credential: credential, token: token) {
                 request.setValue(value, forHTTPHeaderField: key)
             }
             request.setValue(contentType, forHTTPHeaderField: "Content-Type")

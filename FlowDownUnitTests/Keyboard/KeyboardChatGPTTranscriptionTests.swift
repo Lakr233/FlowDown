@@ -187,7 +187,7 @@ struct KeyboardChatGPTTranscriptionTests {
         defer { defaults.removePersistentDomain(forName: suite) }
         #expect(KeyboardServiceSelection.transcription(among: [Self.account], in: defaults) == .systemVoice)
         KeyboardPreferences.setTranscriptionAccountID(Self.account.accountID, in: defaults)
-        KeyboardPreferences.accept(.chatGPT, for: .speech, in: defaults)
+        KeyboardPreferences.accept("chatgpt", for: .speech, in: defaults)
         #expect(KeyboardServiceSelection.transcription(among: [Self.account], in: defaults) == .account(Self.account))
         var former = Self.account
         former.isFormerChatGPTSignIn = true
@@ -213,7 +213,7 @@ struct KeyboardChatGPTTranscriptionTests {
         }
         var account = Self.account
         account.isFormerChatGPTSignIn = isFormer
-        #expect(await service.edit("tidied", instructions: "Tidy.", account: account) == .success("Tidied."))
+        #expect(await service.edit("tidied", instructions: "Tidy.", model: makeSampleTextModel(account)) == .success("Tidied."))
         let requests = sent.withLockUnchecked { $0 }
         try #require(requests.count == 2 && desk.renewals == 1)
         let token = try desk.access()
@@ -226,20 +226,6 @@ struct KeyboardChatGPTTranscriptionTests {
         #expect(requests[1].value(forHTTPHeaderField: "originator") == (isFormer ? nil : "codex_cli_rs"))
         #expect((requests[1].value(forHTTPHeaderField: "openai-beta") != nil) == !isFormer)
         #expect(desk.openAI.read { $0.tokenRequests.first?["client_id"] } == (isFormer ? "oaiapp_1" : "app_EMoamEEZ73f0CkXaXp7hrann"))
-    }
-
-    @Test(arguments: [
-        (["gpt-6.1-sol", "gpt-5.4-nano", "gpt-5.6-luna", "gpt-6-luna"], "gpt-6-luna", "gpt-5.4-nano"),
-        (["gpt-6.1-sol", "gpt-7-mini", "GPT-5.6-Luna"], "GPT-5.6-Luna", "gpt-7-mini"),
-        (["gpt-6.1-sol", "gpt-5.4-mini"], "gpt-6-luna", "gpt-5.4-mini"),
-        (["gpt-6.1-sol", "gpt-5.6-luna", "gpt-6-luna"], "gpt-6-luna", "gpt-6-luna"),
-        (["gpt-6.1-sol", "gpt-5.4"], "gpt-6-luna", "gpt-6.1-sol"),
-        ([], "gpt-6-luna", "gpt-5-mini"),
-    ])
-    func `the new sign-in uses Luna, and a former one the smallest model it has`(models: [String], new: String, former: String) {
-        let account = makeSampleAccount(provider: .chatGPT, models: SubscriptionAccountSourceTests.models(models))
-        #expect(KeyboardModelRouter.selectPlan(for: account, hasKWWKCredentials: true).modelIdentifier == new)
-        #expect(KeyboardModelRouter.selectPlan(for: account, hasKWWKCredentials: false).modelIdentifier == former)
     }
 
     private static let modelRefusals = [
@@ -261,7 +247,7 @@ struct KeyboardChatGPTTranscriptionTests {
         }
         var account = Self.account
         account.isFormerChatGPTSignIn = isFormer
-        #expect(await service.edit("tidied", instructions: "Tidy.", account: account) == .failure(isFormer ? .signInExpired : .failed))
+        #expect(await service.edit("tidied", instructions: "Tidy.", model: makeSampleTextModel(account)) == .failure(isFormer ? .signInExpired : .failed))
         #expect(try requests.withLock { $0 } == 1 && desk.renewals == 0 && desk.access() == before)
     }
 
@@ -380,7 +366,7 @@ struct KeyboardChatGPTTranscriptionTests {
             SubscriptionAccountSource.shared = desk.source
             defer { SubscriptionAccountSource.shared = shared }
             let id = signIn == .former ? try await desk.formerAccount() : try await desk.signIn().accountID
-            KeyboardPreferences.accept(.chatGPT, for: .speech)
+            KeyboardPreferences.accept("chatgpt", for: .speech)
             KeyboardPreferences.setTranscriptionAccountID(id)
             let token = try await desk.sessions.accessToken(for: id)
             if signIn == .expired || signIn == .refused { desk.server.update { $0.tokenTrouble = [.body(status: 401, "")] } }

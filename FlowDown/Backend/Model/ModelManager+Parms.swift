@@ -119,17 +119,19 @@ extension ModelManager {
     }
 
     /// `presenter` shows what a signed-out subscription's group opens: its sign-in window or token sheet.
+    /// `forKeyboard` leaves out what the keyboard cannot run: local models, Private Cloud Compute, and some subscriptions.
     @MainActor
     func buildModelSelectionMenu(
         currentSelection: ModelIdentifier? = nil,
         presenter: UIViewController? = nil,
         requiresCapabilities: Set<ModelCapabilities> = [],
         allowSelectionWithNone: Bool = false,
+        forKeyboard: Bool = false,
         onCompletion: @escaping (ModelIdentifier) -> Void,
     ) -> [UIMenuElement] {
         typealias Entry = (id: ModelIdentifier, group: String, title: String)
         let localEntries: [Entry] = ModelManager.shared.localModels.value
-            .filter { !$0.model_identifier.isEmpty && requiresCapabilities.isSubset(of: $0.capabilities) }
+            .filter { !forKeyboard && !$0.model_identifier.isEmpty && requiresCapabilities.isSubset(of: $0.capabilities) }
             .map { ($0.id, $0.scopeIdentifier, $0.modelDisplayName) }
         let cloudEntries: [Entry] = ModelManager.shared.cloudModels.value
             .filter { !$0.model_identifier.isEmpty && requiresCapabilities.isSubset(of: $0.capabilities) }
@@ -141,9 +143,10 @@ extension ModelManager {
            requiresCapabilities.isSubset(of: modelCapabilities(identifier: AppleIntelligenceModel.shared.modelIdentifier))
         { appleAvailable = true }
         let cloudCenter = PrivateCloudComputeCenter.shared
-        let pccListed = cloudCenter.isListedInModelMenu && requiresCapabilities.isSubset(of: modelCapabilities(identifier: PrivateCloudComputeCenter.modelIdentifier))
+        let pccListed = !forKeyboard && cloudCenter.isListedInModelMenu && requiresCapabilities.isSubset(of: modelCapabilities(identifier: PrivateCloudComputeCenter.modelIdentifier))
 
         let allSubscriptionAccounts = SubscriptionAccountSource.shared.accounts.value
+            .filter { !forKeyboard || KeyboardSubscriptionProvider(rawValue: $0.provider.rawValue) != nil }
         func subscriptionModels(of account: SubscriptionAccountInfo) -> [SubscriptionAccountInfo.Model] {
             account.models.filter { $0.isOn && requiresCapabilities.isSubset(of: $0.capabilities) }
         }

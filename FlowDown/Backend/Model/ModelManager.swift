@@ -81,7 +81,7 @@ class ModelManager: NSObject {
 
     @TypedStorage(key: "Model.Inference.Prompt.Default", defaultValue: PromptType.complete) var defaultPrompt: PromptType
     @TypedStorage(key: "Model.Inference.Prompt.Additional", defaultValue: "") var additionalPrompt: String { didSet { dumpAdditionalPromptToAppGroup() } }
-    @TypedStorage(key: ModelManager.appleIntelligenceEnabledKey, defaultValue: true) var appleIntelligenceEnabled: Bool
+    @TypedStorage(key: ModelManager.appleIntelligenceEnabledKey, defaultValue: true) var appleIntelligenceEnabled: Bool { didSet { dumpAppleIntelligenceEnabledToAppGroup() } }
     @TypedStorage(key: ModelManager.privateCloudComputeEnabledKey, defaultValue: true) var privateCloudComputeEnabled: Bool { didSet { dumpPrivateCloudComputeEnabledToAppGroup() } }
     @TypedStorage(key: "Model.Default.Conversation", defaultValue: "") fileprivate var defaultModelForConversation: String { didSet { checkDefaultModels() } }
     @TypedStorage(key: "Model.ChatInterface.IncludeDynamicSystemInfo", defaultValue: true) var includeDynamicSystemInfo: Bool
@@ -164,6 +164,7 @@ class ModelManager: NSObject {
             .store(in: &cancellables)
         dumpAdditionalPromptToAppGroup()
         dumpPrivateCloudComputeEnabledToAppGroup()
+        dumpAppleIntelligenceEnabledToAppGroup()
 
         Self.defaultPromptConfigurableObject.whenValueChange(type: PromptType.RawValue.self) { [weak self] output -> Void in
             if let output, let value = PromptType(rawValue: output) { self?.defaultPrompt = value }
@@ -388,6 +389,11 @@ class ModelManager: NSObject {
 
     func dumpPrivateCloudComputeEnabledToAppGroup() {
         syncToAppGroup(AppGroup.sharedPrivateCloudComputeEnabledURL, label: "private cloud compute setting") { try Self.writeSharedPrivateCloudComputeEnabled(privateCloudComputeEnabled, to: $0) }
+    }
+
+    /// The keyboard does not use Apple Intelligence either when it is turned off here.
+    func dumpAppleIntelligenceEnabledToAppGroup() {
+        syncToAppGroup(AppGroup.sharedAppleIntelligenceEnabledURL, label: "Apple Intelligence setting") { try AppGroup.writeBool(appleIntelligenceEnabled, to: $0) }
     }
 
     static func writeSharedPrivateCloudComputeEnabled(_ enabled: Bool, to url: URL) throws { try writeSharedUTF8(enabled ? "1" : "0", to: url) }

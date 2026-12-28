@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import os
 import Security
+import Storage
 
 enum KeyboardServiceFailure: Error, Equatable, Sendable {
     case offline
@@ -40,7 +41,7 @@ enum KeyboardTextAction: Equatable, Sendable {
 }
 
 protocol KeyboardTextActing: Sendable {
-    func edit(_ text: String, instructions: String, account: KeyboardSubscriptionAccount) async -> Result<String, KeyboardServiceFailure>
+    func edit(_ text: String, instructions: String, model: KeyboardTextModel) async -> Result<String, KeyboardServiceFailure>
 }
 
 /// One request with the sign-in of a subscription: renews an expired sign-in, repeats once after a 401, and ends
@@ -58,14 +59,14 @@ struct KeyboardAuthorizedRequest: Sendable {
         case let .success(value): credential = value
         case let .failure(failure): return .failure(failure)
         }
-        let first = await Self.run(attempt, with: credential, until: deadline)
+        let first = await Self.run(until: deadline) { await attempt(credential, $0) }
         // Only a 401 renews the sign-in. A 403 is about the plan and never touches the stored sign-in.
         guard first == .failure(.signInExpired),
               account.provider.isRefreshingOAuth,
               let rejected = credential.tokens?.access
         else { return first }
         switch await self.credential(for: account, replacing: rejected, deadline: deadline) {
-        case let .success(renewed): return await Self.run(attempt, with: renewed, until: deadline)
+        case let .success(renewed): return await Self.run(until: deadline) { await attempt(renewed, $0) }
         case let .failure(failure): return .failure(failure)
         }
     }
@@ -92,15 +93,14 @@ struct KeyboardAuthorizedRequest: Sendable {
         }
     }
 
-    private static func run(
-        _ attempt: @escaping Attempt,
-        with credential: KeyboardStoredCredential,
+    static func run(
         until deadline: Date,
+        _ attempt: @escaping @Sendable (TimeInterval) async -> Result<String, KeyboardServiceFailure>,
     ) async -> Result<String, KeyboardServiceFailure> {
         let remaining = deadline.timeIntervalSinceNow
         guard remaining > 0 else { return .failure(.timedOut) }
         return await withTaskGroup(of: Result<String, KeyboardServiceFailure>.self) { group in
-            group.addTask { await attempt(credential, remaining) }
+            group.addTask { await attempt(remaining) }
             group.addTask {
                 try? await Task.sleep(for: .seconds(remaining))
                 return .failure(.timedOut)
@@ -112,11 +112,11 @@ struct KeyboardAuthorizedRequest: Sendable {
     }
 }
 
-/// Sends text to one of the 14 subscriptions of the keyboard, with plain `URLSession` requests to stay small.
+/// Sends text to the chosen model, with plain `URLSession` requests to stay small.
 final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
     typealias HTTPExecutor = @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
 
-    static let timeoutSeconds: TimeInterval = 20
+    static let timeoutSeconds: TimeInterval = 30
 
     static var appUserAgent: String { appUserAgent(bundle: .main) }
 
@@ -161,14 +161,43 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
         return URLSession(configuration: config)
     }
 
-    func edit(_ text: String, instructions: String, account: KeyboardSubscriptionAccount) async -> Result<String, KeyboardServiceFailure> {
+    func edit(_ text: String, instructions: String, model: KeyboardTextModel) async -> Result<String, KeyboardServiceFailure> {
+        let deadline = Date().addingTimeInterval(request.timeout)
+        switch model {
+        case .apple:
+            return await KeyboardAuthorizedRequest.run(until: deadline) { _ in await KeyboardAppleModel.edit(text, instructions: instructions) }
+        case let .subscription(model, account):
+            return await edit(text, instructions: instructions, model: model, account: account)
+        case let .cloud(model):
+            let result = await KeyboardAuthorizedRequest.run(until: deadline) { [httpExecutor] remaining in
+                do {
+                    var request = try Self.buildRequest(model: model, instructions: instructions, text: text)
+                    request.timeoutInterval = remaining
+                    let (data, http) = try await httpExecutor(request)
+                    return Self.answer(in: data, statusCode: http.statusCode, wire: model.response_format == .responses ? .openAIResponses : .openAIChatCompletions)
+                } catch {
+                    return .failure(Self.classify(error: error))
+                }
+            }
+            // A key of the person's own is not a sign-in that could be renewed.
+            return result == .failure(.signInExpired) ? .failure(.failed) : result
+        }
+    }
+
+    private func edit(
+        _ text: String,
+        instructions: String,
+        model: ManagedModelFile.Model,
+        account: KeyboardSubscriptionAccount,
+    ) async -> Result<String, KeyboardServiceFailure> {
         let isModelRefused = OSAllocatedUnfairLock(initialState: false)
         let result = await request.run(account: account) { [httpExecutor] credential, remaining in
             guard let token = credential.tokens?.access, !token.isEmpty else { return .failure(.signInExpired) }
-            let plan = KeyboardModelRouter.selectPlan(for: account, hasKWWKCredentials: credential.kwwkCredentials != nil)
+            let wire = KeyboardModelRouter.wireProtocol(for: model, of: account.provider, hasKWWKCredentials: credential.kwwkCredentials != nil)
             do {
                 var request = try Self.buildRequest(
-                    plan: plan,
+                    modelID: model.identifier,
+                    wire: wire,
                     account: account,
                     credential: credential,
                     token: token,
@@ -177,17 +206,11 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
                 )
                 request.timeoutInterval = remaining
                 let (data, http) = try await httpExecutor(request)
-                let failure = (200 ..< 300).contains(http.statusCode)
-                    ? Self.embeddedErrorReason(in: data, wire: plan.wireProtocol)
-                    : Self.classify(statusCode: http.statusCode, body: data, provider: account.provider)
-                if let failure {
-                    if failure == .failed, credential.isFormerChatGPTSignIn, Self.refusesModel(statusCode: http.statusCode, body: data) {
-                        isModelRefused.withLock { $0 = true }
-                    }
-                    return .failure(failure)
+                let answer = Self.answer(in: data, statusCode: http.statusCode, wire: wire, provider: account.provider)
+                if answer == .failure(.failed), credential.isFormerChatGPTSignIn, Self.refusesModel(statusCode: http.statusCode, body: data) {
+                    isModelRefused.withLock { $0 = true }
                 }
-                let edited = Self.extractText(from: data, wire: plan.wireProtocol)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                return edited.isEmpty ? .failure(.failed) : .success(edited)
+                return answer
             } catch {
                 return .failure(Self.classify(error: error))
             }
@@ -196,7 +219,47 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
         return isModelRefused.withLock { $0 } ? .failure(.signInExpired) : result
     }
 
+    private static func answer(
+        in data: Data,
+        statusCode: Int,
+        wire: KeyboardWireProtocol,
+        provider: KeyboardSubscriptionProvider? = nil,
+    ) -> Result<String, KeyboardServiceFailure> {
+        let failure = (200 ..< 300).contains(statusCode)
+            ? embeddedErrorReason(in: data, wire: wire)
+            : classify(statusCode: statusCode, body: data, provider: provider)
+        if let failure { return .failure(failure) }
+        let edited = extractText(from: data, wire: wire)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return edited.isEmpty ? .failure(.failed) : .success(edited)
+    }
+
     // MARK: - Requests
+
+    /// For a model the person set up: its address, key, headers, and extra fields are used as in a conversation.
+    static func buildRequest(model: CloudModelFile, instructions: String, text: String) throws -> URLRequest {
+        guard let url = URL(string: model.endpoint), url.host != nil else { throw URLError(.badURL) }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let token = model.token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !token.isEmpty { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        for (key, value) in model.headers { request.setValue(value, forHTTPHeaderField: key) }
+
+        var body: [String: Any] = ["model": model.model_identifier, "stream": true]
+        if model.response_format == .responses {
+            body["instructions"] = instructions
+            body["input"] = [["type": "message", "role": "user", "content": text]]
+        } else {
+            let role = model.capabilities.contains(.developerRole) ? "developer" : "system"
+            body["messages"] = [["role": role, "content": instructions], ["role": "user", "content": text]]
+        }
+        if !model.bodyFields.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard let fields = try JSONSerialization.jsonObject(with: Data(model.bodyFields.utf8)) as? [String: Any] else { throw URLError(.unknown) }
+            body.merge(fields) { $1 }
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys, .withoutEscapingSlashes])
+        return request
+    }
 
     /// Room for a translation that is longer than the text and for models that think first, within what every model accepts.
     static func outputTokenLimit(for text: String) -> Int {
@@ -204,30 +267,31 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
     }
 
     static func buildRequest(
-        plan: KeyboardExecutionPlan,
+        modelID: String,
+        wire: KeyboardWireProtocol,
         account: KeyboardSubscriptionAccount,
         credential: KeyboardStoredCredential,
         token: String,
         instructions: String,
         text: String,
     ) throws -> URLRequest {
-        let url = endpointURL(for: plan, account: account, credential: credential)
+        let url = endpointURL(for: wire, account: account, credential: credential)
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        let headers = providerHeaders(for: plan, account: account, credential: credential, token: token)
+        let headers = providerHeaders(for: wire, account: account, credential: credential, token: token)
         for (key, value) in headers {
             request.setValue(value, forHTTPHeaderField: key)
         }
 
         let outputLimit = outputTokenLimit(for: text)
         let bodyObject: [String: Any]
-        switch plan.wireProtocol {
+        switch wire {
         case .googleInteractions:
             request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
             var payload: [String: Any] = [
-                "model": plan.modelIdentifier,
+                "model": modelID,
                 "store": false,
                 "stream": true,
                 "system_instruction": instructions,
@@ -238,9 +302,7 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
                     "max_output_tokens": outputLimit,
                 ],
             ]
-            if plan.lowReasoningEffort,
-               let thinkingLevel = KeyboardModelRouter.googleThinkingLevel(for: plan.modelIdentifier)
-            {
+            if let thinkingLevel = KeyboardModelRouter.googleThinkingLevel(for: modelID) {
                 var genConfig = payload["generation_config"] as? [String: Any] ?? [:]
                 genConfig["thinking_level"] = thinkingLevel
                 payload["generation_config"] = genConfig
@@ -250,7 +312,7 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
         case .anthropicMessages:
             request.setValue("application/json", forHTTPHeaderField: "Accept")
             var systemBlocks: [[String: Any]] = []
-            if plan.provider == .claude {
+            if account.provider == .claude {
                 systemBlocks.append([
                     "type": "text",
                     "text": "You are Claude Code, Anthropic's official CLI for Claude.",
@@ -261,7 +323,7 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
                 "text": instructions,
             ])
             var payload: [String: Any] = [
-                "model": plan.modelIdentifier,
+                "model": modelID,
                 "max_tokens": outputLimit,
                 "stream": false,
                 "system": systemBlocks,
@@ -269,7 +331,7 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
                     ["role": "user", "content": text],
                 ],
             ]
-            if plan.provider == .kimiCode, plan.lowReasoningEffort {
+            if account.provider == .kimiCode {
                 // Aligned 1:1 with kwwk AnthropicProvider + kimi-coding forceAdaptiveThinking:
                 // adaptive thinking with low effort and max_tokens >= 2048 avoids budget_tokens == max_tokens 400s.
                 payload["thinking"] = ["type": "adaptive", "display": "summarized"]
@@ -279,11 +341,11 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
 
         case .openAIResponses:
             request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-            let isCodex = plan.provider == .chatGPT && !credential.isFormerChatGPTSignIn
+            let isCodex = account.provider == .chatGPT && !credential.isFormerChatGPTSignIn
             if isCodex { request.setValue("responses=experimental", forHTTPHeaderField: "openai-beta") }
             let content: Any = if isCodex { [["type": "input_text", "text": text]] } else { text }
             var payload: [String: Any] = [
-                "model": plan.modelIdentifier,
+                "model": modelID,
                 "store": false,
                 "stream": true,
                 "instructions": instructions,
@@ -291,15 +353,15 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
                     ["type": "message", "role": "user", "content": content],
                 ],
             ]
-            if plan.lowReasoningEffort, KeyboardModelRouter.isOpenAIReasoningModel(plan.modelIdentifier) {
-                payload["reasoning"] = ["effort": "low"]
+            if let effort = KeyboardModelRouter.openAIReasoningEffort(for: modelID) {
+                payload["reasoning"] = ["effort": effort]
             }
             bodyObject = payload
 
         case .openAIChatCompletions:
             request.setValue("application/json", forHTTPHeaderField: "Accept")
-            let payload: [String: Any] = [
-                "model": plan.modelIdentifier,
+            var payload: [String: Any] = [
+                "model": modelID,
                 "stream": false,
                 "max_tokens": outputLimit,
                 "messages": [
@@ -307,6 +369,9 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
                     ["role": "user", "content": text],
                 ],
             ]
+            if account.provider == .openRouter, let effort = KeyboardModelRouter.openAIReasoningEffort(for: modelID) {
+                payload["reasoning"] = ["effort": effort]
+            }
             bodyObject = payload
 
         case .traeUtilsChat:
@@ -326,8 +391,8 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
                 "app_id": "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8",
                 "app_version_code": 20260820,
                 "function": "solo_work_remote",
-                "model": plan.modelIdentifier,
-                "config_name": plan.modelIdentifier,
+                "model": modelID,
+                "config_name": modelID,
                 "stream": true,
                 "messages": traeMessages,
             ]
@@ -360,11 +425,11 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
     }
 
     static func endpointURL(
-        for plan: KeyboardExecutionPlan,
+        for wire: KeyboardWireProtocol,
         account: KeyboardSubscriptionAccount,
         credential: KeyboardStoredCredential,
     ) -> URL {
-        switch plan.provider {
+        switch account.provider {
         case .googleAIUltra:
             return URL(string: "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota")!
         case .claude:
@@ -378,7 +443,7 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
             return URL(string: "https://openrouter.ai/api/v1/chat/completions")!
         case .kimiCode:
             let isChina = isChinaKimi(account: account, credential: credential)
-            if plan.wireProtocol == .anthropicMessages {
+            if wire == .anthropicMessages {
                 return URL(string: isChina ? "https://api.kimi.com/coding/v1/messages" : "https://api.kimi.ai/coding/v1/messages")!
             }
             return URL(string: isChina ? "https://api.kimi.com/coding/v1/responses" : "https://api.kimi.ai/coding/v1/responses")!
@@ -387,22 +452,23 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let base = ((rawEndpoint?.isEmpty == false) ? rawEndpoint! : "https://api.individual.githubcopilot.com")
                 .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            if plan.wireProtocol == .anthropicMessages {
+            if wire == .anthropicMessages {
                 return URL(string: "\(base)/v1/messages")!
             }
-            if plan.wireProtocol == .openAIResponses {
+            if wire == .openAIResponses {
                 return URL(string: "\(base)/responses")!
             }
             return URL(string: "\(base)/chat/completions")!
         case .xai:
             return URL(string: "https://api.x.ai/v1/chat/completions")!
         case .openCodeGo:
-            return URL(string: plan.wireProtocol == .openAIResponses
+            return URL(string: wire == .openAIResponses
                 ? "https://opencode.ai/inference/go/openai/v1/responses"
                 : "https://opencode.ai/inference/go/openai/v1/chat/completions")!
         case .openCodeZen:
-            return URL(string: plan.wireProtocol == .anthropicMessages
-                ? "https://opencode.ai/inference/anthropic/v1/messages"
+            if wire == .anthropicMessages { return URL(string: "https://opencode.ai/inference/anthropic/v1/messages")! }
+            return URL(string: wire == .openAIResponses
+                ? "https://opencode.ai/inference/openai/v1/responses"
                 : "https://opencode.ai/inference/openai/v1/chat/completions")!
         case .zai:
             let isChina = isChinaZAI(account: account, credential: credential)
@@ -422,14 +488,14 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
         case .raccoon:
             return URL(string: "https://xiaohuanxiong.com/api/web/llm/v2/chat/completions")!
         case .fireworksNexus:
-            return URL(string: plan.wireProtocol == .anthropicMessages
+            return URL(string: wire == .anthropicMessages
                 ? "https://api.fireworks.ai/inference/v1/messages"
                 : "https://api.fireworks.ai/inference/v1/chat/completions")!
         }
     }
 
     static func providerHeaders(
-        for plan: KeyboardExecutionPlan,
+        for wire: KeyboardWireProtocol,
         account: KeyboardSubscriptionAccount,
         credential: KeyboardStoredCredential,
         token: String,
@@ -444,7 +510,7 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
             return raw
         }
 
-        switch plan.provider {
+        switch account.provider {
         case .claude:
             headers["anthropic-version"] = "2023-06-01"
             headers["anthropic-beta"] = "claude-code-20250219,oauth-2025-04-20"
@@ -456,7 +522,7 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
             headers["X-OpenRouter-Categories"] = "general-chat,personal-agent"
             headers["User-Agent"] = appUserAgent
         case .kimiCode:
-            if plan.wireProtocol == .anthropicMessages {
+            if wire == .anthropicMessages {
                 headers["anthropic-version"] = "2023-06-01"
                 headers["User-Agent"] = "KimiCLI/1.5"
             } else {
@@ -469,17 +535,17 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
             headers["copilot-integration-id"] = "vscode-chat"
             headers["x-initiator"] = "user"
             headers["openai-intent"] = "conversation-edits"
-            if plan.wireProtocol == .anthropicMessages {
+            if wire == .anthropicMessages {
                 headers["anthropic-version"] = "2023-06-01"
             }
         case .openCodeGo, .openCodeZen:
             headers["User-Agent"] = appUserAgent
             headers["x-opencode-session"] = UUID().uuidString.lowercased()
-            if plan.wireProtocol == .anthropicMessages {
+            if wire == .anthropicMessages {
                 headers["anthropic-version"] = "2023-06-01"
             }
         case .fireworksNexus:
-            if plan.wireProtocol == .anthropicMessages {
+            if wire == .anthropicMessages {
                 headers["anthropic-version"] = "2023-06-01"
             }
         case .chatGPT where !credential.isFormerChatGPTSignIn:
@@ -567,7 +633,7 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
     }
 
     /// Nil for an answer that is not whole.
-    static func extractText(from data: Data, wire: KeyboardExecutionPlan.WireProtocol) -> String? {
+    static func extractText(from data: Data, wire: KeyboardWireProtocol) -> String? {
         switch wire {
         case .googleInteractions:
             return parseGoogleInteractionsSSE(data)
@@ -576,7 +642,7 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
         case .openAIResponses:
             return parseOpenAIResponses(data)
         case .openAIChatCompletions:
-            return parseOpenAIChatCompletions(data)
+            return parseOpenAIChatCompletions(data).map(withoutThinking)
         case .traeUtilsChat:
             return parseTraeUtilsChatSSE(data)
         }
@@ -587,7 +653,7 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
     /// empty or partial output.
     static func embeddedErrorReason(
         in data: Data,
-        wire: KeyboardExecutionPlan.WireProtocol,
+        wire: KeyboardWireProtocol,
     ) -> KeyboardServiceFailure? {
         if let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
             if let rawError = root["error"], !(rawError is NSNull) {
@@ -820,6 +886,14 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
         return pieces.isEmpty ? nil : pieces.joined()
     }
 
+    /// Some models write what they think in front of the answer.
+    private static func withoutThinking(_ text: String) -> String {
+        guard text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<think>"),
+              let end = text.range(of: "</think>")
+        else { return text }
+        return String(text[end.upperBound...])
+    }
+
     private static func parseOpenAIChatCompletions(_ data: Data) -> String? {
         if let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
             if let rawError = root["error"], !(rawError is NSNull) { return nil }
@@ -947,7 +1021,7 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
 
     /// OpenRouter answers a request over the limit of the key with a 403. `limit_source` is read as in
     /// `SubscriptionRequestFailure`, and the message for answers without one.
-    static func classify(statusCode: Int, body: Data, provider: KeyboardSubscriptionProvider) -> KeyboardServiceFailure {
+    static func classify(statusCode: Int, body: Data, provider: KeyboardSubscriptionProvider?) -> KeyboardServiceFailure {
         guard statusCode == 403, provider == .openRouter,
               let root = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
               let error = root["error"] as? [String: Any]

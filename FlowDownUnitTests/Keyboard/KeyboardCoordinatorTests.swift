@@ -12,6 +12,7 @@ struct KeyboardCoordinatorTests {
         var hasFullAccess = true
         var accounts: [KeyboardSubscriptionAccount] = []
         var openedLinks: [String] = []
+        var textModel: KeyboardTextModel?
     }
 
     /// A keyboard with a fake microphone and fake services.
@@ -40,6 +41,7 @@ struct KeyboardCoordinatorTests {
                 textActionService: textActions,
                 recoveryStore: store,
                 accountsProvider: { [surroundings] in surroundings.accounts },
+                textModelProvider: { [surroundings] in surroundings.textModel },
                 sharedDefaults: defaults,
                 textProxy: proxy,
                 hasFullAccess: { [surroundings] in surroundings.hasFullAccess },
@@ -81,8 +83,7 @@ struct KeyboardCoordinatorTests {
             let account = makeSampleAccount(id: "acct-\(provider.rawValue)", provider: provider)
             surroundings.accounts.append(account)
             if provider == .chatGPT { KeyboardPreferences.setTranscriptionAccountID(account.accountID, in: defaults) }
-            KeyboardPreferences.setTextActionAccount(.account(account.accountID), in: defaults)
-            for purpose in purposes { KeyboardPreferences.accept(provider, for: purpose, in: defaults) }
+            for purpose in purposes { KeyboardPreferences.accept(provider.rawValue, for: purpose, in: defaults) }
         }
 
         /// Lets everything that is already on its way arrive.
@@ -525,10 +526,22 @@ struct KeyboardCoordinatorTests {
         keyboard.speak()
         #expect(await waitUntil { keyboard.proxy.buffer == "Hello" })
         #expect(keyboard.service.recordings.isEmpty)
+    }
+
+    @Test
+    func `Without a model the text stays and the keyboard asks to choose one`() async {
+        let keyboard = Keyboard()
+        defer { keyboard.close() }
+        keyboard.systemVoice.answers = [.success("um hello")]
+        keyboard.speak()
+        #expect(await waitUntil { keyboard.proxy.buffer == "um hello" })
         keyboard.view.callbacks.onTextAction(.tidy)
-        #expect(keyboard.notice == .chooseModel)
-        await keyboard.settle()
+        #expect(await waitUntil { keyboard.notice == .chooseModel })
+        #expect(keyboard.state == .ready)
+        #expect(keyboard.proxy.buffer == "um hello")
         #expect(keyboard.textActions.texts.isEmpty)
+        keyboard.tap()
+        #expect(keyboard.surroundings.openedLinks == ["flowdown://settings/keyboard"])
     }
 
     // MARK: - A language that is left out
@@ -677,7 +690,7 @@ struct KeyboardCoordinatorTests {
         keyboard.speak()
         #expect(await waitUntil { keyboard.proxy.buffer == "Hello" })
         keyboard.view.callbacks.onTextAction(.translate)
-        #expect(keyboard.notice == .chooseModel)
+        #expect(await waitUntil { keyboard.notice == .chooseModel })
         #expect(keyboard.state == .ready)
         #expect(keyboard.proxy.buffer == "Hello")
         keyboard.tap()
@@ -689,7 +702,7 @@ struct KeyboardCoordinatorTests {
     func `Tidy replaces the spoken text and Undo brings it back`() async {
         let keyboard = Keyboard()
         defer { keyboard.close() }
-        keyboard.choose(.chatGPT, agreeingTo: [.text])
+        keyboard.surroundings.textModel = .apple
         keyboard.proxy.buffer = "Hi! "
         keyboard.systemVoice.answers = [.success("um see you")]
         keyboard.textActions.answers = [.success("See you.")]
@@ -703,7 +716,7 @@ struct KeyboardCoordinatorTests {
         #expect(keyboard.state == .editing(.tidy))
         #expect(await keyboard.reaches(.ready))
         #expect(keyboard.textActions.texts == ["um see you"])
-        #expect(keyboard.textActions.accounts.map(\.provider) == [.chatGPT])
+        #expect(keyboard.textActions.models == [.apple])
         #expect(keyboard.proxy.buffer == "Hi! See you.")
         keyboard.view.callbacks.onUndo()
         #expect(keyboard.proxy.buffer == "Hi! um see you")
@@ -713,7 +726,7 @@ struct KeyboardCoordinatorTests {
     func `A failed text action leaves the text alone and offline a tap repeats it`() async {
         let keyboard = Keyboard()
         defer { keyboard.close() }
-        keyboard.choose(.chatGPT, agreeingTo: [.text])
+        keyboard.surroundings.textModel = .apple
         keyboard.systemVoice.answers = [.success("um hello")]
         keyboard.textActions.answers = [.failure(.usageLimit), .failure(.offline), .success("Hello.")]
         keyboard.speak()
@@ -735,7 +748,7 @@ struct KeyboardCoordinatorTests {
     func `An edit that arrives after the keyboard disappeared is dropped`() async {
         let keyboard = Keyboard()
         defer { keyboard.close() }
-        keyboard.choose(.chatGPT, agreeingTo: [.text])
+        keyboard.surroundings.textModel = .apple
         keyboard.systemVoice.answers = [.success("um hello")]
         keyboard.speak()
         #expect(await waitUntil { keyboard.proxy.buffer == "um hello" })

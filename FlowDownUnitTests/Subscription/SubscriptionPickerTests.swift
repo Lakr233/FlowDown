@@ -1,3 +1,4 @@
+import AlertController
 import Combine
 import ConfigurableKit
 @preconcurrency @testable import FlowDown
@@ -64,6 +65,61 @@ struct SubscriptionPickerTests {
             #expect(Self.outline(elements).allSatisfy { !$0.contains(Self.manageUsageTitle) })
         }
     }
+
+    #if !targetEnvironment(macCatalyst)
+        @Test(.timeLimit(.minutes(1)))
+        func `the keyboard lists what it can use, and asks once per service`() async throws {
+            typealias Page = SettingController.SettingContent.KeyboardSettingsController
+            let defaults = AppGroup.sharedDefaults, before = KeyboardPreferences.allKeys.map { ($0, defaults?.object(forKey: $0)) }
+            defer { for (key, value) in before { defaults?.set(value, forKey: key) } }
+            for key in KeyboardPreferences.allKeys { defaults?.removeObject(forKey: key) }
+            let manager = ModelManager.shared, local = manager.localModels.value
+            let own = ["one", "two"].map { CloudModel(deviceId: "device", model_identifier: $0, endpoint: "https://models.example.invalid/v1/chat/completions") }
+            manager.localModels.send([ModelTest.localModel("mlx-community/tiny", "mlx-community/tiny", context: .short_8k)])
+            setenv("FLOWDOWN_PCC_FIXTURE", "available", 1)
+            defer {
+                unsetenv("FLOWDOWN_PCC_FIXTURE")
+                manager.localModels.send(local)
+            }
+            try await Self.with("keyboard") { desk in
+                let id = try await desk.signIn(having: ["luna"])
+                for provider in ["cursor", "devin", "kiro", "qoder"] { desk.files.save(SubscriptionAccounts.file(id: UUID().uuidString, provider: provider)) }
+                own.forEach(manager.insertCloudModel)
+                let page = Page()
+                page.sessions = desk.sessions
+                @MainActor func menu() -> String { Self.outline(page.textActionMenu()).joined(separator: ", ") }
+                @MainActor func asked() -> AlertViewController? { page.presentedViewController as? AlertViewController }
+                #expect(Self.outline(manager.buildModelSelectionMenu { _ in }).joined().contains("tiny"))
+                for absent in ["tiny", "Cursor", "Devin", "Kiro", "Qoder", AppleIntelligenceModelNames.privateCloudComputeModel] { #expect(!menu().contains(absent), "\(absent)") }
+                #expect(menu().contains("LUNA") && menu().contains("one") && menu().hasSuffix("[\(String(localized: "Manage Existing Subscriptions"))]"))
+
+                try await withAsyncWindow(root: page) { window, _ in
+                    window.windowScene = try #require(UIApplication.shared.connectedScenes.first { $0 is UIWindowScene } as? UIWindowScene)
+                    page.chooseTextModel(own[0].id)
+                    try await ConvTest.waitUntil { asked() != nil }
+                    #expect(KeyboardPreferences.textModelID() == nil, "not before the person agreed")
+                    try await WrittenFileCardTests.press("Cancel", over: page)
+                    #expect(KeyboardPreferences.textModelID() == nil && !KeyboardPreferences.hasAccepted("models.example.invalid", for: .text))
+
+                    page.chooseTextModel(own[0].id)
+                    try await WrittenFileCardTests.press("Continue", over: page)
+                    try await ConvTest.waitUntil { KeyboardPreferences.textModelID() == own[0].id }
+                    #expect(menu().contains("one ✓"))
+                    page.chooseTextModel(own[1].id)
+                    #expect(KeyboardPreferences.textModelID() == own[1].id && asked() == nil, "the same server")
+
+                    page.chooseTextModel(Source.model(id, "luna"))
+                    try await WrittenFileCardTests.press("Continue", over: page)
+                    try await ConvTest.waitUntil { KeyboardPreferences.textModelID() == Source.model(id, "luna") }
+                    #expect(menu().contains("LUNA ✓") && KeyboardPreferences.hasAccepted("chatgpt", for: .text))
+                    #expect(!KeyboardPreferences.hasAccepted("chatgpt", for: .speech))
+
+                    page.chooseTextModel(KeyboardTextModel.apple.id)
+                    #expect(KeyboardPreferences.textModelID() == KeyboardTextModel.apple.id && asked() == nil, "it stays on the device")
+                }
+            }
+        }
+    #endif
 
     @Test(.timeLimit(.minutes(1)))
     func `more than eight enabled subscription models are not flattened to top level`() async throws {

@@ -1,9 +1,11 @@
 import AVFAudio
-import CryptoKit
+import ChatClientKit
 @testable import FlowDown
 import Foundation
+import KWWKAI
 import os
 import Speech
+import Storage
 import Testing
 
 /// Answers requests with `answers`, one after another, and remembers what it got.
@@ -57,7 +59,7 @@ struct KeyboardTextActionServiceTests {
             credentialManager: KeyboardCredentialManager(store: store, lockDirectory: nil),
             httpExecutor: { try await server.answer($0) },
         )
-        return await service.edit(text, instructions: instructions, account: account)
+        return await service.edit(text, instructions: instructions, model: makeSampleTextModel(account))
     }
 
     @Test
@@ -134,13 +136,129 @@ struct KeyboardTextActionServiceTests {
     }
 }
 
+// MARK: - Request formats
+
+struct KeyboardModelFormatTests {
+    /// What the app's own catalogue says about every model, but Trae, whose format the app has in code.
+    @Test(arguments: KeyboardSubscriptionProvider.allCases.filter { $0 != .trae })
+    func `Every model is asked in the format the app uses`(provider: KeyboardSubscriptionProvider) throws {
+        let wires: [String: KeyboardWireProtocol] = [
+            "anthropic-messages": .anthropicMessages, "openai-responses": .openAIResponses, "chatgpt-codex": .openAIResponses,
+            "openai-completions": .openAIChatCompletions, GoogleInteractionsProvider.apiName: .googleInteractions,
+        ]
+        // These two gateways take each of their models as Chat Completions as well.
+        let isTranslated = provider == .openCodeZen || provider == .fireworksNexus
+        let appProvider = try #require(SubscriptionProvider(rawValue: provider.rawValue))
+        let storeID = KWWKSubscriptionCatalog.storeID(for: appProvider, region: .global) ?? provider.rawValue
+        for bundled in KWWKSubscriptionCatalog.bundledModels(for: appProvider, storeID: storeID) {
+            // The app writes the format of these into the account.
+            if provider == .openCodeGo { continue }
+            let model = KWWKSubscriptionCatalog.kwwkModel(identifier: bundled.id, provider: appProvider, region: .global, providerScope: "test")
+            let wire = KeyboardModelRouter.wireProtocol(for: makeSampleModel(bundled.id), of: provider)
+            #expect(wire == wires[model.api] || (isTranslated && wire == .openAIChatCompletions), "\(bundled.id): \(model.api)")
+            if wire == .openAIResponses || provider == .openRouter, let effort = KeyboardModelRouter.openAIReasoningEffort(for: bundled.id), let level = model.thinkingLevelMap?[effort] {
+                #expect(level == effort, "\(bundled.id) does not take \(effort)")
+            }
+        }
+    }
+
+    @Test
+    func `OpenCode Go goes by what the app wrote into the account`() {
+        var model = makeSampleModel("gpt-6")
+        #expect(KeyboardModelRouter.wireProtocol(for: model, of: .openCodeGo) == .openAIChatCompletions)
+        model.wireFormat = "responses"
+        #expect(KeyboardModelRouter.wireProtocol(for: model, of: .openCodeGo) == .openAIResponses)
+    }
+
+    @Test
+    func `OpenRouter is told to think less for models that always think`() throws {
+        func reasoning(_ model: String) throws -> [String: String]? {
+            let account = makeSampleAccount(provider: .openRouter, models: [makeSampleModel(model)])
+            let request = try makeSampleRequest(account: account, credential: makeSampleStoredCredential(provider: "openrouter"))
+            return try jsonObject(#require(request.httpBody))["reasoning"] as? [String: String]
+        }
+        #expect(try reasoning("openai/gpt-6") == ["effort": "low"])
+        #expect(try reasoning("openai/gpt-5.5-pro") == ["effort": "medium"])
+        #expect(try reasoning("anthropic/claude-haiku-4.5") == nil)
+    }
+}
+
+// MARK: - A model of the person's own
+
+struct KeyboardOwnModelTests {
+    private func model(
+        _ format: CloudModel.ResponseFormat = .chatCompletions,
+        endpoint: String = "http://192.168.1.2:8080/v1/chat/completions",
+        bodyFields: String = "",
+        capabilities: Set<ModelCapabilities> = [],
+    ) -> CloudModelFile {
+        CloudModelFile(
+            cloudModel: CloudModel(
+                deviceId: "device", objectId: "own", model_identifier: "llama", endpoint: endpoint, token: " key ",
+                headers: ["X-Title": "FlowDown"], bodyFields: bodyFields, capabilities: capabilities, response_format: format,
+            ),
+            stripSecrets: false,
+        )
+    }
+
+    private func edit(_ model: CloudModelFile, with server: FakeServer) async -> Result<String, KeyboardServiceFailure> {
+        let service = KeyboardTextActionService(httpExecutor: { try await server.answer($0) })
+        return await service.edit("um hello", instructions: "instructions", model: .cloud(model))
+    }
+
+    @Test
+    func `It is asked at its address with its key, headers and extra fields`() async throws {
+        let answer = #"data: {"choices":[{"delta":{"content":"<think>\nHm.\n</think>\n\nHello."}}]}"# + "\n\n" + #"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"# + "\n\ndata: [DONE]\n\n"
+        let server = FakeServer(.status(200, answer), .status(200, #"{"choices":[{"message":{"content":"Hello."}}]}"#))
+        #expect(await edit(model(bodyFields: #"{"temperature":0.2}"#), with: server) == .success("Hello."))
+        let request = try #require(server.requests.first), body = try jsonObject(server.bodies[0])
+        #expect(request.url?.absoluteString == "http://192.168.1.2:8080/v1/chat/completions")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer key")
+        #expect(request.value(forHTTPHeaderField: "X-Title") == "FlowDown")
+        #expect(body["model"] as? String == "llama" && body["temperature"] as? Double == 0.2)
+        #expect(body["messages"] as? [[String: String]] == [["role": "system", "content": "instructions"], ["role": "user", "content": "um hello"]])
+
+        #expect(await edit(model(capabilities: [.developerRole]), with: server) == .success("Hello."))
+        #expect(try (jsonObject(server.bodies[1])["messages"] as? [[String: String]])?.first?["role"] == "developer")
+    }
+
+    @Test
+    func `It can answer in the Responses format`() async throws {
+        let server = FakeServer(.status(200, #"{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Hello."}]}]}"#))
+        #expect(await edit(model(.responses, endpoint: "https://example.com/v1/responses"), with: server) == .success("Hello."))
+        let body = try jsonObject(server.bodies[0])
+        #expect(body["instructions"] as? String == "instructions" && body["messages"] == nil)
+    }
+
+    @Test
+    func `A refused key is not taken for a sign-in, and a broken setup sends nothing`() async {
+        #expect(await edit(model(), with: FakeServer(.status(401, "{}"))) == .failure(.failed))
+        #expect(await edit(model(), with: FakeServer(.status(429, "{}"))) == .failure(.usageLimit))
+        #expect(await edit(model(), with: FakeServer(.error(.cannotConnectToHost))) == .failure(.offline))
+        let server = FakeServer()
+        #expect(await edit(model(endpoint: ""), with: server) == .failure(.failed))
+        #expect(await edit(model(bodyFields: "{"), with: server) == .failure(.failed))
+        #expect(server.requests.isEmpty)
+    }
+
+    /// The app writes the models into the folder it shares.
+    @Test @MainActor
+    func `The keyboard reads what the app shares`() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("fd-kb-models-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let shared = CloudModel(deviceId: "device", objectId: "own", model_identifier: "llama", endpoint: "https://example.com", token: "key")
+        try PropertyListEncoder().encode(shared).write(to: directory.appendingPathComponent("own.plist"))
+        let models = KeyboardSubscriptionScanner.cloudModels(in: directory)
+        #expect(models.map(\.objectId) == ["own"] && models.first?.token == "key")
+    }
+}
+
 // MARK: - Choosing
 
 @Suite(.serialized)
 struct KeyboardServiceSelectionTests {
     private let name = "fd-kb-selection-\(UUID().uuidString)"
-    private let claude = makeSampleAccount(id: "acct-claude", provider: .claude)
-    private let openRouter = makeSampleAccount(id: "acct-openrouter", provider: .openRouter)
 
     private func withDefaults(_ body: (UserDefaults) throws -> Void) throws {
         let defaults = try #require(UserDefaults(suiteName: name))
@@ -149,40 +267,39 @@ struct KeyboardServiceSelectionTests {
     }
 
     @Test
-    func `Without a choice System Voice listens and the first subscription handles text`() throws {
+    func `Only the chosen model is used, and nothing in the cloud takes its place`() throws {
         try withDefaults { defaults in
-            let accounts = [claude, openRouter]
-            #expect(KeyboardServiceSelection.transcription(among: accounts, in: defaults) == .systemVoice)
-            #expect(KeyboardServiceSelection.textActionAccount(among: accounts, in: defaults) == nil)
-            KeyboardPreferences.accept(.claude, for: .text, in: defaults)
-            #expect(KeyboardServiceSelection.textActionAccount(among: accounts, in: defaults) == claude)
-
-            KeyboardPreferences.setTextActionAccount(.none, in: defaults)
-            #expect(KeyboardServiceSelection.textActionAccount(among: accounts, in: defaults) == nil)
-            #expect(KeyboardServiceSelection.textActionAccount(among: [], in: defaults) == nil)
+            let on = makeSampleModel("gpt-6"), off = makeSampleModel("gpt-6-pro", isEnabled: false)
+            let account = makeSampleAccount(id: "acct-A", provider: .githubCopilot, models: [on, off])
+            let own = CloudModelFile(cloudModel: CloudModel(deviceId: "device", objectId: "own-model", model_identifier: "llama"))
+            func chosen(_ id: String, among accounts: [KeyboardSubscriptionAccount], _ cloudModels: [CloudModelFile]) -> KeyboardTextModel? {
+                KeyboardPreferences.setTextModelID(id, in: defaults)
+                return KeyboardServiceSelection.chosenTextModel(among: accounts, cloudModels: cloudModels, in: defaults)
+            }
+            #expect(KeyboardServiceSelection.chosenTextModel(among: [account], cloudModels: [own], in: defaults) == nil)
+            let id = SubscriptionModelID(accountID: "acct-a", modelIdentifier: "gpt-6").id
+            #expect(chosen(id, among: [account], [own]) == .subscription(on, account))
+            #expect(KeyboardTextModel.subscription(on, account).id == SubscriptionModelID(accountID: "acct-A", modelIdentifier: "gpt-6").id)
+            #expect(chosen(id, among: [], [own]) == nil)
+            #expect(chosen(SubscriptionModelID(accountID: "acct-A", modelIdentifier: "gpt-6-pro").id, among: [account], [own]) == nil)
+            #expect(chosen("own-model", among: [account], [own]) == .cloud(own))
+            #expect(chosen("own-model", among: [account], []) == nil)
         }
     }
 
     @Test
     func `Consent counts for one service and one purpose`() throws {
         try withDefaults { defaults in
-            KeyboardPreferences.accept(.openRouter, for: .speech, in: defaults)
-            for provider in KeyboardSubscriptionProvider.allCases {
-                for purpose in KeyboardPreferences.Purpose.allCases {
-                    #expect(KeyboardPreferences.hasAccepted(provider, for: purpose, in: defaults) == (provider == .openRouter && purpose == .speech))
-                }
-            }
+            KeyboardPreferences.accept("openrouter", for: .text, in: defaults)
+            #expect(KeyboardPreferences.hasAccepted("openrouter", for: .text, in: defaults))
+            #expect(!KeyboardPreferences.hasAccepted("openrouter", for: .speech, in: defaults))
+            #expect(!KeyboardPreferences.hasAccepted("api.example.com", for: .text, in: defaults))
         }
     }
 
-    @Test
-    func `A chosen account without a sign-in is not replaced`() throws {
-        try withDefaults { defaults in
-            KeyboardPreferences.accept(.openRouter, for: .text, in: defaults)
-            KeyboardPreferences.accept(.claude, for: .text, in: defaults)
-            KeyboardPreferences.setTextActionAccount(.account(openRouter.accountID), in: defaults)
-            #expect(KeyboardServiceSelection.textActionAccount(among: [claude], in: defaults) == nil)
-        }
+    @available(iOS 26.0, macCatalyst 26.0, *) @Test
+    func `Apple Intelligence has the same id as in the app`() {
+        #expect(KeyboardTextModel.apple.id == AppleIntelligenceModel.shared.modelIdentifier)
     }
 
     @Test

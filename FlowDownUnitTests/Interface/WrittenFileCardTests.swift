@@ -301,7 +301,7 @@ struct WrittenFileCardTests {
     }
 
     /// Presses a button of the alert over `controller` once it is there; Escape without a title.
-    private static func press(_ title: String.LocalizationValue?, over controller: UIViewController) async throws {
+    static func press(_ title: String.LocalizationValue?, over controller: UIViewController) async throws {
         try await ConvTest.waitUntil(timeout: .seconds(10)) {
             controller.presentedViewController.map { !$0.isBeingPresented && !$0.isBeingDismissed } ?? false
         }

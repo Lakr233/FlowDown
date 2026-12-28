@@ -10,7 +10,7 @@ enum KeyboardPreferences {
     static let keyboardBundleIdentifier = "wiki.qaq.flow.FlowDownKeyboard"
 
     static let transcriptionAccountIDKey = "Keyboard.TranscriptionAccountID"
-    static let textActionAccountIDKey = "Keyboard.TextActionAccountID"
+    static let textModelIDKey = "Keyboard.TextModelID"
     static let acceptedServicesKey = "Keyboard.AcceptedServices"
     static let lastKnownFullAccessKey = "Keyboard.LastKnownHasFullAccess"
     static let lastActiveTimestampKey = "Keyboard.LastActiveTimestamp"
@@ -18,7 +18,7 @@ enum KeyboardPreferences {
 
     static let allKeys: [String] = [
         transcriptionAccountIDKey,
-        textActionAccountIDKey,
+        textModelIDKey,
         acceptedServicesKey,
         lastKnownFullAccessKey,
         lastActiveTimestampKey,
@@ -29,13 +29,6 @@ enum KeyboardPreferences {
     enum Purpose: String, CaseIterable, Sendable {
         case speech
         case text
-    }
-
-    enum TextActionAccount: Equatable, Sendable {
-        /// Nothing was chosen yet: the first signed-in subscription.
-        case automatic
-        case none
-        case account(String)
     }
 
     /// `nil` is System Voice.
@@ -49,41 +42,34 @@ enum KeyboardPreferences {
         postChange()
     }
 
-    static func textActionAccount(in defaults: UserDefaults? = AppGroup.sharedDefaults) -> TextActionAccount {
-        guard let id = defaults?.string(forKey: textActionAccountIDKey) else { return .automatic }
-        return id.isEmpty ? .none : .account(id)
+    /// `nil` until a model was chosen.
+    static func textModelID(in defaults: UserDefaults? = AppGroup.sharedDefaults) -> String? {
+        defaults?.string(forKey: textModelIDKey)
     }
 
-    static func setTextActionAccount(_ account: TextActionAccount, in defaults: UserDefaults? = AppGroup.sharedDefaults) {
-        switch account {
-        case .automatic: defaults?.removeObject(forKey: textActionAccountIDKey)
-        case .none: defaults?.set("", forKey: textActionAccountIDKey)
-        case let .account(id): defaults?.set(id, forKey: textActionAccountIDKey)
-        }
+    static func setTextModelID(_ id: String, in defaults: UserDefaults? = AppGroup.sharedDefaults) {
+        defaults?.set(id, forKey: textModelIDKey)
         postChange()
     }
 
+    /// `service` is a subscription or, for a model of the person's own, its server.
     static func hasAccepted(
-        _ provider: KeyboardSubscriptionProvider,
+        _ service: String,
         for purpose: Purpose,
         in defaults: UserDefaults? = AppGroup.sharedDefaults,
     ) -> Bool {
-        defaults?.stringArray(forKey: acceptedServicesKey)?.contains(acceptedValue(provider, purpose)) ?? false
+        defaults?.stringArray(forKey: acceptedServicesKey)?.contains("\(purpose.rawValue):\(service)") ?? false
     }
 
     static func accept(
-        _ provider: KeyboardSubscriptionProvider,
+        _ service: String,
         for purpose: Purpose,
         in defaults: UserDefaults? = AppGroup.sharedDefaults,
     ) {
-        guard let defaults, !hasAccepted(provider, for: purpose, in: defaults) else { return }
+        guard let defaults, !hasAccepted(service, for: purpose, in: defaults) else { return }
         let accepted = defaults.stringArray(forKey: acceptedServicesKey) ?? []
-        defaults.set(accepted + [acceptedValue(provider, purpose)], forKey: acceptedServicesKey)
+        defaults.set(accepted + ["\(purpose.rawValue):\(service)"], forKey: acceptedServicesKey)
         postChange()
-    }
-
-    private static func acceptedValue(_ provider: KeyboardSubscriptionProvider, _ purpose: Purpose) -> String {
-        "\(purpose.rawValue):\(provider.rawValue)"
     }
 
     private static func postChange() {

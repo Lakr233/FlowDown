@@ -222,66 +222,6 @@ struct FlowDownKeyboardTests {
         #expect(globalLabel.hasPrefix("Kimi Code ("))
     }
 
-    @Test
-    func `auto-best-model router picks fast text models`() {
-        let googleAccount = makeSampleAccount(
-            provider: .googleAIUltra,
-            models: [
-                makeSampleModel("gemini-3.5-pro"),
-                makeSampleModel("gemini-3.5-flash-lite"),
-            ],
-        )
-        let googlePlan = KeyboardModelRouter.selectPlan(for: googleAccount)
-        #expect(googlePlan.wireProtocol == .googleInteractions)
-        #expect(googlePlan.modelIdentifier == "gemini-3.5-flash-lite")
-
-        let orAccount = makeSampleAccount(
-            provider: .openRouter,
-            models: [
-                makeSampleModel("anthropic/claude-opus-4.6"),
-                makeSampleModel("anthropic/claude-haiku-4.5"),
-            ],
-        )
-        let orPlan = KeyboardModelRouter.selectPlan(for: orAccount)
-        #expect(orPlan.wireProtocol == .openAIChatCompletions)
-        #expect(orPlan.modelIdentifier == "anthropic/claude-haiku-4.5")
-
-        // Claude picks Haiku over Opus; ChatGPT picks nano/mini on Responses API; Kimi Code picks k3.2-flash.
-        let claudeAccount = makeSampleAccount(
-            provider: .claude,
-            models: [
-                makeSampleModel("claude-opus-4-6"),
-                makeSampleModel("claude-haiku-4-5"),
-            ],
-        )
-        let claudePlan = KeyboardModelRouter.selectPlan(for: claudeAccount)
-        #expect(claudePlan.wireProtocol == .anthropicMessages)
-        #expect(claudePlan.modelIdentifier == "claude-haiku-4-5")
-
-        let chatGPTAccount = makeSampleAccount(
-            provider: .chatGPT,
-            models: [
-                makeSampleModel("gpt-5.4"),
-                makeSampleModel("gpt-5.4-mini"),
-            ],
-        )
-        let chatGPTPlan = KeyboardModelRouter.selectPlan(for: chatGPTAccount, hasKWWKCredentials: false)
-        #expect(chatGPTPlan.wireProtocol == .openAIResponses)
-        #expect(chatGPTPlan.modelIdentifier == "gpt-5.4-mini")
-        #expect(chatGPTPlan.lowReasoningEffort)
-
-        let kimiAccount = makeSampleAccount(
-            provider: .kimiCode,
-            models: [
-                makeSampleModel("kimi-for-coding"),
-                makeSampleModel("k3.2-flash"),
-            ],
-        )
-        let kimiPlan = KeyboardModelRouter.selectPlan(for: kimiAccount, hasKWWKCredentials: true)
-        #expect(kimiPlan.wireProtocol == .anthropicMessages)
-        #expect(kimiPlan.modelIdentifier == "k3.2-flash")
-    }
-
     // MARK: - Text actions
 
     @Test
@@ -300,7 +240,7 @@ struct FlowDownKeyboardTests {
                 return (Data(), resp)
             },
         )
-        let timedOut = await slowService.edit("keep my words", instructions: "instructions", account: claudeAccount)
+        let timedOut = await slowService.edit("keep my words", instructions: "instructions", model: makeSampleTextModel(claudeAccount))
         #expect(timedOut == .failure(.timedOut))
 
         // 2. Offline.
@@ -308,7 +248,7 @@ struct FlowDownKeyboardTests {
             credentialManager: KeyboardCredentialManager(store: store, lockDirectory: nil),
             httpExecutor: { _ in throw URLError(.notConnectedToInternet) },
         )
-        let offline = await offlineService.edit("offline draft", instructions: "instructions", account: claudeAccount)
+        let offline = await offlineService.edit("offline draft", instructions: "instructions", model: makeSampleTextModel(claudeAccount))
         #expect(offline == .failure(.offline))
 
         // 3. Usage limit.
@@ -319,7 +259,7 @@ struct FlowDownKeyboardTests {
                 return (Data(), resp)
             },
         )
-        let quota = await quotaService.edit("quota draft", instructions: "instructions", account: claudeAccount)
+        let quota = await quotaService.edit("quota draft", instructions: "instructions", model: makeSampleTextModel(claudeAccount))
         #expect(quota == .failure(.usageLimit))
 
         // 4. 401 triggers single OAuth refresh and repeats the request.
@@ -359,7 +299,7 @@ struct FlowDownKeyboardTests {
             },
         )
 
-        let retried = await retryService.edit("um a clean sentence", instructions: "instructions", account: claudeAccount)
+        let retried = await retryService.edit("um a clean sentence", instructions: "instructions", model: makeSampleTextModel(claudeAccount))
         #expect(retried == .success("A clean sentence."))
         #expect(refreshCalls.withLock { $0 } == 1)
         #expect(attempts.withLock { $0 } == 2)
@@ -397,9 +337,9 @@ struct FlowDownKeyboardTests {
             kbDefaults.removePersistentDomain(forName: kbSuite)
         }
 
-        KeyboardPreferences.setTranscriptionAccountID("acct-openrouter", in: kbDefaults)
-        KeyboardPreferences.setTextActionAccount(.account("acct-claude"), in: kbDefaults)
-        KeyboardPreferences.accept(.openRouter, for: .speech, in: kbDefaults)
+        KeyboardPreferences.setTranscriptionAccountID("acct-chatgpt", in: kbDefaults)
+        KeyboardPreferences.setTextModelID("fdmm.acct-claude.claude-haiku-4-5", in: kbDefaults)
+        KeyboardPreferences.accept("chatgpt", for: .speech, in: kbDefaults)
         KeyboardPreferences.recordExtensionObservation(hasFullAccess: true, in: kbDefaults, notify: false)
 
         DataMaintenance.resetHooksForTesting()
@@ -1089,27 +1029,17 @@ struct FlowDownKeyboardTests {
         for provider in KeyboardSubscriptionProvider.allCases {
             let account = makeSampleAccount(id: "mat-\(provider.rawValue)", provider: provider)
             let cred = makeSampleStoredCredential(provider: provider.rawValue, access: "tok-\(provider.rawValue)")
-            let plan = KeyboardModelRouter.selectPlan(
-                for: account,
-                hasKWWKCredentials: true,
-            )
-            let req = try KeyboardTextActionService.buildRequest(
-                plan: plan,
-                account: account,
-                credential: cred,
-                token: "tok-\(provider.rawValue)",
-                instructions: "instructions",
-                text: "raw dictation",
-            )
+            let wire = KeyboardModelRouter.wireProtocol(for: makeSampleModel("model"), of: provider)
+            let req = try makeSampleRequest(account: account, credential: cred, token: "tok-\(provider.rawValue)", text: "raw dictation")
             #expect(req.httpMethod == "POST")
-            #expect(req.url == KeyboardTextActionService.endpointURL(for: plan, account: account, credential: cred))
+            #expect(req.url == KeyboardTextActionService.endpointURL(for: wire, account: account, credential: cred))
             let bodyData = try #require(req.httpBody)
             let bodyJSON = try #require((try JSONSerialization.jsonObject(with: bodyData)) as? [String: Any])
             #expect((bodyJSON["model"] as? String)?.isEmpty == false)
             // The text stands alone, apart from the instructions.
             #expect(String(decoding: bodyData, as: UTF8.self).contains("\"raw dictation\""))
 
-            let samplePayload: Data = switch plan.wireProtocol {
+            let samplePayload: Data = switch wire {
             case .googleInteractions:
                 Data("event: content.delta\ndata: {\"event_type\":\"content.delta\",\"delta\":{\"type\":\"text\",\"text\":\"OK \(provider.rawValue)\"}}\n\nevent: interaction.completed\ndata: {}\n\n".utf8)
             case .anthropicMessages:
@@ -1121,22 +1051,14 @@ struct FlowDownKeyboardTests {
             case .traeUtilsChat:
                 Data("event: output\ndata: {\"response\":\"OK \(provider.rawValue)\"}\n\nevent: done\ndata: {}\n\n".utf8)
             }
-            #expect(KeyboardTextActionService.extractText(from: samplePayload, wire: plan.wireProtocol) == "OK \(provider.rawValue)")
+            #expect(KeyboardTextActionService.extractText(from: samplePayload, wire: wire) == "OK \(provider.rawValue)")
         }
 
         // 2. Trae llm_utils_chat envelope & SSE event: output.
         let traeAccount = makeSampleAccount(id: "trae-cn", provider: .trae, region: "china")
         var traeCred = makeSampleStoredCredential(provider: "trae", access: "trae-jwt")
         traeCred.kwwkStoreID = "trae"
-        let traePlan = KeyboardModelRouter.selectPlan(for: traeAccount)
-        let traeReq = try KeyboardTextActionService.buildRequest(
-            plan: traePlan,
-            account: traeAccount,
-            credential: traeCred,
-            token: "trae-jwt",
-            instructions: "instructions",
-            text: "hello trae",
-        )
+        let traeReq = try makeSampleRequest(account: traeAccount, credential: traeCred, token: "trae-jwt", text: "hello trae")
         #expect(traeReq.url?.absoluteString == "https://trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat")
         #expect(traeReq.value(forHTTPHeaderField: "Authorization") == "Cloud-IDE-JWT trae-jwt")
         let traeBody = try #require(traeReq.httpBody)
@@ -1151,38 +1073,14 @@ struct FlowDownKeyboardTests {
         let chatCred = makeSampleStoredCredential(provider: "chatgpt")
         for nonReasoningModel in ["gpt-4.1-mini", "gpt-4.1-nano", "gpt-4o-mini"] {
             let acct = makeSampleAccount(provider: .chatGPT, models: [makeSampleModel(nonReasoningModel)])
-            let plan = KeyboardModelRouter.selectPlan(for: acct, hasKWWKCredentials: false)
-            #expect(!plan.lowReasoningEffort)
-            let forcedPlan = KeyboardExecutionPlan(
-                provider: .chatGPT,
-                modelIdentifier: nonReasoningModel,
-                wireProtocol: .openAIResponses,
-                lowReasoningEffort: true,
-            )
-            let req = try KeyboardTextActionService.buildRequest(
-                plan: forcedPlan,
-                account: acct,
-                credential: chatCred,
-                token: "tok",
-                instructions: "instructions",
-                text: "hi",
-            )
+            let req = try makeSampleRequest(account: acct, credential: chatCred, token: "tok", text: "hi")
             let reqBody = try #require(req.httpBody)
             let json = try #require(try JSONSerialization.jsonObject(with: reqBody) as? [String: Any])
             #expect(json["reasoning"] == nil, "\(nonReasoningModel) must never send reasoning")
         }
         for reasoningModel in ["gpt-5.4-mini", "o3-mini"] {
             let acct = makeSampleAccount(provider: .chatGPT, models: [makeSampleModel(reasoningModel)])
-            let plan = KeyboardModelRouter.selectPlan(for: acct, hasKWWKCredentials: false)
-            #expect(plan.lowReasoningEffort)
-            let req = try KeyboardTextActionService.buildRequest(
-                plan: plan,
-                account: acct,
-                credential: chatCred,
-                token: "tok",
-                instructions: "instructions",
-                text: "hi",
-            )
+            let req = try makeSampleRequest(account: acct, credential: chatCred, token: "tok", text: "hi")
             let reqBody = try #require(req.httpBody)
             let json = try #require(try JSONSerialization.jsonObject(with: reqBody) as? [String: Any])
             let reasoning = try #require(json["reasoning"] as? [String: Any])
@@ -1193,15 +1091,7 @@ struct FlowDownKeyboardTests {
         let kimiAcct = makeSampleAccount(provider: .kimiCode, region: "china", models: [makeSampleModel("k3.2-flash")])
         var kimiCred = makeSampleStoredCredential(provider: "kimi-code")
         kimiCred.kwwkStoreID = "kimi-coding"
-        let kimiPlan = KeyboardModelRouter.selectPlan(for: kimiAcct, hasKWWKCredentials: true)
-        let kimiReq = try KeyboardTextActionService.buildRequest(
-            plan: kimiPlan,
-            account: kimiAcct,
-            credential: kimiCred,
-            token: "tok",
-            instructions: "instructions",
-            text: "hi kimi",
-        )
+        let kimiReq = try makeSampleRequest(account: kimiAcct, credential: kimiCred, token: "tok", text: "hi kimi")
         let kimiBody = try #require(kimiReq.httpBody)
         let kimiJSON = try #require(try JSONSerialization.jsonObject(with: kimiBody) as? [String: Any])
         let kimiMaxTokens = try #require(kimiJSON["max_tokens"] as? Int)
@@ -1215,30 +1105,14 @@ struct FlowDownKeyboardTests {
         // 5. Google AI Ultra: gemini-2.5-flash omits thinking_level; gemini-3.5-flash sets minimal; SSE parses step.delta, content.delta, and interaction.completed (skipping thoughts).
         let googleCred = makeSampleStoredCredential(provider: "google-ai-ultra")
         let g25Acct = makeSampleAccount(provider: .googleAIUltra, models: [makeSampleModel("gemini-2.5-flash")])
-        let g25Plan = KeyboardModelRouter.selectPlan(for: g25Acct)
-        let g25Req = try KeyboardTextActionService.buildRequest(
-            plan: g25Plan,
-            account: g25Acct,
-            credential: googleCred,
-            token: "tok",
-            instructions: "instructions",
-            text: "hi",
-        )
+        let g25Req = try makeSampleRequest(account: g25Acct, credential: googleCred, token: "tok", text: "hi")
         let g25Body = try #require(g25Req.httpBody)
         let g25JSON = try #require(try JSONSerialization.jsonObject(with: g25Body) as? [String: Any])
         let g25Gen = try #require(g25JSON["generation_config"] as? [String: Any])
         #expect(g25Gen["thinking_level"] == nil)
 
         let g35Acct = makeSampleAccount(provider: .googleAIUltra, models: [makeSampleModel("gemini-3.5-flash")])
-        let g35Plan = KeyboardModelRouter.selectPlan(for: g35Acct)
-        let g35Req = try KeyboardTextActionService.buildRequest(
-            plan: g35Plan,
-            account: g35Acct,
-            credential: googleCred,
-            token: "tok",
-            instructions: "instructions",
-            text: "hi",
-        )
+        let g35Req = try makeSampleRequest(account: g35Acct, credential: googleCred, token: "tok", text: "hi")
         let g35Body = try #require(g35Req.httpBody)
         let g35JSON = try #require(try JSONSerialization.jsonObject(with: g35Body) as? [String: Any])
         let g35Gen = try #require(g35JSON["generation_config"] as? [String: Any])
@@ -1299,15 +1173,7 @@ struct FlowDownKeyboardTests {
         let wbChinaByRegion = makeSampleAccount(provider: .workBuddy, region: "china")
         var wbChinaRegionCred = makeSampleStoredCredential(provider: "workbuddy")
         wbChinaRegionCred.kwwkStoreID = nil
-        let wbPlan = KeyboardModelRouter.selectPlan(for: wbChinaByRegion)
-        let wbCNReq1 = try KeyboardTextActionService.buildRequest(
-            plan: wbPlan,
-            account: wbChinaByRegion,
-            credential: wbChinaRegionCred,
-            token: "tok",
-            instructions: "instructions",
-            text: "hi",
-        )
+        let wbCNReq1 = try makeSampleRequest(account: wbChinaByRegion, credential: wbChinaRegionCred, token: "tok", text: "hi")
         #expect(wbCNReq1.url?.absoluteString == "https://copilot.tencent.com/v2/chat/completions")
         #expect(wbCNReq1.value(forHTTPHeaderField: "X-Domain") == "copilot.tencent.com")
         #expect(wbCNReq1.value(forHTTPHeaderField: "X-Agent-Type") == nil)
@@ -1315,14 +1181,7 @@ struct FlowDownKeyboardTests {
         let wbChinaByStoreID = makeSampleAccount(provider: .workBuddy, region: nil)
         var wbChinaStoreCred = makeSampleStoredCredential(provider: "workbuddy")
         wbChinaStoreCred.kwwkStoreID = "workbuddy"
-        let wbCNReq2 = try KeyboardTextActionService.buildRequest(
-            plan: wbPlan,
-            account: wbChinaByStoreID,
-            credential: wbChinaStoreCred,
-            token: "tok",
-            instructions: "instructions",
-            text: "hi",
-        )
+        let wbCNReq2 = try makeSampleRequest(account: wbChinaByStoreID, credential: wbChinaStoreCred, token: "tok", text: "hi")
         #expect(wbCNReq2.url?.absoluteString == "https://copilot.tencent.com/v2/chat/completions")
         #expect(wbCNReq2.value(forHTTPHeaderField: "X-Domain") == "copilot.tencent.com")
         #expect(wbCNReq2.value(forHTTPHeaderField: "X-Agent-Type") == nil)
@@ -1330,14 +1189,7 @@ struct FlowDownKeyboardTests {
         let wbGlobal = makeSampleAccount(provider: .workBuddy, region: "global")
         var wbGlobalCred = makeSampleStoredCredential(provider: "workbuddy")
         wbGlobalCred.kwwkStoreID = "workbuddy-intl"
-        let wbGlobalReq = try KeyboardTextActionService.buildRequest(
-            plan: wbPlan,
-            account: wbGlobal,
-            credential: wbGlobalCred,
-            token: "tok",
-            instructions: "instructions",
-            text: "hi",
-        )
+        let wbGlobalReq = try makeSampleRequest(account: wbGlobal, credential: wbGlobalCred, token: "tok", text: "hi")
         #expect(wbGlobalReq.url?.absoluteString == "https://www.workbuddy.ai/v2/chat/completions")
         #expect(wbGlobalReq.value(forHTTPHeaderField: "X-Domain") == "www.workbuddy.ai")
         #expect(wbGlobalReq.value(forHTTPHeaderField: "X-Agent-Type") == "main")
@@ -1345,15 +1197,7 @@ struct FlowDownKeyboardTests {
         // 8. Claude OAuth URL has no ?beta=true and carries required headers.
         let claudeAcct = makeSampleAccount(provider: .claude)
         let claudeCred = makeSampleStoredCredential(provider: "anthropic")
-        let claudePlan = KeyboardModelRouter.selectPlan(for: claudeAcct)
-        let claudeReq = try KeyboardTextActionService.buildRequest(
-            plan: claudePlan,
-            account: claudeAcct,
-            credential: claudeCred,
-            token: "claude-tok",
-            instructions: "instructions",
-            text: "hi claude",
-        )
+        let claudeReq = try makeSampleRequest(account: claudeAcct, credential: claudeCred, token: "claude-tok", text: "hi claude")
         #expect(claudeReq.url?.absoluteString == "https://api.anthropic.com/v1/messages")
         #expect(claudeReq.value(forHTTPHeaderField: "anthropic-version") == "2023-06-01")
         #expect(claudeReq.value(forHTTPHeaderField: "anthropic-beta") == "claude-code-20250219,oauth-2025-04-20")
@@ -1372,7 +1216,7 @@ struct FlowDownKeyboardTests {
                 return (Data(body.utf8), resp)
             },
         )
-        let orOutcome = await orService.edit("raw openrouter", instructions: "instructions", account: orAcct)
+        let orOutcome = await orService.edit("raw openrouter", instructions: "instructions", model: makeSampleTextModel(orAcct))
         #expect(orOutcome == .failure(.usageLimit))
 
         // 10. Dynamic appUserAgent returns non-empty FlowDown/<version>.
@@ -1408,7 +1252,7 @@ struct FlowDownKeyboardTests {
             },
         )
 
-        let outcome = await service.edit("keep untouched", instructions: "instructions", account: account)
+        let outcome = await service.edit("keep untouched", instructions: "instructions", model: makeSampleTextModel(account))
         #expect(outcome == .failure(.failed))
         #expect(refreshCount.withLock { $0 } == 0)
         #expect(persistedCount.withLock { $0 } == 0)
@@ -1455,7 +1299,7 @@ struct FlowDownKeyboardTests {
         )
 
         let start = ContinuousClock.now
-        let outcome = await service.edit("shared deadline draft", instructions: "instructions", account: account)
+        let outcome = await service.edit("shared deadline draft", instructions: "instructions", model: makeSampleTextModel(account))
         let elapsed = start.duration(to: ContinuousClock.now)
 
         #expect(outcome == .failure(.timedOut))
