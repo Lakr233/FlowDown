@@ -6,11 +6,13 @@ enum RecoveryMode {
     private(set) static var error: Error?
 
     static func assertSandboxed() {
-        let probe = "/tmp/sandbox.test.\(UUID().uuidString)"
-        FileManager.default.createFile(atPath: probe, contents: nil, attributes: nil)
-        if FileManager.default.fileExists(atPath: probe) {
-            fatalError("this app should not run outside of sandbox which may cause trouble.")
-        }
+        #if targetEnvironment(macCatalyst)
+            let probe = "/tmp/sandbox.test.\(UUID().uuidString)"
+            FileManager.default.createFile(atPath: probe, contents: nil, attributes: nil)
+            if FileManager.default.fileExists(atPath: probe) {
+                fatalError("this app should not run outside of sandbox which may cause trouble.")
+            }
+        #endif
     }
 
     static func launch(with error: Error) -> Never {
