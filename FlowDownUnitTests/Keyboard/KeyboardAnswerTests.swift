@@ -26,18 +26,6 @@ struct KeyboardAnswerTests {
         return await service.edit("Hello", instructions: "instructions", account: account)
     }
 
-    private func transcribe(with provider: KeyboardSubscriptionProvider, status: Int = 200, body: String) async throws -> Answer {
-        let account = makeSampleAccount(provider: provider)
-        let recording = FileManager.default.temporaryDirectory.appendingPathComponent("fd-kb-answer-\(UUID().uuidString).wav")
-        try Data(repeating: 1, count: 100).write(to: recording)
-        defer { try? FileManager.default.removeItem(at: recording) }
-        let service = try KeyboardTranscriptionService(
-            credentialManager: Self.credentials(for: account),
-            uploader: { request, _ in Self.respond(to: request, status: status, body: body) },
-        )
-        return await service.transcribe(recording, using: account)
-    }
-
     // MARK: - Cut off
 
     private static func stream(_ events: String...) -> String {
@@ -77,19 +65,6 @@ struct KeyboardAnswerTests {
         }
     }
 
-    /// Silence deletes the recording.
-    @Test(arguments: ["Text", ""])
-    func `A transcript that is not completed is a failure, not silence`(text: String) async throws {
-        let piece = Self.stream(#"{"event_type":"content.delta","delta":{"type":"text","text":"\#(text)"}}"#)
-        let end = #"{"event_type":"interaction.completed","interaction":{"status":"END"}}"#
-        let whole = piece + Self.stream(end.replacingOccurrences(of: "END", with: "completed"))
-        let cutOff = piece + Self.stream(end.replacingOccurrences(of: "END", with: "incomplete"))
-        let heard: Answer = text.isEmpty ? .failure(.nothingHeard) : .success(text)
-        #expect(try await transcribe(with: .googleAIUltra, body: whole) == heard)
-        #expect(try await transcribe(with: .googleAIUltra, body: cutOff) == .failure(.failed))
-        #expect(try await transcribe(with: .googleAIUltra, body: piece) == .failure(.failed))
-    }
-
     // MARK: - Limits
 
     @Test(arguments: [
@@ -104,6 +79,5 @@ struct KeyboardAnswerTests {
     ] as [(KeyboardSubscriptionProvider, String, KeyboardServiceFailure)])
     func `A 403 of OpenRouter about a limit is the usage limit`(provider: KeyboardSubscriptionProvider, body: String, failure: KeyboardServiceFailure) async throws {
         #expect(try await edit(with: provider, status: 403, body: body) == .failure(failure))
-        #expect(try await transcribe(with: provider, status: 403, body: body) == .failure(failure))
     }
 }

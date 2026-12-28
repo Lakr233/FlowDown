@@ -123,8 +123,15 @@ struct KeyboardChatGPTTranscriptionTests {
         #expect(samples.prefix(12800).allSatisfy { $0 == 7 } && samples.count == 32000 && samples.dropFirst(12800).allSatisfy { $0 == 0 })
     }
 
+    @Test
+    func `only the ends of a transcript are trimmed`() {
+        #expect(KeyboardTranscriptionService.heard(" \num,  so \"3 PM\" , 世界。\nBye .\n") == .success("um,  so \"3 PM\" , 世界。\nBye ."))
+    }
+
     private static let failures: [([Answer], KeyboardServiceFailure, Int)] = [
         ([.reply(200, #"{"text":""}"#)], .nothingHeard, 1),
+        ([.reply(200, #"{"text":" 。"}"#)], .nothingHeard, 1),
+        ([.reply(200, #"{"error":{"code":402,"message":"Insufficient credits"}}"#)], .usageLimit, 1),
         ([.reply(200, "<html></html>")], .failed, 1),
         ([.reply(401, ""), .reply(401, "")], .signInExpired, 2),
         ([.reply(403, #"{"detail":"No."}"#)], .refused, 1),
@@ -186,6 +193,10 @@ struct KeyboardChatGPTTranscriptionTests {
         former.isFormerChatGPTSignIn = true
         #expect(KeyboardServiceSelection.transcription(among: [former], in: defaults) == .signedOut)
         #expect(KeyboardServiceSelection.transcription(among: [], in: defaults) == .signedOut)
+        // Chosen when OpenRouter was offered as well.
+        let openRouter = makeSampleAccount(id: "acct-openrouter", provider: .openRouter)
+        KeyboardPreferences.setTranscriptionAccountID(openRouter.accountID, in: defaults)
+        #expect(KeyboardServiceSelection.transcription(among: [openRouter], in: defaults) == .systemVoice)
     }
 
     // MARK: Tidy and Translate
@@ -334,8 +345,8 @@ struct KeyboardChatGPTTranscriptionTests {
         try await SyncedDevice.with("speech-menu") { device in
             let area = try await device.launch(), controller = SettingController.SettingContent.KeyboardSettingsController()
             let empty = Self.rows(controller.speechMenu())
-            #expect(empty.map(\.title) == [String(localized: "System Voice"), "ChatGPT", String(localized: "Manage Existing Subscriptions")], "\(empty.map(\.title))")
-            #expect(empty.map(\.state) == [.on, .off, .off] && empty[1].subtitle == nil)
+            #expect(empty.map(\.title) == [String(localized: "System Voice"), "ChatGPT"], "\(empty.map(\.title))")
+            #expect(empty.map(\.state) == [.on, .off] && empty[1].subtitle == nil)
 
             var files = [
                 SubscriptionAccounts.file(provider: "google-ai-ultra", creationMs: 1000), SubscriptionAccounts.file(provider: "openrouter", creationMs: 2000),
@@ -350,9 +361,7 @@ struct KeyboardChatGPTTranscriptionTests {
             }
             let all = Self.rows(controller.speechMenu())
             for file in files { _ = await sessions.signOut(file.objectId) }
-            #expect(all.map(\.title) == [
-                String(localized: "System Voice"), "ChatGPT", "OpenRouter", "Google AI Ultra", String(localized: "Manage Existing Subscriptions"),
-            ], "\(all.map(\.title))")
+            #expect(all.map(\.title) == [String(localized: "System Voice"), "ChatGPT"], "\(all.map(\.title))")
         }
     }
 
@@ -393,7 +402,7 @@ struct KeyboardChatGPTTranscriptionTests {
                     await desk.expectSoon("signed in") { Self.rows(controller.speechMenu())[1].state == .on && desk.sessions.state(for: id) == .signedIn }
                 }
                 #expect(desk.source.accounts.value.map(\.id) == [id] && !desk.sessions.isFormerChatGPTSignIn(for: id))
-                #expect(KeyboardPreferences.transcriptionAccountID() == id && Self.rows(controller.speechMenu()).count == 3)
+                #expect(KeyboardPreferences.transcriptionAccountID() == id && Self.rows(controller.speechMenu()).count == 2)
             }
         }
     }

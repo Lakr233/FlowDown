@@ -12,9 +12,6 @@ enum KeyboardPreferences {
     static let transcriptionAccountIDKey = "Keyboard.TranscriptionAccountID"
     static let textActionAccountIDKey = "Keyboard.TextActionAccountID"
     static let acceptedServicesKey = "Keyboard.AcceptedServices"
-    /// Up to build 723 one subscription did everything, after one consent for all of them.
-    static let formerAccountIDKey = "Keyboard.SelectedSubscriptionAccountID"
-    static let formerConsentKey = "Keyboard.CloudDisclosureAccepted"
     static let lastKnownFullAccessKey = "Keyboard.LastKnownHasFullAccess"
     static let lastActiveTimestampKey = "Keyboard.LastActiveTimestamp"
     static let speechHintShownKey = "Keyboard.SpeechRecognitionHintShown"
@@ -23,8 +20,6 @@ enum KeyboardPreferences {
         transcriptionAccountIDKey,
         textActionAccountIDKey,
         acceptedServicesKey,
-        formerAccountIDKey,
-        formerConsentKey,
         lastKnownFullAccessKey,
         lastActiveTimestampKey,
         speechHintShownKey,
@@ -51,7 +46,6 @@ enum KeyboardPreferences {
 
     static func setTranscriptionAccountID(_ id: String?, in defaults: UserDefaults? = AppGroup.sharedDefaults) {
         defaults?.set(id, forKey: transcriptionAccountIDKey)
-        defaults?.removeObject(forKey: formerAccountIDKey)
         postChange()
     }
 
@@ -66,7 +60,6 @@ enum KeyboardPreferences {
         case .none: defaults?.set("", forKey: textActionAccountIDKey)
         case let .account(id): defaults?.set(id, forKey: textActionAccountIDKey)
         }
-        defaults?.removeObject(forKey: formerAccountIDKey)
         postChange()
     }
 
@@ -91,22 +84,6 @@ enum KeyboardPreferences {
 
     private static func acceptedValue(_ provider: KeyboardSubscriptionProvider, _ purpose: Purpose) -> String {
         "\(purpose.rawValue):\(provider.rawValue)"
-    }
-
-    /// The one subscription of build 723 and earlier keeps handling text, and speech when it can transcribe.
-    /// Nothing is sent before the person agrees to the new description in Settings.
-    static func migrateFormerSelection(
-        accounts: [(id: String, provider: KeyboardSubscriptionProvider)],
-        in defaults: UserDefaults? = AppGroup.sharedDefaults,
-    ) {
-        guard let defaults, let former = defaults.string(forKey: formerAccountIDKey), !former.isEmpty,
-              let account = accounts.first(where: { $0.id.caseInsensitiveCompare(former) == .orderedSame })
-        else { return }
-        // ChatGPT was chosen for its text then.
-        if account.provider.canTranscribe, account.provider != .chatGPT { defaults.set(account.id, forKey: transcriptionAccountIDKey) }
-        defaults.set(account.id, forKey: textActionAccountIDKey)
-        defaults.removeObject(forKey: formerAccountIDKey)
-        defaults.removeObject(forKey: formerConsentKey)
     }
 
     private static func postChange() {

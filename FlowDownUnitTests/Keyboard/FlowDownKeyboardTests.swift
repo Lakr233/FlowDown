@@ -400,8 +400,6 @@ struct FlowDownKeyboardTests {
         KeyboardPreferences.setTranscriptionAccountID("acct-openrouter", in: kbDefaults)
         KeyboardPreferences.setTextActionAccount(.account("acct-claude"), in: kbDefaults)
         KeyboardPreferences.accept(.openRouter, for: .speech, in: kbDefaults)
-        kbDefaults.set("acct-former", forKey: KeyboardPreferences.formerAccountIDKey)
-        kbDefaults.set(true, forKey: KeyboardPreferences.formerConsentKey)
         KeyboardPreferences.recordExtensionObservation(hasFullAccess: true, in: kbDefaults, notify: false)
 
         DataMaintenance.resetHooksForTesting()

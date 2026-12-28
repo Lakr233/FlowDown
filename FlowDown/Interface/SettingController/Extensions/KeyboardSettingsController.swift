@@ -49,7 +49,6 @@
 
             override func viewWillAppear(_ animated: Bool) {
                 super.viewWillAppear(animated)
-                KeyboardPreferences.migrateFormerSelection(accounts: signedInAccounts().map { ($0.accountID, $0.provider) })
                 refresh()
                 // The download goes on when this page is closed.
                 Task { [weak self] in
@@ -136,7 +135,7 @@
                 }
             }
 
-            /// System Voice, ChatGPT, OpenRouter, then the others in the order of the accounts.
+            /// System Voice, then ChatGPT with each of its accounts.
             func speechMenu() -> [UIMenuElement] {
                 let accounts = signedInAccounts()
                 let selection = KeyboardServiceSelection.transcription(among: accounts)
@@ -144,11 +143,9 @@
                     KeyboardPreferences.setTranscriptionAccountID(nil)
                     self?.refreshUI()
                 }
-                let others = accounts.filter { $0.provider.canTranscribe && $0.provider != .chatGPT }
-                let services = chatGPTAccounts(among: accounts) + others.filter { $0.provider == .openRouter } + others.filter { $0.provider != .openRouter }
-                let actions = services.map { account in
+                let actions = chatGPTAccounts(among: accounts).map { account in
                     accountAction(account, isSelected: selection == .account(account)) { [weak self] in
-                        if account.provider == .chatGPT, selection == .account(account) {
+                        if selection == .account(account) {
                             self?.signInAgainIfOver(account)
                         } else if accounts.contains(account), !account.isFormerChatGPTSignIn {
                             self?.confirm(account, for: .speech) { KeyboardPreferences.setTranscriptionAccountID(account.accountID) }
@@ -157,7 +154,7 @@
                         }
                     }
                 }
-                return [inlineMenu([system] + actions), inlineMenu([manageSubscriptionsAction()])]
+                return [inlineMenu([system] + actions)]
             }
 
             /// ChatGPT can always be chosen: signed out here, or for somebody without an account, that signs in first.
@@ -253,7 +250,7 @@
                 let accounts = signedInAccounts()
                 if let id = KeyboardPreferences.transcriptionAccountID(),
                    let account = accounts.first(where: { $0.accountID.caseInsensitiveCompare(id) == .orderedSame }),
-                   account.provider.canTranscribe, !KeyboardPreferences.hasAccepted(account.provider, for: .speech)
+                   account.provider == .chatGPT, !KeyboardPreferences.hasAccepted(account.provider, for: .speech)
                 {
                     confirm(account, for: .speech, onCancel: { KeyboardPreferences.setTranscriptionAccountID(nil) }) {}
                 } else if let account = KeyboardServiceSelection.chosenTextActionAccount(among: accounts),

@@ -80,7 +80,7 @@ struct KeyboardCoordinatorTests {
         func choose(_ provider: KeyboardSubscriptionProvider, agreeingTo purposes: Set<KeyboardPreferences.Purpose>) {
             let account = makeSampleAccount(id: "acct-\(provider.rawValue)", provider: provider)
             surroundings.accounts.append(account)
-            if provider.canTranscribe { KeyboardPreferences.setTranscriptionAccountID(account.accountID, in: defaults) }
+            if provider == .chatGPT { KeyboardPreferences.setTranscriptionAccountID(account.accountID, in: defaults) }
             KeyboardPreferences.setTextActionAccount(.account(account.accountID), in: defaults)
             for purpose in purposes { KeyboardPreferences.accept(provider, for: purpose, in: defaults) }
         }
@@ -489,13 +489,13 @@ struct KeyboardCoordinatorTests {
     func `Nobody takes over when the chosen service fails`(failure: KeyboardServiceFailure) async {
         let keyboard = Keyboard()
         defer { keyboard.close() }
-        keyboard.choose(.openRouter, agreeingTo: [.speech])
+        keyboard.choose(.chatGPT, agreeingTo: [.speech])
         keyboard.service.answers = [.failure(failure)]
         keyboard.systemVoice.answers = [.success("Wrong")]
         keyboard.speak()
         #expect(await keyboard.reaches(.retry(failure)))
         await keyboard.settle()
-        #expect(keyboard.service.accounts.map(\.provider) == [.openRouter])
+        #expect(keyboard.service.accounts.map(\.provider) == [.chatGPT])
         #expect(keyboard.systemVoice.recordings.isEmpty)
         #expect(keyboard.proxy.buffer.isEmpty)
         #expect(keyboard.hasRecording)
@@ -505,7 +505,7 @@ struct KeyboardCoordinatorTests {
     func `A chosen service without a sign-in asks for it and keeps the recording`() async {
         let keyboard = Keyboard()
         defer { keyboard.close() }
-        keyboard.choose(.openRouter, agreeingTo: [.speech])
+        keyboard.choose(.chatGPT, agreeingTo: [.speech])
         keyboard.surroundings.accounts = []
         keyboard.speak()
         #expect(await keyboard.reaches(.retry(.signInExpired)))
@@ -520,7 +520,7 @@ struct KeyboardCoordinatorTests {
     func `Nothing leaves the device before the person agreed`() async {
         let keyboard = Keyboard()
         defer { keyboard.close() }
-        keyboard.choose(.openRouter, agreeingTo: [])
+        keyboard.choose(.chatGPT, agreeingTo: [])
         keyboard.systemVoice.answers = [.success("Hello")]
         keyboard.speak()
         #expect(await waitUntil { keyboard.proxy.buffer == "Hello" })
@@ -656,7 +656,7 @@ struct KeyboardCoordinatorTests {
     func `Another service gives no hint about System Voice`() async {
         let keyboard = Keyboard()
         defer { keyboard.close() }
-        keyboard.choose(.openRouter, agreeingTo: [.speech])
+        keyboard.choose(.chatGPT, agreeingTo: [.speech])
         keyboard.systemVoice.leavesOutLanguage = true
         keyboard.service.answers = [.success("Hello")]
         keyboard.speak()

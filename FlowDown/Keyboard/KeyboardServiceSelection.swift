@@ -13,11 +13,11 @@ enum KeyboardServiceSelection {
         among accounts: [KeyboardSubscriptionAccount],
         in defaults: UserDefaults? = AppGroup.sharedDefaults,
     ) -> KeyboardTranscriptionChoice {
-        guard let id = KeyboardPreferences.transcriptionAccountID(in: defaults) else { return .systemVoice }
-        guard let account = accounts.first(where: { $0.accountID.caseInsensitiveCompare(id) == .orderedSame }) else { return .signedOut }
-        guard account.provider.canTranscribe,
-              KeyboardPreferences.hasAccepted(account.provider, for: .speech, in: defaults)
+        guard let id = KeyboardPreferences.transcriptionAccountID(in: defaults),
+              KeyboardPreferences.hasAccepted(.chatGPT, for: .speech, in: defaults)
         else { return .systemVoice }
+        guard let account = accounts.first(where: { $0.accountID.caseInsensitiveCompare(id) == .orderedSame }) else { return .signedOut }
+        guard account.provider == .chatGPT else { return .systemVoice }
         return account.isFormerChatGPTSignIn ? .signedOut : .account(account)
     }
 
@@ -43,7 +43,7 @@ enum KeyboardServiceSelection {
     }
 }
 
-/// Turns a recording into text with the chosen service, in the keyboard and in FlowDown alike.
+/// Turns a recording into text with System Voice or ChatGPT, in the keyboard and in FlowDown alike.
 struct KeyboardRecordingTranscriber: Sendable {
     var systemVoice: any KeyboardSystemTranscribing = SystemSpeechFileTranscriber()
     var service: any KeyboardTranscribing = KeyboardTranscriptionService()

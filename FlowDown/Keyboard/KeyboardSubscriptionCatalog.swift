@@ -39,11 +39,6 @@ enum KeyboardSubscriptionProvider: String, CaseIterable, Sendable {
         }
     }
 
-    /// Has an API that turns a recording into text with the same sign-in.
-    var canTranscribe: Bool {
-        self == .chatGPT || self == .openRouter || self == .googleAIUltra
-    }
-
     var isRefreshingOAuth: Bool {
         switch self {
         case .claude, .chatGPT, .googleAIUltra, .kimiCode, .githubCopilot, .xai, .workBuddy, .trae, .raccoon:
