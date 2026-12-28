@@ -107,7 +107,7 @@ struct ContinueConversationIntent: AppIntent {
     }
 
     func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
-        try ShortcutEnvironmentGuard.ensureBootstrapped()
+        try await ShortcutEnvironmentGuard.modelsLoaded()
         try await ShortcutEnvironmentGuard.conversationsListed()
 
         let conversationID = conversation.id
@@ -124,9 +124,9 @@ struct ContinueConversationIntent: AppIntent {
             throw openFailure
         }
         let (effectiveModel, resolvedModelID, capabilities) = try await MainActor.run { () throws -> (ShortcutsEntities.ModelEntity?, ModelManager.ModelIdentifier, Set<ModelCapabilities>) in
-            // The choice is in the file: the list does not know it after a launch. One that is not on this device is skipped.
+            // The choice is in the file: the list does not know it after a launch.
             let effectiveModel: ShortcutsEntities.ModelEntity? = model ?? (session.engine?.store.info.modelId ?? listedModelID).flatMap { storedID in
-                ShortcutsModelCatalog.availableModels(source: .all).first { $0.id == storedID }
+                ShortcutsModelCatalog.entity(forIdentifier: storedID)
             }
             let resolvedID = try dependencies.resolveModelIdentifier(effectiveModel)
             return (effectiveModel, resolvedID, dependencies.modelCapabilities(resolvedID))
@@ -253,14 +253,15 @@ struct CreateNewConversationIntent: AppIntent {
     }
 
     func perform() async throws -> some IntentResult & ReturnsValue<ShortcutsEntities.ConversationEntity> {
-        try ShortcutEnvironmentGuard.ensureBootstrapped()
+        try await ShortcutEnvironmentGuard.modelsLoaded()
+        if template != nil { try await ShortcutEnvironmentGuard.templatesLoaded() }
         try await ShortcutEnvironmentGuard.conversationsListed()
         let trimmedTitle = title?.nilIfEmpty
 
         let conversation = try await MainActor.run { () throws -> Conversation in
             let validatedModelID = try model.map { entity throws -> ModelManager.ModelIdentifier in
-                guard ShortcutsModelCatalog.isModelAvailable(entity.id) else { throw ShortcutError.modelUnavailable }
-                return entity.id
+                guard let canonicalID = ShortcutsModelCatalog.canonicalAvailableIdentifier(entity.id) else { throw ShortcutError.modelUnavailable }
+                return canonicalID
             }
             let resolvedTemplate = try template.map { entity throws -> ChatTemplate in
                 guard let found = ChatTemplateManager.shared.template(for: entity.id) else { throw ShortcutError.templateUnavailable }

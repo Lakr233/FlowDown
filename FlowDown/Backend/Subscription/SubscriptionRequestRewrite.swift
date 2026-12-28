@@ -74,7 +74,7 @@ enum SubscriptionRequestRewrite {
         "enum", "anyOf", "$ref", "$defs", "definitions", "description", "title",
     ]
 
-    private static let nullSchema: [String: Any] = ["type": "null"]
+    private static var nullSchema: [String: Any] { ["type": "null"] }
 
     private static func sanitizedSchemaKeys(_ schema: [String: Any]) -> [String: Any] {
         var result: [String: Any] = [:]

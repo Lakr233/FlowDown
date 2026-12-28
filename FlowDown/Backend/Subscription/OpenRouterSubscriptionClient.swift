@@ -1,4 +1,5 @@
 import Foundation
+import Logger
 import Storage
 
 /// OpenRouter's OAuth PKCE exchange, key inspection, and user-scoped model catalog.
@@ -65,7 +66,7 @@ struct OpenRouterSubscriptionClient: Sendable {
             "key_label": authorization.keyLabel,
         ]
         var components = URLComponents(url: endpoints.authorize, resolvingAgainstBaseURL: false)!
-        components.percentEncodedQuery = MCPOAuthHTTPClient.formBody(parameters)
+        components.percentEncodedQuery = SubscriptionFormEncoding.formBody(parameters)
         return components.url!
     }
 

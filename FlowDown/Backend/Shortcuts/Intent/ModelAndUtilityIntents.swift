@@ -10,7 +10,7 @@ struct ListModelsIntent: AppIntent {
     static var parameterSummary: some ParameterSummary { Summary("List \(\.$source) models") }
 
     func perform() async throws -> some IntentResult & ReturnsValue<[ShortcutsEntities.ModelEntity]> & ProvidesDialog {
-        try ShortcutEnvironmentGuard.ensureBootstrapped()
+        try await ShortcutEnvironmentGuard.modelsLoaded()
         let models = await ShortcutsModelCatalog.availableModels(source: source)
         if models.isEmpty { return .result(value: [], dialog: .verbatim(String(localized: "No models available."))) }
         return .result(value: models, dialog: .verbatim(String(format: String(localized: "Found %d model(s)."), models.count)))
@@ -24,6 +24,7 @@ struct GetDefaultModelIntent: AppIntent {
     static var parameterSummary: some ParameterSummary { Summary("Get the default conversation model") }
 
     func perform() async throws -> some IntentResult & ReturnsValue<ShortcutsEntities.ModelEntity> & ProvidesDialog {
+        try await ShortcutEnvironmentGuard.modelsLoaded()
         let entity = try await ShortcutsModelCatalog.defaultModelEntity()
         return .result(value: entity, dialog: .verbatim(entity.displayName))
     }
@@ -38,12 +39,18 @@ struct SetConversationModelIntent: AppIntent {
     static var parameterSummary: some ParameterSummary { Summary("Set the default conversation model to \(\.$model)") }
 
     func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
-        try ShortcutEnvironmentGuard.ensureBootstrapped()
-        let modelID = model.id
+        try await ShortcutEnvironmentGuard.modelsLoaded()
+        let requestedID = model.id
         let displayName = try await MainActor.run { () -> String in
-            guard ShortcutsModelCatalog.isModelAvailable(modelID) else { throw ShortcutError.modelUnavailable }
-            ModelManager.ModelIdentifier.defaultModelForConversation = modelID
-            return ModelManager.shared.modelName(identifier: modelID)
+            guard let canonicalID = ShortcutsModelCatalog.canonicalAvailableIdentifier(requestedID) else { throw ShortcutError.modelUnavailable }
+            ModelManager.ModelIdentifier.defaultModelForConversation = canonicalID
+            if let entity = ShortcutsModelCatalog.entity(forIdentifier: canonicalID), entity.source == .subscription {
+                if let providerLabel = entity.providerLabel?.nilIfEmpty {
+                    return "\(entity.displayName) (\(providerLabel))"
+                }
+                return entity.displayName
+            }
+            return ModelManager.shared.modelName(identifier: canonicalID)
         }
         let message = String(localized: "Default conversation model set to \(displayName).")
         return .result(value: message, dialog: .verbatim(message))

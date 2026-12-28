@@ -318,7 +318,10 @@ final class SubscriptionAccountSource {
     func signOut(accountID: SubscriptionAccountInfo.ID) async -> Bool {
         let key = accountID.lowercased()
         catalogCache[key] = nil
-        if let running = signOuts[key] { return await running.value }
+        if let running = signOuts[key] {
+            let previous = await running.value
+            guard sessions.state(for: accountID) != .signedOut else { return previous }
+        }
         let signOut = Task { [sessions] in await sessions.signOut(accountID) }
         signOuts[key] = signOut
         update()
@@ -351,11 +354,7 @@ final class SubscriptionAccountSource {
             let provider = files.account(id: accountID).flatMap { SubscriptionProvider(rawValue: $0.provider) }
                 ?? sessions.provider(for: accountID)
             guard let provider else { return nil }
-            return switch sessions.state(for: accountID) {
-            case .signedIn: nil
-            case .signedOut: .signInRequired(provider)
-            case .expired: .signInExpired(provider)
-            }
+            return sessions.liveAccessProblem(for: accountID, provider: provider)
         }
         SubscriptionAccountStore.eraseCredentials = { [weak self, sessions, signIn] in
             signIn.cancel()
@@ -372,5 +371,21 @@ final class SubscriptionAccountSource {
         files.removals.sink(receiveValue: end).store(in: &cancellables)
         files.removedIDs.forEach(end)
         files.accounts.dropFirst().sink { [weak models] _ in models?.checkDefaultModels() }.store(in: &cancellables)
+
+        let syncQueue = DispatchQueue(label: "wiki.qaq.flow.subscription.appgroup.sync", qos: .utility)
+        let syncToAppGroup: () -> Void = { [weak models] in
+            guard let models else { return }
+            syncQueue.async {
+                models.dumpEligibleSubscriptionAccountsToAppGroup()
+            }
+        }
+        files.accounts
+            .map { _ in () }
+            .merge(with: files.didAdoptLoad)
+            .merge(with: files.removals.map { _ in () })
+            .merge(with: sessions.states.map { _ in () })
+            .sink { syncToAppGroup() }
+            .store(in: &cancellables)
+        syncToAppGroup()
     }
 }

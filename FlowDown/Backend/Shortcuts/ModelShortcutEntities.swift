@@ -4,13 +4,14 @@ import Foundation
 import Storage
 
 enum ModelSourceFilter: String, AppEnum, CaseIterable {
-    case all, local, cloud, appleIntelligence
+    case all, local, cloud, subscription, appleIntelligence
 
     static let typeDisplayRepresentation = TypeDisplayRepresentation(name: LocalizedStringResource("Model Source"))
     static let caseDisplayRepresentations: [ModelSourceFilter: DisplayRepresentation] = [
         .all: DisplayRepresentation(title: LocalizedStringResource("All")),
         .local: DisplayRepresentation(title: LocalizedStringResource("Local")),
         .cloud: DisplayRepresentation(title: LocalizedStringResource("Cloud")),
+        .subscription: DisplayRepresentation(title: LocalizedStringResource("Subscription")),
         .appleIntelligence: DisplayRepresentation(title: LocalizedStringResource("Apple Intelligence")),
     ]
 }
@@ -83,12 +84,13 @@ enum ShortcutsEntities {
         static let defaultQuery = ShortcutsEntities.ModelQuery()
 
         enum Source: String, Hashable {
-            case local, cloud, apple
+            case local, cloud, subscription, apple
 
             var localizedDescription: LocalizedStringResource {
                 switch self {
                 case .local: LocalizedStringResource("Local")
                 case .cloud: LocalizedStringResource("Cloud")
+                case .subscription: LocalizedStringResource("Subscription")
                 case .apple: LocalizedStringResource("Apple Intelligence")
                 }
             }
@@ -97,15 +99,24 @@ enum ShortcutsEntities {
         let id: ModelManager.ModelIdentifier
         let displayName: String
         let source: Source
+        var providerLabel: String? = nil
         var searchKeywords: [String] = []
 
         var displayRepresentation: DisplayRepresentation {
-            DisplayRepresentation(title: LocalizedStringResource(stringLiteral: displayName), subtitle: source.localizedDescription)
+            let subtitle: LocalizedStringResource = if source == .subscription, let label = providerLabel?.nilIfEmpty {
+                LocalizedStringResource(stringLiteral: label)
+            } else {
+                source.localizedDescription
+            }
+            return DisplayRepresentation(title: LocalizedStringResource(stringLiteral: displayName), subtitle: subtitle)
         }
 
         func matches(_ term: String) -> Bool {
             let lower = term.lowercased()
-            return displayName.lowercased().contains(lower) || id.lowercased().contains(lower) || searchKeywords.contains { $0.contains(lower) }
+            return displayName.lowercased().contains(lower)
+                || id.lowercased().contains(lower)
+                || (providerLabel?.lowercased().contains(lower) ?? false)
+                || searchKeywords.contains { $0.contains(lower) }
         }
     }
 
@@ -113,7 +124,15 @@ enum ShortcutsEntities {
         typealias Entity = ModelEntity
         static let findIntentDescription: IntentDescription? = IntentDescription(LocalizedStringResource("Choose from the models available in FlowDown. Shortcuts time out after about 30 seconds, so pick a fast model without heavy reasoning."), categoryName: LocalizedStringResource("Models"))
 
-        func loadEntities() async -> [ModelEntity] { await ShortcutsModelCatalog.availableModels() }
+        func entities(for identifiers: [ModelEntity.ID]) async throws -> [ModelEntity] {
+            guard AppEnvironment.isBootstrapped, (try? await ShortcutEnvironmentGuard.modelsLoaded()) != nil else { return [] }
+            return await ShortcutsModelCatalog.entities(for: identifiers)
+        }
+
+        func loadEntities() async -> [ModelEntity] {
+            guard AppEnvironment.isBootstrapped, (try? await ShortcutEnvironmentGuard.modelsLoaded()) != nil else { return [] }
+            return await ShortcutsModelCatalog.availableModels()
+        }
     }
 
     struct ChatTemplateEntity: AppEntity, ShortcutSearchableEntity, Identifiable, Equatable {
@@ -141,7 +160,7 @@ enum ShortcutsEntities {
         static let findIntentDescription: IntentDescription? = IntentDescription(LocalizedStringResource("Browse and select a saved chat template in FlowDown."), categoryName: LocalizedStringResource("Conversations"))
 
         func loadEntities() async -> [ChatTemplateEntity] {
-            guard AppEnvironment.isBootstrapped else { return [] }
+            guard AppEnvironment.isBootstrapped, (try? await ShortcutEnvironmentGuard.templatesLoaded()) != nil else { return [] }
             return await MainActor.run { ChatTemplateManager.shared.templates.values.map { ChatTemplateEntity(template: $0) } }
         }
     }
@@ -168,8 +187,13 @@ enum ShortcutsModelCatalog {
         var privateCloudComputeEnabled: Bool
         var isPrivateCloudComputeAvailable: Bool
         var modelNameResolver: (ModelManager.ModelIdentifier) -> String
-        /// Models of a subscription people can choose. Never the one taken when nobody chose.
+        /// Legacy field kept for unit tests that inject subscription `CloudModel`s directly.
         var subscriptionModels: [CloudModel] = []
+        /// Known `.fdmm` accounts loaded from storage (used for provider labels, search keywords, filtering, and
+        /// preserving explicit references to disabled, signed-out, or expired subscription models).
+        var subscriptionAccounts: [ManagedModelFile] = []
+        /// Returns why a subscription model cannot run on this device, or `nil` when signed in and usable.
+        var subscriptionProblemResolver: (ModelManager.ModelIdentifier) -> SubscriptionError? = { _ in nil }
 
         var activeOnDeviceAppleIntelligenceID: ModelManager.ModelIdentifier? {
             guard appleIntelligenceEnabled, isOnDeviceAppleIntelligenceAvailable, let id = onDeviceAppleIntelligenceIdentifier, !id.isEmpty else { return nil }
@@ -186,6 +210,7 @@ enum ShortcutsModelCatalog {
                 (nil, nil)
             }
             let defaultModel = ModelManager.ModelIdentifier.defaultModelForConversation
+            let accounts = manager.subscriptionAccounts()
             return Snapshot(
                 localModels: manager.localModels.value,
                 cloudModels: manager.cloudModels.value,
@@ -197,8 +222,9 @@ enum ShortcutsModelCatalog {
                 privateCloudComputeEnabled: manager.privateCloudComputeEnabled,
                 isPrivateCloudComputeAvailable: PrivateCloudComputeCenter.shared.isAvailable,
                 modelNameResolver: { manager.modelName(identifier: $0) },
-                // The default one also while it is off: another model in its place would be a choice nobody made.
                 subscriptionModels: manager.subscriptionModels(keeping: defaultModel),
+                subscriptionAccounts: accounts,
+                subscriptionProblemResolver: { manager.subscriptionProblem(forModel: $0) },
             )
         }
     }
@@ -211,10 +237,24 @@ enum ShortcutsModelCatalog {
     }
 
     static func availableModels(from snapshot: Snapshot, source: ModelSourceFilter = .all) -> [ShortcutsEntities.ModelEntity] {
-        var entities: [ModelManager.ModelIdentifier: ShortcutsEntities.ModelEntity] = [:]
+        var entities: [String: ShortcutsEntities.ModelEntity] = [:]
 
-        func insert(_ id: ModelManager.ModelIdentifier, name: String, source: ShortcutsEntities.ModelEntity.Source, keywords: [String]) {
-            entities[id] = ShortcutsEntities.ModelEntity(id: id, displayName: name, source: source, searchKeywords: keywords.compactMap { $0.nilIfEmpty?.lowercased() })
+        func insert(
+            _ id: ModelManager.ModelIdentifier,
+            name: String,
+            source: ShortcutsEntities.ModelEntity.Source,
+            providerLabel: String? = nil,
+            keywords: [String],
+        ) {
+            let key = id.lowercased()
+            guard entities[key] == nil else { return }
+            entities[key] = ShortcutsEntities.ModelEntity(
+                id: id,
+                displayName: name,
+                source: source,
+                providerLabel: providerLabel,
+                searchKeywords: keywords.compactMap { $0.nilIfEmpty?.lowercased() },
+            )
         }
 
         if source == .all || source == .local {
@@ -224,9 +264,35 @@ enum ShortcutsModelCatalog {
             }
         }
         if source == .all || source == .cloud {
-            for model in snapshot.cloudModels + snapshot.subscriptionModels where !model.id.isEmpty && !model.model_identifier.isEmpty && entities[model.id] == nil {
+            for model in snapshot.cloudModels where !model.id.isEmpty && !model.model_identifier.isEmpty && !SubscriptionModels.isSubscriptionModel(model.id) {
                 let name = snapshot.modelNameResolver(model.id)
                 insert(model.id, name: name, source: .cloud, keywords: [model.model_identifier, model.id, name, model.endpoint, model.name])
+            }
+        }
+        if source == .all || source == .subscription {
+            if !snapshot.subscriptionAccounts.isEmpty {
+                for account in snapshot.subscriptionAccounts {
+                    guard let provider = SubscriptionProvider(rawValue: account.provider) else { continue }
+                    let hostLabel = SubscriptionModels.hostLabel(for: account, among: snapshot.subscriptionAccounts)
+                    for model in account.models where model.isEnabled && !model.identifier.isEmpty {
+                        let id = SubscriptionModelID(accountID: account.objectId, modelIdentifier: model.identifier).id
+                        guard snapshot.subscriptionProblemResolver(id) == nil else { continue }
+                        let entity = subscriptionEntity(id: id, model: model, account: account, provider: provider, hostLabel: hostLabel)
+                        insert(entity.id, name: entity.displayName, source: .subscription, providerLabel: entity.providerLabel, keywords: entity.searchKeywords)
+                    }
+                }
+            } else {
+                for model in snapshot.subscriptionModels where !model.id.isEmpty && !model.model_identifier.isEmpty {
+                    guard snapshot.subscriptionProblemResolver(model.id) == nil else { continue }
+                    let displayName = model.name.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? model.model_identifier
+                    let label = model.subscriptionHostLabel ?? model.subscriptionProvider?.title
+                    let keywords = [
+                        model.model_identifier, model.id, displayName, model.name,
+                        label ?? "", model.subscriptionProvider?.rawValue ?? "",
+                        "subscription", String(localized: "Subscription"),
+                    ]
+                    insert(model.id, name: displayName, source: .subscription, providerLabel: label, keywords: keywords)
+                }
             }
         }
         if source == .all || source == .appleIntelligence {
@@ -240,15 +306,83 @@ enum ShortcutsModelCatalog {
             }
         }
 
-        return entities.values.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+        return entities.values.sorted {
+            let cmp = $0.displayName.localizedCaseInsensitiveCompare($1.displayName)
+            if cmp != .orderedSame { return cmp == .orderedAscending }
+            return ($0.providerLabel ?? $0.id).localizedCaseInsensitiveCompare($1.providerLabel ?? $1.id) == .orderedAscending
+        }
+    }
+
+    static func entities(for identifiers: [ModelManager.ModelIdentifier]) -> [ShortcutsEntities.ModelEntity] {
+        guard AppEnvironment.isBootstrapped else { return [] }
+        return entities(for: identifiers, in: snapshotProvider())
+    }
+
+    static func entities(for identifiers: [ModelManager.ModelIdentifier], in snapshot: Snapshot) -> [ShortcutsEntities.ModelEntity] {
+        var seen: Set<String> = []
+        var result: [ShortcutsEntities.ModelEntity] = []
+        for identifier in identifiers {
+            guard let entity = entity(forIdentifier: identifier, in: snapshot) else { continue }
+            if seen.insert(entity.id.lowercased()).inserted {
+                result.append(entity)
+            }
+        }
+        return result
+    }
+
+    /// Resolves `identifier` case-insensitively across available models AND known `.fdmm` subscription models
+    /// (including disabled, signed-out, or expired accounts) so configured Shortcut chips remain intact.
+    static func entity(forIdentifier identifier: ModelManager.ModelIdentifier) -> ShortcutsEntities.ModelEntity? {
+        guard AppEnvironment.isBootstrapped else { return nil }
+        return entity(forIdentifier: identifier, in: snapshotProvider())
+    }
+
+    static func entity(forIdentifier identifier: ModelManager.ModelIdentifier, in snapshot: Snapshot) -> ShortcutsEntities.ModelEntity? {
+        guard !identifier.isEmpty else { return nil }
+        if let available = availableModels(from: snapshot, source: .all).first(where: { $0.id.caseInsensitiveCompare(identifier) == .orderedSame }) {
+            return available
+        }
+        guard SubscriptionModels.isSubscriptionModel(identifier) else { return nil }
+        if let resolved = resolveSubscriptionRecord(for: identifier, in: snapshot) {
+            return subscriptionEntity(
+                id: resolved.id,
+                model: resolved.model,
+                account: resolved.account,
+                provider: resolved.provider,
+                hostLabel: resolved.hostLabel,
+            )
+        }
+        if let legacy = snapshot.subscriptionModels.first(where: { $0.id.caseInsensitiveCompare(identifier) == .orderedSame }) {
+            let displayName = legacy.name.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? legacy.model_identifier
+            let label = legacy.subscriptionHostLabel ?? legacy.subscriptionProvider?.title
+            return ShortcutsEntities.ModelEntity(
+                id: legacy.id,
+                displayName: displayName,
+                source: .subscription,
+                providerLabel: label,
+                searchKeywords: [legacy.model_identifier, legacy.id, displayName, label ?? "", "subscription", String(localized: "Subscription")]
+                    .compactMap { $0.nilIfEmpty?.lowercased() },
+            )
+        }
+        return nil
+    }
+
+    static func canonicalAvailableIdentifier(_ identifier: ModelManager.ModelIdentifier) -> ModelManager.ModelIdentifier? {
+        guard AppEnvironment.isBootstrapped else { return nil }
+        return canonicalAvailableIdentifier(identifier, in: snapshotProvider())
+    }
+
+    static func canonicalAvailableIdentifier(_ identifier: ModelManager.ModelIdentifier, in snapshot: Snapshot) -> ModelManager.ModelIdentifier? {
+        guard !identifier.isEmpty else { return nil }
+        return availableModels(from: snapshot, source: .all).first { $0.id.caseInsensitiveCompare(identifier) == .orderedSame }?.id
     }
 
     static func isModelAvailable(_ identifier: ModelManager.ModelIdentifier) -> Bool {
-        AppEnvironment.isBootstrapped && isModelAvailable(identifier, in: snapshotProvider())
+        canonicalAvailableIdentifier(identifier) != nil
     }
 
     static func isModelAvailable(_ identifier: ModelManager.ModelIdentifier, in snapshot: Snapshot) -> Bool {
-        !identifier.isEmpty && availableModels(from: snapshot, source: .all).contains { $0.id == identifier }
+        canonicalAvailableIdentifier(identifier, in: snapshot) != nil
     }
 
     static func defaultModelEntity() throws -> ShortcutsEntities.ModelEntity {
@@ -258,10 +392,17 @@ enum ShortcutsModelCatalog {
 
     static func defaultModelEntity(from snapshot: Snapshot) throws -> ShortcutsEntities.ModelEntity {
         let defaultID = snapshot.defaultModelForConversation
-        guard !defaultID.isEmpty, let match = availableModels(from: snapshot, source: .all).first(where: { $0.id == defaultID }) else {
-            throw ShortcutError.modelUnavailable
+        guard !defaultID.isEmpty else { throw ShortcutError.modelUnavailable }
+        if let match = availableModels(from: snapshot, source: .all).first(where: { $0.id.caseInsensitiveCompare(defaultID) == .orderedSame }) {
+            return match
         }
-        return match
+        if SubscriptionModels.isSubscriptionModel(defaultID), let entity = entity(forIdentifier: defaultID, in: snapshot) {
+            if let problem = snapshot.subscriptionProblemResolver(entity.id) {
+                throw problem
+            }
+            return entity
+        }
+        throw ShortcutError.modelUnavailable
     }
 
     static func resolveModelIdentifier(explicit: ShortcutsEntities.ModelEntity?) throws -> ModelManager.ModelIdentifier {
@@ -271,15 +412,108 @@ enum ShortcutsModelCatalog {
 
     static func resolveModelIdentifier(explicit: ShortcutsEntities.ModelEntity?, in snapshot: Snapshot) throws -> ModelManager.ModelIdentifier {
         if let explicit {
-            guard isModelAvailable(explicit.id, in: snapshot) else { throw ShortcutError.modelUnavailable }
-            return explicit.id
+            if SubscriptionModels.isSubscriptionModel(explicit.id) {
+                return try resolveSubscriptionIdentifier(explicit.id, in: snapshot)
+            }
+            guard let canonical = canonicalAvailableIdentifier(explicit.id, in: snapshot) else {
+                throw ShortcutError.modelUnavailable
+            }
+            return canonical
         }
+
         let defaultID = snapshot.defaultModelForConversation
-        if !defaultID.isEmpty, isModelAvailable(defaultID, in: snapshot) { return defaultID }
-        if let id = snapshot.cloudModels.first(where: { !$0.id.isEmpty && !$0.model_identifier.isEmpty })?.id { return id }
+        if !defaultID.isEmpty {
+            if SubscriptionModels.isSubscriptionModel(defaultID) {
+                if let resolved = try resolveSubscriptionIdentifierIfKnown(defaultID, in: snapshot) {
+                    return resolved
+                }
+            } else if let canonical = canonicalAvailableIdentifier(defaultID, in: snapshot) {
+                return canonical
+            }
+        }
+
+        // Automatic fallback when no model is configured never selects a subscription model on its own.
+        if let id = snapshot.cloudModels.first(where: { !$0.id.isEmpty && !$0.model_identifier.isEmpty && !SubscriptionModels.isSubscriptionModel($0.id) })?.id { return id }
         if let id = snapshot.localModels.first(where: { !$0.id.isEmpty && !$0.model_identifier.isEmpty })?.id { return id }
         if let id = snapshot.activeOnDeviceAppleIntelligenceID { return id }
         if snapshot.isPrivateCloudComputeReady { return PrivateCloudComputeCenter.modelIdentifier }
         throw ShortcutError.modelUnavailable
+    }
+
+    private static func resolveSubscriptionIdentifier(_ identifier: ModelManager.ModelIdentifier, in snapshot: Snapshot) throws -> ModelManager.ModelIdentifier {
+        if let resolved = resolveSubscriptionRecord(for: identifier, in: snapshot) {
+            if let problem = snapshot.subscriptionProblemResolver(resolved.id) {
+                throw problem
+            }
+            return resolved.id
+        }
+        if let legacy = snapshot.subscriptionModels.first(where: { $0.id.caseInsensitiveCompare(identifier) == .orderedSame }) {
+            if let problem = snapshot.subscriptionProblemResolver(legacy.id) {
+                throw problem
+            }
+            return legacy.id
+        }
+        throw ShortcutError.modelUnavailable
+    }
+
+    /// Resolves a default subscription model when its account/model exists, propagating sign-in/expiry/device-locked
+    /// errors instead of silently falling back to a different model.
+    private static func resolveSubscriptionIdentifierIfKnown(_ identifier: ModelManager.ModelIdentifier, in snapshot: Snapshot) throws -> ModelManager.ModelIdentifier? {
+        if let resolved = resolveSubscriptionRecord(for: identifier, in: snapshot) {
+            if let problem = snapshot.subscriptionProblemResolver(resolved.id) {
+                throw problem
+            }
+            return resolved.id
+        }
+        if let legacy = snapshot.subscriptionModels.first(where: { $0.id.caseInsensitiveCompare(identifier) == .orderedSame }) {
+            if let problem = snapshot.subscriptionProblemResolver(legacy.id) {
+                throw problem
+            }
+            return legacy.id
+        }
+        return nil
+    }
+
+    private static func resolveSubscriptionRecord(
+        for identifier: ModelManager.ModelIdentifier,
+        in snapshot: Snapshot,
+    ) -> (id: String, model: ManagedModelFile.Model, account: ManagedModelFile, provider: SubscriptionProvider, hostLabel: String)? {
+        guard let parsed = SubscriptionModelID(identifier),
+              let account = SubscriptionModels.account(of: identifier, in: snapshot.subscriptionAccounts),
+              let provider = SubscriptionProvider(rawValue: account.provider),
+              let model = account.models.first(where: { $0.identifier.caseInsensitiveCompare(parsed.modelIdentifier) == .orderedSame })
+        else { return nil }
+        let canonicalID = SubscriptionModelID(accountID: account.objectId, modelIdentifier: model.identifier).id
+        let hostLabel = SubscriptionModels.hostLabel(for: account, among: snapshot.subscriptionAccounts)
+        return (canonicalID, model, account, provider, hostLabel)
+    }
+
+    private static func subscriptionEntity(
+        id: String,
+        model: ManagedModelFile.Model,
+        account: ManagedModelFile,
+        provider: SubscriptionProvider,
+        hostLabel: String,
+    ) -> ShortcutsEntities.ModelEntity {
+        let displayName = model.name.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? model.identifier
+        let keywords: [String] = [
+            model.identifier,
+            id,
+            displayName,
+            model.name,
+            provider.title,
+            provider.rawValue,
+            hostLabel,
+            account.account.email,
+            "subscription",
+            String(localized: "Subscription"),
+        ]
+        return ShortcutsEntities.ModelEntity(
+            id: id,
+            displayName: displayName,
+            source: .subscription,
+            providerLabel: hostLabel,
+            searchKeywords: keywords.compactMap { $0.nilIfEmpty?.lowercased() },
+        )
     }
 }

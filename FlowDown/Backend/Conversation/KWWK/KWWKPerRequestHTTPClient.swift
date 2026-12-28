@@ -34,8 +34,8 @@ struct KWWKPerRequestHTTPClient: HTTPClient {
     static func configuration() -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.default
         configuration.httpAdditionalHeaders = ["Accept": "text/event-stream", "Cache-Control": "no-store", "Last-Event-ID": ""]
-        configuration.timeoutIntervalForRequest = ModelManager.streamingTimeout
-        configuration.timeoutIntervalForResource = ModelManager.streamingTimeout
+        configuration.timeoutIntervalForRequest = SubscriptionHTTPDefaults.streamingTimeout
+        configuration.timeoutIntervalForResource = SubscriptionHTTPDefaults.streamingTimeout
         return configuration
     }
 

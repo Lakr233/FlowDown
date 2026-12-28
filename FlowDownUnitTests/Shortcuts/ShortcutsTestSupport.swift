@@ -83,6 +83,7 @@ enum STTest {
         responseText: String? = nil, recorder: Recorder? = nil, onStream: StreamHandler? = nil,
     ) -> InferenceIntentHandler.Dependencies {
         var deps = InferenceIntentHandler.Dependencies.live
+        deps.ensureModelsLoaded = {}
         deps.resolveModelIdentifier = { model in
             recorder?.resolvedModel = model
             return model?.id ?? defaultModelID

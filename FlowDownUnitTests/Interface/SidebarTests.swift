@@ -104,4 +104,15 @@ struct SidebarTests {
             #expect(d5.currentValue == 300)
         }
     }
+
+    @Test
+    func dragger_handlerHasSquareFullHeightEdges() {
+        let dragger = SidebarDraggerView()
+        dragger.frame = CGRect(x: 0, y: 0, width: SidebarDraggerView.interactiveWidth, height: 800)
+        dragger.layoutIfNeeded()
+        #expect(dragger.handlerView.layer.cornerRadius == 0)
+        #expect(dragger.handlerView.frame.minY == 0)
+        #expect(dragger.handlerView.frame.maxY == 800)
+        #expect(dragger.handlerView.frame.width == 4)
+    }
 }

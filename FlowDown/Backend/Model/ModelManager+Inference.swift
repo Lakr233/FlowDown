@@ -154,7 +154,7 @@ actor BalancedEmitter {
 }
 
 extension ModelManager {
-    static let streamingTimeout: TimeInterval = 15 * 60
+    static let streamingTimeout: TimeInterval = SubscriptionHTTPDefaults.streamingTimeout
     static let testImage: UIImage = .init(color: .accent, size: .init(width: 64, height: 64))
     private static let testImageDataURL: URL? = testImage.pngData().flatMap { URL(string: "data:image/png;base64,\($0.base64EncodedString())") }
 
@@ -240,12 +240,13 @@ extension ModelManager {
         }
         if let model = cloudModel(identifier: identifier) {
             try ensureCloudModelSecretAvailable(for: model.id)
-            if let native = kwwkNativeSubscriptionProvider(forModel: model.id, sessionID: UUID().uuidString.lowercased()) {
-                return KWWKChatServiceAdapter(model: native.model, provider: native.provider)
+            let sessionID = UUID().uuidString.lowercased()
+            if let native = kwwkNativeSubscriptionProvider(forModel: model.id, sessionID: sessionID) {
+                return KWWKChatServiceAdapter(model: native.model, provider: native.provider, sessionID: sessionID)
             }
             let endpoint = Self.resolveEndpointComponents(from: model.endpoint)
             var deps = Self.remoteChatClientDependencies
-            if let client = subscriptionRequestClient(forModel: model.id, sessionID: UUID().uuidString.lowercased()) {
+            if let client = subscriptionRequestClient(forModel: model.id, sessionID: sessionID) {
                 deps.eventSourceFactory = SubscriptionEventSourceFactory(client: client)
             }
             return switch model.response_format {

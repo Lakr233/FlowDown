@@ -1,6 +1,7 @@
 import ChatClientKit
 import Combine
 import Foundation
+import KWWKAI
 import Storage
 import SwiftUI
 import UIKit
@@ -37,6 +38,8 @@ struct TranslationProviderView: UIViewControllerRepresentable {
     let models: [TranslationModelOption]
     let serviceFactory: TranslationProviderModel.ServiceFactory?
     let eventSourceFactory: (any EventSourceProducing)?
+    let subscriptionTokens: (any SubscriptionTokenProviding)?
+    let httpClient: (any HTTPClient)?
     let additionalPromptProvider: TranslationProviderModel.AdditionalPromptProvider?
     let structuredTranslationProvider: TranslationProviderModel.StructuredTranslationProvider?
     let defaults: UserDefaults
@@ -44,21 +47,24 @@ struct TranslationProviderView: UIViewControllerRepresentable {
 
     init(
         inputText: String, availableModels: [TranslationModelOption]? = nil, serviceFactory: TranslationProviderModel.ServiceFactory? = nil,
-        eventSourceFactory: (any EventSourceProducing)? = nil, additionalPromptProvider: TranslationProviderModel.AdditionalPromptProvider? = nil,
+        eventSourceFactory: (any EventSourceProducing)? = nil, subscriptionTokens: (any SubscriptionTokenProviding)? = nil,
+        httpClient: (any HTTPClient)? = nil, additionalPromptProvider: TranslationProviderModel.AdditionalPromptProvider? = nil,
         structuredTranslationProvider: TranslationProviderModel.StructuredTranslationProvider? = nil, defaults: UserDefaults = .standard, onFinish: @escaping () -> Void = {}
     ) {
         (incomingInputText, models, self.serviceFactory, self.eventSourceFactory) = (inputText, availableModels ?? scanTranslationModels(), serviceFactory, eventSourceFactory)
+        (self.subscriptionTokens, self.httpClient) = (subscriptionTokens, httpClient)
         (self.additionalPromptProvider, self.structuredTranslationProvider, self.defaults, self.onFinish) = (additionalPromptProvider, structuredTranslationProvider, defaults, onFinish)
     }
 
-    func makeUIViewController(context _: Context) -> TranslationProviderViewController {
+    func makeUIViewController(context _: UIViewControllerRepresentableContext<Self>) -> TranslationProviderViewController {
         TranslationProviderViewController(
             inputText: incomingInputText, availableModels: models, serviceFactory: serviceFactory, eventSourceFactory: eventSourceFactory,
+            subscriptionTokens: subscriptionTokens, httpClient: httpClient,
             additionalPromptProvider: additionalPromptProvider, structuredTranslationProvider: structuredTranslationProvider, defaults: defaults, onFinish: onFinish
         )
     }
 
-    func updateUIViewController(_ uiViewController: TranslationProviderViewController, context _: Context) { uiViewController.updateIncomingInputText(incomingInputText) }
+    func updateUIViewController(_ uiViewController: TranslationProviderViewController, context _: UIViewControllerRepresentableContext<Self>) { uiViewController.updateIncomingInputText(incomingInputText) }
     static func extractInputText(from attributedText: AttributedString?) -> String { attributedText.map { NSAttributedString($0).string } ?? "" }
 }
 
@@ -87,18 +93,25 @@ final class TranslationProviderViewController: UIViewController {
     private var cancellables = Set<AnyCancellable>()
 
     var inputText: String { inputSync.activeInputText }
-    var selectedModel: TranslationModelOption? { models.first { $0.id == selectedModelIdentifier } ?? models.first }
+    var selectedModel: TranslationModelOption? {
+        models.first { $0.id.caseInsensitiveCompare(selectedModelIdentifier) == .orderedSame } ?? models.first
+    }
     var canTranslate: Bool { selectedModel != nil && !inputText.isEmpty }
     var targetLanguage: String { selectedLanguageHint.isEmpty ? Locale.current.identifier : selectedLanguageHint }
 
     init(
         inputText: String = "", availableModels: [TranslationModelOption]? = nil, serviceFactory: TranslationProviderModel.ServiceFactory? = nil,
-        eventSourceFactory: (any EventSourceProducing)? = nil, additionalPromptProvider: TranslationProviderModel.AdditionalPromptProvider? = nil,
+        eventSourceFactory: (any EventSourceProducing)? = nil, subscriptionTokens: (any SubscriptionTokenProviding)? = nil,
+        httpClient: (any HTTPClient)? = nil, additionalPromptProvider: TranslationProviderModel.AdditionalPromptProvider? = nil,
         structuredTranslationProvider: TranslationProviderModel.StructuredTranslationProvider? = nil, defaults: UserDefaults = .standard, onFinish: @escaping () -> Void = {}
     ) {
         (models, latestIncomingInputText, inputSync, self.defaults, self.onFinish) = (availableModels ?? scanTranslationModels(), inputText, .init(initialRawInputText: inputText), defaults, onFinish)
         (selectedModelIdentifier, selectedLanguageHint) = (defaults.string(forKey: Self.selectedModelKey) ?? "", defaults.string(forKey: Self.selectedLanguageKey) ?? "")
-        translationModel = TranslationProviderModel(serviceFactory: serviceFactory, eventSourceFactory: eventSourceFactory, additionalPromptProvider: additionalPromptProvider, structuredTranslationProvider: structuredTranslationProvider)
+        translationModel = TranslationProviderModel(
+            serviceFactory: serviceFactory, eventSourceFactory: eventSourceFactory,
+            subscriptionTokens: subscriptionTokens, httpClient: httpClient,
+            additionalPromptProvider: additionalPromptProvider, structuredTranslationProvider: structuredTranslationProvider
+        )
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -239,7 +252,12 @@ final class TranslationProviderViewController: UIViewController {
     }
 
     private func syncAndTranslate(_ rawText: String) {
-        if !models.contains(where: { $0.id == selectedModelIdentifier }) {
+        if let matched = models.first(where: { $0.id.caseInsensitiveCompare(selectedModelIdentifier) == .orderedSame }) {
+            if selectedModelIdentifier != matched.id {
+                selectedModelIdentifier = matched.id
+                defaults.set(matched.id, forKey: Self.selectedModelKey)
+            }
+        } else {
             let fallback = models.first?.id ?? ""
             if selectedModelIdentifier != fallback {
                 selectedModelIdentifier = fallback
@@ -254,17 +272,75 @@ final class TranslationProviderViewController: UIViewController {
 
     private func attachMenus() {
         DeferredButtonMenuHost.attachUncached(to: modelMenuButton, showsMenuAsPrimaryAction: true) { [weak self] in
-            self?.buildModelMenuActions() ?? []
+            self?.buildModelMenuElements() ?? []
         }
         DeferredButtonMenuHost.attachUncached(to: languageMenuButton, showsMenuAsPrimaryAction: true) { [weak self] in
             self?.buildLanguageMenuActions() ?? []
         }
     }
 
+    func buildModelMenuElements() -> [UIMenuElement] {
+        let currentID = selectedModel?.id
+        func makeAction(_ model: TranslationModelOption) -> UIAction {
+            let isSelected = currentID.map { $0.caseInsensitiveCompare(model.id) == .orderedSame } ?? false
+            return UIAction(title: model.displayName, state: isSelected ? .on : .off) { [weak self] _ in
+                self?.selectModel(model)
+            }
+        }
+
+        var pccModels: [TranslationModelOption] = []
+        var subscriptionGroupOrder: [String] = []
+        var subscriptionGroups: [String: (title: String, items: [TranslationModelOption])] = [:]
+        var cloudModels: [TranslationModelOption] = []
+
+        for model in models {
+            switch model {
+            case .privateCloudCompute:
+                pccModels.append(model)
+            case let .subscription(sub):
+                let key = sub.accountID.lowercased()
+                if subscriptionGroups[key] == nil {
+                    subscriptionGroupOrder.append(key)
+                    subscriptionGroups[key] = (title: sub.hostLabel, items: [model])
+                } else {
+                    subscriptionGroups[key]?.items.append(model)
+                }
+            case .cloud:
+                cloudModels.append(model)
+            }
+        }
+
+        let hasSubscriptions = !subscriptionGroupOrder.isEmpty
+        if !hasSubscriptions {
+            return models.map(makeAction)
+        }
+
+        let totalGroupCount = (pccModels.isEmpty ? 0 : 1) + subscriptionGroupOrder.count + (cloudModels.isEmpty ? 0 : 1)
+        var elements: [UIMenuElement] = []
+
+        if !pccModels.isEmpty {
+            elements.append(UIMenu(title: "", options: [.displayInline], children: pccModels.map(makeAction)))
+        }
+        for key in subscriptionGroupOrder {
+            guard let group = subscriptionGroups[key], !group.items.isEmpty else { continue }
+            let actions = group.items.map(makeAction)
+            if actions.count >= 4, totalGroupCount > 1 {
+                elements.append(UIMenu(title: group.title, children: actions))
+            } else {
+                elements.append(UIMenu(title: group.title, options: [.displayInline], children: actions))
+            }
+        }
+        if !cloudModels.isEmpty {
+            elements.append(UIMenu(title: String(localized: "Cloud Models"), options: [.displayInline], children: cloudModels.map(makeAction)))
+        }
+        return elements
+    }
+
     func buildModelMenuActions() -> [UIAction] {
         let currentID = selectedModel?.id
         return models.map { model in
-            UIAction(title: model.displayName, state: currentID == model.id ? .on : .off) { [weak self] _ in
+            let isSelected = currentID.map { $0.caseInsensitiveCompare(model.id) == .orderedSame } ?? false
+            return UIAction(title: model.displayName, state: isSelected ? .on : .off) { [weak self] _ in
                 self?.selectModel(model)
             }
         }
@@ -278,8 +354,25 @@ final class TranslationProviderViewController: UIViewController {
         }
     }
 
+    private func captionModelDisplayText() -> String {
+        guard let selected = selectedModel else { return "" }
+        let hasDuplicateName = models.contains {
+            $0.id.caseInsensitiveCompare(selected.id) != .orderedSame
+                && $0.displayName.caseInsensitiveCompare(selected.displayName) == .orderedSame
+        }
+        guard hasDuplicateName else { return selected.displayName }
+        switch selected {
+        case let .subscription(sub):
+            return "\(selected.displayName) (\(sub.hostLabel))"
+        case .cloud:
+            return "\(selected.displayName) (\(String(localized: "Cloud")))"
+        case .privateCloudCompute:
+            return selected.displayName
+        }
+    }
+
     private func updateCaption(animated: Bool) {
-        let text = "\(selectedModel?.displayName ?? "") - \(targetLanguage)"
+        let text = "\(captionModelDisplayText()) - \(targetLanguage)"
         guard captionLabel.text != text else { return }
         if animated, view.window != nil, !UIAccessibility.isReduceMotionEnabled {
             UIView.transition(with: captionLabel, duration: 0.18, options: [.transitionCrossDissolve, .allowUserInteraction]) { self.captionLabel.text = text }
@@ -292,7 +385,7 @@ final class TranslationProviderViewController: UIViewController {
         if !enabled {
             emptyStateLabel.text = inputText.isEmpty
                 ? String(localized: "Please select text to translate")
-                : (models.isEmpty ? String(localized: "No models available for translation. Add a cloud model or enable Private Cloud Compute in FlowDown.") : nil)
+                : (models.isEmpty ? String(localized: "No models available for translation. Add a model, sign in to a subscription, or enable Private Cloud Compute in FlowDown.") : nil)
         }
         for button in [modelMenuButton, languageMenuButton, retryButton, copyButton] { button.isEnabled = enabled }
         let apply = { (self.dividerView.alpha, self.buttonsRow.alpha) = (enabled ? 1 : 0, enabled ? 1 : 0.25) }

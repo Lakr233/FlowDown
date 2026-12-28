@@ -269,21 +269,21 @@ enum SubscriptionRequestFailure {
             shouldRetry: false,
             upstreamMessage: effectiveMessage,
         )
-        let isOverflow = KWWKContextPolicy.isRemoteContextOverflow(failure: rawFailure, message: effectiveMessage)
+        let isOverflow = SubscriptionContextOverflow.isRemoteContextOverflow(failure: rawFailure, message: effectiveMessage)
         if isOverflow {
             let candidate = ProviderFailure(
-                message: effectiveMessage ?? KWWKContextPolicy.overflowErrorMessage,
+                message: effectiveMessage ?? SubscriptionContextOverflow.overflowErrorMessage,
                 httpStatus: status == 401 ? 400 : status,
-                providerCode: details.code ?? KWWKContextPolicy.overflowProviderCode,
+                providerCode: details.code ?? SubscriptionContextOverflow.overflowProviderCode,
                 requestId: requestID,
                 shouldRetry: false,
                 upstreamMessage: effectiveMessage,
             )
             if candidate.category == .contextOverflow { return candidate }
             return ProviderFailure(
-                message: effectiveMessage ?? KWWKContextPolicy.overflowErrorMessage,
+                message: effectiveMessage ?? SubscriptionContextOverflow.overflowErrorMessage,
                 httpStatus: 400,
-                providerCode: KWWKContextPolicy.overflowProviderCode,
+                providerCode: SubscriptionContextOverflow.overflowProviderCode,
                 requestId: requestID,
                 shouldRetry: false,
                 upstreamMessage: effectiveMessage,

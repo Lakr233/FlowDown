@@ -38,6 +38,7 @@ enum InferenceIntentHandler {
     }
 
     struct Dependencies {
+        var ensureModelsLoaded: () async throws -> Void = { try await ShortcutEnvironmentGuard.modelsLoaded() }
         var resolveModelIdentifier: @MainActor (ShortcutsEntities.ModelEntity?) throws -> ModelManager.ModelIdentifier = { try ShortcutsModelCatalog.resolveModelIdentifier(explicit: $0) }
         var modelCapabilities: @MainActor (ModelManager.ModelIdentifier) -> Set<ModelCapabilities> = { ModelManager.shared.modelCapabilities(identifier: $0) }
         var modelContextLength: @MainActor (ModelManager.ModelIdentifier) -> Int = { ModelManager.shared.modelContextLength(identifier: $0) }
@@ -131,6 +132,8 @@ enum InferenceIntentHandler {
         if trimmedMessage.isEmpty, !(options.allowsImages && !images.isEmpty), !(options.allowsAudio && audio != nil), !(options.allowsAttachments && !attachments.isEmpty) {
             throw ShortcutError.emptyMessage
         }
+        // Wait for initial `.fdmodel` and `.fdmm` loading on cold background launch before resolving the model.
+        try await dependencies.ensureModelsLoaded()
         // Before anything is sent: a first upgrade may turn out to wait for the person, and the answer could not be saved.
         if options.saveToConversation { try await ShortcutEnvironmentGuard.conversationsListed() }
 
@@ -344,7 +347,8 @@ enum InferenceIntentHandler {
         let title = quickReplyTitle(from: titleSource, date: date)
         let iconData = ConversationIcon.data(emoji: quickReplyIconEmoji)
         // The model that answers when none is chosen is no choice: the conversation follows the default model then.
-        let isChosenModel = !modelIdentifier.isEmpty && modelIdentifier != (try? ShortcutsModelCatalog.resolveModelIdentifier(explicit: nil))
+        let defaultResolved = try? ShortcutsModelCatalog.resolveModelIdentifier(explicit: nil)
+        let isChosenModel = !modelIdentifier.isEmpty && (defaultResolved.map { modelIdentifier.caseInsensitiveCompare($0) != .orderedSame } ?? true)
         let conversation = ConversationManager.shared.createNewConversation { conv in
             conv.update(\.icon, to: iconData)
             conv.update(\.title, to: title)

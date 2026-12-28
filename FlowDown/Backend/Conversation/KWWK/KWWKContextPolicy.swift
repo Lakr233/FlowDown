@@ -12,7 +12,7 @@ import Storage
 enum KWWKContextPolicy {
     static let compactRatio = 0.8
     static let maxCompactThreshold = 400_000
-    static let overflowProviderCode = "context_length_exceeded"
+    static let overflowProviderCode = SubscriptionContextOverflow.overflowProviderCode
 
     /// Auto-compaction trigger threshold: `min(80% of contextLimit, 400,000)`.
     /// Uses `Double` arithmetic so `.infinity` (`Int32.max`) never overflows and caps cleanly at `400,000`.
@@ -66,7 +66,7 @@ enum KWWKContextPolicy {
     }
 
     static var overflowErrorMessage: String {
-        String(localized: "The conversation exceeds the model's context length limit. Start a new conversation or switch to a model with a larger context window.")
+        SubscriptionContextOverflow.overflowErrorMessage
     }
 
     static var compactingActivityText: String {
@@ -90,36 +90,7 @@ enum KWWKContextPolicy {
     }
 
     static func isRemoteContextOverflow(failure: ProviderFailure?, message: String?) -> Bool {
-        if let failure, !failure.message.isEmpty, failure.message == SubscriptionError.payloadTooLarge(.kimiCode).errorDescription {
-            return false
-        }
-        if let failure, failure.category == .contextOverflow { return true }
-        if let status = failure?.httpStatus {
-            if status == 429 || status >= 500 { return false }
-            if status == 401 || status == 403 {
-                let authText = [failure?.providerCode, failure?.message, failure?.upstreamMessage, message]
-                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty }
-                    .joined(separator: " ")
-                return ProviderContextLimit.isPlanContextLimit(authText.lowercased())
-            }
-        }
-        let combined = [failure?.providerCode, failure?.rawStopReason, failure?.message, failure?.upstreamMessage, message]
-            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty }
-            .joined(separator: " ")
-        guard !combined.isEmpty else { return false }
-        if ProviderContextLimit.isInputOverflow(combined) { return true }
-        let lower = combined.lowercased()
-        let rateLimitSignals = ["rate_limit_error", "rate limit", "too many requests", "per minute"]
-        if rateLimitSignals.contains(where: lower.contains) { return false }
-        let extraSignals = [
-            "exceededcontextwindowsize",
-            "exceeded context window",
-            "context_window_exceeded",
-            "context window exceeded",
-            "exceeds the maximum context",
-            "too many tokens",
-        ]
-        return extraSignals.contains(where: lower.contains)
+        SubscriptionContextOverflow.isRemoteContextOverflow(failure: failure, message: message)
     }
 
     static func isRemoteContextOverflow(error: any Error) -> Bool {

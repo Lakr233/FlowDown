@@ -1,9 +1,12 @@
 import Combine
 import Foundation
 import KWWKAI
+import Logger
 import os
 import Storage
-import UIKit
+#if !APP_EXTENSION
+    import UIKit
+#endif
 
 /// The sign-ins of this device: hands out access tokens and `kwwk` credentials, renews and ends them. Account ids are
 /// compared without case.
@@ -26,6 +29,14 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
         #endif
         return SubscriptionSessions(store: SubscriptionCredentialKeychainStore.shared)
     }()
+
+    static var defaultLockDirectory: URL? {
+        #if targetEnvironment(macCatalyst)
+            return nil
+        #else
+            return AppGroup.sharedSubscriptionLocksURL
+        #endif
+    }
 
     enum State: Sendable {
         case signedIn
@@ -55,11 +66,14 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
     private let store: any SubscriptionCredentialStoring
     private let signOutLimit: Duration
     private let revocationPauses: [Duration]
+    private let lockDirectory: URL?
+    private let onStatePersisted: (@Sendable () -> Void)?
     /// Held while the store is read and written, so that a renewal, a sign-in and a sign-out never overwrite each other.
     private let shared = OSAllocatedUnfairLock(initialState: Shared())
     /// Lets the latest states leave last. Recursive: a subscriber may ask for something that changes them again.
     private let publishing = NSRecursiveLock()
     private var unlocking: AnyCancellable?
+    private var darwinObserver: FileProviderDarwinNotify.Observer?
 
     init(
         store: any SubscriptionCredentialStoring,
@@ -67,13 +81,17 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
         openRouterClient: OpenRouterSubscriptionClient = .init(),
         kimiCodeClient: KimiCodeSubscriptionClient = .init(),
         openCodeGoClient: OpenCodeGoSubscriptionClient = .init(),
-        kwwkHTTPClient: any HTTPClient = KWWKModelFactory.httpClient,
+        kwwkHTTPClient: any HTTPClient = SubscriptionHTTPDefaults.httpClient,
         kwwkRefresherFactory: @escaping @Sendable (String, KimiDeviceIdentity?) -> (any OAuthProvider)? = {
             OAuthSubscriptions.refresher(providerId: $0, kimiIdentity: $1)
         },
         signOutLimit: Duration = .seconds(10),
         revocationPauses: [Duration] = [.seconds(1), .seconds(2)],
+        lockDirectory: URL? = nil,
+        observeDarwinNotifications: Bool? = nil,
+        onStatePersisted: (@Sendable () -> Void)? = nil,
     ) {
+        let usesSharedKeychain = store is SubscriptionCredentialKeychainStore
         self.store = store
         self.client = client
         self.openRouterClient = openRouterClient
@@ -83,15 +101,55 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
         self.kwwkRefresherFactory = kwwkRefresherFactory
         self.signOutLimit = signOutLimit
         self.revocationPauses = revocationPauses
+        self.lockDirectory = lockDirectory ?? (usesSharedKeychain ? Self.defaultLockDirectory : nil)
+        let defaultPersisted: (@Sendable () -> Void)?
+        if usesSharedKeychain {
+            defaultPersisted = { @Sendable in
+                #if !targetEnvironment(macCatalyst)
+                    SubscriptionCrossProcessNotify.postStateDidChange()
+                #endif
+            }
+        } else {
+            defaultPersisted = nil
+        }
+        self.onStatePersisted = onStatePersisted ?? defaultPersisted
         reloadStates()
-        // Started before the first unlock, the Keychain could not be read.
-        unlocking = NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)
-            .sink { [weak self] _ in self?.reloadStates() }
+        #if !APP_EXTENSION
+            // Started before the first unlock, the Keychain could not be read.
+            unlocking = NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)
+                .sink { [weak self] _ in self?.reloadStates() }
+            #if !targetEnvironment(macCatalyst)
+                if observeDarwinNotifications ?? usesSharedKeychain {
+                    darwinObserver = SubscriptionCrossProcessNotify.observeStateDidChange { [weak self] in
+                        self?.reloadStates()
+                    }
+                }
+            #endif
+        #endif
     }
 
     // MARK: State
 
     func state(for accountID: String) -> State { shared.withLock { $0.states[Self.key(accountID)] } ?? .signedOut }
+
+    /// Live Keychain status probe for an account, distinguishing a locked device (`errSecInteractionNotAllowed`) from
+    /// `.signedOut` or `.expired`.
+    func liveAccessProblem(for accountID: String, provider: SubscriptionProvider) -> SubscriptionError? {
+        let id = Self.key(accountID)
+        do {
+            let credential: SubscriptionCredential? = try shared.withLock { state in
+                if state.signingOut.contains(id) { return nil }
+                if let unsaved = state.unsaved[id] { return unsaved }
+                return try store.credential(for: id)
+            }
+            guard let credential else { return .signInRequired(provider) }
+            return credential.tokens == nil ? .signInExpired(credential.resolvedProvider) : nil
+        } catch let error as SubscriptionError {
+            return error
+        } catch {
+            return .keychainUnavailable
+        }
+    }
 
     func provider(for accountID: String) -> SubscriptionProvider? {
         shared.withLock { state in
@@ -108,8 +166,9 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
     }
 
     func reloadStates() {
+        store.migrateLegacyItemsIfNeeded()
         change { state in
-            // What cannot be read now stays as it was known.
+            // What cannot be read now (e.g. device locked before first unlock) stays as it was known.
             guard let ids = try? store.accountIDs() else { return }
             for id in state.states.keys where !ids.contains(id) { state.states[id] = .signedOut }
             for id in ids {
@@ -186,7 +245,7 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
         let (credential, tokens, provider) = try currentCredential(id, expectedProvider: expectedProvider)
         if tokens.refresh == nil {
             if tokens.access != rejected { return credential }
-            return try end(id, usedRefresh: nil, usedAccess: rejected, provider: provider)
+            return try await endWithCrossProcessLock(id, usedRefresh: nil, usedAccess: rejected, provider: provider)
         }
         if tokens.access != rejected, !tokens.needsRenewal() { return credential }
         return try await renew(id, replacing: rejected, expectedProvider: provider)
@@ -300,75 +359,93 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
     }
 
     private func performRenewal(_ id: String, replacing used: String, expectedProvider: SubscriptionProvider) async throws -> SubscriptionCredential {
-        let (credential, tokens, provider) = try currentCredential(id, expectedProvider: expectedProvider)
-        if tokens.access != used, !tokens.needsRenewal() { return credential }
-        guard let refresh = tokens.refresh else { return try end(id, usedRefresh: nil, usedAccess: used, provider: provider) }
+        try await SubscriptionCrossProcessLock.withAccountLock(accountID: id, directory: lockDirectory) {
+            // Double-check against Keychain after acquiring the cross-process lock: another process may have already refreshed.
+            let (credential, tokens, provider) = try self.currentCredential(id, expectedProvider: expectedProvider)
+            if tokens.access != used, !tokens.needsRenewal() { return credential }
+            guard let refresh = tokens.refresh else {
+                return try self.endHoldingLock(id, usedRefresh: nil, usedAccess: used, provider: provider)
+            }
 
-        let renewed: SubscriptionCredential
-        if let kwwkCreds = credential.kwwkCredentials {
-            let storeID = credential.kwwkStoreID
-                ?? KWWKSubscriptionCatalog.storeID(for: provider, region: nil)
-                ?? provider.rawValue
-            let kimiIdentity: KimiDeviceIdentity? = if provider == .kimiCode {
-                (try? hostIDForSignIn()).map(KWWKSubscriptionCatalog.kimiDeviceIdentity(hostID:))
-            } else {
-                nil
-            }
-            guard let refresher = kwwkRefresherFactory(storeID, kimiIdentity) else {
-                return try end(id, usedRefresh: refresh, usedAccess: used, provider: provider)
-            }
-            let refreshed: OAuthCredentials
-            do {
-                refreshed = try await refresher.refresh(kwwkCreds, using: kwwkHTTPClient)
-            } catch let error as OAuthRefreshError {
-                if error.kind == .rejected {
-                    return try end(id, usedRefresh: refresh, provider: provider)
+            let renewed: SubscriptionCredential
+            if let kwwkCreds = credential.kwwkCredentials {
+                let storeID = credential.kwwkStoreID
+                    ?? KWWKSubscriptionCatalog.storeID(for: provider, region: nil)
+                    ?? provider.rawValue
+                let kimiIdentity: KimiDeviceIdentity? = if provider == .kimiCode {
+                    (try? self.hostIDForSignIn()).map(KWWKSubscriptionCatalog.kimiDeviceIdentity(hostID:))
+                } else {
+                    nil
                 }
-                throw SubscriptionError.temporarilyUnavailable(provider)
-            } catch let error as OAuthError {
-                switch error {
-                case .expired:
-                    return try end(id, usedRefresh: refresh, provider: provider)
-                case .transport:
-                    throw SubscriptionError.temporarilyUnavailable(provider)
-                case let .refreshFailed(detail):
-                    if detail.contains(" 401") || detail.contains(" 400") || detail.lowercased().contains("invalid_grant") {
-                        return try end(id, usedRefresh: refresh, provider: provider)
+                guard let refresher = self.kwwkRefresherFactory(storeID, kimiIdentity) else {
+                    return try self.endHoldingLock(id, usedRefresh: refresh, usedAccess: used, provider: provider)
+                }
+                let refreshed: OAuthCredentials
+                do {
+                    refreshed = try await refresher.refresh(kwwkCreds, using: self.kwwkHTTPClient)
+                } catch let error as OAuthRefreshError {
+                    if error.kind == .rejected {
+                        return try self.endHoldingLock(id, usedRefresh: refresh, provider: provider)
                     }
                     throw SubscriptionError.temporarilyUnavailable(provider)
-                default:
-                    throw SubscriptionError.temporarilyUnavailable(provider)
+                } catch let error as OAuthError {
+                    switch error {
+                    case .expired:
+                        return try self.endHoldingLock(id, usedRefresh: refresh, provider: provider)
+                    case .transport:
+                        throw SubscriptionError.temporarilyUnavailable(provider)
+                    case let .refreshFailed(detail):
+                        if detail.contains(" 401") || detail.contains(" 400") || detail.lowercased().contains("invalid_grant") {
+                            return try self.endHoldingLock(id, usedRefresh: refresh, provider: provider)
+                        }
+                        throw SubscriptionError.temporarilyUnavailable(provider)
+                    default:
+                        throw SubscriptionError.temporarilyUnavailable(provider)
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    throw error is URLError ? error : SubscriptionError.temporarilyUnavailable(provider)
                 }
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                throw error is URLError ? error : SubscriptionError.temporarilyUnavailable(provider)
+                renewed = credential.renewed(with: refreshed)
+            } else {
+                let answer: ChatGPTOAuthClient.Tokens
+                do { answer = try await self.client.refresh(refresh, clientID: credential.clientID) } catch let refusal as ChatGPTOAuthClient.Refusal {
+                    if refusal.endsSignIn { return try self.endHoldingLock(id, usedRefresh: refresh, provider: provider) }
+                    throw refusal.isTemporary ? SubscriptionError.temporarilyUnavailable(provider) : .signInFailed(refusal.reason)
+                }
+                renewed = credential.renewed(with: answer)
             }
-            renewed = credential.renewed(with: refreshed)
-        } else {
-            let answer: ChatGPTOAuthClient.Tokens
-            do { answer = try await client.refresh(refresh, clientID: credential.clientID) } catch let refusal as ChatGPTOAuthClient.Refusal {
-                if refusal.endsSignIn { return try end(id, usedRefresh: refresh, provider: provider) }
-                throw refusal.isTemporary ? SubscriptionError.temporarilyUnavailable(provider) : .signInFailed(refusal.reason)
-            }
-            renewed = credential.renewed(with: answer)
-        }
 
-        try shared.withLock { state in
-            do {
-                // Signed out or signed in again since: these are not the tokens of what is there now.
-                guard try store.credential(for: id)?.tokens?.refresh == refresh else { return }
-                try store.save(renewed, for: id)
-            } catch {
-                state.unsaved[id] = renewed
-                throw error
+            let didPersist: Bool = try self.shared.withLock { state in
+                do {
+                    // Signed out or signed in again since: these are not the tokens of what is there now.
+                    guard try self.store.credential(for: id)?.tokens?.refresh == refresh else { return false }
+                    try self.store.save(renewed, for: id)
+                    return true
+                } catch {
+                    state.unsaved[id] = renewed
+                    throw error
+                }
             }
+            if didPersist { self.onStatePersisted?() }
+            return try self.currentCredential(id, expectedProvider: provider).credential
         }
-        return try currentCredential(id, expectedProvider: provider).credential
+    }
+
+    private func endWithCrossProcessLock(
+        _ id: String,
+        usedRefresh: String?,
+        usedAccess: String? = nil,
+        provider: SubscriptionProvider,
+    ) async throws -> SubscriptionCredential {
+        try await SubscriptionCrossProcessLock.withAccountLock(accountID: id, directory: lockDirectory) {
+            try self.endHoldingLock(id, usedRefresh: usedRefresh, usedAccess: usedAccess, provider: provider)
+        }
     }
 
     /// The provider takes this token no longer. Another credential may be there by now, else the sign-in is over.
-    private func end(_ id: String, usedRefresh: String?, usedAccess: String? = nil, provider: SubscriptionProvider) throws -> SubscriptionCredential {
+    private func endHoldingLock(_ id: String, usedRefresh: String?, usedAccess: String? = nil, provider: SubscriptionProvider) throws -> SubscriptionCredential {
         let newer: SubscriptionCredential? = try change { state in
             guard var credential = try store.credential(for: id) else { throw SubscriptionError.signInRequired(provider) }
             if let tokens = credential.tokens {
@@ -382,6 +459,7 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
             return nil
         }
         if let newer { return newer }
+        onStatePersisted?()
         Logger.network.infoFile("[Subscription] the sign-in is over")
         throw SubscriptionError.signInExpired(provider)
     }
@@ -402,6 +480,7 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
             state.signingOut.remove(id)
             state.states[id] = .signedIn
         }
+        onStatePersisted?()
     }
 
     /// Ends the sign-in at the provider when supported, then deletes this device's tokens whatever came of it.
@@ -433,13 +512,16 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
         } else {
             isConfirmed = true
         }
+        var didSignOut = false
         change { state in
             // Signed in again meanwhile: that one stays.
             guard state.signingOut.remove(id) != nil else { return }
             state.unsaved[id] = nil
             try? store.removeCredential(for: id)
             state.states[id] = .signedOut
+            didSignOut = true
         }
+        if didSignOut { onStatePersisted?() }
         return isConfirmed ?? false
     }
 
@@ -470,6 +552,7 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
             state.unsaved = [:]
             state.states = [:]
         }
+        onStatePersisted?()
     }
 
     private static func key(_ accountID: String) -> String { accountID.lowercased() }

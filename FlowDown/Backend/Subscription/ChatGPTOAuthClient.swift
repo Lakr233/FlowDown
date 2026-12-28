@@ -1,4 +1,5 @@
 import Foundation
+import Logger
 import Storage
 
 /// OpenAI's side of "Sign in with ChatGPT" for apps without a secret: every request FlowDown sends for the sign-in
@@ -91,7 +92,7 @@ struct ChatGPTOAuthClient: Sendable {
             parameters["login_hint"] = authorization.loginHint
         }
         var components = URLComponents(url: endpoints.authorize, resolvingAgainstBaseURL: false)!
-        components.percentEncodedQuery = MCPOAuthHTTPClient.formBody(parameters)
+        components.percentEncodedQuery = SubscriptionFormEncoding.formBody(parameters)
         return components.url!
     }
 
@@ -145,7 +146,7 @@ struct ChatGPTOAuthClient: Sendable {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        request.httpBody = Data(MCPOAuthHTTPClient.formBody(form).utf8)
+        request.httpBody = Data(SubscriptionFormEncoding.formBody(form).utf8)
         return try await send(request)
     }
 

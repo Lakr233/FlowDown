@@ -17,7 +17,18 @@
             return endpoints
         }
 
-        static let credentials = SubscriptionCredentialKeychainStore(service: "wiki.qaq.flow.subscription.debug")
+        static let credentials: SubscriptionCredentialKeychainStore = {
+            let groups = SubscriptionCredentialKeychainStore.resolvedAccessGroups(
+                bundle: .main,
+                canMigrateFromLegacy: SubscriptionCredentialKeychainStore.defaultCanMigrateFromLegacy,
+            )
+            return SubscriptionCredentialKeychainStore(
+                service: "wiki.qaq.flow.subscription.debug",
+                accessGroup: groups.shared,
+                legacyAccessGroup: groups.legacy,
+                canMigrateFromLegacy: SubscriptionCredentialKeychainStore.defaultCanMigrateFromLegacy,
+            )
+        }()
     }
 
     /// Optional per-provider local test server overrides for end-to-end testing without live accounts.

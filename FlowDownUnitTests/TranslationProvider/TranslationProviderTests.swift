@@ -469,7 +469,7 @@ struct TranslationProviderTests {
 
         let noModelVC = TranslationProviderViewController(inputText: "Hello", availableModels: [], defaults: defaults)
         noModelVC.loadViewIfNeeded()
-        #expect(noModelVC.resultListView.isHidden && noModelVC.emptyStateLabel.text == String(localized: "No models available for translation. Add a cloud model or enable Private Cloud Compute in FlowDown."))
+        #expect(noModelVC.resultListView.isHidden && noModelVC.emptyStateLabel.text == String(localized: "No models available for translation. Add a model, sign in to a subscription, or enable Private Cloud Compute in FlowDown."))
     }
 
     @Test(arguments: [UIUserInterfaceStyle.light, .dark])

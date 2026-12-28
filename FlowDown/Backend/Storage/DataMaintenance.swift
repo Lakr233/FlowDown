@@ -42,6 +42,8 @@ enum DataMaintenance {
     private struct Hooks {
         var secretStore: SecretStore = .shared
         var appGroupCloudModelsURL: @Sendable () -> URL? = { AppGroup.sharedCloudModelsURL }
+        var appGroupSubscriptionAccountsURL: @Sendable () -> URL? = { AppGroup.sharedSubscriptionAccountsURL }
+        var appGroupSubscriptionLocksURL: @Sendable () -> URL? = { AppGroup.sharedSubscriptionLocksURL }
         var localModelDirProvider: @Sendable () -> URL = { ModelManager.shared.localModelDir }
         var localModelDownloadTempDirProvider: @Sendable () -> URL = { ModelManager.shared.localModelDownloadTempDir }
         var evaluationDeleteHandler: @Sendable (_ notNewerThan: Int64?) throws -> Void = { try EvaluationSessionManager.shared.deleteAll(notNewerThan: $0) }
@@ -62,6 +64,16 @@ enum DataMaintenance {
     static var appGroupCloudModelsURL: @Sendable () -> URL? {
         get { hooks.withLock { $0.appGroupCloudModelsURL } }
         set { hooks.withLock { $0.appGroupCloudModelsURL = newValue } }
+    }
+
+    static var appGroupSubscriptionAccountsURL: @Sendable () -> URL? {
+        get { hooks.withLock { $0.appGroupSubscriptionAccountsURL } }
+        set { hooks.withLock { $0.appGroupSubscriptionAccountsURL = newValue } }
+    }
+
+    static var appGroupSubscriptionLocksURL: @Sendable () -> URL? {
+        get { hooks.withLock { $0.appGroupSubscriptionLocksURL } }
+        set { hooks.withLock { $0.appGroupSubscriptionLocksURL = newValue } }
     }
 
     static var localModelDirProvider: @Sendable () -> URL {
@@ -410,6 +422,12 @@ enum DataMaintenance {
             }
             if let appGroupModelsURL = appGroupCloudModelsURL() {
                 removeContents(of: appGroupModelsURL)
+            }
+            if let appGroupSubscriptionAccounts = appGroupSubscriptionAccountsURL() {
+                removeContents(of: appGroupSubscriptionAccounts)
+            }
+            if let appGroupSubscriptionLocks = appGroupSubscriptionLocksURL() {
+                removeContents(of: appGroupSubscriptionLocks)
             }
             // The old database first: when the app is closed halfway, the next launch would move all of it again.
             if let targets {

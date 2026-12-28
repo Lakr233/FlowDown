@@ -1,5 +1,6 @@
 import ChatClientKit
 import Foundation
+import KWWKAI
 @preconcurrency import Storage
 
 struct TranslationSegment: Identifiable, Equatable, Hashable, Sendable {
@@ -41,18 +42,76 @@ struct CommonTranslationLanguage: Identifiable {
     }
 }
 
+struct TranslationSubscriptionModel: Identifiable, Equatable, Sendable {
+    let id: String
+    let accountID: String
+    let provider: SubscriptionProvider
+    let hostLabel: String
+    let modelIdentifier: String
+    let displayName: String
+    let endpoint: String
+    let responseFormat: CloudModel.ResponseFormat
+    let region: SubscriptionRegion?
+    let capabilities: Set<ModelCapabilities>
+    let mandatoryReasoning: Bool
+
+    var omitsForcedToolChoice: Bool {
+        if mandatoryReasoning || provider == .kimiCode { return true }
+        if provider.isKWWKNative {
+            let kwwkModel = KWWKSubscriptionCatalog.kwwkModel(
+                identifier: modelIdentifier,
+                provider: provider,
+                region: region,
+                providerScope: SubscriptionHTTPDefaults.providerScope(for: id),
+            )
+            if kwwkModel.compat?.forceAdaptiveThinking == true { return true }
+        }
+        return false
+    }
+}
+
 enum TranslationModelOption: Identifiable, Equatable {
     case privateCloudCompute
+    case subscription(TranslationSubscriptionModel)
     case cloud(CloudModel)
 
     static let privateCloudComputeDisplayName = "Private Cloud Compute"
     var isPrivateCloudCompute: Bool { if case .privateCloudCompute = self { true } else { false } }
-    var usesDeveloperRole: Bool { if case let .cloud(model) = self { model.capabilities.contains(.developerRole) } else { false } }
-    var supportsTools: Bool { if case let .cloud(model) = self { model.capabilities.contains(.tool) } else { true } }
+
+    var usesDeveloperRole: Bool {
+        switch self {
+        case .privateCloudCompute: false
+        case let .subscription(model): model.capabilities.contains(.developerRole)
+        case let .cloud(model): model.capabilities.contains(.developerRole)
+        }
+    }
+
+    var supportsTools: Bool {
+        switch self {
+        case .privateCloudCompute: true
+        case let .subscription(model): model.capabilities.contains(.tool)
+        case let .cloud(model): model.capabilities.contains(.tool)
+        }
+    }
+
+    var omitsForcedToolChoice: Bool {
+        switch self {
+        case let .subscription(model): model.omitsForcedToolChoice
+        case .privateCloudCompute, .cloud: false
+        }
+    }
+
+    var hostLabel: String? {
+        switch self {
+        case let .subscription(model): model.hostLabel
+        case .privateCloudCompute, .cloud: nil
+        }
+    }
 
     var id: String {
         switch self {
         case .privateCloudCompute: PrivateCloudComputeIdentity.modelIdentifier
+        case let .subscription(model): model.id
         case let .cloud(model): model.id
         }
     }
@@ -60,6 +119,7 @@ enum TranslationModelOption: Identifiable, Equatable {
     var displayName: String {
         switch self {
         case .privateCloudCompute: Self.privateCloudComputeDisplayName
+        case let .subscription(model): model.displayName
         case let .cloud(model): model.name.isEmpty ? model.model_identifier : model.name
         }
     }
@@ -67,6 +127,7 @@ enum TranslationModelOption: Identifiable, Equatable {
     var requestModelIdentifier: String {
         switch self {
         case .privateCloudCompute: PrivateCloudComputeIdentity.modelIdentifier
+        case let .subscription(model): model.modelIdentifier
         case let .cloud(model): model.model_identifier
         }
     }
@@ -78,6 +139,57 @@ func scanCloudModels(directory: URL? = AppGroup.sharedCloudModelsURL) -> [CloudM
     return list.sorted().compactMap { item in
         (try? Data(contentsOf: dir.appendingPathComponent(item))).flatMap { try? decoder.decode(CloudModel.self, from: $0) }
     }
+}
+
+func scanSubscriptionAccounts(directory: URL? = AppGroup.sharedSubscriptionAccountsURL) -> [ManagedModelFile] {
+    guard let dir = directory, let list = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return [] }
+    let accounts: [ManagedModelFile] = list.sorted().compactMap { item in
+        guard item.lowercased().hasSuffix(".\(SmallFileKind.managedModel.fileExtension)") else { return nil }
+        guard let data = try? Data(contentsOf: dir.appendingPathComponent(item)),
+              case let .usable(account, _) = FilesManagedModelFile(data: data),
+              SubscriptionProvider(rawValue: account.provider) != nil
+        else { return nil }
+        return account
+    }
+    return accounts.sorted { ($0.creation, $0.objectId) < ($1.creation, $1.objectId) }
+}
+
+func scanSubscriptionModels(
+    directory: URL? = AppGroup.sharedSubscriptionAccountsURL,
+    credentialStore: any SubscriptionCredentialStoring = SubscriptionCredentialKeychainStore.shared,
+) -> [TranslationSubscriptionModel] {
+    let allAccounts = scanSubscriptionAccounts(directory: directory)
+    guard !allAccounts.isEmpty else { return [] }
+
+    var result: [TranslationSubscriptionModel] = []
+    for account in allAccounts {
+        guard let provider = SubscriptionProvider(rawValue: account.provider) else { continue }
+        // Real-time Keychain check: only accounts currently signed in with active tokens on this device appear.
+        guard let credential = try? credentialStore.credential(for: account.objectId),
+              credential.tokens != nil
+        else { continue }
+
+        let hostLabel = SubscriptionModels.hostLabel(for: account, among: allAccounts)
+        let region = account.account.region.flatMap(SubscriptionRegion.init(rawValue:))
+        for model in account.models where model.isEnabled && !model.identifier.isEmpty {
+            let id = SubscriptionModelID(accountID: account.objectId, modelIdentifier: model.identifier).id
+            let displayName = model.name.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? model.identifier
+            result.append(TranslationSubscriptionModel(
+                id: id,
+                accountID: account.objectId,
+                provider: provider,
+                hostLabel: hostLabel,
+                modelIdentifier: model.identifier,
+                displayName: displayName,
+                endpoint: provider.endpoint(for: model, account: account.account),
+                responseFormat: provider.responseFormat(for: model),
+                region: region,
+                capabilities: model.capabilities.subtracting([.auditory]),
+                mandatoryReasoning: model.mandatoryReasoning ?? false,
+            ))
+        }
+    }
+    return result
 }
 
 func readSharedPrivateCloudComputeEnabled(from url: URL? = AppGroup.sharedPrivateCloudComputeEnabledURL) -> Bool {
@@ -102,6 +214,7 @@ func isPrivateCloudComputeAvailableForTranslation() -> Bool {
 
 func scanTranslationModels(
     cloudModels: [CloudModel]? = nil,
+    subscriptionModels: [TranslationSubscriptionModel]? = nil,
     privateCloudComputeEnabled: Bool? = nil,
     privateCloudComputeAvailable: Bool? = nil,
 ) -> [TranslationModelOption] {
@@ -111,6 +224,7 @@ func scanTranslationModels(
     {
         options.append(.privateCloudCompute)
     }
+    options.append(contentsOf: (subscriptionModels ?? scanSubscriptionModels()).map(TranslationModelOption.subscription))
     options.append(contentsOf: (cloudModels ?? scanCloudModels()).map(TranslationModelOption.cloud))
     return options
 }

@@ -7,6 +7,8 @@ import Storage
 final class ChatTemplateDataAreaBox: @unchecked Sendable {
     private struct State {
         var areaRootPath: String?
+        /// Whether at least one `SmallFileStore.loadAll` has been adopted for `areaRootPath`.
+        var hasCompletedInitialLoad = false
         /// Lowercased UUID string -> `.fdtemplate` file record.
         var files: [String: ChatTemplateFile] = [:]
         /// Lowercased UUID strings present in `Deleted/*.fdtemplate`.
@@ -29,6 +31,10 @@ final class ChatTemplateDataAreaBox: @unchecked Sendable {
         state.withLock { $0.unreadableFiles }
     }
 
+    var hasCompletedInitialLoad: Bool {
+        state.withLock { $0.hasCompletedInitialLoad }
+    }
+
     var downloadingFiles: [String] {
         state.withLock { $0.downloadingFiles }
     }
@@ -36,6 +42,7 @@ final class ChatTemplateDataAreaBox: @unchecked Sendable {
     func reset() {
         state.withLock { s in
             s.areaRootPath = nil
+            s.hasCompletedInitialLoad = false
             s.files = [:]
             s.remoteDeletedIds = []
             s.localDeletedIds = []
@@ -50,6 +57,7 @@ final class ChatTemplateDataAreaBox: @unchecked Sendable {
         state.withLock { s in
             guard s.areaRootPath != targetPath else { return }
             s.areaRootPath = targetPath
+            s.hasCompletedInitialLoad = false
             s.files = [:]
             s.remoteDeletedIds = []
             s.localDeletedIds = []
@@ -69,6 +77,7 @@ final class ChatTemplateDataAreaBox: @unchecked Sendable {
                 s.localDeletedIds = []
                 s.pendingWriteGeneration = [:]
             }
+            s.hasCompletedInitialLoad = true
             s.remoteDeletedIds = result.deletedIds
             s.unreadableFiles = result.unreadableFiles
             s.downloadingFiles = result.downloadingFiles

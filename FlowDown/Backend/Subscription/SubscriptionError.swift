@@ -14,6 +14,8 @@ enum SubscriptionError: Error, LocalizedError, Equatable {
     /// Signed in again as somebody else.
     case otherAccount(SubscriptionProvider, email: String)
     case keychainUnavailable
+    /// The device has not been unlocked since restart and the Keychain cannot be read yet.
+    case deviceLocked
     /// Never signed in on this device, or signed out.
     case signInRequired(SubscriptionProvider)
     /// Signed in once, and the provider takes it no longer.
@@ -51,6 +53,8 @@ enum SubscriptionError: Error, LocalizedError, Equatable {
             String(localized: "This is a different \(provider.title) account. Sign in as \(email).")
         case .keychainUnavailable:
             String(localized: "FlowDown couldn't save your sign-in to this device's Keychain. Try again later.")
+        case .deviceLocked:
+            String(localized: "Unlock your device to use this subscription.")
         case let .signInRequired(provider):
             if provider.isTokenSignIn {
                 String(localized: "Enter an authorization token for \(provider.title) on this device to use this model.")

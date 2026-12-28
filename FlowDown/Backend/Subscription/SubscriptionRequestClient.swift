@@ -1,5 +1,7 @@
 import Foundation
 import KWWKAI
+import Logger
+import os
 import Storage
 
 /// Sends every request of a subscription's models, for both of FlowDown's clients: chats go through kwwk, which takes it as
@@ -7,8 +9,13 @@ import Storage
 /// takes it, asks for a token right before the request goes out, and turns what goes wrong into the words of
 /// `SubscriptionError`. A request goes out once, and once more only when its token was refused.
 struct SubscriptionRequestClient: HTTPClient {
+    private static let httpClientStorage = OSAllocatedUnfairLock<any HTTPClient>(initialState: SubscriptionHTTPDefaults.httpClient)
+
     /// Where the requests go that have no client of their own; tests replace it.
-    static var httpClient: any HTTPClient = KWWKModelFactory.httpClient
+    static var httpClient: any HTTPClient {
+        get { httpClientStorage.withLock { $0 } }
+        set { httpClientStorage.withLock { $0 = newValue } }
+    }
 
     let accountID: String
     let provider: SubscriptionProvider

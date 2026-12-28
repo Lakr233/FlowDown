@@ -16,6 +16,8 @@ final class SubscriptionAccountStore: @unchecked Sendable {
     /// The lowercased id of an account that was removed, here or on another device, or erased. The markers a launch finds are
     /// sent, too, so the same id can come again. What was sent before someone listened is in `removedIDs`.
     let removals = PassthroughSubject<String, Never>()
+    /// Emitted on the main thread after each `adoptDataAreaLoad`, even when the account list remains empty.
+    let didAdoptLoad = PassthroughSubject<Void, Never>()
 
     private static let credentialEraser = OSAllocatedUnfairLock<@Sendable () -> Void>(initialState: {})
     /// Deletes every sign-in to a subscription from this device's Keychain, for "Erase All Data" and both resets.
@@ -224,6 +226,7 @@ final class SubscriptionAccountStore: @unchecked Sendable {
             s.files = loaded.merging(changedHere) { $1 }.filter { !gone.contains($0.key) }
         }
         publish()
+        didAdoptLoad.send(())
         sendRemovals(of: result.deletedIds)
     }
 

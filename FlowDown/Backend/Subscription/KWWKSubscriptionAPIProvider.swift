@@ -2,6 +2,7 @@ import ChatClientKit
 import CryptoKit
 import Foundation
 import KWWKAI
+import os
 import Storage
 
 /// Runs any `kwwk`-backed subscription provider through its native `KWWKAI.APIProvider` implementation, resolving and
@@ -339,7 +340,7 @@ struct KWWKSubscriptionAPIProvider: APIProvider, APIProviderSessionLifecycle {
 
     private func isAuthenticationFailure(_ message: KWWKAI.AssistantMessage) -> Bool {
         if message.failure?.category == .contextOverflow
-            || KWWKContextPolicy.isRemoteContextOverflow(failure: message.failure, message: message.errorMessage)
+            || SubscriptionContextOverflow.isRemoteContextOverflow(failure: message.failure, message: message.errorMessage)
         {
             return false
         }
@@ -368,21 +369,21 @@ struct KWWKSubscriptionAPIProvider: APIProvider, APIProviderSessionLifecycle {
                 requestID: failure?.requestId,
             )
         }
-        if failure?.category == .contextOverflow || KWWKContextPolicy.isRemoteContextOverflow(failure: failure, message: message) {
+        if failure?.category == .contextOverflow || SubscriptionContextOverflow.isRemoteContextOverflow(failure: failure, message: message) {
             let candidateCode = failure?.providerCode?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
             let candidate = ProviderFailure(
-                message: message ?? KWWKContextPolicy.overflowErrorMessage,
+                message: message ?? SubscriptionContextOverflow.overflowErrorMessage,
                 httpStatus: status,
-                providerCode: candidateCode ?? KWWKContextPolicy.overflowProviderCode,
+                providerCode: candidateCode ?? SubscriptionContextOverflow.overflowProviderCode,
                 requestId: failure?.requestId,
                 shouldRetry: false,
                 upstreamMessage: failure?.upstreamMessage,
             )
             if candidate.category == .contextOverflow { return candidate }
             return ProviderFailure(
-                message: message ?? KWWKContextPolicy.overflowErrorMessage,
+                message: message ?? SubscriptionContextOverflow.overflowErrorMessage,
                 httpStatus: 400,
-                providerCode: KWWKContextPolicy.overflowProviderCode,
+                providerCode: SubscriptionContextOverflow.overflowProviderCode,
                 requestId: failure?.requestId,
                 shouldRetry: false,
                 upstreamMessage: failure?.upstreamMessage,
@@ -461,16 +462,31 @@ struct KWWKSubscriptionAPIProvider: APIProvider, APIProviderSessionLifecycle {
     }
 }
 
-/// Bridges `ChatService` auxiliary inference (title generation, chat template generation, rewriting, Shortcuts, and model
-/// verification) onto any `KWWKAI.APIProvider`, so non-OpenAI `kwwk` subscription protocols work everywhere in FlowDown.
+/// Bridges `ChatService` auxiliary inference (title generation, chat template generation, rewriting, Shortcuts, translation,
+/// and model verification) onto any `KWWKAI.APIProvider`, so non-OpenAI `kwwk` subscription protocols work everywhere in
+/// FlowDown.
 final class KWWKChatServiceAdapter: ChatService, @unchecked Sendable {
+    typealias ToolCallEventHandler = @Sendable ([ToolCallStreamEvent]) async -> Void
+
     let errorCollector = ErrorCollector.new()
     private let model: KWWKAI.Model
     private let provider: any APIProvider
+    private let sessionID: String?
+    private let targetToolName: String?
+    private let onToolCallEvents: ToolCallEventHandler?
 
-    init(model: KWWKAI.Model, provider: any APIProvider) {
+    init(
+        model: KWWKAI.Model,
+        provider: any APIProvider,
+        sessionID: String? = nil,
+        targetToolName: String? = nil,
+        onToolCallEvents: ToolCallEventHandler? = nil,
+    ) {
         self.model = model
         self.provider = provider
+        self.sessionID = sessionID ?? (provider as? KWWKSubscriptionAPIProvider)?.sessionID
+        self.targetToolName = targetToolName?.lowercased()
+        self.onToolCallEvents = onToolCallEvents
     }
 
     func streamingChat(body: ChatRequestBody) async throws -> AnyAsyncSequence<ChatResponseChunk> {
@@ -478,14 +494,42 @@ final class KWWKChatServiceAdapter: ChatService, @unchecked Sendable {
         let cancellation = CancellationHandle()
         var options = StreamOptions()
         options.cancellation = cancellation
+        if let sessionID, !sessionID.isEmpty {
+            options.sessionId = sessionID
+        }
         if let maxTokens = body.maxCompletionTokens, maxTokens > 0 {
             options.maxTokens = maxTokens
         }
+        if context.tools?.isEmpty == false, let choice = body.toolChoice {
+            options.toolChoice = Self.mapToolChoice(choice)
+        }
         let upstream = provider.stream(model: model, context: context, options: options)
         let collector = errorCollector
+        let lifecycle = provider as? any APIProviderSessionLifecycle
+        let activeSessionID = options.sessionId
+        let closeGate = OSAllocatedUnfairLock(initialState: false)
+        let closeSessionOnce: @Sendable () async -> Void = {
+            guard let lifecycle, let activeSessionID, !activeSessionID.isEmpty else { return }
+            let shouldClose = closeGate.withLock { closed -> Bool in
+                guard !closed else { return false }
+                closed = true
+                return true
+            }
+            guard shouldClose else { return }
+            await lifecycle.closeSession(sessionId: activeSessionID)
+        }
+        let targetToolName = targetToolName
+        let onToolCallEvents = onToolCallEvents
 
         let stream = AsyncThrowingStream<ChatResponseChunk, Error> { continuation in
             let task = Task {
+                var toolStates: [Int: ToolStreamSlot] = [:]
+                var completedNormallyOrErrored = false
+                defer {
+                    if !completedNormallyOrErrored {
+                        Task { await closeSessionOnce() }
+                    }
+                }
                 for await event in upstream {
                     if Task.isCancelled { break }
                     switch event {
@@ -493,8 +537,22 @@ final class KWWKChatServiceAdapter: ChatService, @unchecked Sendable {
                         if !delta.isEmpty { continuation.yield(.text(delta)) }
                     case let .thinkingDelta(_, delta, _):
                         if !delta.isEmpty { continuation.yield(.reasoning(delta)) }
-                    case let .toolCallEnd(_, call, _):
+                    case let .toolCallStart(contentIndex, partial):
+                        if let onToolCallEvents {
+                            let events = Self.recordToolStart(contentIndex: contentIndex, partial: partial, targetToolName: targetToolName, slots: &toolStates)
+                            if !events.isEmpty { await onToolCallEvents(events) }
+                        }
+                    case let .toolCallDelta(contentIndex, delta, partial):
+                        if let onToolCallEvents {
+                            let events = Self.recordToolDelta(contentIndex: contentIndex, delta: delta, partial: partial, targetToolName: targetToolName, slots: &toolStates)
+                            if !events.isEmpty { await onToolCallEvents(events) }
+                        }
+                    case let .toolCallEnd(contentIndex, call, _):
                         let args = call.unparsedArguments ?? Self.encodeJSON(call.arguments)
+                        if let onToolCallEvents {
+                            let events = Self.recordToolEnd(contentIndex: contentIndex, call: call, args: args, targetToolName: targetToolName, slots: &toolStates)
+                            if !events.isEmpty { await onToolCallEvents(events) }
+                        }
                         continuation.yield(.tool(ToolRequest(id: call.id, name: call.name, args: args)))
                     case let .image(_, image, _):
                         if let raw = Data(base64Encoded: image.data), !raw.isEmpty {
@@ -505,23 +563,136 @@ final class KWWKChatServiceAdapter: ChatService, @unchecked Sendable {
                             ?? message.failure?.message
                             ?? String(localized: "Request failed.")
                         await collector.collect(text)
+                        completedNormallyOrErrored = true
+                        await closeSessionOnce()
                         continuation.finish(throwing: NSError.localized(text))
                         return
                     case .done:
+                        completedNormallyOrErrored = true
+                        await closeSessionOnce()
                         continuation.finish()
                         return
                     default:
                         break
                     }
                 }
+                completedNormallyOrErrored = true
+                await closeSessionOnce()
                 continuation.finish()
             }
             continuation.onTermination = { _ in
                 cancellation.cancel()
                 task.cancel()
+                Task { await closeSessionOnce() }
             }
         }
         return AnyAsyncSequence(stream)
+    }
+
+    static func mapToolChoice(_ choice: ChatRequestBody.ToolChoice) -> KWWKAI.ToolChoice {
+        switch choice {
+        case .auto: .auto
+        case .required: .required
+        case let .function(name): .tool(name: name)
+        }
+    }
+
+    private struct ToolStreamSlot {
+        let key: String
+        var callID: String?
+        var name: String = ""
+        var pending: [String] = []
+        var matched = false
+    }
+
+    private static func partialToolCall(at contentIndex: Int, in partial: KWWKAI.AssistantMessage) -> KWWKAI.ToolCall? {
+        guard partial.content.indices.contains(contentIndex),
+              case let .toolCall(call) = partial.content[contentIndex]
+        else { return nil }
+        return call
+    }
+
+    private static func matchesTarget(_ name: String, target: String?) -> Bool {
+        guard !name.isEmpty else { return false }
+        guard let target else { return true }
+        return name.lowercased() == target
+    }
+
+    private static func recordToolStart(
+        contentIndex: Int,
+        partial: KWWKAI.AssistantMessage,
+        targetToolName: String?,
+        slots: inout [Int: ToolStreamSlot],
+    ) -> [ToolCallStreamEvent] {
+        var slot = slots[contentIndex] ?? ToolStreamSlot(key: "kwwk-tool-\(contentIndex)")
+        if let call = partialToolCall(at: contentIndex, in: partial) {
+            if !call.id.isEmpty { slot.callID = call.id }
+            if !call.name.isEmpty { slot.name = call.name }
+        }
+        if !slot.matched, matchesTarget(slot.name, target: targetToolName) {
+            slot.matched = true
+        }
+        var events: [ToolCallStreamEvent] = []
+        if slot.matched, !slot.pending.isEmpty {
+            events.append(.init(key: slot.key, callID: slot.callID, payload: .delta(slot.pending.joined())))
+            slot.pending.removeAll()
+        }
+        slots[contentIndex] = slot
+        return events
+    }
+
+    private static func recordToolDelta(
+        contentIndex: Int,
+        delta: String,
+        partial: KWWKAI.AssistantMessage,
+        targetToolName: String?,
+        slots: inout [Int: ToolStreamSlot],
+    ) -> [ToolCallStreamEvent] {
+        var slot = slots[contentIndex] ?? ToolStreamSlot(key: "kwwk-tool-\(contentIndex)")
+        if let call = partialToolCall(at: contentIndex, in: partial) {
+            if !call.id.isEmpty, (slot.callID ?? "").isEmpty { slot.callID = call.id }
+            if !call.name.isEmpty, slot.name.isEmpty { slot.name = call.name }
+        }
+        if !slot.matched, matchesTarget(slot.name, target: targetToolName) {
+            slot.matched = true
+        }
+        if !delta.isEmpty, slot.matched || slot.name.isEmpty {
+            slot.pending.append(delta)
+        }
+        var events: [ToolCallStreamEvent] = []
+        if slot.matched, !slot.pending.isEmpty {
+            events.append(.init(key: slot.key, callID: slot.callID, payload: .delta(slot.pending.joined())))
+            slot.pending.removeAll()
+        }
+        slots[contentIndex] = slot
+        return events
+    }
+
+    private static func recordToolEnd(
+        contentIndex: Int,
+        call: KWWKAI.ToolCall,
+        args: String,
+        targetToolName: String?,
+        slots: inout [Int: ToolStreamSlot],
+    ) -> [ToolCallStreamEvent] {
+        var slot = slots[contentIndex] ?? ToolStreamSlot(key: "kwwk-tool-\(contentIndex)")
+        if !call.id.isEmpty { slot.callID = call.id }
+        if !call.name.isEmpty { slot.name = call.name }
+        if !slot.matched, matchesTarget(slot.name, target: targetToolName) {
+            slot.matched = true
+        }
+        var events: [ToolCallStreamEvent] = []
+        if slot.matched {
+            if !slot.pending.isEmpty {
+                events.append(.init(key: slot.key, callID: slot.callID, payload: .delta(slot.pending.joined())))
+                slot.pending.removeAll()
+            }
+            if !args.isEmpty {
+                events.append(.init(key: slot.key, callID: slot.callID, payload: .completed(args)))
+            }
+        }
+        slots[contentIndex] = slot
+        return events
     }
 
     private static func makeContext(from body: ChatRequestBody, model: KWWKAI.Model) -> KWWKAI.Context {
