@@ -142,7 +142,9 @@ final class FlowDownKeyboardCoordinator {
         case .editing:
             work?.cancel()
             stateMachine.failEditing(nil, using: textProxy)
-        default: show(nil)
+        default:
+            work?.cancel()
+            show(nil)
         }
     }
 
@@ -156,19 +158,26 @@ final class FlowDownKeyboardCoordinator {
     }
 
     func release(wasHeld: Bool) {
+        defer { touched = nil }
         if didPressStartRecording {
             didPressStartRecording = false
-            if wasHeld, state == .recording { finishRecording() }
+            guard state == .recording else { return }
+            if wasHeld {
+                finishRecording()
+            } else if touched?.notice == .speechNotAllowed {
+                cancel()
+                open("flowdown://settings/keyboard")
+            }
         } else if let touched, touched.state == state, touched.notice == stateMachine.snapshot.notice {
             activate()
         }
-        touched = nil
     }
 
     private var startsRecordingWhenTapped: Bool {
         guard state == .ready else { return false }
         return switch stateMachine.snapshot.notice {
-        case .none, .nothingHeard: true
+        // Holding records also while the hint is there. A tap opens Settings, as it says.
+        case .none, .nothingHeard, .speechNotAllowed: true
         case .chooseModel, .editFailed(_, .offline), .editFailed(_, .signInExpired): false
         case .editFailed: true
         }
@@ -179,7 +188,7 @@ final class FlowDownKeyboardCoordinator {
         switch state {
         case .ready:
             switch stateMachine.snapshot.notice {
-            case .chooseModel: open("flowdown://settings/keyboard")
+            case .chooseModel, .speechNotAllowed: open("flowdown://settings/keyboard")
             case let .editFailed(action, .offline): edit(action)
             case .editFailed(_, .signInExpired): open("flowdown://settings/keyboard")
             default: startRecording()
@@ -315,11 +324,11 @@ final class FlowDownKeyboardCoordinator {
         let choice = KeyboardServiceSelection.transcription(among: accountsProvider(), in: sharedDefaults)
         begin { [transcriber] in
             let result = await transcriber.transcribe(recording, with: choice)
-            return { $0.finishTranscription(with: result) }
+            return { $0.finishTranscription(with: result, by: choice) }
         }
     }
 
-    private func finishTranscription(with result: Result<String, KeyboardServiceFailure>) {
+    private func finishTranscription(with result: Result<String, KeyboardServiceFailure>, by choice: KeyboardTranscriptionChoice) {
         guard state == .transcribing else { return }
         switch result {
         case let .success(text) where textProxy.documentIdentifier != documentIdentifier:
@@ -329,6 +338,7 @@ final class FlowDownKeyboardCoordinator {
         case let .success(text):
             stateMachine.insertSpoken(text, using: textProxy)
             recoveryStore.clear()
+            if choice == .systemVoice { hintAtSpeechRecognition() }
         case .failure(.nothingHeard):
             recoveryStore.clear()
             stateMachine.enter(.ready)
@@ -336,6 +346,19 @@ final class FlowDownKeyboardCoordinator {
             show(.nothingHeard)
         case let .failure(failure):
             stateMachine.enter(.retry(failure))
+        }
+    }
+
+    /// Said once, when the text is already in. Whatever the person does next comes first.
+    private func hintAtSpeechRecognition() {
+        guard !KeyboardPreferences.hasShownSpeechHint(in: sharedDefaults) else { return }
+        begin { [transcriber] in
+            let isLanguageLeftOut = await transcriber.leavesOutLanguage()
+            return {
+                guard isLanguageLeftOut, $0.state == .ready, $0.stateMachine.snapshot.notice == nil else { return }
+                $0.show(.speechNotAllowed)
+                KeyboardPreferences.recordSpeechHint(in: $0.sharedDefaults)
+            }
         }
     }
 

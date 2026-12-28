@@ -17,6 +17,7 @@ enum KeyboardPreferences {
     static let formerConsentKey = "Keyboard.CloudDisclosureAccepted"
     static let lastKnownFullAccessKey = "Keyboard.LastKnownHasFullAccess"
     static let lastActiveTimestampKey = "Keyboard.LastActiveTimestamp"
+    static let speechHintShownKey = "Keyboard.SpeechRecognitionHintShown"
 
     static let allKeys: [String] = [
         transcriptionAccountIDKey,
@@ -26,6 +27,7 @@ enum KeyboardPreferences {
         formerConsentKey,
         lastKnownFullAccessKey,
         lastActiveTimestampKey,
+        speechHintShownKey,
     ]
 
     /// What a service receives. Each is agreed to separately.
@@ -115,6 +117,15 @@ enum KeyboardPreferences {
 
     static func lastKnownHasFullAccess(in defaults: UserDefaults? = AppGroup.sharedDefaults) -> Bool {
         defaults?.bool(forKey: lastKnownFullAccessKey) ?? false
+    }
+
+    /// Whether the keyboard has said once that speech recognition would let it hear all languages.
+    static func hasShownSpeechHint(in defaults: UserDefaults? = AppGroup.sharedDefaults) -> Bool {
+        defaults?.bool(forKey: speechHintShownKey) ?? false
+    }
+
+    static func recordSpeechHint(in defaults: UserDefaults? = AppGroup.sharedDefaults) {
+        defaults?.set(true, forKey: speechHintShownKey)
     }
 
     static func lastActiveDate(in defaults: UserDefaults? = AppGroup.sharedDefaults) -> Date? {
