@@ -536,7 +536,7 @@ final class KeyboardCredentialManager: @unchecked Sendable {
                     }
                     throw KeyboardCredentialError.signInExpired
                 }
-                if Date.now >= latestTokens.expiresAt {
+                if !(Date.now < latestTokens.expiresAt) {
                     if let newer = try self.markExpiredHoldingLock(
                         accountID: accountID,
                         usedRefresh: nil,
