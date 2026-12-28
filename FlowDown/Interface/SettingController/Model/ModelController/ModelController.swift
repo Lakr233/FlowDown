@@ -126,6 +126,12 @@ extension SettingController.SettingContent {
             attachSearchController(placeholder: "Search Model", delegate: self)
         }
 
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            // Only after returning so a cancelled swipe back preserves the editor's model.
+            WelcomeExperience.discardBlankPendingCloudModel()
+        }
+
         override func viewWillDisappear(_ animated: Bool) {
             super.viewWillDisappear(animated)
             // What was just added has to be in the list on the way back.

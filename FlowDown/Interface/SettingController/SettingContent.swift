@@ -1,4 +1,5 @@
 import ConfigurableKit
+import Storage
 import UIKit
 
 extension SettingController {
@@ -103,19 +104,54 @@ extension SettingController {
 
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
-            if let controller = SettingController.getNextEntryPage()?.controller { navigationController?.pushViewController(controller, animated: true) }
+            if let entryPage = SettingController.getNextEntryPage() {
+                let controllers = entryPage.makeControllers()
+                if controllers.count == 1, let first = controllers.first {
+                    navigationController?.pushViewController(first, animated: true)
+                } else if !controllers.isEmpty {
+                    navigationController?.setViewControllers([self] + controllers, animated: true)
+                }
+            }
             view.window?.firstResponder()?.resignFirstResponder()
         }
     }
 }
 
+@MainActor
 extension SettingController.EntryPage {
-    var controller: UIViewController? {
+    var controller: UIViewController? { makeControllers().last }
+
+    func makeControllers() -> [UIViewController] {
         switch self {
-        case let .chatTemplateEditor(id): ChatTemplateEditorController(templateIdentifier: id)
-        case .modelManagement: SettingController.SettingContent.ModelController()
-        case .tools: SettingController.SettingContent.ToolsController()
-        case .dataControl: SettingController.SettingContent.DataControlController()
+        case .general:
+            return [SettingController.SettingContent.GeneralController()]
+        case .inference:
+            return [SettingController.SettingContent.InferenceController()]
+        case .modelManagement:
+            return [SettingController.SettingContent.ModelController()]
+        case .addCloudModel:
+            WelcomeExperience.discardBlankPendingCloudModel()
+            let model = ModelManager.shared.newCloudModel(profile: CloudModel(deviceId: Storage.deviceId))
+            WelcomeExperience.setPendingCloudModel(model.id)
+            return [
+                SettingController.SettingContent.ModelController(),
+                CloudModelEditorController(identifier: model.id),
+            ]
+        case .downloadLocalModel:
+            return [
+                SettingController.SettingContent.ModelController(),
+                HubModelDownloadController(),
+            ]
+        case .tools:
+            return [SettingController.SettingContent.ToolsController()]
+        case .dataControl:
+            return [SettingController.SettingContent.DataControlController()]
+        case .permission:
+            return [SettingController.SettingContent.PermissionController()]
+        case .support:
+            return [SettingController.SettingContent.SupportController()]
+        case let .chatTemplateEditor(id):
+            return [ChatTemplateEditorController(templateIdentifier: id)]
         }
     }
 }
