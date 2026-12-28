@@ -2867,4 +2867,66 @@ struct FlowDownKeyboardTests {
         #expect(value(added: true, fullAccess: false, opened: true) == String(localized: "Set Up"))
         #expect(value(added: true, fullAccess: true, opened: true) == String(localized: "Ready"))
     }
+
+    /// `.partial` and `.end` are results before and at a pause, `.final` is the last one.
+    private enum SpeechResult { case partial(String), end(String), final(String) }
+
+    private func transcript(_ results: SpeechResult...) -> SpeechTranscriptUpdate {
+        var transcript = LegacySpeechTranscript()
+        for result in results {
+            switch result {
+            case let .partial(text): transcript.receive(text, endsSegment: false, isFinal: false)
+            case let .end(text): transcript.receive(text, endsSegment: true, isFinal: false)
+            case let .final(text): transcript.receive(text, endsSegment: false, isFinal: true)
+            }
+        }
+        return transcript.update
+    }
+
+    @Test
+    func `Words before a pause are kept`() {
+        #expect(transcript(.partial("你"), .end("你好"), .partial("今天"), .final("今天天气不错")).fullText == "你好今天天气不错")
+        #expect(transcript(.end("Hello"), .partial("how"), .final("how are you")).fullText == "Hello how are you")
+        #expect(transcript(.end("今天用"), .final("FlowDown")).fullText == "今天用 FlowDown")
+        #expect(transcript(.end("안녕하세요"), .final("반갑습니다")).fullText == "안녕하세요 반갑습니다")
+        #expect(transcript(.end("one"), .end("two"), .end("three"), .final("four")).fullText == "one two three four")
+        // Begins like the text before the pause.
+        #expect(transcript(.end("The"), .partial("There"), .final("There it is")).fullText == "The There it is")
+        #expect(transcript(.end("我们走"), .partial("我"), .partial("我们走"), .final("我们走吧")).fullText == "我们走我们走吧")
+    }
+
+    @Test
+    func `The part before a pause is stable and the rest is not`() {
+        #expect(transcript(.end("Hello"), .partial("how are")) == SpeechTranscriptUpdate(stableText: "Hello", volatileText: " how are"))
+        #expect(transcript(.partial("Hello")) == SpeechTranscriptUpdate(stableText: "", volatileText: "Hello"))
+        #expect(transcript(.end("Hello"), .final("how")) == SpeechTranscriptUpdate(stableText: "Hello how", volatileText: ""))
+    }
+
+    @Test
+    func `Nothing is repeated when the recognizer repeats it`() {
+        // The last result is the last segment again.
+        #expect(transcript(.end("Hello"), .end("how are you"), .final("How are you?")).fullText == "Hello How are you?")
+        #expect(transcript(.end("你好"), .final("你好。")).fullText == "你好。")
+        // Every result is the whole text.
+        #expect(transcript(.partial("Hello"), .partial("Hello how"), .final("Hello, how are you")).fullText == "Hello, how are you")
+        #expect(transcript(.end("你好"), .partial("你好，今天"), .final("你好，今天天气不错")).fullText == "你好，今天天气不错")
+        #expect(transcript(.end("Hello"), .partial("how"), .final("Hello how are you")).fullText == "Hello how are you")
+    }
+
+    @Test
+    func `Another beginning is a new segment, a correction is not`() {
+        #expect(transcript(.partial("今天天气不错"), .partial("我"), .final("我们出去走走")).fullText == "今天天气不错我们出去走走")
+        #expect(transcript(.partial("see you tomorrow"), .partial("and"), .final("and bring lunch")).fullText == "see you tomorrow and bring lunch")
+        #expect(transcript(.partial("I scream"), .final("Ice cream")).fullText == "Ice cream")
+        #expect(transcript(.partial("two thousand twenty six"), .final("2026")).fullText == "2026")
+        #expect(transcript(.partial("two thousand twenty six is"), .final("2026 is")).fullText == "2026 is")
+    }
+
+    @Test
+    func `Ending without a last result keeps every segment`() {
+        #expect(transcript(.end("Hello"), .partial("how are")).fullText == "Hello how are")
+        #expect(transcript(.end("Hello"), .partial("how are"), .final("")).fullText == "Hello how are")
+        #expect(transcript(.end("Hello"), .partial("")).fullText == "Hello")
+        #expect(transcript().fullText.isEmpty)
+    }
 }
