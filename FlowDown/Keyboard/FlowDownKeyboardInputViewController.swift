@@ -32,24 +32,24 @@ class FlowDownKeyboardInputViewController: UIInputViewController {
         coordinator = FlowDownKeyboardCoordinator(
             keyboardView: keyboardView,
             textProxy: proxyAdapter,
-            hasFullAccessProvider: { [weak self] in self?.hasFullAccess ?? false },
-            needsInputModeSwitchKeyProvider: { [weak self] in self?.needsInputModeSwitchKey ?? false },
-            openURLHandler: { [weak self] url in self?.openContainingAppURL(url) },
-            advanceInputModeHandler: { [weak self] in self?.advanceToNextInputMode() },
+            hasFullAccess: { [weak self] in self?.hasFullAccess ?? false },
+            needsInputModeSwitchKey: { [weak self] in self?.needsInputModeSwitchKey ?? false },
+            openURL: { [weak self] url in self?.openContainingAppURL(url) },
+            advanceInputMode: { [weak self] in self?.advanceToNextInputMode() },
         )
-        coordinator.attachAndRefresh()
+        coordinator.attach()
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         configureSelfSizingInputView()
         keyboardView?.updateCompactHeight(traitCollection.verticalSizeClass == .compact)
-        coordinator?.refreshEnvironment()
+        coordinator?.appear()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        coordinator?.handleWillDisappear()
+        coordinator?.disappear()
     }
 
     override func viewWillLayoutSubviews() {
@@ -67,12 +67,12 @@ class FlowDownKeyboardInputViewController: UIInputViewController {
 
     override func textWillChange(_ textInput: (any UITextInput)?) {
         super.textWillChange(textInput)
-        coordinator?.syncDocumentState()
+        coordinator?.syncDocument()
     }
 
     override func textDidChange(_ textInput: (any UITextInput)?) {
         super.textDidChange(textInput)
-        coordinator?.handleTextDidChange()
+        coordinator?.syncDocument()
     }
 
     private func configureSelfSizingInputView() {
@@ -84,7 +84,7 @@ class FlowDownKeyboardInputViewController: UIInputViewController {
         }
     }
 
-    /// Invoked strictly on explicit user button taps (Settings icon, Open Settings CTA, Record in FlowDown CTA).
+    /// Only after a tap on a line that says it opens Settings or FlowDown.
     /// Walks the UIResponder chain to call `UIApplication.open(_:options:completionHandler:)` using public API only.
     private func openContainingAppURL(_ url: URL) {
         var responder: UIResponder? = self

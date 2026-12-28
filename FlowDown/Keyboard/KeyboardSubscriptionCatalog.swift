@@ -39,6 +39,11 @@ enum KeyboardSubscriptionProvider: String, CaseIterable, Sendable {
         }
     }
 
+    /// Has an API that turns a recording into text with the same sign-in.
+    var canTranscribe: Bool {
+        self == .openRouter || self == .googleAIUltra
+    }
+
     var isRefreshingOAuth: Bool {
         switch self {
         case .claude, .chatGPT, .googleAIUltra, .kimiCode, .githubCopilot, .xai, .workBuddy, .trae, .raccoon:
@@ -58,12 +63,6 @@ enum KeyboardSubscriptionProvider: String, CaseIterable, Sendable {
     }
 }
 
-enum KeyboardProcessingMode: Equatable, Sendable {
-    case systemOnly
-    case nativeAudio
-    case textPolish
-}
-
 struct KeyboardSubscriptionAccount: Equatable, Identifiable, Sendable {
     let accountID: String
     let provider: KeyboardSubscriptionProvider
@@ -71,56 +70,13 @@ struct KeyboardSubscriptionAccount: Equatable, Identifiable, Sendable {
     let accountLabel: String
     let region: String?
     let models: [ManagedModelFile.Model]
-    let processingMode: KeyboardProcessingMode
 
     var id: String { accountID }
-}
-
-enum KeyboardSubscriptionOption: Equatable, Identifiable, Sendable {
-    case systemVoice
-    case subscription(KeyboardSubscriptionAccount)
-
-    var id: String {
-        switch self {
-        case .systemVoice: "system"
-        case let .subscription(account): account.accountID
-        }
-    }
-
-    var displayName: String {
-        switch self {
-        case .systemVoice:
-            String(localized: "System Voice Only")
-        case let .subscription(account):
-            account.displayName
-        }
-    }
-
-    var processingMode: KeyboardProcessingMode {
-        switch self {
-        case .systemVoice: .systemOnly
-        case let .subscription(account): account.processingMode
-        }
-    }
-
-    var isSystemOnly: Bool {
-        if case .systemVoice = self { return true }
-        return false
-    }
-
-    var account: KeyboardSubscriptionAccount? {
-        if case let .subscription(account) = self { return account }
-        return nil
-    }
 }
 
 struct KeyboardSubscriptionScanResult: Equatable, Sendable {
     let accounts: [KeyboardSubscriptionAccount]
     let hasLockedCredentials: Bool
-
-    var allOptions: [KeyboardSubscriptionOption] {
-        [.systemVoice] + accounts.map(KeyboardSubscriptionOption.subscription)
-    }
 }
 
 /// Scans `<group.wiki.qaq>/FlowDown/Models/Subscriptions/*.fdmm` and filters to signed-in accounts
@@ -152,34 +108,21 @@ enum KeyboardSubscriptionScanner {
             }
         }
 
-        let eligibleFiles = eligible.map(\.file)
-        let accounts = eligible.map { item -> KeyboardSubscriptionAccount in
-            let hostLabel = hostLabel(for: item.file, among: eligibleFiles, provider: item.provider)
-            let subtitle = accountSubtitle(for: item.file, provider: item.provider)
-            let mode = KeyboardModelRouter.preferredProcessingMode(for: item.provider, models: item.file.models)
-            return KeyboardSubscriptionAccount(
-                accountID: item.file.objectId,
-                provider: item.provider,
-                displayName: hostLabel,
-                accountLabel: subtitle,
-                region: item.file.account.region,
-                models: item.file.models,
-                processingMode: mode,
-            )
-        }
-
-        return KeyboardSubscriptionScanResult(accounts: accounts, hasLockedCredentials: hasLockedCredentials)
+        return KeyboardSubscriptionScanResult(accounts: accounts(for: eligible), hasLockedCredentials: hasLockedCredentials)
     }
 
-    static func resolveSelectedOption(
-        selectedAccountID: String?,
-        in scanResult: KeyboardSubscriptionScanResult,
-    ) -> KeyboardSubscriptionOption {
-        guard let selectedAccountID else { return .systemVoice }
-        if let matched = scanResult.accounts.first(where: { $0.accountID.caseInsensitiveCompare(selectedAccountID) == .orderedSame }) {
-            return .subscription(matched)
+    static func accounts(for signedIn: [(file: ManagedModelFile, provider: KeyboardSubscriptionProvider)]) -> [KeyboardSubscriptionAccount] {
+        let files = signedIn.map(\.file)
+        return signedIn.map { item in
+            KeyboardSubscriptionAccount(
+                accountID: item.file.objectId,
+                provider: item.provider,
+                displayName: hostLabel(for: item.file, among: files, provider: item.provider),
+                accountLabel: accountSubtitle(for: item.file, provider: item.provider),
+                region: item.file.account.region,
+                models: item.file.models,
+            )
         }
-        return .systemVoice
     }
 
     static func loadManagedModelFiles(in directory: URL?) -> [ManagedModelFile] {
@@ -269,39 +212,15 @@ struct KeyboardExecutionPlan: Equatable, Sendable {
     let provider: KeyboardSubscriptionProvider
     let modelIdentifier: String
     let wireProtocol: WireProtocol
-    let usesNativeAudio: Bool
     let lowReasoningEffort: Bool
 }
 
 enum KeyboardModelRouter {
-    static let maxNativeAudioDurationSeconds: TimeInterval = 90
-    static let maxNativeAudioBytes: Int = 3_500_000
-
-    static func preferredProcessingMode(
-        for provider: KeyboardSubscriptionProvider,
-        models: [ManagedModelFile.Model],
-    ) -> KeyboardProcessingMode {
-        switch provider {
-        case .googleAIUltra:
-            return .nativeAudio
-        case .openRouter:
-            return firstOpenRouterAudioModel(in: models) != nil ? .nativeAudio : .textPolish
-        default:
-            return .textPolish
-        }
-    }
-
+    /// The model for the text actions: the fastest one of the account.
     static func selectPlan(
         for account: KeyboardSubscriptionAccount,
-        audioByteCount: Int,
-        audioDurationSeconds: TimeInterval,
         hasKWWKCredentials: Bool = true,
     ) -> KeyboardExecutionPlan {
-        let canUseAudio = audioByteCount > KeyboardWAVRecorder.headerByteCount
-            && audioByteCount <= maxNativeAudioBytes
-            && audioDurationSeconds > 0
-            && audioDurationSeconds <= maxNativeAudioDurationSeconds
-
         let enabledModels = account.models.filter { $0.isEnabled && !$0.identifier.isEmpty }
         let candidateModels = enabledModels.isEmpty ? account.models.filter { !$0.identifier.isEmpty } : enabledModels
 
@@ -317,20 +236,10 @@ enum KeyboardModelRouter {
                 provider: .googleAIUltra,
                 modelIdentifier: modelID,
                 wireProtocol: .googleInteractions,
-                usesNativeAudio: canUseAudio,
                 lowReasoningEffort: Self.supportsGoogleThinkingLevel(modelID),
             )
 
         case .openRouter:
-            if canUseAudio, let audioModel = firstOpenRouterAudioModel(in: enabledModels) {
-                return KeyboardExecutionPlan(
-                    provider: .openRouter,
-                    modelIdentifier: audioModel.identifier,
-                    wireProtocol: .openAIChatCompletions,
-                    usesNativeAudio: true,
-                    lowReasoningEffort: false,
-                )
-            }
             let modelID = pickFastTextModel(
                 in: candidateModels,
                 exactPriority: ["google/gemini-2.5-flash-lite", "google/gemini-2.5-flash", "anthropic/claude-haiku-4.5", "openai/gpt-5-nano", "openai/gpt-4.1-mini"],
@@ -340,7 +249,6 @@ enum KeyboardModelRouter {
                 provider: .openRouter,
                 modelIdentifier: modelID,
                 wireProtocol: .openAIChatCompletions,
-                usesNativeAudio: false,
                 lowReasoningEffort: false,
             )
 
@@ -355,7 +263,6 @@ enum KeyboardModelRouter {
                 provider: .claude,
                 modelIdentifier: modelID,
                 wireProtocol: .anthropicMessages,
-                usesNativeAudio: false,
                 lowReasoningEffort: false,
             )
 
@@ -370,7 +277,6 @@ enum KeyboardModelRouter {
                 provider: .chatGPT,
                 modelIdentifier: modelID,
                 wireProtocol: .openAIResponses,
-                usesNativeAudio: false,
                 lowReasoningEffort: Self.isOpenAIReasoningModel(modelID),
             )
 
@@ -385,7 +291,6 @@ enum KeyboardModelRouter {
                 provider: .kimiCode,
                 modelIdentifier: modelID,
                 wireProtocol: hasKWWKCredentials ? .anthropicMessages : .openAIResponses,
-                usesNativeAudio: false,
                 lowReasoningEffort: hasKWWKCredentials,
             )
 
@@ -406,7 +311,6 @@ enum KeyboardModelRouter {
                 provider: .githubCopilot,
                 modelIdentifier: modelID,
                 wireProtocol: wire,
-                usesNativeAudio: false,
                 lowReasoningEffort: wire == .openAIResponses,
             )
 
@@ -420,7 +324,6 @@ enum KeyboardModelRouter {
                 provider: .xai,
                 modelIdentifier: modelID,
                 wireProtocol: .openAIChatCompletions,
-                usesNativeAudio: false,
                 lowReasoningEffort: false,
             )
 
@@ -434,7 +337,6 @@ enum KeyboardModelRouter {
                 provider: .openCodeGo,
                 modelIdentifier: modelID,
                 wireProtocol: wire,
-                usesNativeAudio: false,
                 lowReasoningEffort: false,
             )
 
@@ -451,7 +353,6 @@ enum KeyboardModelRouter {
                 provider: .openCodeZen,
                 modelIdentifier: modelID,
                 wireProtocol: wire,
-                usesNativeAudio: false,
                 lowReasoningEffort: false,
             )
 
@@ -465,7 +366,6 @@ enum KeyboardModelRouter {
                 provider: .zai,
                 modelIdentifier: modelID,
                 wireProtocol: .openAIChatCompletions,
-                usesNativeAudio: false,
                 lowReasoningEffort: false,
             )
 
@@ -479,7 +379,6 @@ enum KeyboardModelRouter {
                 provider: .trae,
                 modelIdentifier: modelID,
                 wireProtocol: .traeUtilsChat,
-                usesNativeAudio: false,
                 lowReasoningEffort: false,
             )
 
@@ -493,7 +392,6 @@ enum KeyboardModelRouter {
                 provider: account.provider,
                 modelIdentifier: modelID,
                 wireProtocol: .openAIChatCompletions,
-                usesNativeAudio: false,
                 lowReasoningEffort: false,
             )
 
@@ -510,30 +408,9 @@ enum KeyboardModelRouter {
                 provider: .fireworksNexus,
                 modelIdentifier: modelID,
                 wireProtocol: wire,
-                usesNativeAudio: false,
                 lowReasoningEffort: false,
             )
         }
-    }
-
-    static func firstOpenRouterAudioModel(in models: [ManagedModelFile.Model]) -> ManagedModelFile.Model? {
-        let enabled = models.filter { $0.isEnabled && !$0.identifier.isEmpty }
-        if let explicit = enabled.first(where: { $0.capabilities.contains(.auditory) }) {
-            return explicit
-        }
-        let knownAudioSubstrings = [
-            "gemini-3.5-flash",
-            "gemini-2.5-flash",
-            "gemini-2.0-flash",
-            "voxtral",
-            "gpt-audio",
-        ]
-        for token in knownAudioSubstrings {
-            if let match = enabled.first(where: { $0.identifier.lowercased().contains(token) }) {
-                return match
-            }
-        }
-        return nil
     }
 
     private static func pickPreferredModel(

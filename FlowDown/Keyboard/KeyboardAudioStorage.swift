@@ -48,10 +48,10 @@ final class KeyboardWAVRecorder: @unchecked Sendable {
     static let channelCount: UInt16 = 1
     static let bitsPerSample: UInt16 = 16
     static let headerByteCount = 44
-    static let maxRecommendedDurationSeconds: TimeInterval = 90
-    static let maxMultimodalAudioBytes: Int = 3_500_000
-    static let maxDurationSeconds: TimeInterval = 180
-    static let maxPCMByteCount: Int = 180 * 16_000 * 2
+    static let maxDurationSeconds: TimeInterval = 300
+    static let maxPCMByteCount: Int = 300 * 16_000 * 2
+    /// Shorter recordings come from touching the microphone by accident.
+    static let minPCMByteCount: Int = 16_000 * 2 * 3 / 10
 
     private let lock = OSAllocatedUnfairLock()
     private let fileURL: URL
@@ -208,269 +208,73 @@ private extension Data {
     }
 }
 
-/// Pending draft persisted on disk when a recording is interrupted or completed inside the main app fallback flow.
-struct KeyboardRecoveryDraft: Codable, Equatable, Sendable {
-    enum Source: String, Codable, Sendable {
-        case interruptedRecording
-        case mainAppFallback
-    }
-
-    let text: String
-    let createdAt: Date
-    let source: Source
-    let wavFileName: String?
+/// What an earlier session left for the keyboard.
+enum KeyboardPendingRecording: Equatable, Sendable {
+    /// A recording nobody turned into text yet.
+    case recording(URL)
+    /// Text of a recording made inside FlowDown.
+    case transcript(String)
 }
 
-/// Manages `<group.wiki.qaq>/FlowDown/Keyboard/` recovery artifacts and fallback handoff files.
+/// `<group.wiki.qaq>/FlowDown/Keyboard/`: the last recording until its text is inserted, and text from FlowDown.
 struct KeyboardRecoveryStore: Sendable {
-    static let maxRecoveryAge: TimeInterval = 24 * 60 * 60
-    static let maxFallbackAge: TimeInterval = 30 * 60
-    static let defaultLiveTextThrottleInterval: TimeInterval = 0.5
-
-    let directoryURL: URL?
-    private let liveTextWriter: LiveTextWriter
-
-    init(
-        directoryURL: URL? = AppGroup.sharedKeyboardDirectoryURL,
-        throttleInterval: TimeInterval = KeyboardRecoveryStore.defaultLiveTextThrottleInterval,
-    ) {
-        self.directoryURL = directoryURL
-        liveTextWriter = LiveTextWriter(throttleInterval: max(0, throttleInterval))
+    private struct Transcript: Codable {
+        let text: String
+        let createdAt: Date
     }
 
-    var recoveryWAVURL: URL? {
+    static let maxRecordingAge: TimeInterval = 24 * 60 * 60
+    static let maxTranscriptAge: TimeInterval = 30 * 60
+
+    let directoryURL: URL?
+
+    init(directoryURL: URL? = AppGroup.sharedKeyboardDirectoryURL) {
+        self.directoryURL = directoryURL
+    }
+
+    var recordingURL: URL? {
         directoryURL?.appendingPathComponent("recovery.wav", isDirectory: false)
     }
 
-    var recoveryTextURL: URL? {
-        directoryURL?.appendingPathComponent("recovery.txt", isDirectory: false)
-    }
-
-    var fallbackTranscriptURL: URL? {
+    private var transcriptURL: URL? {
         directoryURL?.appendingPathComponent("fallback-transcript.json", isDirectory: false)
     }
 
-    /// Returns the file size in bytes using `FileManager.default.attributesOfItem`, avoiding reading large WAVs into memory.
-    static func fileSizeBytes(at url: URL) -> Int? {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
-        if let number = attrs[.size] as? NSNumber {
-            return number.intValue
-        }
-        return attrs[.size] as? Int
+    /// Written next to the recording by build 723 and earlier.
+    private var formerDraftURL: URL? {
+        directoryURL?.appendingPathComponent("recovery.txt", isDirectory: false)
     }
 
-    func fileSizeBytes(at url: URL) -> Int? {
-        Self.fileSizeBytes(at: url)
+    func saveTranscript(_ text: String, now: Date = .now) {
+        guard let transcriptURL, let data = try? JSONEncoder().encode(Transcript(text: text, createdAt: now)) else { return }
+        try? AppGroup.ensureDirectoryExcludedFromBackup(transcriptURL.deletingLastPathComponent())
+        try? data.write(to: transcriptURL, options: .atomic)
     }
 
-    /// Throttles live transcript writes (default: max once per 500 ms) and dispatches atomic disk I/O off the main thread.
-    func saveLiveRecoveryText(_ text: String) {
-        guard let url = recoveryTextURL else { return }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        liveTextWriter.enqueue(text: trimmed, to: url)
-    }
-
-    /// Immediately persists recovery text synchronously on the serial I/O queue (use on teardown/disappear).
-    func saveRecoveryTextImmediately(_ text: String) {
-        guard let url = recoveryTextURL else { return }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        liveTextWriter.writeImmediately(text: trimmed, to: url)
-    }
-
-    /// Flushes any throttled or in-flight background recovery text writes synchronously.
-    func flushPendingWrites() {
-        guard let url = recoveryTextURL else { return }
-        liveTextWriter.flush(to: url)
-    }
-
-    func saveFallbackTranscript(_ text: String, now: Date = .now) {
-        guard let url = fallbackTranscriptURL else { return }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        try? AppGroup.ensureDirectoryExcludedFromBackup(url.deletingLastPathComponent())
-        let draft = KeyboardRecoveryDraft(text: trimmed, createdAt: now, source: .mainAppFallback, wavFileName: nil)
-        if let encoded = try? JSONEncoder().encode(draft) {
-            try? encoded.write(to: url, options: .atomic)
-        }
-    }
-
-    func loadPendingDraft(now: Date = .now) -> KeyboardRecoveryDraft? {
-        flushPendingWrites()
-        let fm = FileManager.default
-        if let fallbackURL = fallbackTranscriptURL,
-           let data = try? Data(contentsOf: fallbackURL),
-           let draft = try? JSONDecoder().decode(KeyboardRecoveryDraft.self, from: data)
-        {
-            if now.timeIntervalSince(draft.createdAt) <= Self.maxFallbackAge,
-               !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    func loadPending(now: Date = .now) -> KeyboardPendingRecording? {
+        if let transcriptURL, let data = try? Data(contentsOf: transcriptURL) {
+            if let transcript = try? JSONDecoder().decode(Transcript.self, from: data),
+               now.timeIntervalSince(transcript.createdAt) <= Self.maxTranscriptAge, !transcript.text.isEmpty
             {
-                return draft
+                return .transcript(transcript.text)
             }
-            try? fm.removeItem(at: fallbackURL)
+            try? FileManager.default.removeItem(at: transcriptURL)
         }
-
-        guard let wavURL = recoveryWAVURL, let textURL = recoveryTextURL else { return nil }
-        let hasWAV = fm.fileExists(atPath: wavURL.path)
-        let text = (try? String(contentsOf: textURL, encoding: .utf8))?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-
-        // Only surface a recovery draft when recoverable text is actually present.
-        // Clean up empty-text orphan WAV / empty text files when idle.
-        guard !text.isEmpty else {
-            if hasWAV { try? fm.removeItem(at: wavURL) }
-            if fm.fileExists(atPath: textURL.path) { try? fm.removeItem(at: textURL) }
+        guard let recordingURL, let attributes = try? FileManager.default.attributesOfItem(atPath: recordingURL.path) else { return nil }
+        let size = (attributes[.size] as? NSNumber)?.intValue ?? 0
+        let modified = attributes[.modificationDate] as? Date ?? now
+        guard size - KeyboardWAVRecorder.headerByteCount >= KeyboardWAVRecorder.minPCMByteCount,
+              now.timeIntervalSince(modified) <= Self.maxRecordingAge
+        else {
+            clear()
             return nil
         }
-
-        let referenceURL = hasWAV ? wavURL : textURL
-        let modifiedDate = (try? fm.attributesOfItem(atPath: referenceURL.path)[.modificationDate] as? Date) ?? now
-        if now.timeIntervalSince(modifiedDate) > Self.maxRecoveryAge {
-            clearRecoveryArtifacts()
-            return nil
-        }
-
-        let hasValidWAV: Bool = if hasWAV {
-            (Self.fileSizeBytes(at: wavURL) ?? 0) > KeyboardWAVRecorder.headerByteCount
-        } else {
-            false
-        }
-
-        return KeyboardRecoveryDraft(
-            text: text,
-            createdAt: modifiedDate,
-            source: .interruptedRecording,
-            wavFileName: hasValidWAV ? wavURL.lastPathComponent : nil,
-        )
+        return .recording(recordingURL)
     }
 
-    func clearRecoveryArtifacts() {
-        liveTextWriter.cancelAndDrain()
-        let fm = FileManager.default
-        if let wavURL = recoveryWAVURL { try? fm.removeItem(at: wavURL) }
-        if let textURL = recoveryTextURL { try? fm.removeItem(at: textURL) }
-        if let fallbackURL = fallbackTranscriptURL { try? fm.removeItem(at: fallbackURL) }
-    }
-}
-
-private final class LiveTextWriter: @unchecked Sendable {
-    private struct State {
-        var lastWriteDate: Date?
-        var pendingText: String?
-        var pendingWorkItem: DispatchWorkItem?
-        var generation: UInt64 = 0
-    }
-
-    private let throttleInterval: TimeInterval
-    private let lock = OSAllocatedUnfairLock(initialState: State())
-    private let queue = DispatchQueue(label: "wiki.qaq.flow.keyboard.recovery-text", qos: .utility)
-
-    init(throttleInterval: TimeInterval) {
-        self.throttleInterval = throttleInterval
-    }
-
-    func enqueue(text: String, to url: URL) {
-        let now = Date()
-        enum ScheduleAction {
-            case writeNow(generation: UInt64)
-            case scheduleAfter(delay: TimeInterval, generation: UInt64)
-            case coalesced
+    func clear() {
+        for url in [recordingURL, transcriptURL, formerDraftURL].compactMap(\.self) {
+            try? FileManager.default.removeItem(at: url)
         }
-
-        let action: ScheduleAction = lock.withLock { state in
-            let generation = state.generation
-            if throttleInterval <= 0 || state.lastWriteDate == nil || now.timeIntervalSince(state.lastWriteDate!) >= throttleInterval {
-                state.pendingWorkItem?.cancel()
-                state.pendingWorkItem = nil
-                state.pendingText = nil
-                state.lastWriteDate = now
-                return .writeNow(generation: generation)
-            }
-            state.pendingText = text
-            if state.pendingWorkItem == nil {
-                let remaining = max(0.01, throttleInterval - now.timeIntervalSince(state.lastWriteDate!))
-                return .scheduleAfter(delay: remaining, generation: generation)
-            }
-            return .coalesced
-        }
-
-        switch action {
-        case let .writeNow(generation):
-            queue.async { [weak self] in
-                self?.performWriteIfCurrent(text: text, to: url, generation: generation)
-            }
-        case let .scheduleAfter(delay, generation):
-            let item = DispatchWorkItem { [weak self] in
-                guard let self else { return }
-                let payload: String? = self.lock.withLock { state in
-                    state.pendingWorkItem = nil
-                    guard state.generation == generation, let pending = state.pendingText else { return nil }
-                    state.pendingText = nil
-                    state.lastWriteDate = Date()
-                    return pending
-                }
-                if let payload {
-                    self.performWriteIfCurrent(text: payload, to: url, generation: generation)
-                }
-            }
-            let shouldSchedule = lock.withLock { state -> Bool in
-                guard state.generation == generation, state.pendingWorkItem == nil else { return false }
-                state.pendingWorkItem = item
-                return true
-            }
-            if shouldSchedule {
-                queue.asyncAfter(deadline: .now() + delay, execute: item)
-            }
-        case .coalesced:
-            break
-        }
-    }
-
-    func writeImmediately(text: String, to url: URL) {
-        let generation = lock.withLock { state -> UInt64 in
-            state.generation &+= 1
-            state.pendingWorkItem?.cancel()
-            state.pendingWorkItem = nil
-            state.pendingText = nil
-            state.lastWriteDate = Date()
-            return state.generation
-        }
-        queue.sync {
-            performWriteIfCurrent(text: text, to: url, generation: generation)
-        }
-    }
-
-    func flush(to url: URL) {
-        let pendingPayload: (String, UInt64)? = lock.withLock { state in
-            state.pendingWorkItem?.cancel()
-            state.pendingWorkItem = nil
-            guard let pending = state.pendingText else { return nil }
-            state.pendingText = nil
-            state.lastWriteDate = Date()
-            return (pending, state.generation)
-        }
-        queue.sync {
-            if let (text, generation) = pendingPayload {
-                performWriteIfCurrent(text: text, to: url, generation: generation)
-            }
-        }
-    }
-
-    func cancelAndDrain() {
-        lock.withLock { state in
-            state.generation &+= 1
-            state.pendingWorkItem?.cancel()
-            state.pendingWorkItem = nil
-            state.pendingText = nil
-            state.lastWriteDate = nil
-        }
-        queue.sync {}
-    }
-
-    private func performWriteIfCurrent(text: String, to url: URL, generation: UInt64) {
-        guard lock.withLock({ $0.generation == generation }) else { return }
-        try? AppGroup.ensureDirectoryExcludedFromBackup(url.deletingLastPathComponent())
-        try? Data(text.utf8).write(to: url, options: .atomic)
     }
 }

@@ -1,8 +1,7 @@
 import Foundation
 import UIKit
 
-/// Protocol abstraction over `UITextDocumentProxy` so insertion, revert, and 4.4.1 bottom editing bar
-/// behavior can be exhaustively verified in unit tests.
+/// The part of `UITextDocumentProxy` the keyboard uses, so tests can stand in for the app being typed in.
 @MainActor
 protocol KeyboardTextDocumentProxy: AnyObject {
     var documentContextBeforeInput: String? { get }
@@ -32,518 +31,316 @@ final class UITextDocumentProxyAdapter: KeyboardTextDocumentProxy {
     func deleteBackward() { proxyProvider()?.deleteBackward() }
 }
 
-/// All 7 visual states of the FlowDown Voice Keyboard. Every transition preserves exact `272 pt` (portrait)
-/// or `216 pt` (landscape) height with `0 pt` variance.
-enum KeyboardVisualState: String, CaseIterable, Equatable, Sendable {
+/// The text that was just spoken, and what Tidy and Translate made of it.
+struct KeyboardSpokenText: Equatable, Sendable {
+    /// The first is what was said, the last is what the document contains now.
+    private(set) var versions: [String] = []
+
+    var current: String { versions.last ?? "" }
+    var canUndo: Bool { versions.count > 1 }
+    var previous: String? { canUndo ? versions[versions.count - 2] : nil }
+
+    /// Speaking again right after belongs to the same text, in every version of it.
+    mutating func append(_ text: String) {
+        versions = versions.isEmpty ? [text] : versions.map { $0 + text }
+    }
+
+    mutating func replace(with text: String) { versions.append(text) }
+    mutating func undo() { if canUndo { versions.removeLast() } }
+
+    /// Whether the text still stands directly before the cursor. Apps may hand out only the end of a long text; then
+    /// that end has to match, and be long enough not to match something else.
+    func isBefore(cursorContext context: String?) -> Bool {
+        guard !current.isEmpty, let context, !context.isEmpty else { return false }
+        return context.hasSuffix(current) || (context.count >= 12 && current.hasSuffix(context))
+    }
+}
+
+/// What the circle in the middle does. The layout is the same in every state.
+enum KeyboardVisualState: Equatable, Sendable {
     case ready
     case recording
-    case polishing
-    case done
-    case noaccess
-    case fallback
-    case recover
-}
+    case transcribing
+    case editing(KeyboardTextAction)
+    /// The last recording has no text yet: it failed just now, or an earlier session ended before.
+    case retry(KeyboardServiceFailure)
+    case unfinished
+    /// Text of a recording made inside FlowDown.
+    case transcript
+    case noFullAccess
+    /// The microphone cannot be used here: no permission, too little memory, or the system refused.
+    case unavailable
 
-enum KeyboardFallbackReason: Equatable, Sendable {
-    case lowMemory
-    case microphonePermission
-    case lockdownOrUnavailable
-    case handshakeTimeout
-}
-
-struct KeyboardLastInsertion: Equatable, Sendable {
-    let rawText: String
-    let polishedText: String
-    let subscriptionName: String
-    var isShowingRaw: Bool
-
-    var currentlyInsertedText: String {
-        isShowingRaw ? rawText : polishedText
+    var isBusy: Bool {
+        switch self {
+        case .recording, .transcribing, .editing: true
+        default: false
+        }
     }
+}
+
+/// Shown below the circle for a few seconds.
+enum KeyboardNotice: Equatable, Sendable {
+    case nothingHeard
+    case chooseModel
+    case editFailed(KeyboardTextAction, KeyboardServiceFailure)
 }
 
 struct KeyboardViewSnapshot: Equatable, Sendable {
-    var visualState: KeyboardVisualState = .ready
-    var selectedOption: KeyboardSubscriptionOption = .systemVoice
-    var availableOptions: [KeyboardSubscriptionOption] = [.systemVoice]
-    var isSubscriptionDrawerOpen: Bool = false
-    var pendingCloudDisclosureAccount: KeyboardSubscriptionAccount?
-    var stableTranscript: String = ""
-    var volatileTranscript: String = ""
-    var recordingSeconds: Int = 0
+    var state: KeyboardVisualState = .ready
+    var notice: KeyboardNotice?
+    var recordingSeconds = 0
     var audioLevel: Float = 0
-    var lastInsertion: KeyboardLastInsertion?
-    var fallbackReason: KeyboardFallbackReason?
-    var recoveryDraft: KeyboardRecoveryDraft?
-    var statusNotice: String?
-    var hasDocumentText: Bool = false
+    /// There is text for Tidy and Translate.
+    var canEdit = false
+    var canUndo = false
     var returnKeyType: UIReturnKeyType = .default
-    var needsInputModeSwitchKey: Bool = false
+    var needsInputModeSwitchKey = false
 
-    var rawDraftText: String {
-        (stableTranscript + volatileTranscript).trimmingCharacters(in: .whitespacesAndNewlines)
+    var showsCancel: Bool {
+        switch state {
+        case .recording, .transcribing, .retry, .unfinished, .transcript: true
+        default: false
+        }
     }
 
-    var areBottomKeysInteractive: Bool {
-        visualState != .recording && visualState != .polishing
+    var showsTextActions: Bool {
+        switch state {
+        case .ready: canEdit
+        case .editing: true
+        default: false
+        }
+    }
+
+    var showsUndo: Bool { state == .ready && canEdit && canUndo }
+
+    /// Typing would move the cursor away from where the text belongs.
+    var areKeysEnabled: Bool { !state.isBusy }
+
+    /// Only the time, a reason, or what the person has to do. Never an explanation of the keyboard.
+    var caption: String? {
+        switch state {
+        case .recording: Self.duration(seconds: recordingSeconds)
+        case .transcribing, .editing: nil
+        case let .retry(failure): Self.message(for: failure)
+        case .unfinished: String(localized: "Your last recording is not transcribed yet. Tap to continue.")
+        case .transcript: String(localized: "Your recording is ready. Tap to insert.")
+        case .noFullAccess: String(localized: "Allow Full Access to speak. Tap to open Settings.")
+        case .unavailable: String(localized: "Recording is unavailable here. Tap to record in FlowDown.")
+        case .ready:
+            switch notice {
+            case .none: nil
+            case .nothingHeard: String(localized: "Nothing was heard. Tap to try again.")
+            case .chooseModel: String(localized: "Choose a model for text actions. Tap to open Settings.")
+            case .editFailed(_, .offline): Self.message(for: .offline)
+            case .editFailed(_, .signInExpired): Self.message(for: .signInExpired)
+            case .editFailed(_, .usageLimit): Self.message(for: .usageLimit)
+            case .editFailed: String(localized: "The text could not be processed.")
+            }
+        }
+    }
+
+    var accessibilityLabel: String {
+        switch state {
+        case .recording: String(localized: "Tap to finish")
+        case .transcribing: String(localized: "Transcribing…")
+        default: caption ?? String(localized: "Tap or hold to speak")
+        }
+    }
+
+    private static func message(for failure: KeyboardServiceFailure) -> String {
+        switch failure {
+        case .offline: String(localized: "No network. Tap to try again.")
+        case .signInExpired: String(localized: "Sign-in has expired. Tap to open FlowDown.")
+        case .usageLimit: String(localized: "The usage limit has been reached.")
+        case .nothingHeard: String(localized: "Nothing was heard. Tap to try again.")
+        case .timedOut, .failed: String(localized: "Transcription failed. Tap to try again.")
+        }
+    }
+
+    static func duration(seconds: Int) -> String {
+        String(format: "%d:%02d", max(0, seconds) / 60, max(0, seconds) % 60)
     }
 }
 
-/// Pure, deterministic state machine for the FlowDown Voice Keyboard.
+/// Every change of the keyboard, without audio, network or views.
 @MainActor
 final class KeyboardStateMachine {
     private(set) var snapshot = KeyboardViewSnapshot() {
-        didSet {
-            if snapshot != oldValue {
-                onSnapshotChanged?(snapshot)
-            }
-        }
+        didSet { if snapshot != oldValue { onSnapshotChanged?(snapshot) } }
     }
+
+    private(set) var spokenText = KeyboardSpokenText()
+    /// Set while Tidy or Translate works on text the person selected instead of on the spoken text.
+    private var selection: String?
 
     var onSnapshotChanged: ((KeyboardViewSnapshot) -> Void)?
 
-    // MARK: - Lifecycle & Configuration
+    // MARK: - What surrounds the keyboard
 
-    func configureEnvironment(
+    func configure(
         hasFullAccess: Bool,
-        options: [KeyboardSubscriptionOption],
-        selectedOption: KeyboardSubscriptionOption,
-        pendingRecovery: KeyboardRecoveryDraft?,
+        pending: KeyboardPendingRecording?,
         needsInputModeSwitchKey: Bool,
-        clearFallback: Bool = false,
+        isAppearing: Bool = false,
     ) {
         var next = snapshot
-        next.availableOptions = options.isEmpty ? [.systemVoice] : options
-        next.selectedOption = selectedOption
         next.needsInputModeSwitchKey = needsInputModeSwitchKey
-
         if !hasFullAccess {
-            next.visualState = .noaccess
-            next.isSubscriptionDrawerOpen = false
-            next.pendingCloudDisclosureAccount = nil
-            next.statusNotice = nil
-        } else if next.visualState != .recording && next.visualState != .polishing {
-            if let pendingRecovery {
-                next.recoveryDraft = pendingRecovery
-                next.visualState = .recover
-            } else if next.visualState == .noaccess || next.visualState == .recover || (clearFallback && next.visualState == .fallback) {
-                next.recoveryDraft = nil
-                next.fallbackReason = nil
-                next.visualState = .ready
+            next.state = .noFullAccess
+        } else if !next.state.isBusy {
+            switch (pending, next.state) {
+            case (.recording, .retry) where !isAppearing: break
+            case (.recording, _): next.state = .unfinished
+            case (.transcript, _): next.state = .transcript
+            case (nil, .unavailable) where !isAppearing: break
+            case (nil, _): next.state = .ready
             }
         }
         snapshot = next
     }
 
-    func updateDocumentState(hasText: Bool, returnKeyType: UIReturnKeyType) {
+    func syncDocument(_ proxy: any KeyboardTextDocumentProxy) {
         var next = snapshot
-        next.hasDocumentText = hasText
-        next.returnKeyType = returnKeyType
+        next.returnKeyType = proxy.returnKeyType
+        let hasSelection = !(proxy.selectedText ?? "").isEmpty
+        next.canEdit = hasSelection || spokenText.isBefore(cursorContext: proxy.documentContextBeforeInput)
+        next.canUndo = !hasSelection && spokenText.canUndo
         snapshot = next
     }
 
-    func clearDoneState() {
-        guard snapshot.visualState == .done || snapshot.lastInsertion != nil else { return }
-        var next = snapshot
-        if next.visualState == .done {
-            next.visualState = .ready
-        }
-        next.lastInsertion = nil
-        snapshot = next
-    }
-
-    func clearStaleDoneIfNeeded(using proxy: any KeyboardTextDocumentProxy) {
-        guard snapshot.visualState == .done else { return }
-        guard let insertion = snapshot.lastInsertion else {
-            clearDoneState()
-            return
-        }
-        if let selected = proxy.selectedText, !selected.isEmpty {
-            clearDoneState()
-            return
-        }
-        let before = proxy.documentContextBeforeInput ?? ""
-        if !before.hasSuffix(insertion.currentlyInsertedText) {
-            clearDoneState()
-        }
-    }
-
-    func setSubscriptionDrawerOpen(_ isOpen: Bool) {
-        if isOpen {
-            guard snapshot.visualState != .recording,
-                  snapshot.visualState != .polishing,
-                  snapshot.visualState != .noaccess
-            else { return }
-        }
-        var next = snapshot
-        next.isSubscriptionDrawerOpen = isOpen
-        if !isOpen {
-            next.pendingCloudDisclosureAccount = nil
-        }
-        snapshot = next
-    }
-
-    func presentInlineCloudDisclosure(for account: KeyboardSubscriptionAccount) {
-        guard snapshot.visualState != .recording,
-              snapshot.visualState != .polishing,
-              snapshot.visualState != .noaccess
-        else { return }
-        var next = snapshot
-        next.isSubscriptionDrawerOpen = true
-        next.pendingCloudDisclosureAccount = account
-        snapshot = next
-    }
-
-    func cancelInlineCloudDisclosure() {
-        guard snapshot.pendingCloudDisclosureAccount != nil else { return }
-        var next = snapshot
-        next.pendingCloudDisclosureAccount = nil
-        snapshot = next
-    }
-
-    func selectSubscription(_ option: KeyboardSubscriptionOption) {
-        var next = snapshot
-        next.selectedOption = option
-        next.isSubscriptionDrawerOpen = false
-        next.pendingCloudDisclosureAccount = nil
-        next.statusNotice = nil
-        if next.visualState == .done {
-            next.visualState = .ready
-            next.lastInsertion = nil
-        }
-        snapshot = next
-    }
-
-    // MARK: - Recording & Polishing Transitions
+    // MARK: - Speaking
 
     func beginRecording() {
-        var next = snapshot
-        next.visualState = .recording
-        next.isSubscriptionDrawerOpen = false
-        next.pendingCloudDisclosureAccount = nil
-        next.stableTranscript = ""
-        next.volatileTranscript = ""
-        next.recordingSeconds = 0
-        next.audioLevel = 0
-        next.lastInsertion = nil
-        next.recoveryDraft = nil
-        next.statusNotice = nil
-        next.fallbackReason = nil
-        snapshot = next
-    }
-
-    func updateLiveTranscript(stable: String, volatile: String) {
-        guard snapshot.visualState == .recording else { return }
-        var next = snapshot
-        next.stableTranscript = stable
-        next.volatileTranscript = volatile
-        snapshot = next
-    }
-
-    func updateRecordingMetrics(seconds: Int, audioLevel: Float) {
-        guard snapshot.visualState == .recording else { return }
-        var next = snapshot
-        next.recordingSeconds = max(0, seconds)
-        next.audioLevel = min(1, max(0, audioLevel))
-        snapshot = next
-    }
-
-    func cancelRecording() {
-        var next = snapshot
-        next.visualState = .ready
-        next.isSubscriptionDrawerOpen = false
-        next.pendingCloudDisclosureAccount = nil
-        next.stableTranscript = ""
-        next.volatileTranscript = ""
-        next.recordingSeconds = 0
-        next.audioLevel = 0
-        next.statusNotice = nil
-        snapshot = next
-    }
-
-    func enterPolishing(rawDraft: String) {
-        var next = snapshot
-        next.visualState = .polishing
-        next.isSubscriptionDrawerOpen = false
-        next.pendingCloudDisclosureAccount = nil
-        next.stableTranscript = rawDraft
-        next.volatileTranscript = ""
-        next.audioLevel = 0
-        next.statusNotice = nil
-        snapshot = next
-    }
-
-    func abortPolishing(recoveryDraft: KeyboardRecoveryDraft? = nil) {
-        var next = snapshot
-        next.isSubscriptionDrawerOpen = false
-        next.pendingCloudDisclosureAccount = nil
-        next.stableTranscript = ""
-        next.volatileTranscript = ""
-        next.recordingSeconds = 0
-        next.audioLevel = 0
-        next.statusNotice = nil
-        if let recoveryDraft,
-           !recoveryDraft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        {
-            next.recoveryDraft = recoveryDraft
-            next.visualState = .recover
-        } else {
-            next.recoveryDraft = nil
-            next.visualState = .ready
+        update {
+            $0.state = .recording
+            $0.notice = nil
+            $0.recordingSeconds = 0
+            $0.audioLevel = 0
         }
-        snapshot = next
     }
 
-    func enterFallback(reason: KeyboardFallbackReason) {
-        var next = snapshot
-        next.visualState = .fallback
-        next.isSubscriptionDrawerOpen = false
-        next.pendingCloudDisclosureAccount = nil
-        next.fallbackReason = reason
-        next.audioLevel = 0
-        next.statusNotice = nil
-        snapshot = next
-    }
-
-    func enterRecovery(_ draft: KeyboardRecoveryDraft) {
-        var next = snapshot
-        next.visualState = .recover
-        next.isSubscriptionDrawerOpen = false
-        next.pendingCloudDisclosureAccount = nil
-        next.recoveryDraft = draft
-        next.audioLevel = 0
-        snapshot = next
-    }
-
-    func dismissRecovery() {
-        var next = snapshot
-        next.recoveryDraft = nil
-        next.visualState = .ready
-        snapshot = next
-    }
-
-    func applyRecovery(using proxy: any KeyboardTextDocumentProxy) {
-        guard let draft = snapshot.recoveryDraft else {
-            dismissRecovery()
-            return
+    func updateRecording(seconds: Int, audioLevel: Float) {
+        guard snapshot.state == .recording else { return }
+        update {
+            $0.recordingSeconds = max(0, seconds)
+            $0.audioLevel = min(1, max(0, audioLevel))
         }
-        let text = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !text.isEmpty {
-            proxy.insertText(text)
-        }
-        var next = snapshot
-        next.recoveryDraft = nil
-        next.visualState = .ready
-        next.hasDocumentText = proxy.hasText
-        snapshot = next
     }
 
-    // MARK: - Text Insertion, Escape ("Use Original Now"), and Revert ("Revert to Original")
-
-    func finishWithSystemVoiceText(_ text: String, using proxy: any KeyboardTextDocumentProxy, notice: String? = nil) {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
-            proxy.insertText(trimmed)
+    func enter(_ state: KeyboardVisualState) {
+        update {
+            $0.state = state
+            $0.notice = nil
+            $0.audioLevel = 0
         }
-        var next = snapshot
-        next.visualState = .ready
-        next.stableTranscript = ""
-        next.volatileTranscript = ""
-        next.recordingSeconds = 0
-        next.audioLevel = 0
-        next.lastInsertion = nil
-        next.statusNotice = notice
-        next.hasDocumentText = proxy.hasText
-        snapshot = next
     }
 
-    func finishWithPolishedResult(
-        rawText: String,
-        outcome: KeyboardPolishOutcome,
-        subscriptionName: String,
-        using proxy: any KeyboardTextDocumentProxy,
-    ) {
-        let trimmedRaw = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        switch outcome {
-        case let .polished(polishedText):
-            let trimmedPolished = polishedText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmedPolished.isEmpty else {
-                let notice = trimmedRaw.isEmpty
-                    ? Self.emptyRawNoticeMessage(for: .emptyOutput)
-                    : Self.noticeMessage(for: .emptyOutput)
-                finishWithSystemVoiceText(trimmedRaw, using: proxy, notice: notice)
-                return
+    /// Inserts exactly what was heard. Only a space is added between two texts of a language that writes spaces.
+    func insertSpoken(_ text: String, using proxy: any KeyboardTextDocumentProxy) {
+        let hasSelection = !(proxy.selectedText ?? "").isEmpty
+        let context = proxy.documentContextBeforeInput
+        if hasSelection || !spokenText.isBefore(cursorContext: context) { spokenText = KeyboardSpokenText() }
+        let inserted = (hasSelection ? "" : Self.space(between: context, and: text)) + text
+        proxy.insertText(inserted)
+        spokenText.append(inserted)
+        enter(.ready)
+        syncDocument(proxy)
+    }
+
+    static func space(between context: String?, and text: String) -> String {
+        guard let last = context?.last, let first = text.first,
+              last.isLetter || last.isNumber || ".,!?;:…)\"”".contains(last), first.isLetter || first.isNumber,
+              !LegacySpeechTranscript.isChineseOrJapanese(last), !LegacySpeechTranscript.isChineseOrJapanese(first)
+        else { return "" }
+        return " "
+    }
+
+    // MARK: - Tidy, Translate and Undo
+
+    /// The text to edit: the selection, or what was just spoken.
+    func beginEditing(_ action: KeyboardTextAction, using proxy: any KeyboardTextDocumentProxy) -> String? {
+        guard snapshot.state == .ready else { return nil }
+        syncDocument(proxy)
+        guard snapshot.canEdit else { return nil }
+        let selected = proxy.selectedText ?? ""
+        selection = selected.isEmpty ? nil : selected
+        enter(.editing(action))
+        return selection ?? spokenText.current
+    }
+
+    /// Replaces the text only if it is still where it was.
+    func finishEditing(with text: String, using proxy: any KeyboardTextDocumentProxy) {
+        guard case .editing = snapshot.state else { return }
+        if let selection {
+            if proxy.selectedText == selection {
+                proxy.insertText(text)
+                spokenText = KeyboardSpokenText()
+                spokenText.append(selection)
+                spokenText.replace(with: text)
             }
-            proxy.insertText(trimmedPolished)
-            var next = snapshot
-            next.stableTranscript = ""
-            next.volatileTranscript = ""
-            next.recordingSeconds = 0
-            next.audioLevel = 0
-            next.statusNotice = nil
-            next.hasDocumentText = proxy.hasText
-            if !trimmedRaw.isEmpty, trimmedRaw != trimmedPolished {
-                next.lastInsertion = KeyboardLastInsertion(
-                    rawText: trimmedRaw,
-                    polishedText: trimmedPolished,
-                    subscriptionName: subscriptionName,
-                    isShowingRaw: false,
-                )
-                next.visualState = .done
-            } else {
-                next.lastInsertion = nil
-                next.visualState = .ready
-            }
-            snapshot = next
-
-        case let .fallbackToRaw(fallbackText, reason):
-            let toInsert = fallbackText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? trimmedRaw
-                : fallbackText.trimmingCharacters(in: .whitespacesAndNewlines)
-            let notice = toInsert.isEmpty
-                ? Self.emptyRawNoticeMessage(for: reason)
-                : Self.noticeMessage(for: reason)
-            finishWithSystemVoiceText(toInsert, using: proxy, notice: notice)
+        } else if replaceSpoken(with: text, using: proxy) {
+            spokenText.replace(with: text)
         }
+        endEditing(using: proxy)
     }
 
-    /// Cancels in-flight polishing ("Use Original Now") and immediately inserts the system STT transcript.
-    func useRawImmediately(rawText: String? = nil, using proxy: any KeyboardTextDocumentProxy) {
-        let candidate = (rawText ?? snapshot.rawDraftText).trimmingCharacters(in: .whitespacesAndNewlines)
-        if !candidate.isEmpty {
-            proxy.insertText(candidate)
-        }
-        var next = snapshot
-        next.visualState = .ready
-        next.stableTranscript = ""
-        next.volatileTranscript = ""
-        next.recordingSeconds = 0
-        next.audioLevel = 0
-        next.lastInsertion = nil
-        next.statusNotice = nil
-        next.hasDocumentText = proxy.hasText
-        snapshot = next
+    func failEditing(_ notice: KeyboardNotice?, using proxy: any KeyboardTextDocumentProxy) {
+        endEditing(using: proxy)
+        show(notice)
     }
 
-    /// Toggles between polished text and original raw transcript using `textDocumentProxy`
-    /// ("Revert to Original" / "Restore Polished").
-    @discardableResult
-    func toggleRevertLastInsertion(using proxy: any KeyboardTextDocumentProxy) -> Bool {
-        guard var insertion = snapshot.lastInsertion else { return false }
-        let current = insertion.currentlyInsertedText
-        let replacement = insertion.isShowingRaw ? insertion.polishedText : insertion.rawText
-        guard !current.isEmpty, !replacement.isEmpty else { return false }
-
-        // Never deleteBackward while the user has an active selection (could destroy selected text).
-        if let selected = proxy.selectedText, !selected.isEmpty {
-            var next = snapshot
-            next.lastInsertion = nil
-            next.visualState = .ready
-            snapshot = next
-            return false
-        }
-
-        // Confirm the cursor is still directly after the text we inserted so we never delete unrelated user text.
-        let before = proxy.documentContextBeforeInput ?? ""
-        guard before.hasSuffix(current) else {
-            var next = snapshot
-            next.lastInsertion = nil
-            next.visualState = .ready
-            snapshot = next
-            return false
-        }
-
-        for _ in 0 ..< current.count {
-            proxy.deleteBackward()
-        }
-        proxy.insertText(replacement)
-
-        insertion.isShowingRaw.toggle()
-        var next = snapshot
-        next.lastInsertion = insertion
-        next.visualState = .done
-        next.hasDocumentText = proxy.hasText
-        snapshot = next
-        return true
+    private func endEditing(using proxy: any KeyboardTextDocumentProxy) {
+        selection = nil
+        enter(.ready)
+        syncDocument(proxy)
     }
 
-    // MARK: - Bottom Utility Editing Row (Guideline 4.4.1 Always Functional in Ready/Done/NoAccess/Fallback/Recover)
+    func undo(using proxy: any KeyboardTextDocumentProxy) {
+        guard snapshot.state == .ready, let previous = spokenText.previous else { return }
+        if replaceSpoken(with: previous, using: proxy) { spokenText.undo() }
+        update { $0.notice = nil }
+        syncDocument(proxy)
+    }
 
-    @discardableResult
-    func handleInsertKey(_ text: String, using proxy: any KeyboardTextDocumentProxy) -> Bool {
-        guard snapshot.areBottomKeysInteractive else { return false }
+    private func replaceSpoken(with text: String, using proxy: any KeyboardTextDocumentProxy) -> Bool {
+        guard (proxy.selectedText ?? "").isEmpty,
+              spokenText.isBefore(cursorContext: proxy.documentContextBeforeInput)
+        else { return false }
+        for _ in spokenText.current { proxy.deleteBackward() }
         proxy.insertText(text)
-        clearDoneBannerAfterManualEdit(proxy: proxy)
         return true
     }
 
-    @discardableResult
-    func handleBackspaceKey(using proxy: any KeyboardTextDocumentProxy) -> Bool {
-        guard snapshot.areBottomKeysInteractive else { return false }
-        proxy.deleteBackward()
-        clearDoneBannerAfterManualEdit(proxy: proxy)
-        return true
+    func show(_ notice: KeyboardNotice?) {
+        update { $0.notice = notice }
     }
 
-    @discardableResult
-    func handleReturnKey(using proxy: any KeyboardTextDocumentProxy) -> Bool {
-        guard snapshot.areBottomKeysInteractive else { return false }
-        proxy.insertText("\n")
-        clearDoneBannerAfterManualEdit(proxy: proxy)
-        return true
+    // MARK: - Keys
+
+    func insertKey(_ text: String, using proxy: any KeyboardTextDocumentProxy) {
+        typed(using: proxy) { proxy.insertText(text) }
     }
 
-    private func clearDoneBannerAfterManualEdit(proxy: any KeyboardTextDocumentProxy) {
+    func deleteKey(using proxy: any KeyboardTextDocumentProxy) {
+        typed(using: proxy) { proxy.deleteBackward() }
+    }
+
+    private func typed(using proxy: any KeyboardTextDocumentProxy, _ change: () -> Void) {
+        guard snapshot.areKeysEnabled else { return }
+        change()
+        spokenText = KeyboardSpokenText()
+        update { $0.notice = nil }
+        syncDocument(proxy)
+    }
+
+    private func update(_ change: (inout KeyboardViewSnapshot) -> Void) {
         var next = snapshot
-        next.hasDocumentText = proxy.hasText
-        if next.visualState == .done {
-            next.visualState = .ready
-            next.lastInsertion = nil
-        }
-        if next.statusNotice != nil {
-            next.statusNotice = nil
-        }
+        change(&next)
         snapshot = next
     }
 
-    static func noticeMessage(for reason: KeyboardPolishFailureReason) -> String {
-        switch reason {
-        case .offline:
-            String(localized: "Offline, original text inserted")
-        case .timedOut:
-            String(localized: "Timed out, original text inserted")
-        case .authExpired:
-            String(localized: "Sign-in expired, original text inserted")
-        case .quotaOrRateLimited:
-            String(localized: "Quota reached, original text inserted")
-        case .serverError, .emptyOutput:
-            String(localized: "Polishing unavailable, original text inserted")
-        }
-    }
-
-    static func emptyRawNoticeMessage(for reason: KeyboardPolishFailureReason) -> String {
-        switch reason {
-        case .offline:
-            String(localized: "Offline, could not transcribe audio")
-        case .timedOut:
-            String(localized: "Timed out, could not transcribe audio")
-        case .authExpired:
-            String(localized: "Sign-in expired, could not transcribe audio")
-        case .quotaOrRateLimited:
-            String(localized: "Quota reached, could not transcribe audio")
-        case .serverError, .emptyOutput:
-            String(localized: "Could not transcribe audio")
-        }
-    }
-
-    static func formattedDuration(seconds: Int) -> String {
-        let clamped = max(0, seconds)
-        let mins = clamped / 60
-        let secs = clamped % 60
-        return String(format: "%d:%02d", mins, secs)
-    }
-
-    static func localizedReturnKeyTitle(for type: UIReturnKeyType) -> String {
+    static func returnKeyTitle(for type: UIReturnKeyType) -> String {
         switch type {
         case .send: String(localized: "Send")
         case .search: String(localized: "Search")
