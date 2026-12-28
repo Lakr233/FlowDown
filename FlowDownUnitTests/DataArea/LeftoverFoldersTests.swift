@@ -163,12 +163,14 @@ struct LeftoverFoldersTests {
 
     /// Xcode does not expand build settings in dictionary keys, so the container id is written out in the Info plists;
     /// this keeps it the same as the sync container the app uses (`CLOUDKIT_SYNC_CONTAINER_IDENTIFIER`).
+    /// Not public, and written out as `false`: deleting the FlowDown folder that iCloud Drive showed deleted the synced
+    /// conversations too.
     @Test
-    func `the Info plist makes the sync container's Documents public`() throws {
+    func `the Info plist hides the sync container's Documents`() throws {
         let containers = try #require(Bundle.main.object(forInfoDictionaryKey: "NSUbiquitousContainers") as? [String: Any])
         #expect(Array(containers.keys) == [CloudKitConfig.containerIdentifier])
         let entry = try #require(containers[CloudKitConfig.containerIdentifier] as? [String: Any])
-        #expect(entry["NSUbiquitousContainerIsDocumentScopePublic"] as? Bool == true)
+        #expect(entry["NSUbiquitousContainerIsDocumentScopePublic"] as? Bool == false)
         #expect(entry["NSUbiquitousContainerName"] as? String == "FlowDown")
         #expect(entry["NSUbiquitousContainerSupportedFolderLevels"] as? String == "Any")
     }
