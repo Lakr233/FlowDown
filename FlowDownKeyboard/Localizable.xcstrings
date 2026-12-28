@@ -1572,7 +1572,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Zeilenumbruch"
+            "value" : "Return"
           }
         },
         "es" : {

@@ -139,9 +139,8 @@ final class FlowDownKeyboardCoordinator {
 
     /// Recording starts with the touch, so that no word is lost. Everything else waits until the finger is lifted.
     func press() {
-        guard startsRecordingWhenTapped else { return }
-        didPressStartRecording = true
-        startRecording()
+        didPressStartRecording = startsRecordingWhenTapped
+        if didPressStartRecording { startRecording() }
     }
 
     func release(wasHeld: Bool) {

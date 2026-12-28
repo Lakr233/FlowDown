@@ -88,7 +88,9 @@ final class KeyboardTranscriptionService: KeyboardTranscribing, @unchecked Senda
     private static func transcript(in data: Data, wire: KeyboardExecutionPlan.WireProtocol) -> Result<String, KeyboardServiceFailure> {
         if let failure = KeyboardTextActionService.embeddedErrorReason(in: data, wire: wire) { return .failure(failure) }
         if wire == .googleInteractions {
-            return heard(KeyboardTextActionService.extractText(from: data, wire: wire) ?? "")
+            if let text = KeyboardTextActionService.extractText(from: data, wire: wire) { return heard(text) }
+            // Only an answer that is complete and has no words means silence, which deletes the recording.
+            return .failure(data.range(of: Data("interaction.complete".utf8)) == nil ? .failed : .nothingHeard)
         }
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let text = object["text"] as? String

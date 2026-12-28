@@ -49,6 +49,7 @@ enum KeyboardPreferences {
 
     static func setTranscriptionAccountID(_ id: String?, in defaults: UserDefaults? = AppGroup.sharedDefaults) {
         defaults?.set(id, forKey: transcriptionAccountIDKey)
+        defaults?.removeObject(forKey: formerAccountIDKey)
         postChange()
     }
 
@@ -63,6 +64,7 @@ enum KeyboardPreferences {
         case .none: defaults?.set("", forKey: textActionAccountIDKey)
         case let .account(id): defaults?.set(id, forKey: textActionAccountIDKey)
         }
+        defaults?.removeObject(forKey: formerAccountIDKey)
         postChange()
     }
 

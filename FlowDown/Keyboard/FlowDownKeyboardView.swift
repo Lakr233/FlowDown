@@ -158,7 +158,9 @@ final class FlowDownKeyboardView: UIView {
 
         let isTranscribing = snapshot.state == .transcribing
         symbol.isHidden = isTranscribing
-        symbol.image = UIImage(systemName: snapshot.state == .recording ? "stop.fill" : "mic.fill")
+        let isRecording = snapshot.state == .recording
+        symbol.image = UIImage(systemName: isRecording ? "stop.fill" : "mic.fill")
+        symbol.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: isRecording ? 23 : 28, weight: .medium)
         isTranscribing ? spinner.startAnimating() : spinner.stopAnimating()
         applyRing()
 
@@ -173,6 +175,10 @@ final class FlowDownKeyboardView: UIView {
         returnKey.setTitle(KeyboardStateMachine.returnKeyTitle(for: snapshot.returnKeyType), for: .normal)
         for key in [spaceKey, deleteKey, returnKey] { key.isEnabled = snapshot.areKeysEnabled }
         if !snapshot.areKeysEnabled { stopDeleting() }
+
+        let hasNewButtons = (snapshot.showsCancel, snapshot.showsTextActions, snapshot.showsUndo)
+            != (previous.showsCancel, previous.showsTextActions, previous.showsUndo)
+        if hasNewButtons, window != nil { UIAccessibility.post(notification: .layoutChanged, argument: nil) }
     }
 
     /// The tapped word turns into a spinner, the other one waits.
@@ -266,7 +272,6 @@ final class FlowDownKeyboardView: UIView {
         circle.backgroundColor = KeyboardPalette.accent
         symbol.tintColor = .white
         symbol.contentMode = .center
-        symbol.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 28, weight: .medium)
         spinner.color = .white
         caption.font = Self.font(size: 13)
         caption.textColor = .secondaryLabel

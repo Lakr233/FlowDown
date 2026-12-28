@@ -20,6 +20,8 @@
             let stateName = url.pathComponents.dropFirst().first?.lowercased() ?? "ready"
             let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
             let forceCompact = components?.queryItems?.first(where: { $0.name == "compact" })?.value == "1"
+            // Narrower phones than the simulators have.
+            let width = components?.queryItems?.first(where: { $0.name == "width" })?.value.flatMap(Double.init)
 
             func topmostPresenter(from root: UIViewController) -> UIViewController {
                 var host = root
@@ -30,10 +32,12 @@
             }
 
             if let existing = activeController, existing.presentingViewController != nil {
+                existing.width = width
                 existing.apply(stateName: stateName, forceCompact: forceCompact)
                 return true
             }
             let controller = DebugKeyboardShowcaseController(initialState: stateName, forceCompact: forceCompact)
+            controller.width = width
             controller.modalPresentationStyle = .fullScreen
             activeController = controller
             topmostPresenter(from: presenter).present(controller, animated: false)
@@ -46,6 +50,13 @@
         private let composerLabel = UILabel()
         private let initialState: String
         private var forceCompact: Bool
+        private lazy var keyboardWidth = keyboardView.widthAnchor.constraint(equalToConstant: 0)
+        var width: Double? {
+            didSet {
+                keyboardWidth.constant = width ?? 0
+                keyboardWidth.isActive = width != nil
+            }
+        }
 
         init(initialState: String, forceCompact: Bool) {
             self.initialState = initialState
@@ -79,6 +90,8 @@
             keyboardView.translatesAutoresizingMaskIntoConstraints = false
             [composerCard, dockSpacer, keyboardView].forEach(view.addSubview)
 
+            let fullWidth = keyboardView.widthAnchor.constraint(equalTo: view.widthAnchor)
+            fullWidth.priority = .defaultHigh
             NSLayoutConstraint.activate([
                 composerCard.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
                 composerCard.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
@@ -90,8 +103,8 @@
                 composerLabel.trailingAnchor.constraint(equalTo: composerCard.trailingAnchor, constant: -14),
                 composerLabel.bottomAnchor.constraint(equalTo: composerCard.bottomAnchor, constant: -12),
 
-                keyboardView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-                keyboardView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+                keyboardView.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+                fullWidth,
                 keyboardView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
 
                 dockSpacer.topAnchor.constraint(equalTo: keyboardView.topAnchor),
