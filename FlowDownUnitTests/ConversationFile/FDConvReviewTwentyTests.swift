@@ -26,7 +26,7 @@ struct FDConvReviewTwentyTests {
     /// (pi's custom, branch summary and compaction summary messages), messages that do not decode (a role FlowDown does
     /// not know, a user and an assistant message whose fields do not match), and entries that are not messages, hints or
     /// legacy steps (another custom type, pi's custom message entry, model and thinking level changes, a usage entry, a
-    /// branch summary, a compaction, a type FlowDown does not know, a message entry whose message is not an object, a
+    /// branch summary, a type FlowDown does not know, a message entry whose message is not an object, a
     /// known type whose fields do not decode).
     static let rowLess: [(id: String, body: String, what: String)] = [
         ("mc", #""type":"message","message":{"role":"custom","customType":"other.note","content":"A note.","display":true,"timestamp":0}"#, "a custom message"),
@@ -41,7 +41,6 @@ struct FDConvReviewTwentyTests {
         ("tl", #""type":"thinking_level_change","thinkingLevel":"high""#, "a thinking level change"),
         ("ug", #""type":"usage","kind":"turn","provider":"host","model":"m","usage":{"input":1,"output":2,"cacheRead":0,"cacheWrite":0,"totalTokens":3,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}"#, "a usage entry"),
         ("bs", #""type":"branch_summary","fromId":"u1","summary":"Tried another way.""#, "a branch summary entry"),
-        ("cp", #""type":"compaction","summary":"Earlier turns.","firstKeptEntryId":"u1","tokensBefore":1200,"systemMessage":{"role":"system","content":"","timestamp":0}"#, "a compaction"),
         ("fu", #""type":"future_kind","note":"x""#, "an entry of a type FlowDown does not know"),
         ("bm", #""type":"message","message":"not an object""#, "a message entry whose message is not an object"),
         ("bc", #""type":"model_change","provider":"host""#, "a known type whose fields do not decode"),
@@ -81,7 +80,6 @@ struct FDConvReviewTwentyTests {
             case .thinkingLevelChange: "thinking level change"
             case .usage: "usage"
             case .branchSummary: "branch summary entry"
-            case .compaction: "compaction"
             case let .unknown(type, _): "unknown entry \(type)"
             default: "other entry"
             }
@@ -104,7 +102,7 @@ struct FDConvReviewTwentyTests {
                 #expect(kinds["mc"] == "custom message" && kinds["mb"] == "branch summary message" && kinds["mk"] == "compaction summary message")
                 #expect(kinds["mr"] == "unknown message" && kinds["mu"] == "unknown message" && kinds["ma"] == "unknown message", "\(kinds)")
                 #expect(kinds["cx"] == "other.tool" && kinds["cm"] == "custom message entry" && kinds["mo"] == "model change")
-                #expect(kinds["tl"] == "thinking level change" && kinds["ug"] == "usage" && kinds["bs"] == "branch summary entry" && kinds["cp"] == "compaction")
+                #expect(kinds["tl"] == "thinking level change" && kinds["ug"] == "usage" && kinds["bs"] == "branch summary entry")
                 #expect(kinds["fu"] == "unknown entry future_kind" && kinds["bm"] == "unknown entry message" && kinds["bc"] == "unknown entry model_change", "\(kinds)")
                 #expect(kinds["sl"] == ConversationFileFormat.CustomType.select)
                 for item in items where !["u1", "hA", "h2", "a1"].contains(item.entry.id) {

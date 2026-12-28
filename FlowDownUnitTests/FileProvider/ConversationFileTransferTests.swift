@@ -207,8 +207,8 @@
             }
         }
 
-        @Test @MainActor
-        func `a shared file with a folder among its attachments is taken in without that`() async throws {
+        @Test(arguments: ["\(String(repeating: "a", count: 64)).png", "folder"]) @MainActor
+        func `a shared file with a folder among its attachments is refused`(name: String) async throws {
             let saved = ConversationManager.inboxURL
             defer { ConversationManager.inboxURL = saved }
             try await Self.with("transfer-folder") { d in
@@ -217,20 +217,11 @@
                 let file = try Self.share(item, d)
                 manager.deleteConversation(identifier: item.id)
                 try DataAreaQueue.conversation(item.id).run {}
-                let named = "\(String(repeating: "a", count: 64)).png", ms = FilesRequestTests.base + 3
-                let holds = PIContentBlock.text(PITextContent(text: "", fd: BlockFD(kind: "document", file: named, name: "a.md")))
-                try ConversationFileWriter.append(ConversationEntry(
-                    id: "b", parentId: "a", timestamp: ConversationTimestamp.string(milliseconds: ms),
-                    body: .message(.user(PIUserMessage(content: .blocks([holds]), timestamp: ms))),
-                ), toFileAt: ConversationPackage.jsonlURL(package: file))
-                for name in [named, "folder"] {
-                    let folder = ConversationPackage.attachmentURL(package: file, fileName: name)
-                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                }
-                let back = try await manager.importConversationFile(at: file)
-                #expect(manager.conversation(identifier: back)?.title == "Shared" && !DataAreaFixtures.exists(file))
-                let package = try #require(FDConvStore.packages(root: d.area.conversationsURL).first)
-                #expect(ConversationConflictTests.attachments(package).isEmpty)
+                let folder = ConversationPackage.attachmentURL(package: file, fileName: name)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                await #expect(throws: NSError.self) { try await manager.importConversationFile(at: file) }
+                #expect(!DataAreaFixtures.exists(file), "it can never be taken in")
+                #expect(FDConvStore.packages(root: d.area.conversationsURL).isEmpty)
             }
         }
 
