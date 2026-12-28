@@ -3,115 +3,115 @@ name: Notarize Release
 on:
   push:
     tags:
-      - "*.*.*"
+      - "[0-9]+.[0-9]+.[0-9]+"
   # A run started by hand makes the notarized ZIP of that branch and publishes nothing.
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  # A branch name can hold a slash, which would end up in the file name.
+  VERSION: ${{ github.event_name == 'workflow_dispatch' && format('trial-{0}', github.run_number) || github.ref_name }}
 
 jobs:
-  notarize:
-    name: Notarize macOS build
-    runs-on: macos-26
-    env:
-      # A branch name can hold a slash, which would end up in the file name.
-      VERSION: ${{ github.event_name == 'workflow_dispatch' && format('trial-{0}', github.run_number) || github.ref_name }}
+  # The packages' code and the toolchain run in this job, so it gets no secret and cannot write to the repository.
+  build:
+    name: Build macOS app
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
     steps:
-      - name: Validate ref
-        id: tag_check
-        run: |
-          set -euo pipefail
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-            echo "ok=true" >> "$GITHUB_OUTPUT"
-            echo "publish=false" >> "$GITHUB_OUTPUT"
-            echo "Started by hand: the ZIP is kept as an artifact, no release is made." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          if [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "ok=true" >> "$GITHUB_OUTPUT"
-            echo "publish=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "ok=false" >> "$GITHUB_OUTPUT"
-          echo "Tag ${VERSION} does not match x.x.x (no v/beta/rev); skipping notarization." >> "$GITHUB_STEP_SUMMARY"
       - name: Checkout
-        if: steps.tag_check.outputs.ok == 'true'
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.ref }}
-          fetch-depth: 0
           submodules: recursive
-      - name: Setup notary keychain and signing env
-        if: steps.tag_check.outputs.ok == 'true'
-        id: setup_notary
-        env:
-          NOTARY_TOOLBOX_ZIP_BASE64: ${{ secrets.NOTARY_TOOLBOX_ZIP_BASE64 }}
-          NOTARY_TOOLBOX_PASSWORD: ${{ secrets.NOTARY_TOOLBOX_PASSWORD }}
-        run: |
-          set -euo pipefail
-          ./Resources/DevKit/scripts/notary-setup-keychain.sh "$GITHUB_OUTPUT" "$GITHUB_ENV"
-      - name: Install notarize provisioning profile
-        if: steps.tag_check.outputs.ok == 'true'
-        env:
-          NOTARY_TOOLBOX_PROVISION_PROFILE_BASE64: ${{ secrets.NOTARY_TOOLBOX_PROVISION_PROFILE_BASE64 }}
-        run: |
-          set -euo pipefail
-          ./Resources/DevKit/scripts/install-notary-profile.sh "$GITHUB_ENV"
-      - name: Run notarization action
-        if: steps.tag_check.outputs.ok == 'true'
-        id: notarize_action
-        env:
-          CODE_SIGNING_IDENTITY: ${{ steps.setup_notary.outputs.code_signing_identity }}
-          KEYCHAIN_DB: ${{ steps.setup_notary.outputs.keychain_db }}
-          NOTARIZE_KEYCHAIN_PROFILE: ${{ steps.setup_notary.outputs.notarize_keychain_profile }}
-          NOTARY_PROVISION_PROFILE_PATH: ${{ env.NOTARY_PROVISION_PROFILE_PATH }}
-          ENABLE_NOTARIZE: "1"
-          VERSION: ${{ env.VERSION }}
-          NOTARIZE_ZIP_OUTPUT: ${{ format('{0}/BuildArtifacts/FlowDown-{1}.zip', github.workspace, env.VERSION) }}
-        run: |
-          set -euo pipefail
-          ./Resources/DevKit/scripts/notary-action.sh "$GITHUB_OUTPUT"
-      - name: Upload build outputs
-        if: steps.tag_check.outputs.ok == 'true'
+          persist-credentials: false
+
+      - name: Archive
+        uses: ./.github/actions/xcodebuild-linux
+        with:
+          destination: "generic/platform=macOS,variant=Mac Catalyst"
+          arguments: archive -archivePath BuildArtifacts/FlowDown-macos.xcarchive
+
+      - name: Pack Archive
+        run: tar -C BuildArtifacts --zstd -cf BuildArtifacts/FlowDown-macos.xcarchive.tar.zst FlowDown-macos.xcarchive
+
+      - name: Upload Archive
         uses: actions/upload-artifact@v4
         with:
           name: FlowDown-${{ env.VERSION }}-build-pre-notarize
-          path: |
-            BuildArtifacts/FlowDown-macos.xcarchive
-            BuildArtifacts/macos-notary.xcresult
+          path: BuildArtifacts/FlowDown-macos.xcarchive.tar.zst
+          compression-level: 0
           if-no-files-found: error
           retention-days: 7
-      - name: Create release (unless one was prepared)
-        if: steps.tag_check.outputs.publish == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  notarize:
+    name: Notarize macOS build
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 75
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download Archive
+        uses: actions/download-artifact@v4
+        with:
+          name: FlowDown-${{ env.VERSION }}-build-pre-notarize
+
+      - name: Install rcodesign
         run: |
           set -euo pipefail
-          # A draft written before the tag was pushed keeps its notes and its pre-release mark.
-          if gh release view "${VERSION}" >/dev/null 2>&1; then
-            echo "Release ${VERSION} already exists; keeping its notes"
-          else
-            gh release create "${VERSION}" --title "${VERSION}" --notes "Automated release for ${VERSION}"
-          fi
-      - name: Upload notarized ZIP to release
-        if: steps.tag_check.outputs.publish == 'true'
+          curl -fsSL --retry 3 -o rcodesign.tar.gz "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-aarch64-unknown-linux-musl.tar.gz"
+          echo "4af92c87ddf52f5f2d1258a3b4e56c7dcb8f1b2468df744976c5f139e031961f  rcodesign.tar.gz" | sha256sum --check
+          sudo tar -xzf rcodesign.tar.gz -C /usr/local/bin --strip-components=1 --wildcards "*/rcodesign"
+
+      - name: Sign, Notarize and Zip
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ env.VERSION }}
-          ZIP_PATH: ${{ steps.notarize_action.outputs.zip_path }}
+          NOTARY_TOOLBOX_ZIP_BASE64: ${{ secrets.NOTARY_TOOLBOX_ZIP_BASE64 }}
+          NOTARY_TOOLBOX_PASSWORD: ${{ secrets.NOTARY_TOOLBOX_PASSWORD }}
+          NOTARY_TOOLBOX_PROVISION_PROFILE_BASE64: ${{ secrets.NOTARY_TOOLBOX_PROVISION_PROFILE_BASE64 }}
         run: |
           set -euo pipefail
-          if [[ ! -f "$ZIP_PATH" ]]; then
-            echo "ZIP not found at $ZIP_PATH" >&2
-            exit 1
-          fi
-          gh release upload "${VERSION}" "$ZIP_PATH#FlowDown-${VERSION}.zip" --clobber
-      - name: Upload notarized ZIP as artifact
-        if: steps.tag_check.outputs.ok == 'true'
+          SCRIPTS="$PWD/Resources/DevKit/scripts"
+          TOOLBOX=$(mktemp -d)
+          trap 'rm -rf "$TOOLBOX"' EXIT
+          "$SCRIPTS/read-notary-toolbox.py" "$TOOLBOX"
+          base64 -d <<<"$NOTARY_TOOLBOX_PROVISION_PROFILE_BASE64" >"$TOOLBOX/FlowDown.provisionprofile"
+          unset NOTARY_TOOLBOX_ZIP_BASE64 NOTARY_TOOLBOX_PASSWORD NOTARY_TOOLBOX_PROVISION_PROFILE_BASE64
+
+          ZIP="$PWD/FlowDown-$VERSION.zip"
+          tar -xf FlowDown-macos.xcarchive.tar.zst
+          cd FlowDown-macos.xcarchive/Products/Applications
+          "$SCRIPTS/codesign-linux.py" FlowDown.app "$TOOLBOX/signing.pem" "$TOOLBOX/FlowDown.provisionprofile" --for-notarization
+          zip -qry "$TOOLBOX/FlowDown.zip" FlowDown.app
+          "$SCRIPTS/notarize-linux.py" "$TOOLBOX/FlowDown.zip" "$TOOLBOX/notary.json"
+          rcodesign staple FlowDown.app
+          zip -qry "$ZIP" FlowDown.app
+
+      - name: Upload Notarized ZIP as Artifact
         uses: actions/upload-artifact@v4
         with:
           name: FlowDown-${{ env.VERSION }}-notarized-zip
-          path: ${{ steps.notarize_action.outputs.zip_path }}
+          path: FlowDown-${{ env.VERSION }}.zip
           if-no-files-found: error
           retention-days: 7
+
+      - name: Publish
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # A draft written before the tag was pushed keeps its notes and its pre-release mark.
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            echo "Release $VERSION already exists; keeping its notes"
+          else
+            gh release create "$VERSION" --title "$VERSION" --notes "Automated release for $VERSION"
+          fi
+          gh release upload "$VERSION" "FlowDown-$VERSION.zip#FlowDown-$VERSION.zip" --clobber
