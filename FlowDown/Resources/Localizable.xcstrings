@@ -89342,7 +89342,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Keine Modelle für die Übersetzung verfügbar. Fügen Sie in FlowDown ein Modell hinzu, melden Sie sich bei einem Abonnement an oder aktivieren Sie Private Cloud Compute."
+            "value" : "Für die Übersetzung sind keine Modelle verfügbar. Füge ein Modell hinzu, melde dich bei einem Abonnement an oder aktiviere Private Cloud Compute in FlowDown."
           }
         },
         "en" : {
@@ -89354,25 +89354,25 @@
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "No hay modelos disponibles para la traducción. Agrega un modelo, inicia sesión en una suscripción o activa Computación Privada en la Nube en FlowDown."
+            "value" : "No hay modelos disponibles para traducir. Añade un modelo, inicia sesión en una suscripción o activa Private Cloud Compute en FlowDown."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Aucun modèle disponible pour la traduction. Ajoutez un modèle, connectez-vous à un abonnement ou activez le calcul dans le cloud privé dans FlowDown."
+            "value" : "Aucun modèle disponible pour la traduction. Ajoutez un modèle, connectez-vous à un abonnement ou activez Private Cloud Compute dans FlowDown."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "翻訳に使用できるモデルがありません。FlowDownでモデルを追加するか、サブスクリプションにサインインするか、プライベートクラウドコンピュートを有効にしてください。"
+            "value" : "翻訳に利用できるモデルがありません。FlowDown でモデルを追加するか、サブスクリプションにサインインするか、Private Cloud Compute を有効にしてください。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "번역에 사용할 수 있는 모델이 없습니다. FlowDown에서 모델을 추가하거나, 구독에 로그인하거나, 비공개 클라우드 컴퓨팅을 활성화하세요."
+            "value" : "번역에 사용할 수 있는 모델이 없습니다. FlowDown에서 모델을 추가하거나 구독에 로그인하거나 Private Cloud Compute를 활성화하세요."
           }
         },
         "zh-Hans" : {
@@ -89446,7 +89446,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Entsperren Sie Ihr Gerät, um dieses Abonnement zu verwenden."
+            "value" : "Entsperre dein Gerät, um dieses Abonnement zu verwenden."
           }
         },
         "en" : {

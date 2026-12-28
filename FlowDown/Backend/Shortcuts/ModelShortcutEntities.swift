@@ -271,11 +271,13 @@ enum ShortcutsModelCatalog {
         }
         if source == .all || source == .subscription {
             if !snapshot.subscriptionAccounts.isEmpty {
+                let defaultKey = snapshot.defaultModelForConversation.lowercased()
                 for account in snapshot.subscriptionAccounts {
                     guard let provider = SubscriptionProvider(rawValue: account.provider) else { continue }
                     let hostLabel = SubscriptionModels.hostLabel(for: account, among: snapshot.subscriptionAccounts)
-                    for model in account.models where model.isEnabled && !model.identifier.isEmpty {
+                    for model in account.models where !model.identifier.isEmpty {
                         let id = SubscriptionModelID(accountID: account.objectId, modelIdentifier: model.identifier).id
+                        guard model.isEnabled || id.lowercased() == defaultKey else { continue }
                         guard snapshot.subscriptionProblemResolver(id) == nil else { continue }
                         let entity = subscriptionEntity(id: id, model: model, account: account, provider: provider, hostLabel: hostLabel)
                         insert(entity.id, name: entity.displayName, source: .subscription, providerLabel: entity.providerLabel, keywords: entity.searchKeywords)
@@ -383,6 +385,27 @@ enum ShortcutsModelCatalog {
 
     static func isModelAvailable(_ identifier: ModelManager.ModelIdentifier, in snapshot: Snapshot) -> Bool {
         canonicalAvailableIdentifier(identifier, in: snapshot) != nil
+    }
+
+    /// Validates an explicitly chosen model identifier for configuration intents (`SetConversationModelIntent`,
+    /// `CreateNewConversationIntent`), surfacing `SubscriptionError` when a known subscription account is signed out,
+    /// expired, or locked instead of a generic `ShortcutError.modelUnavailable`.
+    static func validateSelectableModelIdentifier(_ identifier: ModelManager.ModelIdentifier) throws -> ModelManager.ModelIdentifier {
+        try ShortcutEnvironmentGuard.ensureBootstrapped()
+        return try validateSelectableModelIdentifier(identifier, in: snapshotProvider())
+    }
+
+    static func validateSelectableModelIdentifier(
+        _ identifier: ModelManager.ModelIdentifier,
+        in snapshot: Snapshot,
+    ) throws -> ModelManager.ModelIdentifier {
+        if SubscriptionModels.isSubscriptionModel(identifier) {
+            return try resolveSubscriptionIdentifier(identifier, in: snapshot)
+        }
+        guard let canonical = canonicalAvailableIdentifier(identifier, in: snapshot) else {
+            throw ShortcutError.modelUnavailable
+        }
+        return canonical
     }
 
     static func defaultModelEntity() throws -> ShortcutsEntities.ModelEntity {

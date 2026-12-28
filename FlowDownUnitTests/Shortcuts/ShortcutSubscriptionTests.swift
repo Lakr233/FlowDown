@@ -205,7 +205,69 @@ struct ShortcutSubscriptionTests {
 
     @Test
     @MainActor
-    func `cold-start Shortcut calls wait for SmallFilesCoordinator initial load before listing or translating`() async throws {
+    func `disabled default subscription model stays selectable, GetDefaultModelIntent includes provider label, and configuration intents surface SubscriptionError`() async throws {
+        let disabledID = SubscriptionModelID(accountID: Self.signedInAccountID, modelIdentifier: "gpt-5.4-hidden").id
+        let signedInID = SubscriptionModelID(accountID: Self.signedInAccountID, modelIdentifier: "gpt-5.4").id
+        let signedOutID = SubscriptionModelID(accountID: Self.signedOutAccountID, modelIdentifier: "claude-sonnet-4-6").id
+        let expiredID = SubscriptionModelID(accountID: Self.expiredAccountID, modelIdentifier: "openai/gpt-4o-mini").id
+        let lockedID = SubscriptionModelID(accountID: Self.lockedAccountID, modelIdentifier: "k3.2-flash").id
+
+        // Disabled default model of a signed-in account stays in availableModels and defaultModelEntity.
+        let disabledDefaultSnapshot = Self.makeSnapshot(defaultModel: disabledID.lowercased())
+        let subModels = ShortcutsModelCatalog.availableModels(from: disabledDefaultSnapshot, source: .subscription)
+        #expect(subModels.contains { $0.id == disabledID })
+        let defaultEntity = try ShortcutsModelCatalog.defaultModelEntity(from: disabledDefaultSnapshot)
+        #expect(defaultEntity.id == disabledID)
+        #expect(GetDefaultModelIntent.dialogText(for: defaultEntity) == "GPT-5.4 Hidden (ChatGPT (work@example.com))")
+
+        // GetDefaultModelIntent live perform returns the entity with subscription provider label.
+        let activeDefaultSnapshot = Self.makeSnapshot(defaultModel: signedInID)
+        try await STTest.withSnapshot(activeDefaultSnapshot) {
+            let result = try await GetDefaultModelIntent().perform()
+            let returned = try #require(result.value)
+            #expect(returned.id == signedInID && returned.providerLabel == "ChatGPT (work@example.com)")
+            #expect(GetDefaultModelIntent.dialogText(for: returned) == "GPT-5.4 (ChatGPT (work@example.com))")
+
+            // SetConversationModelIntent & CreateNewConversationIntent surface explicit SubscriptionError instead of modelUnavailable.
+            await #expect(throws: SubscriptionError.signInRequired(.claude)) {
+                _ = try await STTest.make(SetConversationModelIntent()) {
+                    $0.model = .init(id: signedOutID, displayName: "Claude Sonnet 4.6", source: .subscription)
+                }.perform()
+            }
+            await #expect(throws: SubscriptionError.signInExpired(.openRouter)) {
+                _ = try await STTest.make(SetConversationModelIntent()) {
+                    $0.model = .init(id: expiredID, displayName: "GPT-4o Mini", source: .subscription)
+                }.perform()
+            }
+            await #expect(throws: SubscriptionError.deviceLocked) {
+                _ = try await STTest.make(SetConversationModelIntent()) {
+                    $0.model = .init(id: lockedID, displayName: "K3.2 Flash", source: .subscription)
+                }.perform()
+            }
+            await #expect(throws: SubscriptionError.signInRequired(.claude)) {
+                _ = try await STTest.make(CreateNewConversationIntent()) {
+                    $0.model = .init(id: signedOutID, displayName: "Claude Sonnet 4.6", source: .subscription)
+                    $0.switchToConversation = false
+                }.perform()
+            }
+            await #expect(throws: SubscriptionError.signInExpired(.openRouter)) {
+                _ = try await STTest.make(CreateNewConversationIntent()) {
+                    $0.model = .init(id: expiredID, displayName: "GPT-4o Mini", source: .subscription)
+                    $0.switchToConversation = false
+                }.perform()
+            }
+            await #expect(throws: SubscriptionError.deviceLocked) {
+                _ = try await STTest.make(CreateNewConversationIntent()) {
+                    $0.model = .init(id: lockedID, displayName: "K3.2 Flash", source: .subscription)
+                    $0.switchToConversation = false
+                }.perform()
+            }
+        }
+    }
+
+    @Test
+    @MainActor
+    func `cold-start Shortcut calls wait for real DataAreaMigrationCoordinator launch pipeline before listing or translating`() async throws {
         let tempRoot = FileManager.default.temporaryDirectory.appendingPathComponent("fd-shortcut-cold-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempRoot) }
@@ -230,6 +292,7 @@ struct ShortcutSubscriptionTests {
             ModelManager.shared.subscriptionStatus = beforeStatus
         }
 
+        await DataAreaMigrationCoordinator.shared.resetForTesting()
         await SmallFilesCoordinator.shared.deactivate()
         DataAreaRegistry.register(area)
         defer { DataAreaRegistry.unregister(area) }
@@ -237,11 +300,15 @@ struct ShortcutSubscriptionTests {
         FDConvSession.packageRoot = { area.conversationsURL }
         ModelManager.shared.subscriptionAccounts = { SubscriptionAccountStore.shared.accounts.value }
         ModelManager.shared.subscriptionStatus = { _ in nil }
+        DataAreaMigrationCoordinator.shared.legacyDatabaseExistsProvider = { false }
+        DataAreaMigrationCoordinator.shared.isCloudSyncSupported = { false }
         ConversationManager.prepareDataAreaAtLaunch = {
-            Thread.sleep(forTimeInterval: 0.15)
+            // Simulate prepare completing and turning rootState ready well before SmallFilesCoordinator.activate finishes.
+            Thread.sleep(forTimeInterval: 0.12)
         }
 
-        SmallFilesCoordinator.shared.startAtLaunch()
+        DataAreaMigrationCoordinator.shared.startAtLaunch(awaitUserConfirmationOnFirstUpgrade: false)
+        #expect(DataAreaMigrationCoordinator.shared.isLaunchPipelineInFlight)
         #expect(!SubscriptionAccountStore.shared.hasLoaded)
 
         let listed = (try await STTest.make(ListModelsIntent()) { $0.source = .subscription }.perform().value) ?? []
@@ -266,6 +333,78 @@ struct ShortcutSubscriptionTests {
             #expect(result == "你好")
             #expect(translatedModel.withLock { $0 } == expectedID)
         }
+
+        await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
+        await DataAreaMigrationCoordinator.shared.resetForTesting()
+        await SmallFilesCoordinator.shared.deactivate()
+    }
+
+    @Test
+    @MainActor
+    func `modelsLoaded aborts immediately on first-upgrade confirmation and propagates task cancellation`() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory.appendingPathComponent("fd-shortcut-upgrade-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let area = LocalDataArea(rootURL: tempRoot, versions: FDConvDataArea.versionProviderFactory())
+        let beforePrepare = ConversationManager.prepareDataAreaAtLaunch
+        let beforePackageRoot = FDConvSession.packageRoot
+        defer {
+            ConversationManager.prepareDataAreaAtLaunch = beforePrepare
+            FDConvSession.packageRoot = beforePackageRoot
+        }
+
+        await DataAreaMigrationCoordinator.shared.resetForTesting()
+        await SmallFilesCoordinator.shared.deactivate()
+        DataAreaRegistry.register(area)
+        defer { DataAreaRegistry.unregister(area) }
+
+        FDConvSession.packageRoot = { area.conversationsURL }
+        DataAreaMigrationCoordinator.shared.legacyDatabaseExistsProvider = { true }
+        DataAreaMigrationCoordinator.shared.isCloudSyncSupported = { false }
+        ConversationManager.prepareDataAreaAtLaunch = {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+
+        // First-upgrade launch pauses on intro confirmation; modelsLoaded must fail fast with appNotReady instead of stalling 10s.
+        let startedAt = ContinuousClock.now
+        DataAreaMigrationCoordinator.shared.startAtLaunch(awaitUserConfirmationOnFirstUpgrade: true)
+        do {
+            try await ShortcutEnvironmentGuard.modelsLoaded()
+            Issue.record("Expected ShortcutError.appNotReady")
+        } catch let error as ShortcutError {
+            guard case .appNotReady = error else {
+                Issue.record("Expected appNotReady, got \(error)")
+                return
+            }
+        }
+        #expect(startedAt.duration(to: ContinuousClock.now) < .seconds(2))
+
+        await DataAreaMigrationCoordinator.shared.resetForTesting()
+        await SmallFilesCoordinator.shared.deactivate()
+
+        // Cancelling a waiting caller propagates CancellationError promptly instead of swallowing sleep cancellation.
+        ConversationManager.prepareDataAreaAtLaunch = {
+            Thread.sleep(forTimeInterval: 0.6)
+        }
+        SmallFilesCoordinator.shared.startAtLaunch()
+        let waiter = Task {
+            try await SmallFilesCoordinator.shared.waitForInitialLoad(
+                kinds: [.managedModel],
+                timeout: .seconds(10),
+                checkReady: ShortcutEnvironmentGuard.ensureBootstrapped,
+            )
+        }
+        try await Task.sleep(for: .milliseconds(40))
+        let cancelStarted = ContinuousClock.now
+        waiter.cancel()
+        do {
+            try await waiter.value
+            Issue.record("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected
+        }
+        #expect(cancelStarted.duration(to: ContinuousClock.now) < .seconds(1))
 
         await SmallFilesCoordinator.shared.deactivate()
     }

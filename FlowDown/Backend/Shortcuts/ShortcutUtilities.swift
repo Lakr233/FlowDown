@@ -30,7 +30,10 @@ enum ShortcutEnvironmentGuard {
     /// Waits for `.fdmodel` and `.fdmm` initial off-main loading and Keychain state refresh on cold launch.
     static func modelsLoaded() async throws {
         try ensureBootstrapped()
-        await SmallFilesCoordinator.shared.waitForInitialLoad(kinds: [.model, .managedModel])
+        try await SmallFilesCoordinator.shared.waitForInitialLoad(
+            kinds: [.model, .managedModel],
+            checkReady: ensureBootstrapped,
+        )
         SubscriptionSessions.shared.reloadStates()
         try ensureBootstrapped()
     }
@@ -38,7 +41,10 @@ enum ShortcutEnvironmentGuard {
     /// Waits for `.fdtemplate` initial off-main loading on cold launch.
     static func templatesLoaded() async throws {
         try ensureBootstrapped()
-        await SmallFilesCoordinator.shared.waitForInitialLoad(kinds: [.template])
+        try await SmallFilesCoordinator.shared.waitForInitialLoad(
+            kinds: [.template],
+            checkReady: ensureBootstrapped,
+        )
         try ensureBootstrapped()
     }
 }

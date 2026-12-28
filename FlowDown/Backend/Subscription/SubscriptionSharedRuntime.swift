@@ -6,8 +6,14 @@ import Storage
 /// Shared constants and helpers used by both the main `FlowDown` target and `FlowDownTranslationProvider`.
 enum SubscriptionHTTPDefaults {
     static let streamingTimeout: TimeInterval = 15 * 60
+    static let refreshRequestTimeout: TimeInterval = 15
+    static let refreshResourceTimeout: TimeInterval = 30
     static let completionsAPI = "openai-completions"
     static let httpClient: any HTTPClient = KWWKPerRequestHTTPClient()
+    static let refreshHTTPClient: any HTTPClient = KWWKPerRequestHTTPClient(
+        requestTimeout: refreshRequestTimeout,
+        resourceTimeout: refreshResourceTimeout,
+    )
 
     static func providerScope(for id: String) -> String { "fd.\(id)" }
 }

@@ -23,7 +23,7 @@ final class SmallFilesCoordinator: @unchecked Sendable {
         var scanner: (any SmallFileScanner)?
         var generation = 0
         var isInitialLaunchLoadInFlight = false
-        var initialLoadWaiters: [CheckedContinuation<Void, Never>] = []
+        var isActivationInFlight = false
         var foregroundObservers: [NSObjectProtocol] = []
         var lastForegroundRefreshAt: Date?
         var darwinObserver: FileProviderDarwinNotify.Observer?
@@ -78,22 +78,35 @@ final class SmallFilesCoordinator: @unchecked Sendable {
 
     /// Waits cooperatively until the requested small-file kinds have finished their initial off-main load on cold
     /// launch (for example, background App Intents / Shortcuts), bounded by `timeout`.
-    func waitForInitialLoad(kinds: Set<SmallFileKind>, timeout: Duration = .seconds(10)) async {
+    /// Calls `checkReady` on every iteration so callers can abort immediately on first-upgrade confirmation or reset.
+    func waitForInitialLoad(
+        kinds: Set<SmallFileKind>,
+        timeout: Duration = .seconds(10),
+        checkReady: (@Sendable () throws -> Void)? = nil,
+    ) async throws {
         guard !kinds.isEmpty else { return }
+        try Task.checkCancellation()
+        try checkReady?()
         if areKindsLoaded(kinds) { return }
         let deadline = ContinuousClock.now + timeout
         while !areKindsLoaded(kinds) {
+            try Task.checkCancellation()
+            try checkReady?()
             let shouldWait = state.withLockUnchecked { s -> Bool in
-                s.isInitialLaunchLoadInFlight || FDConvSession.rootState() == .opening
+                s.isInitialLaunchLoadInFlight
+                    || s.isActivationInFlight
+                    || FDConvSession.rootState() == .opening
+                    || DataAreaMigrationCoordinator.shared.isLaunchPipelineInFlight
             }
             guard shouldWait else { return }
             let now = ContinuousClock.now
             guard now < deadline else { return }
             let remaining = now.duration(to: deadline)
             let step = remaining < .milliseconds(25) ? remaining : .milliseconds(25)
-            try? await Task.sleep(for: step)
-            if Task.isCancelled { return }
+            try await Task.sleep(for: step)
         }
+        try Task.checkCancellation()
+        try checkReady?()
     }
 
     private func areKindsLoaded(_ kinds: Set<SmallFileKind>) -> Bool {
@@ -113,16 +126,10 @@ final class SmallFilesCoordinator: @unchecked Sendable {
     }
 
     private func finishInitialLaunchLoad(generation token: Int) {
-        let waiters: [CheckedContinuation<Void, Never>] = state.withLockUnchecked { s in
+        state.withLockUnchecked { s in
             if s.generation == token {
                 s.isInitialLaunchLoadInFlight = false
             }
-            let pending = s.initialLoadWaiters
-            s.initialLoadWaiters.removeAll(keepingCapacity: false)
-            return pending
-        }
-        for waiter in waiters {
-            waiter.resume()
         }
     }
 
@@ -136,6 +143,8 @@ final class SmallFilesCoordinator: @unchecked Sendable {
         installForegroundObserversIfNeeded()
         let previousScanner = state.withLockUnchecked { s -> (any SmallFileScanner)? in
             s.generation += 1
+            s.isInitialLaunchLoadInFlight = false
+            s.isActivationInFlight = true
             let old = s.scanner
             s.scanner = nil
             s.activeArea = nil
@@ -150,6 +159,7 @@ final class SmallFilesCoordinator: @unchecked Sendable {
 
         let token = state.withLockUnchecked { s -> Int in
             s.generation += 1
+            s.isActivationInFlight = true
             return s.generation
         }
         await withCheckedContinuation { continuation in
@@ -158,7 +168,10 @@ final class SmallFilesCoordinator: @unchecked Sendable {
                     continuation.resume()
                     return
                 }
-                attachOnBackground(area: area, customScanner: customScanner, generation: token) {
+                attachOnBackground(area: area, customScanner: customScanner, generation: token) { [weak self] in
+                    self?.state.withLockUnchecked { s in
+                        if s.generation == token { s.isActivationInFlight = false }
+                    }
                     continuation.resume()
                 }
             }
@@ -169,6 +182,8 @@ final class SmallFilesCoordinator: @unchecked Sendable {
     func deactivate() async {
         let previousScanner = state.withLockUnchecked { s -> (any SmallFileScanner)? in
             s.generation += 1
+            s.isInitialLaunchLoadInFlight = false
+            s.isActivationInFlight = false
             let old = s.scanner
             s.scanner = nil
             s.activeArea = nil

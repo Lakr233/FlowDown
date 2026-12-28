@@ -1473,6 +1473,12 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         }
     }
 
+    /// True while the initial launch pipeline (`startAtLaunch` -> `runLaunchPipeline` -> `SmallFilesCoordinator.activate`)
+    /// is still running.
+    var isLaunchPipelineInFlight: Bool {
+        state.withLock { $0.launchingGeneration != nil }
+    }
+
     /// Awaits completion of the launch pipeline (Phase 1 + SmallFiles reload + conversation list reveal).
     func waitForLaunchReady() async {
         let task = state.withLock { $0.launchTask }

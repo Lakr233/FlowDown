@@ -385,4 +385,152 @@ struct TranslationSubscriptionTests {
         #expect(viewModel.translationPlainResult.isEmpty)
         #expect(viewModel.translationError?.localizedDescription == "Quota exceeded")
     }
+
+    @Test
+    func `deviceLocked preserves selected subscription model, shows unlock prompt, and hostLabel disambiguates only signed-in accounts`() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("fd-tp-locked-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let signedInChatGPT = ManagedModelFile(
+            objectId: "DDDDDDDD-1111-4111-8111-111111111111",
+            provider: SubscriptionProvider.chatGPT.rawValue,
+            account: .init(subject: "s1", email: "signedin@example.com", clientID: "c1"),
+            models: [.init(identifier: "gpt-5.4", name: "GPT-5.4", capabilities: [.tool], contextLength: 200_000, isEnabled: true)],
+            creation: Date(timeIntervalSince1970: 100),
+        )
+        let signedOutChatGPT = ManagedModelFile(
+            objectId: "EEEEEEEE-2222-4222-8222-222222222222",
+            provider: SubscriptionProvider.chatGPT.rawValue,
+            account: .init(subject: "s2", email: "signedout@example.com", clientID: "c2"),
+            models: [.init(identifier: "gpt-5.4", name: "GPT-5.4", capabilities: [.tool], contextLength: 200_000, isEnabled: true)],
+            creation: Date(timeIntervalSince1970: 200),
+        )
+        ModelManager.shared.dumpEligibleSubscriptionAccountsToAppGroup(into: dir, accounts: [signedInChatGPT, signedOutChatGPT])
+
+        // Only one ChatGPT account is signed in -> hostLabel must stay "ChatGPT" without email disambiguation.
+        let credStore = SubscriptionCredentialMemoryStore()
+        try credStore.save(Self.sampleCredential(provider: .chatGPT), for: signedInChatGPT.objectId)
+        let unlockedScan = scanSubscriptionModelsWithStatus(directory: dir, credentialStore: credStore)
+        #expect(!unlockedScan.hasLockedCredentials)
+        #expect(unlockedScan.models.count == 1)
+        #expect(unlockedScan.models[0].hostLabel == "ChatGPT")
+
+        // When Keychain returns deviceLocked, status reports hasLockedCredentials == true instead of silently dropping it.
+        credStore.readError = .deviceLocked
+        let lockedScan = scanSubscriptionModelsWithStatus(directory: dir, credentialStore: credStore)
+        #expect(lockedScan.hasLockedCredentials)
+        #expect(lockedScan.models.isEmpty)
+
+        // Controller with previously selected subscription + available fallback cloud model must NOT overwrite selectedModelKey.
+        let suiteName = "fd-tp-locked-ui-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let subID = SubscriptionModelID(accountID: signedInChatGPT.objectId, modelIdentifier: "gpt-5.4").id
+        defaults.set(subID, forKey: TranslationProviderViewController.selectedModelKey)
+        let cloud = CloudModel(deviceId: "d", objectId: "cloud-fallback", model_identifier: "deepseek-flash", endpoint: "https://example.com", token: "k", name: "DeepSeek Flash")
+
+        let controller = TranslationProviderViewController(
+            inputText: "Hello",
+            availableModels: [.cloud(cloud)],
+            hasLockedSubscriptionCredentials: true,
+            serviceFactory: { _ in ReasoningThenErrorService(errorMessage: "should not run") },
+            defaults: defaults,
+        )
+        _ = controller.view
+
+        #expect(defaults.string(forKey: TranslationProviderViewController.selectedModelKey) == subID)
+        #expect(controller.selectedModel == nil)
+        #expect(!controller.canTranslate)
+        #expect(!controller.emptyStateLabel.isHidden)
+        #expect(controller.emptyStateLabel.text == SubscriptionError.deviceLocked.errorDescription)
+        #expect(controller.modelMenuButton.isEnabled)
+        #expect(!controller.retryButton.isEnabled)
+        #expect(!controller.copyButton.isEnabled)
+
+        // Empty available models while locked also shows the unlock prompt instead of generic no-models copy.
+        let emptyLockedSuite = "fd-tp-locked-empty-\(UUID().uuidString)"
+        let emptyLockedDefaults = UserDefaults(suiteName: emptyLockedSuite)!
+        defer { emptyLockedDefaults.removePersistentDomain(forName: emptyLockedSuite) }
+        let emptyLocked = TranslationProviderViewController(
+            inputText: "Hello",
+            availableModels: [],
+            hasLockedSubscriptionCredentials: true,
+            defaults: emptyLockedDefaults,
+        )
+        _ = emptyLocked.view
+        #expect(emptyLocked.emptyStateLabel.text == SubscriptionError.deviceLocked.errorDescription)
+        #expect(!emptyLocked.modelMenuButton.isEnabled)
+
+        // User manually picking the cloud model from the menu switches cleanly and persists the new choice.
+        controller.selectModel(.cloud(cloud))
+        #expect(defaults.string(forKey: TranslationProviderViewController.selectedModelKey) == cloud.id)
+        #expect(controller.selectedModel == .cloud(cloud))
+        #expect(controller.canTranslate)
+    }
+
+    @Test
+    func `KWWKChatServiceAdapter matches namespaced tool names, falls back from blank unparsedArguments, and maps aborted to CancellationError`() async throws {
+        let model = KWWKAI.Model(id: "default", name: "Default", api: "cursor-agent", provider: "cursor")
+        let parsedArgs: JSONValue = .object([
+            "segments": .array([
+                .object(["input": .string("Hi"), "translated": .string("你好")]),
+            ]),
+        ])
+        let namespacedName = "flowdown.\(TranslationProviderModel.outputTranslationToolName)"
+        let call = KWWKAI.ToolCall(id: "tc-ns", name: namespacedName, arguments: parsedArgs, unparsedArguments: "   ")
+        let partialMsg = KWWKAI.AssistantMessage(
+            content: [.toolCall(KWWKAI.ToolCall(id: "tc-ns", name: namespacedName, arguments: .object([:])))],
+            api: model.api, provider: model.provider, model: model.id, stopReason: .toolUse,
+        )
+        let finalMsg = KWWKAI.AssistantMessage(
+            content: [.toolCall(call)],
+            api: model.api, provider: model.provider, model: model.id, stopReason: .toolUse,
+        )
+
+        let streamedEvents = OSAllocatedUnfairLock(initialState: [ToolCallStreamEvent]())
+        let provider = RecordingLifecycleProvider(events: [
+            .toolCallStart(contentIndex: 0, partial: partialMsg),
+            .toolCallEnd(contentIndex: 0, toolCall: call, partial: finalMsg),
+            .done(reason: .toolUse, message: finalMsg),
+        ])
+        let adapter = KWWKChatServiceAdapter(
+            model: model,
+            provider: provider,
+            targetToolName: TranslationProviderModel.outputTranslationToolName,
+            onToolCallEvents: { events in streamedEvents.withLock { $0.append(contentsOf: events) } },
+        )
+        let body = ChatRequestBody(
+            model: "default",
+            messages: [.user(content: .text("Hi"))],
+            stream: true,
+            tools: [TranslationProviderModel.outputTranslationTool],
+            toolChoice: .function(name: TranslationProviderModel.outputTranslationToolName),
+        )
+
+        var receivedCalls: [ToolRequest] = []
+        for try await chunk in try await adapter.streamingChat(body: body) {
+            if case let .tool(req) = chunk { receivedCalls.append(req) }
+        }
+        #expect(receivedCalls.count == 1)
+        #expect(receivedCalls[0].args.contains("\"translated\":\"你好\""))
+        let captured = streamedEvents.withLock { $0 }
+        let completedPayloads: [String] = captured.compactMap {
+            if case let .completed(json) = $0.payload { return json }
+            return nil
+        }
+        #expect(completedPayloads.count == 1 && completedPayloads[0].contains("\"translated\":\"你好\""))
+
+        // `.error(reason: .aborted, ...)` throws CancellationError without recording into errorCollector.
+        let abortedMsg = KWWKAI.AssistantMessage(content: [], api: model.api, provider: model.provider, model: model.id, stopReason: .aborted, errorMessage: "Request aborted")
+        let abortedProvider = RecordingLifecycleProvider(events: [.error(reason: .aborted, error: abortedMsg)])
+        let abortedAdapter = KWWKChatServiceAdapter(model: model, provider: abortedProvider)
+        do {
+            for try await _ in try await abortedAdapter.streamingChat(body: body) {}
+            Issue.record("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected
+        }
+        #expect(await abortedAdapter.errorCollector.getError() == nil)
+    }
 }

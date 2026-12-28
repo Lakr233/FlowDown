@@ -548,7 +548,7 @@ final class KWWKChatServiceAdapter: ChatService, @unchecked Sendable {
                             if !events.isEmpty { await onToolCallEvents(events) }
                         }
                     case let .toolCallEnd(contentIndex, call, _):
-                        let args = call.unparsedArguments ?? Self.encodeJSON(call.arguments)
+                        let args = call.unparsedArguments?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? Self.encodeJSON(call.arguments)
                         if let onToolCallEvents {
                             let events = Self.recordToolEnd(contentIndex: contentIndex, call: call, args: args, targetToolName: targetToolName, slots: &toolStates)
                             if !events.isEmpty { await onToolCallEvents(events) }
@@ -558,7 +558,13 @@ final class KWWKChatServiceAdapter: ChatService, @unchecked Sendable {
                         if let raw = Data(base64Encoded: image.data), !raw.isEmpty {
                             continuation.yield(.image(ChatClientKit.ImageContent(data: raw, mimeType: image.mimeType)))
                         }
-                    case let .error(_, message):
+                    case let .error(reason, message):
+                        if reason == .aborted {
+                            completedNormallyOrErrored = true
+                            await closeSessionOnce()
+                            continuation.finish(throwing: CancellationError())
+                            return
+                        }
                         let text = message.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
                             ?? message.failure?.message
                             ?? String(localized: "Request failed.")
@@ -615,7 +621,8 @@ final class KWWKChatServiceAdapter: ChatService, @unchecked Sendable {
     private static func matchesTarget(_ name: String, target: String?) -> Bool {
         guard !name.isEmpty else { return false }
         guard let target else { return true }
-        return name.lowercased() == target
+        let lower = name.lowercased()
+        return lower == target || lower.hasSuffix(".\(target)")
     }
 
     private static func recordToolStart(

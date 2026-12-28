@@ -53,6 +53,7 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
     let kimiCodeClient: KimiCodeSubscriptionClient
     let openCodeGoClient: OpenCodeGoSubscriptionClient
     let kwwkHTTPClient: any HTTPClient
+    let kwwkRefreshHTTPClient: any HTTPClient
     let kwwkRefresherFactory: @Sendable (String, KimiDeviceIdentity?) -> (any OAuthProvider)?
 
     private struct Shared {
@@ -82,6 +83,7 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
         kimiCodeClient: KimiCodeSubscriptionClient = .init(),
         openCodeGoClient: OpenCodeGoSubscriptionClient = .init(),
         kwwkHTTPClient: any HTTPClient = SubscriptionHTTPDefaults.httpClient,
+        kwwkRefreshHTTPClient: any HTTPClient = SubscriptionHTTPDefaults.refreshHTTPClient,
         kwwkRefresherFactory: @escaping @Sendable (String, KimiDeviceIdentity?) -> (any OAuthProvider)? = {
             OAuthSubscriptions.refresher(providerId: $0, kimiIdentity: $1)
         },
@@ -98,6 +100,7 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
         self.kimiCodeClient = kimiCodeClient
         self.openCodeGoClient = openCodeGoClient
         self.kwwkHTTPClient = kwwkHTTPClient
+        self.kwwkRefreshHTTPClient = kwwkRefreshHTTPClient
         self.kwwkRefresherFactory = kwwkRefresherFactory
         self.signOutLimit = signOutLimit
         self.revocationPauses = revocationPauses
@@ -170,8 +173,8 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
         change { state in
             // What cannot be read now (e.g. device locked before first unlock) stays as it was known.
             guard let ids = try? store.accountIDs() else { return }
-            for id in state.states.keys where !ids.contains(id) { state.states[id] = .signedOut }
-            for id in ids {
+            for id in state.states.keys where !ids.contains(id) && !state.signingOut.contains(id) { state.states[id] = .signedOut }
+            for id in ids where !state.signingOut.contains(id) {
                 guard let credential = try? store.credential(for: id) else { continue }
                 state.states[id] = credential.tokens == nil ? .expired : .signedIn
             }
@@ -382,7 +385,7 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
                 }
                 let refreshed: OAuthCredentials
                 do {
-                    refreshed = try await refresher.refresh(kwwkCreds, using: self.kwwkHTTPClient)
+                    refreshed = try await refresher.refresh(kwwkCreds, using: self.kwwkRefreshHTTPClient)
                 } catch let error as OAuthRefreshError {
                     if error.kind == .rejected {
                         return try self.endHoldingLock(id, usedRefresh: refresh, provider: provider)
@@ -512,14 +515,26 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
         } else {
             isConfirmed = true
         }
-        var didSignOut = false
-        change { state in
-            // Signed in again meanwhile: that one stays.
-            guard state.signingOut.remove(id) != nil else { return }
+        let didSignOut: Bool = (try? await SubscriptionCrossProcessLock.withAccountLock(
+            accountID: id,
+            directory: lockDirectory,
+            timeout: .seconds(5),
+            proceedOnTimeout: true,
+        ) {
+            self.change { state in
+                // Signed in again meanwhile: that one stays.
+                guard state.signingOut.remove(id) != nil else { return false }
+                state.unsaved[id] = nil
+                try? self.store.removeCredential(for: id)
+                state.states[id] = .signedOut
+                return true
+            }
+        }) ?? change { state in
+            guard state.signingOut.remove(id) != nil else { return false }
             state.unsaved[id] = nil
             try? store.removeCredential(for: id)
             state.states[id] = .signedOut
-            didSignOut = true
+            return true
         }
         if didSignOut { onStatePersisted?() }
         return isConfirmed ?? false

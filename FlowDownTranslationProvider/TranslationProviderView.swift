@@ -36,6 +36,7 @@ struct TranslationInputSyncState: Equatable, Sendable {
 struct TranslationProviderView: UIViewControllerRepresentable {
     let incomingInputText: String
     let models: [TranslationModelOption]
+    let hasLockedSubscriptionCredentials: Bool
     let serviceFactory: TranslationProviderModel.ServiceFactory?
     let eventSourceFactory: (any EventSourceProducing)?
     let subscriptionTokens: (any SubscriptionTokenProviding)?
@@ -46,19 +47,29 @@ struct TranslationProviderView: UIViewControllerRepresentable {
     let onFinish: () -> Void
 
     init(
-        inputText: String, availableModels: [TranslationModelOption]? = nil, serviceFactory: TranslationProviderModel.ServiceFactory? = nil,
+        inputText: String, availableModels: [TranslationModelOption]? = nil, hasLockedSubscriptionCredentials: Bool? = nil,
+        serviceFactory: TranslationProviderModel.ServiceFactory? = nil,
         eventSourceFactory: (any EventSourceProducing)? = nil, subscriptionTokens: (any SubscriptionTokenProviding)? = nil,
         httpClient: (any HTTPClient)? = nil, additionalPromptProvider: TranslationProviderModel.AdditionalPromptProvider? = nil,
         structuredTranslationProvider: TranslationProviderModel.StructuredTranslationProvider? = nil, defaults: UserDefaults = .standard, onFinish: @escaping () -> Void = {}
     ) {
-        (incomingInputText, models, self.serviceFactory, self.eventSourceFactory) = (inputText, availableModels ?? scanTranslationModels(), serviceFactory, eventSourceFactory)
+        if let availableModels {
+            models = availableModels
+            self.hasLockedSubscriptionCredentials = hasLockedSubscriptionCredentials ?? false
+        } else {
+            let scan = scanTranslationModelsWithStatus()
+            models = scan.options
+            self.hasLockedSubscriptionCredentials = hasLockedSubscriptionCredentials ?? scan.hasLockedSubscriptionCredentials
+        }
+        (incomingInputText, self.serviceFactory, self.eventSourceFactory) = (inputText, serviceFactory, eventSourceFactory)
         (self.subscriptionTokens, self.httpClient) = (subscriptionTokens, httpClient)
         (self.additionalPromptProvider, self.structuredTranslationProvider, self.defaults, self.onFinish) = (additionalPromptProvider, structuredTranslationProvider, defaults, onFinish)
     }
 
     func makeUIViewController(context _: UIViewControllerRepresentableContext<Self>) -> TranslationProviderViewController {
         TranslationProviderViewController(
-            inputText: incomingInputText, availableModels: models, serviceFactory: serviceFactory, eventSourceFactory: eventSourceFactory,
+            inputText: incomingInputText, availableModels: models, hasLockedSubscriptionCredentials: hasLockedSubscriptionCredentials,
+            serviceFactory: serviceFactory, eventSourceFactory: eventSourceFactory,
             subscriptionTokens: subscriptionTokens, httpClient: httpClient,
             additionalPromptProvider: additionalPromptProvider, structuredTranslationProvider: structuredTranslationProvider, defaults: defaults, onFinish: onFinish
         )
@@ -77,6 +88,7 @@ final class TranslationProviderViewController: UIViewController {
 
     let translationModel: TranslationProviderModel
     let models: [TranslationModelOption]
+    let hasLockedSubscriptionCredentials: Bool
     let resultListView = TranslationResultListContainerView()
     let emptyStateLabel = UILabel(), errorLabel = UILabel(), captionLabel = UILabel()
     let dividerView = UIView()
@@ -93,19 +105,34 @@ final class TranslationProviderViewController: UIViewController {
     private var cancellables = Set<AnyCancellable>()
 
     var inputText: String { inputSync.activeInputText }
+    private var isSelectedSubscriptionLocked: Bool {
+        hasLockedSubscriptionCredentials
+            && SubscriptionModels.isSubscriptionModel(selectedModelIdentifier)
+            && !models.contains { $0.id.caseInsensitiveCompare(selectedModelIdentifier) == .orderedSame }
+    }
     var selectedModel: TranslationModelOption? {
-        models.first { $0.id.caseInsensitiveCompare(selectedModelIdentifier) == .orderedSame } ?? models.first
+        if isSelectedSubscriptionLocked { return nil }
+        return models.first { $0.id.caseInsensitiveCompare(selectedModelIdentifier) == .orderedSame } ?? models.first
     }
     var canTranslate: Bool { selectedModel != nil && !inputText.isEmpty }
     var targetLanguage: String { selectedLanguageHint.isEmpty ? Locale.current.identifier : selectedLanguageHint }
 
     init(
-        inputText: String = "", availableModels: [TranslationModelOption]? = nil, serviceFactory: TranslationProviderModel.ServiceFactory? = nil,
+        inputText: String = "", availableModels: [TranslationModelOption]? = nil, hasLockedSubscriptionCredentials: Bool? = nil,
+        serviceFactory: TranslationProviderModel.ServiceFactory? = nil,
         eventSourceFactory: (any EventSourceProducing)? = nil, subscriptionTokens: (any SubscriptionTokenProviding)? = nil,
         httpClient: (any HTTPClient)? = nil, additionalPromptProvider: TranslationProviderModel.AdditionalPromptProvider? = nil,
         structuredTranslationProvider: TranslationProviderModel.StructuredTranslationProvider? = nil, defaults: UserDefaults = .standard, onFinish: @escaping () -> Void = {}
     ) {
-        (models, latestIncomingInputText, inputSync, self.defaults, self.onFinish) = (availableModels ?? scanTranslationModels(), inputText, .init(initialRawInputText: inputText), defaults, onFinish)
+        if let availableModels {
+            models = availableModels
+            self.hasLockedSubscriptionCredentials = hasLockedSubscriptionCredentials ?? false
+        } else {
+            let scan = scanTranslationModelsWithStatus()
+            models = scan.options
+            self.hasLockedSubscriptionCredentials = hasLockedSubscriptionCredentials ?? scan.hasLockedSubscriptionCredentials
+        }
+        (latestIncomingInputText, inputSync, self.defaults, self.onFinish) = (inputText, .init(initialRawInputText: inputText), defaults, onFinish)
         (selectedModelIdentifier, selectedLanguageHint) = (defaults.string(forKey: Self.selectedModelKey) ?? "", defaults.string(forKey: Self.selectedLanguageKey) ?? "")
         translationModel = TranslationProviderModel(
             serviceFactory: serviceFactory, eventSourceFactory: eventSourceFactory,
@@ -257,7 +284,7 @@ final class TranslationProviderViewController: UIViewController {
                 selectedModelIdentifier = matched.id
                 defaults.set(matched.id, forKey: Self.selectedModelKey)
             }
-        } else {
+        } else if !hasLockedSubscriptionCredentials {
             let fallback = models.first?.id ?? ""
             if selectedModelIdentifier != fallback {
                 selectedModelIdentifier = fallback
@@ -381,14 +408,25 @@ final class TranslationProviderViewController: UIViewController {
 
     private func updateChromeState(animated: Bool) {
         let enabled = canTranslate
+        let lockedFallback = !enabled && !inputText.isEmpty && (isSelectedSubscriptionLocked || (models.isEmpty && hasLockedSubscriptionCredentials))
         (resultListView.isHidden, emptyStateLabel.isHidden) = (!enabled, enabled)
         if !enabled {
-            emptyStateLabel.text = inputText.isEmpty
-                ? String(localized: "Please select text to translate")
-                : (models.isEmpty ? String(localized: "No models available for translation. Add a model, sign in to a subscription, or enable Private Cloud Compute in FlowDown.") : nil)
+            if inputText.isEmpty {
+                emptyStateLabel.text = String(localized: "Please select text to translate")
+            } else if lockedFallback {
+                emptyStateLabel.text = SubscriptionError.deviceLocked.errorDescription
+            } else if models.isEmpty {
+                emptyStateLabel.text = String(localized: "No models available for translation. Add a model, sign in to a subscription, or enable Private Cloud Compute in FlowDown.")
+            } else {
+                emptyStateLabel.text = nil
+            }
         }
-        for button in [modelMenuButton, languageMenuButton, retryButton, copyButton] { button.isEnabled = enabled }
-        let apply = { (self.dividerView.alpha, self.buttonsRow.alpha) = (enabled ? 1 : 0, enabled ? 1 : 0.25) }
+        let allowModelSwitch = enabled || (lockedFallback && !models.isEmpty)
+        modelMenuButton.isEnabled = allowModelSwitch
+        languageMenuButton.isEnabled = enabled
+        retryButton.isEnabled = enabled
+        copyButton.isEnabled = enabled
+        let apply = { (self.dividerView.alpha, self.buttonsRow.alpha) = (enabled ? 1 : 0, allowModelSwitch ? 1 : 0.25) }
         if animated, view.window != nil, !UIAccessibility.isReduceMotionEnabled {
             UIView.animate(withDuration: 0.2, delay: 0, options: [.allowUserInteraction, .beginFromCurrentState], animations: apply)
         } else { apply() }

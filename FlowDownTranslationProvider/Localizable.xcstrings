@@ -781,58 +781,6 @@
         }
       }
     },
-    "No cloud models available for translation. Please add cloud models in FlowDown app." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Keine Cloud-Modelle für die Übersetzung verfügbar. Bitte fügen Sie Cloud-Modelle in der FlowDown-App hinzu."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "No cloud models available for translation. Please add cloud models in FlowDown app."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "No hay modelos en la nube disponibles para la traducción. Por favor, añade modelos en la nube en la app FlowDown."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Aucun modèle cloud disponible pour la traduction. Veuillez ajouter des modèles cloud dans l'application FlowDown."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "翻訳に使用できるクラウドモデルがありません。FlowDown アプリでクラウドモデルを追加してください。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "번역에 사용할 수 있는 클라우드 모델이 없습니다. FlowDown 앱에서 클라우드 모델을 추가해 주세요."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "没有可用于翻译的云端模型。请先在浮望里添加云端模型。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "沒有可用於翻譯的雲端模型。請先在浮望中新增雲端模型。"
-          }
-        }
-      }
-    },
     "Please select text to translate" : {
       "localizations" : {
         "de" : {
@@ -1349,58 +1297,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "模型未傳回結構化的翻譯分段。"
-          }
-        }
-      }
-    },
-    "No models available for translation. Add a cloud model or enable Private Cloud Compute in FlowDown." : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "No models available for translation. Add a cloud model or enable Private Cloud Compute in FlowDown."
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Keine Modelle für die Übersetzung verfügbar. Füge in FlowDown ein Cloud-Modell hinzu oder aktiviere Private Cloud Compute."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "No hay modelos disponibles para la traducción. Añade un modelo en la nube o activa Private Cloud Compute en FlowDown."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Aucun modèle disponible pour la traduction. Ajoutez un modèle cloud ou activez Private Cloud Compute dans FlowDown."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "翻訳に使用できるモデルがありません。FlowDown でクラウドモデルを追加するか、Private Cloud Compute を有効にしてください。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "번역에 사용할 수 있는 모델이 없습니다. FlowDown에서 클라우드 모델을 추가하거나 Private Cloud Compute를 활성화하세요."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "没有可用于翻译的模型。请在浮望中添加云端模型，或开启 Private Cloud Compute。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "沒有可用於翻譯的模型。請在浮望中新增雲端模型，或開啟 Private Cloud Compute。"
           }
         }
       }
@@ -2710,7 +2606,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Keine Modelle für die Übersetzung verfügbar. Fügen Sie in FlowDown ein Modell hinzu, melden Sie sich bei einem Abonnement an oder aktivieren Sie Private Cloud Compute."
+            "value" : "Für die Übersetzung sind keine Modelle verfügbar. Füge ein Modell hinzu, melde dich bei einem Abonnement an oder aktiviere Private Cloud Compute in FlowDown."
           }
         },
         "en" : {
@@ -2722,25 +2618,25 @@
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "No hay modelos disponibles para la traducción. Agrega un modelo, inicia sesión en una suscripción o activa Computación Privada en la Nube en FlowDown."
+            "value" : "No hay modelos disponibles para traducir. Añade un modelo, inicia sesión en una suscripción o activa Private Cloud Compute en FlowDown."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Aucun modèle disponible pour la traduction. Ajoutez un modèle, connectez-vous à un abonnement ou activez le calcul dans le cloud privé dans FlowDown."
+            "value" : "Aucun modèle disponible pour la traduction. Ajoutez un modèle, connectez-vous à un abonnement ou activez Private Cloud Compute dans FlowDown."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "翻訳に使用できるモデルがありません。FlowDownでモデルを追加するか、サブスクリプションにサインインするか、プライベートクラウドコンピュートを有効にしてください。"
+            "value" : "翻訳に利用できるモデルがありません。FlowDown でモデルを追加するか、サブスクリプションにサインインするか、Private Cloud Compute を有効にしてください。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "번역에 사용할 수 있는 모델이 없습니다. FlowDown에서 모델을 추가하거나, 구독에 로그인하거나, 비공개 클라우드 컴퓨팅을 활성화하세요."
+            "value" : "번역에 사용할 수 있는 모델이 없습니다. FlowDown에서 모델을 추가하거나 구독에 로그인하거나 Private Cloud Compute를 활성화하세요."
           }
         },
         "zh-Hans" : {
@@ -3438,7 +3334,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Entsperren Sie Ihr Gerät, um dieses Abonnement zu verwenden."
+            "value" : "Entsperre dein Gerät, um dieses Abonnement zu verwenden."
           }
         },
         "en" : {

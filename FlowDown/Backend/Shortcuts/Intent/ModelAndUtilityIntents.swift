@@ -23,10 +23,17 @@ struct GetDefaultModelIntent: AppIntent {
 
     static var parameterSummary: some ParameterSummary { Summary("Get the default conversation model") }
 
+    static func dialogText(for entity: ShortcutsEntities.ModelEntity) -> String {
+        if entity.source == .subscription, let providerLabel = entity.providerLabel?.nilIfEmpty {
+            return "\(entity.displayName) (\(providerLabel))"
+        }
+        return entity.displayName
+    }
+
     func perform() async throws -> some IntentResult & ReturnsValue<ShortcutsEntities.ModelEntity> & ProvidesDialog {
         try await ShortcutEnvironmentGuard.modelsLoaded()
         let entity = try await ShortcutsModelCatalog.defaultModelEntity()
-        return .result(value: entity, dialog: .verbatim(entity.displayName))
+        return .result(value: entity, dialog: .verbatim(Self.dialogText(for: entity)))
     }
 }
 
@@ -41,8 +48,8 @@ struct SetConversationModelIntent: AppIntent {
     func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
         try await ShortcutEnvironmentGuard.modelsLoaded()
         let requestedID = model.id
-        let displayName = try await MainActor.run { () -> String in
-            guard let canonicalID = ShortcutsModelCatalog.canonicalAvailableIdentifier(requestedID) else { throw ShortcutError.modelUnavailable }
+        let displayName = try await MainActor.run { () throws -> String in
+            let canonicalID = try ShortcutsModelCatalog.validateSelectableModelIdentifier(requestedID)
             ModelManager.ModelIdentifier.defaultModelForConversation = canonicalID
             if let entity = ShortcutsModelCatalog.entity(forIdentifier: canonicalID), entity.source == .subscription {
                 if let providerLabel = entity.providerLabel?.nilIfEmpty {

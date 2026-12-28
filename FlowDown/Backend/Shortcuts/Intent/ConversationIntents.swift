@@ -260,8 +260,7 @@ struct CreateNewConversationIntent: AppIntent {
 
         let conversation = try await MainActor.run { () throws -> Conversation in
             let validatedModelID = try model.map { entity throws -> ModelManager.ModelIdentifier in
-                guard let canonicalID = ShortcutsModelCatalog.canonicalAvailableIdentifier(entity.id) else { throw ShortcutError.modelUnavailable }
-                return canonicalID
+                try ShortcutsModelCatalog.validateSelectableModelIdentifier(entity.id)
             }
             let resolvedTemplate = try template.map { entity throws -> ChatTemplate in
                 guard let found = ChatTemplateManager.shared.template(for: entity.id) else { throw ShortcutError.templateUnavailable }

@@ -88,13 +88,22 @@ final class SubscriptionCredentialKeychainStore: SubscriptionCredentialStoring, 
         bundle: Bundle = .main,
         canMigrateFromLegacy: Bool = defaultCanMigrateFromLegacy,
     ) -> (shared: String?, legacy: String?) {
+        resolvedAccessGroups(
+            rawPrefix: bundle.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String,
+            canMigrateFromLegacy: canMigrateFromLegacy,
+        )
+    }
+
+    static func resolvedAccessGroups(
+        rawPrefix: String?,
+        canMigrateFromLegacy: Bool = defaultCanMigrateFromLegacy,
+    ) -> (shared: String?, legacy: String?) {
         #if targetEnvironment(macCatalyst)
             return (nil, nil)
         #else
-            guard let rawPrefix = bundle.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String,
-                  !rawPrefix.contains("$(")
-            else { return (nil, nil) }
+            guard let rawPrefix, !rawPrefix.contains("$(") else { return (nil, nil) }
             let prefix = rawPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !prefix.isEmpty, prefix.hasSuffix(".") else { return (nil, nil) }
             let shared = "\(prefix)\(sharedAccessGroupSuffix)"
             let legacy = canMigrateFromLegacy ? "\(prefix)\(legacyAccessGroupSuffix)" : nil
             return (shared, legacy)
@@ -133,10 +142,12 @@ final class SubscriptionCredentialKeychainStore: SubscriptionCredentialStoring, 
             guard account == Self.hostAccount || account.hasSuffix(Self.credentialSuffix) else { continue }
             guard let data = try? read(account, in: legacyGroup) else { continue }
             do {
-                try write(data, to: account, in: sharedGroup)
+                // Insert only (`SecItemAdd`); if the shared group already has an item (`errSecDuplicateItem`),
+                // keep the shared copy untouched so a stale legacy leftover never overwrites a rotated token.
+                _ = try addIfAbsent(data, to: account, in: sharedGroup)
                 _ = delete(account, in: legacyGroup)
             } catch {
-                // Keep the legacy copy untouched whenever writing to the shared group fails.
+                // Keep the legacy copy untouched whenever inserting into the shared group fails.
                 Logger.network.errorFile("[Subscription] legacy Keychain migration deferred: \(error.logCode)")
             }
         }
@@ -160,10 +171,20 @@ final class SubscriptionCredentialKeychainStore: SubscriptionCredentialStoring, 
 
     func removeCredential(for accountID: String) throws {
         let account = Self.account(accountID)
-        try deleteThrowing(account, in: accessGroup)
-        if let legacyGroup = legacyAccessGroup {
-            try deleteThrowing(account, in: legacyGroup)
+        var firstError: (any Error)?
+        do {
+            try deleteThrowing(account, in: accessGroup)
+        } catch {
+            firstError = error
         }
+        if let legacyGroup = legacyAccessGroup {
+            do {
+                try deleteThrowing(account, in: legacyGroup)
+            } catch {
+                if firstError == nil { firstError = error }
+            }
+        }
+        if let firstError { throw firstError }
     }
 
     func accountIDs() throws -> Set<String> {
@@ -230,10 +251,13 @@ final class SubscriptionCredentialKeychainStore: SubscriptionCredentialStoring, 
         guard canMigrateFromLegacy, let legacyGroup = legacyAccessGroup, let sharedGroup = accessGroup else { return nil }
         guard let legacyData = try read(account, in: legacyGroup) else { return nil }
         do {
-            try write(legacyData, to: account, in: sharedGroup)
+            let inserted = try addIfAbsent(legacyData, to: account, in: sharedGroup)
             _ = delete(account, in: legacyGroup)
+            if !inserted, let sharedData = try? read(account, in: sharedGroup) {
+                return sharedData
+            }
         } catch {
-            // Preserve the legacy copy if migration write failed; still return the read credential.
+            // Preserve the legacy copy if migration insert failed; still return the read credential.
             Logger.network.errorFile("[Subscription] read-fallback Keychain migration deferred: \(error.logCode)")
         }
         return legacyData
@@ -251,6 +275,17 @@ final class SubscriptionCredentialKeychainStore: SubscriptionCredentialStoring, 
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess else { throw Self.failure("read", status) }
         return result
+    }
+
+    /// Adds `data` into `group` only if absent (`SecItemAdd`, never `SecItemUpdate`).
+    /// Returns `true` when inserted and `false` when `errSecDuplicateItem` indicates a shared item already exists.
+    private func addIfAbsent(_ data: Data, to account: String, in group: String?) throws -> Bool {
+        let query = query(account, accessGroup: group)
+        let attributes: [String: Any] = [kSecValueData as String: data, kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
+        let status = lock.withLockUnchecked { keychain.add(query.merging(attributes) { $1 }) }
+        if status == errSecSuccess { return true }
+        if status == errSecDuplicateItem { return false }
+        throw Self.failure("write", status)
     }
 
     private func write(_ data: Data, to account: String, in group: String?) throws {

@@ -154,22 +154,53 @@ func scanSubscriptionAccounts(directory: URL? = AppGroup.sharedSubscriptionAccou
     return accounts.sorted { ($0.creation, $0.objectId) < ($1.creation, $1.objectId) }
 }
 
-func scanSubscriptionModels(
-    directory: URL? = AppGroup.sharedSubscriptionAccountsURL,
-    credentialStore: any SubscriptionCredentialStoring = SubscriptionCredentialKeychainStore.shared,
-) -> [TranslationSubscriptionModel] {
-    let allAccounts = scanSubscriptionAccounts(directory: directory)
-    guard !allAccounts.isEmpty else { return [] }
+struct SubscriptionModelScanResult: Equatable, Sendable {
+    let models: [TranslationSubscriptionModel]
+    let hasLockedCredentials: Bool
+}
 
-    var result: [TranslationSubscriptionModel] = []
+struct TranslationModelScanResult: Equatable {
+    let options: [TranslationModelOption]
+    let hasLockedSubscriptionCredentials: Bool
+}
+
+func defaultTranslationSubscriptionCredentialStore() -> any SubscriptionCredentialStoring {
+    #if DEBUG
+        if DebugSubscriptionServer.hasAnyOverride {
+            return DebugChatGPTServer.credentials
+        }
+    #endif
+    return SubscriptionCredentialKeychainStore.shared
+}
+
+func scanSubscriptionModelsWithStatus(
+    directory: URL? = AppGroup.sharedSubscriptionAccountsURL,
+    credentialStore: any SubscriptionCredentialStoring = defaultTranslationSubscriptionCredentialStore(),
+) -> SubscriptionModelScanResult {
+    let allAccounts = scanSubscriptionAccounts(directory: directory)
+    guard !allAccounts.isEmpty else { return SubscriptionModelScanResult(models: [], hasLockedCredentials: false) }
+
+    var signedInAccounts: [(account: ManagedModelFile, provider: SubscriptionProvider)] = []
+    var hasLockedCredentials = false
     for account in allAccounts {
         guard let provider = SubscriptionProvider(rawValue: account.provider) else { continue }
-        // Real-time Keychain check: only accounts currently signed in with active tokens on this device appear.
-        guard let credential = try? credentialStore.credential(for: account.objectId),
-              credential.tokens != nil
-        else { continue }
+        // Real-time Keychain check: preserve `.deviceLocked` instead of silently treating it as signed out.
+        do {
+            guard let credential = try credentialStore.credential(for: account.objectId),
+                  credential.tokens != nil
+            else { continue }
+            signedInAccounts.append((account, provider))
+        } catch SubscriptionError.deviceLocked {
+            hasLockedCredentials = true
+        } catch {
+            continue
+        }
+    }
 
-        let hostLabel = SubscriptionModels.hostLabel(for: account, among: allAccounts)
+    let activeFiles = signedInAccounts.map(\.account)
+    var result: [TranslationSubscriptionModel] = []
+    for (account, provider) in signedInAccounts {
+        let hostLabel = SubscriptionModels.hostLabel(for: account, among: activeFiles)
         let region = account.account.region.flatMap(SubscriptionRegion.init(rawValue:))
         for model in account.models where model.isEnabled && !model.identifier.isEmpty {
             let id = SubscriptionModelID(accountID: account.objectId, modelIdentifier: model.identifier).id
@@ -189,7 +220,14 @@ func scanSubscriptionModels(
             ))
         }
     }
-    return result
+    return SubscriptionModelScanResult(models: result, hasLockedCredentials: hasLockedCredentials)
+}
+
+func scanSubscriptionModels(
+    directory: URL? = AppGroup.sharedSubscriptionAccountsURL,
+    credentialStore: any SubscriptionCredentialStoring = defaultTranslationSubscriptionCredentialStore(),
+) -> [TranslationSubscriptionModel] {
+    scanSubscriptionModelsWithStatus(directory: directory, credentialStore: credentialStore).models
 }
 
 func readSharedPrivateCloudComputeEnabled(from url: URL? = AppGroup.sharedPrivateCloudComputeEnabledURL) -> Bool {
@@ -212,19 +250,41 @@ func isPrivateCloudComputeAvailableForTranslation() -> Bool {
     return false
 }
 
-func scanTranslationModels(
+func scanTranslationModelsWithStatus(
     cloudModels: [CloudModel]? = nil,
     subscriptionModels: [TranslationSubscriptionModel]? = nil,
     privateCloudComputeEnabled: Bool? = nil,
     privateCloudComputeAvailable: Bool? = nil,
-) -> [TranslationModelOption] {
+) -> TranslationModelScanResult {
     var options: [TranslationModelOption] = []
     if privateCloudComputeEnabled ?? readSharedPrivateCloudComputeEnabled(),
        privateCloudComputeAvailable ?? isPrivateCloudComputeAvailableForTranslation()
     {
         options.append(.privateCloudCompute)
     }
-    options.append(contentsOf: (subscriptionModels ?? scanSubscriptionModels()).map(TranslationModelOption.subscription))
+    let subscriptionScan: SubscriptionModelScanResult = if let subscriptionModels {
+        SubscriptionModelScanResult(models: subscriptionModels, hasLockedCredentials: false)
+    } else {
+        scanSubscriptionModelsWithStatus()
+    }
+    options.append(contentsOf: subscriptionScan.models.map(TranslationModelOption.subscription))
     options.append(contentsOf: (cloudModels ?? scanCloudModels()).map(TranslationModelOption.cloud))
-    return options
+    return TranslationModelScanResult(
+        options: options,
+        hasLockedSubscriptionCredentials: subscriptionScan.hasLockedCredentials,
+    )
+}
+
+func scanTranslationModels(
+    cloudModels: [CloudModel]? = nil,
+    subscriptionModels: [TranslationSubscriptionModel]? = nil,
+    privateCloudComputeEnabled: Bool? = nil,
+    privateCloudComputeAvailable: Bool? = nil,
+) -> [TranslationModelOption] {
+    scanTranslationModelsWithStatus(
+        cloudModels: cloudModels,
+        subscriptionModels: subscriptionModels,
+        privateCloudComputeEnabled: privateCloudComputeEnabled,
+        privateCloudComputeAvailable: privateCloudComputeAvailable,
+    ).options
 }
