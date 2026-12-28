@@ -31,7 +31,7 @@ extension SettingController.SettingContent {
         init() { super.init(title: "Permission List") }
 
         lazy var cameraUsage = makeInfoRow(icon: "camera", title: "Camera", description: "We use your camera to take picture. Your photo may be uploaded by your choice.")
-        lazy var microphoneUsage = makeInfoRow(icon: "mic", title: "Microphone", description: "We use your audio data for speech recognition. Your data is processed by system; we do not collect that information.")
+        lazy var microphoneUsage = makeInfoRow(icon: "mic", title: "Microphone", description: "FlowDown uses your microphone for dictation. Audio is processed by the system, and is sent to another service only when you choose one.")
         lazy var speechRecognizeUsage = makeInfoRow(icon: "waveform", title: "Speech Recognition", description: "We use your audio data for speech recognition. Your data is processed by system; we do not collect that information.")
         lazy var lanUsage = makeInfoRow(icon: "network", title: "Local Area Network", description: "We require LAN access to interact with local service providers. We do not collect any information from your LAN.")
         lazy var calendarUsage = makeInfoRow(icon: "calendar", title: "Calendar", description: "We use calendar access to allow the assistant to view, create and modify events in your calendar. Calendar data is only accessed when you explicitly use calendar-related features.")

@@ -434,49 +434,49 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Wir verwenden deine Audiodaten zur Spracherkennung. Die Daten werden vom System verarbeitet; wir sammeln sie nicht."
+            "value": "FlowDown verwendet dein Mikrofon zum Diktieren. Die Audiodaten werden vom System verarbeitet und nur dann an einen anderen Dienst gesendet, wenn du einen auswählst."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "We use your audio data for speech recognition. Your data is processed by system; we do not collect that information."
+            "value": "FlowDown uses your microphone for dictation. Audio is processed by the system, and is sent to another service only when you choose one."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Usamos tus datos de audio para el reconocimiento de voz. Los procesa el sistema; nosotros no los recopilamos."
+            "value": "FlowDown usa el micrófono para el dictado. El sistema procesa el audio, que solo se envía a otro servicio si eliges uno."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Nous utilisons vos données audio pour la reconnaissance vocale. Elles sont traitées par le système et ne sont pas collectées par nous."
+            "value": "FlowDown utilise votre micro pour la dictée. L’audio est traité par le système et n’est envoyé à un autre service que si vous en choisissez un."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "音声認識のために音声データを利用します。データはシステムで処理され、当社では収集しません。"
+            "value": "FlowDownは音声入力のためにマイクを使用します。音声はシステムで処理され、ほかのサービスを選択した場合にのみ、そのサービスに送信されます。"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "음성 인식을 위해 오디오 데이터를 사용합니다. 데이터는 시스템에서 처리되며 우리가 수집하지 않습니다."
+            "value": "FlowDown은 받아쓰기에 마이크를 사용합니다. 오디오는 시스템에서 처리되며, 다른 서비스를 선택한 경우에만 해당 서비스로 전송됩니다."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "我们需要音频输入权限来进行听写。我们不会收集你的数据，但可能会被系统上传处理。"
+            "value": "浮望需要使用麦克风进行听写。语音由系统处理，仅在你选择其他服务时，才会发送至该服务商。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "我們需要音訊輸入權限以進行聽寫。我們不會收集你的資料，但系統可能會上傳資料以進行處理。"
+            "value": "浮望需要使用麥克風進行聽寫。語音由系統處理，僅在你選擇其他服務時，才會傳送至該服務商。"
           }
         }
       }
