@@ -171,6 +171,9 @@ private extension SceneDelegate {
         let source = FlowDownURLSource(sourceApplication: sourceApplication)
         #if DEBUG
             if DebugExternalPackageOps.handleIfEnabled(url, source: source) { return }
+            #if !targetEnvironment(macCatalyst)
+                if DebugKeyboardShowcase.handleIfEnabled(url, source: source, presenter: mainController) { return }
+            #endif
         #endif
         let action = FlowDownURLRouting.action(for: url, source: source)
         switch action {
@@ -181,6 +184,11 @@ private extension SceneDelegate {
         case let .openSettings(route):
             // Runs after scene connection finishes so mainController has a window and launch checks can resolve.
             Task { @MainActor [weak self] in await self?.openSettingsWhenReady(route) }
+            return
+        case .keyboardRecord:
+            #if !targetEnvironment(macCatalyst)
+                Task { @MainActor [weak self] in await self?.presentKeyboardFallbackRecorderWhenReady() }
+            #endif
             return
         case .refused:
             // The app handed this link to the system itself, so it came from a reply or a tool and may only open a conversation or Settings.
@@ -209,6 +217,24 @@ private extension SceneDelegate {
         guard mainController.viewIfLoaded?.window != nil else { return }
         FlowDownLinkRouter.openSettings(route, from: mainController)
     }
+
+    #if !targetEnvironment(macCatalyst)
+        func presentKeyboardFallbackRecorderWhenReady() async {
+            guard !RecoveryMode.isActivated else { return }
+            let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            for _ in 0 ..< 50 {
+                let hasWindow = mainController.viewIfLoaded?.window != nil
+                let migrationResolved = isRunningTests || DataAreaMigrationCoordinator.shared.launchDecision.value != .pending
+                if hasWindow, migrationResolved { break }
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            guard mainController.viewIfLoaded?.window != nil else { return }
+            guard !FlowDownLinkRouter.isBlockedByUpgradeOrRecovery else { return }
+            let recorder = KeyboardFallbackRecordController()
+            recorder.modalPresentationStyle = .pageSheet
+            _ = mainController.presentOnTop(recorder, animated: true)
+        }
+    #endif
 }
 
 extension SceneDelegate {

@@ -11,8 +11,10 @@ class SimpleSpeechController: AlertBaseController {
     private let doneButton = UIButton()
     private let textView = UITextView()
     private let placeholderText = "..."
+    private let transcriber = SystemSpeechTranscriber()
     private var audioEngine: AVAudioEngine?
-    private var recognitionTask: SFSpeechRecognitionTask?
+    private var latestTranscript = ""
+    private var isStopping = false
 
     override init() {
         super.init()
@@ -60,13 +62,20 @@ class SimpleSpeechController: AlertBaseController {
     }
 
     @objc private func stopTranscriptButton() {
+        guard !isStopping else { return }
+        isStopping = true
         doneButton.isEnabled = false
         doneButton.setTitle(NSLocalizedString("Transcript Stopped", comment: ""), for: .normal)
-        stopTranscript()
-        var text = textView.text ?? ""
-        if text.hasSuffix(placeholderText) { text.removeLast(placeholderText.count) }
-        callback(text)
-        dismiss(animated: true)
+        stopAudioEngine()
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let finalized = await self.transcriber.finish()
+            var text = finalized.isEmpty ? (self.latestTranscript.isEmpty ? (self.textView.text ?? "") : self.latestTranscript) : finalized
+            if text.hasSuffix(self.placeholderText) { text.removeLast(self.placeholderText.count) }
+            self.callback(text)
+            self.dismiss(animated: true)
+        }
     }
 
     private func startTranscript() async {
@@ -76,14 +85,13 @@ class SimpleSpeechController: AlertBaseController {
             doneButton.setTitle(NSLocalizedString("Stop Transcript", comment: ""), for: .normal)
         } catch {
             onErrorCallback(error)
-            stopTranscript()
+            stopAudioEngine()
+            await transcriber.cancel()
             dismiss(animated: true)
         }
     }
 
-    private func stopTranscript() {
-        recognitionTask?.cancel()
-        recognitionTask = nil
+    private func stopAudioEngine() {
         if let engine = audioEngine {
             engine.stop()
             engine.inputNode.removeTap(onBus: 0)
@@ -97,33 +105,33 @@ class SimpleSpeechController: AlertBaseController {
     }
 
     private func startTranscriptSession() async throws -> Bool {
-        let speechStatus: SFSpeechRecognizerAuthorizationStatus = await withCheckedContinuation { continuation in
-            SFSpeechRecognizer.requestAuthorization { @Sendable status in continuation.resume(returning: status) }
+        guard await AVAudioApplication.requestRecordPermission() else {
+            throw speechError(NSLocalizedString("Microphone is not authorized.", comment: ""))
         }
-        guard speechStatus == .authorized else { throw speechError(NSLocalizedString("Speech recognizer is not authorized.", comment: "")) }
-        guard await AVAudioApplication.requestRecordPermission() else { throw speechError(NSLocalizedString("Microphone is not authorized.", comment: "")) }
         guard presentingViewController != nil, !isBeingDismissed else { return false }
 
-        let appLang = Bundle.main.preferredLocalizations.first ?? "en"
-        let preferred = appLang != "en" ? appLang : (Locale.preferredLanguages.first ?? "en")
         let audioSession = AVAudioSession.sharedInstance()
         try audioSession.setCategory(.record, mode: .measurement, options: .duckOthers)
         try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
 
-        let engine = AVAudioEngine()
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        request.shouldReportPartialResults = true
-        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: preferred.replacingOccurrences(of: "_", with: "-"))) else {
-            throw speechError(NSLocalizedString("Speech recognizer is not available.", comment: ""))
-        }
-        recognitionTask = recognizer.recognitionTask(with: request) { result, _ in
-            guard let result else { return }
-            self.textView.text = result.bestTranscription.formattedString
-            self.textView.doWithAnimation {
-                self.textView.contentOffset = CGPoint(x: 0, y: max(0, self.textView.contentSize.height - self.textView.bounds.height))
+        let locale = SystemSpeechTranscriber.preferredSpeechLocale()
+        try await transcriber.start(locale: locale) { [weak self] update in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let text = update.fullText
+                guard !text.isEmpty else { return }
+                self.latestTranscript = text
+                self.textView.text = text
+                self.textView.doWithAnimation {
+                    self.textView.contentOffset = CGPoint(x: 0, y: max(0, self.textView.contentSize.height - self.textView.bounds.height))
+                }
             }
         }
-        engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: engine.inputNode.outputFormat(forBus: 0)) { buffer, _ in request.append(buffer) }
+
+        let engine = AVAudioEngine()
+        engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: engine.inputNode.outputFormat(forBus: 0)) { [weak self] buffer, _ in
+            self?.transcriber.appendAudioBuffer(buffer)
+        }
         engine.prepare()
         try engine.start()
         audioEngine = engine

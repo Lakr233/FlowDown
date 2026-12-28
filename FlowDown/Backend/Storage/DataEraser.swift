@@ -441,6 +441,12 @@ final class DataEraser: @unchecked Sendable {
         if let appGroupLocks = DataMaintenance.appGroupSubscriptionLocksURL() {
             DataMaintenance.removeContents(of: appGroupLocks, notNewerThan: time)
         }
+        if let appGroupKeyboard = DataMaintenance.appGroupKeyboardURL() {
+            DataMaintenance.removeContents(of: appGroupKeyboard, notNewerThan: time)
+        }
+        if time == nil {
+            KeyboardPreferences.reset(in: DataMaintenance.appGroupKeyboardDefaults())
+        }
     }
 
     private func eraseSmallFilesOnQueue(_ run: Run, names: [String]) throws {

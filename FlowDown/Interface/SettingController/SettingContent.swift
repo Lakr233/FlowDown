@@ -125,6 +125,15 @@ extension SettingController.EntryPage {
         switch self {
         case .general:
             return [SettingController.SettingContent.GeneralController()]
+        case .keyboard:
+            #if !targetEnvironment(macCatalyst)
+                return [
+                    SettingController.SettingContent.GeneralController(),
+                    SettingController.SettingContent.KeyboardSettingsController(),
+                ]
+            #else
+                return [SettingController.SettingContent.GeneralController()]
+            #endif
         case .inference:
             return [SettingController.SettingContent.InferenceController()]
         case .modelManagement:

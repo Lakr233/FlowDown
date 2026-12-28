@@ -1,7 +1,9 @@
 import Foundation
 
 enum AppGroup {
-    private static let identifier = "group.wiki.qaq"
+    static let identifier = "group.wiki.qaq"
+
+    static var sharedDefaults: UserDefaults? { UserDefaults(suiteName: identifier) }
 
     private static func path(_ components: String...) -> URL? {
         guard let root = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: identifier)?.appendingPathComponent("FlowDown") else { return nil }
@@ -11,11 +13,16 @@ enum AppGroup {
     static var sharedCloudModelsURL: URL? { path("Models", "Cloud") }
     static var sharedSubscriptionAccountsURL: URL? { path("Models", "Subscriptions") }
     static var sharedSubscriptionLocksURL: URL? { path("Locks") }
+    static var sharedKeyboardDirectoryURL: URL? { path("Keyboard") }
+    static var sharedKeyboardRecoveryWAVURL: URL? { path("Keyboard", "recovery.wav") }
+    static var sharedKeyboardRecoveryTextURL: URL? { path("Keyboard", "recovery.txt") }
+    static var sharedKeyboardFallbackTranscriptURL: URL? { path("Keyboard", "fallback-transcript.json") }
     static var sharedAdditionalPromptURL: URL? { path("Prompts", "Additional.txt") }
     static var sharedPrivateCloudComputeEnabledURL: URL? { path("Models", "PrivateCloudComputeEnabled.txt") }
     static var sharedStructuredTranslationEnabledURL: URL? { path("Translation", "StructuredTranslationEnabled.txt") }
 
     static let subscriptionStateDidChangeNotification = "wiki.qaq.flowdown.subscription.stateDidChange"
+    static let keyboardSettingsDidChangeNotification = "wiki.qaq.flowdown.keyboard.settingsDidChange"
 
     static func ensureDirectoryExcludedFromBackup(_ url: URL) throws {
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
