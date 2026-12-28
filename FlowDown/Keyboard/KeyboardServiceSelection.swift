@@ -56,6 +56,9 @@ struct KeyboardRecordingTranscriber: Sendable {
         case .signedOut: .failure(.signInExpired)
         }
     }
+
+    @MainActor
+    func leavesOutLanguage() async -> Bool { await systemVoice.leavesOutLanguage(of: SystemSpeechLanguages.candidates) }
 }
 
 /// The eight languages of FlowDown, as targets of Translate. Follows the system languages.

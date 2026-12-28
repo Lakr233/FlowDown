@@ -95,6 +95,8 @@ enum KeyboardVisualState: Equatable, Sendable {
 enum KeyboardNotice: Equatable, Sendable {
     case nothingHeard
     case chooseModel
+    /// The text is in, but one of the languages was not listened for.
+    case speechNotAllowed
     case editFailed(KeyboardTextAction, KeyboardServiceFailure)
 }
 
@@ -144,6 +146,7 @@ struct KeyboardViewSnapshot: Equatable, Sendable {
             case .none: nil
             case .nothingHeard: String(localized: "Nothing was heard. Tap to try again.")
             case .chooseModel: String(localized: "Choose a model for text actions. Tap to open Settings.")
+            case .speechNotAllowed: Self.message(for: .speechNotAllowed)
             case .editFailed(_, .offline): Self.message(for: .offline)
             case .editFailed(_, .signInExpired): Self.message(for: .signInExpired)
             case .editFailed(_, .usageLimit): Self.message(for: .usageLimit)

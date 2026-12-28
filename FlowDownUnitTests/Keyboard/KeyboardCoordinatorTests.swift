@@ -531,6 +531,142 @@ struct KeyboardCoordinatorTests {
         #expect(keyboard.textActions.texts.isEmpty)
     }
 
+    // MARK: - A language that is left out
+
+    @Test
+    func `A language that is left out is said once, after the text went in`() async {
+        let keyboard = Keyboard()
+        defer { keyboard.close() }
+        let latch = AsyncLatch()
+        keyboard.systemVoice.leavesOutLanguage = true
+        keyboard.systemVoice.leftOutLatch = latch
+        keyboard.systemVoice.answers = [.success("Hello"), .success(" again")]
+        keyboard.speak()
+        #expect(await waitUntil { keyboard.systemVoice.leftOutCount == 1 })
+        // The text does not wait for the answer.
+        #expect(keyboard.proxy.buffer == "Hello")
+        #expect(keyboard.state == .ready)
+        #expect(keyboard.notice == nil)
+        #expect(!KeyboardPreferences.hasShownSpeechHint(in: keyboard.defaults))
+
+        latch.signal()
+        #expect(await waitUntil { keyboard.notice == .speechNotAllowed })
+        #expect(KeyboardPreferences.hasShownSpeechHint(in: keyboard.defaults))
+        #expect(keyboard.proxy.buffer == "Hello")
+        #expect(keyboard.coordinator.stateMachine.snapshot.showsTextActions)
+
+        // Holding records at once, and the hint is gone for good.
+        keyboard.view.callbacks.onPress()
+        #expect(keyboard.state == .recording)
+        #expect(keyboard.notice == nil)
+        keyboard.microphone.hear(seconds: 1)
+        keyboard.view.callbacks.onRelease(true)
+        #expect(await waitUntil { keyboard.proxy.buffer == "Hello again" })
+        await keyboard.settle()
+        #expect(keyboard.notice == nil)
+        #expect(keyboard.systemVoice.leftOutCount == 1)
+        #expect(keyboard.surroundings.openedLinks.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func `A tap on the hint opens the keyboard settings`(isVoiceOver: Bool) async {
+        let keyboard = Keyboard()
+        defer { keyboard.close() }
+        keyboard.systemVoice.leavesOutLanguage = true
+        keyboard.systemVoice.answers = [.success("Hello")]
+        keyboard.speak()
+        #expect(await waitUntil { keyboard.notice == .speechNotAllowed })
+        if isVoiceOver { keyboard.view.callbacks.onActivate() } else { keyboard.tap() }
+        #expect(keyboard.surroundings.openedLinks == ["flowdown://settings/keyboard"])
+        #expect(keyboard.state == .ready)
+        #expect(!keyboard.hasRecording)
+        #expect(keyboard.proxy.buffer == "Hello")
+    }
+
+    @Test
+    func `The next recording does not wait for the hint, which comes after the next text`() async {
+        let keyboard = Keyboard()
+        defer { keyboard.close() }
+        let latch = AsyncLatch()
+        keyboard.systemVoice.leavesOutLanguage = true
+        keyboard.systemVoice.leftOutLatch = latch
+        keyboard.systemVoice.answers = [.success("Hello"), .success(" again")]
+        keyboard.speak()
+        #expect(await waitUntil { keyboard.systemVoice.leftOutCount == 1 })
+        keyboard.tap()
+        #expect(keyboard.state == .recording)
+        latch.signal()
+        await keyboard.settle()
+        #expect(keyboard.state == .recording)
+        #expect(keyboard.notice == nil)
+        #expect(!KeyboardPreferences.hasShownSpeechHint(in: keyboard.defaults))
+
+        keyboard.microphone.hear(seconds: 1)
+        keyboard.tap()
+        #expect(await waitUntil { keyboard.notice == .speechNotAllowed })
+        #expect(keyboard.proxy.buffer == "Hello again")
+        #expect(KeyboardPreferences.hasShownSpeechHint(in: keyboard.defaults))
+    }
+
+    @Test
+    func `A keyboard that disappears before the hint says it another time`() async {
+        let keyboard = Keyboard()
+        defer { keyboard.close() }
+        let latch = AsyncLatch()
+        keyboard.systemVoice.leavesOutLanguage = true
+        keyboard.systemVoice.leftOutLatch = latch
+        keyboard.systemVoice.answers = [.success("Hello")]
+        keyboard.speak()
+        #expect(await waitUntil { keyboard.systemVoice.leftOutCount == 1 })
+        keyboard.coordinator.disappear()
+        latch.signal()
+        await keyboard.settle()
+        #expect(keyboard.notice == nil)
+        #expect(!KeyboardPreferences.hasShownSpeechHint(in: keyboard.defaults))
+    }
+
+    @Test
+    func `Without a language that is left out there is no hint`() async {
+        let keyboard = Keyboard()
+        defer { keyboard.close() }
+        keyboard.systemVoice.answers = [.success("Hello")]
+        keyboard.speak()
+        #expect(await waitUntil { keyboard.systemVoice.leftOutCount == 1 })
+        await keyboard.settle()
+        #expect(keyboard.proxy.buffer == "Hello")
+        #expect(keyboard.notice == nil)
+        #expect(!KeyboardPreferences.hasShownSpeechHint(in: keyboard.defaults))
+    }
+
+    @Test(arguments: [KeyboardServiceFailure.failed, .speechNotAllowed, .nothingHeard])
+    func `A failed transcription has its own message instead of the hint`(failure: KeyboardServiceFailure) async {
+        let keyboard = Keyboard()
+        defer { keyboard.close() }
+        keyboard.systemVoice.leavesOutLanguage = true
+        keyboard.systemVoice.answers = [.failure(failure)]
+        keyboard.speak()
+        #expect(await keyboard.reaches(failure == .nothingHeard ? .ready : .retry(failure)))
+        await keyboard.settle()
+        #expect(keyboard.notice == (failure == .nothingHeard ? .nothingHeard : nil))
+        #expect(keyboard.systemVoice.leftOutCount == 0)
+        #expect(!KeyboardPreferences.hasShownSpeechHint(in: keyboard.defaults))
+    }
+
+    @Test
+    func `Another service gives no hint about System Voice`() async {
+        let keyboard = Keyboard()
+        defer { keyboard.close() }
+        keyboard.choose(.openRouter, agreeingTo: [.speech])
+        keyboard.systemVoice.leavesOutLanguage = true
+        keyboard.service.answers = [.success("Hello")]
+        keyboard.speak()
+        #expect(await waitUntil { keyboard.proxy.buffer == "Hello" })
+        await keyboard.settle()
+        #expect(keyboard.notice == nil)
+        #expect(keyboard.systemVoice.leftOutCount == 0)
+        #expect(!KeyboardPreferences.hasShownSpeechHint(in: keyboard.defaults))
+    }
+
     // MARK: - Tidy and Translate
 
     @Test

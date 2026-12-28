@@ -484,6 +484,19 @@ struct KeyboardSpeechLanguageTests {
         #expect(candidates.map(\.identifier) == heard)
     }
 
+    @Test(arguments: [
+        (SFSpeechRecognizerAuthorizationStatus.notDetermined, true, true),
+        (.notDetermined, false, false),
+        (.authorized, true, false),
+        (.denied, true, false),
+        (.restricted, true, false),
+    ])
+    func `A language is left out only while nobody was asked about speech recognition`(
+        status: SFSpeechRecognizerAuthorizationStatus, isMissing: Bool, isLeftOut: Bool,
+    ) async {
+        #expect(await SystemSpeechFileTranscriber.leavesOutLanguage(status) { isMissing } == isLeftOut)
+    }
+
     private func spoken(_ text: String, _ confidence: Double...) -> SpokenText {
         var spoken = SpokenText()
         spoken.text = text

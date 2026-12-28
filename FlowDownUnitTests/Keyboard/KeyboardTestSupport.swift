@@ -121,6 +121,9 @@ final class FakeKeyboardService: KeyboardSystemTranscribing, KeyboardTranscribin
     private struct State {
         var answers: [Answer] = []
         var latch: AsyncLatch?
+        var leavesOutLanguage = false
+        var leftOutLatch: AsyncLatch?
+        var leftOutCount = 0
         var recordings: [Data?] = []
         var texts: [String] = []
         var accounts: [KeyboardSubscriptionAccount] = []
@@ -139,6 +142,20 @@ final class FakeKeyboardService: KeyboardSystemTranscribing, KeyboardTranscribin
         set { state.withLock { $0.latch = newValue } }
     }
 
+    /// Whether System Voice has to leave out a language, which it says after `leftOutLatch` opens.
+    var leavesOutLanguage: Bool {
+        get { state.withLock { $0.leavesOutLanguage } }
+        set { state.withLock { $0.leavesOutLanguage = newValue } }
+    }
+
+    var leftOutLatch: AsyncLatch? {
+        get { state.withLock { $0.leftOutLatch } }
+        set { state.withLock { $0.leftOutLatch = newValue } }
+    }
+
+    /// How often it was asked for that.
+    var leftOutCount: Int { state.withLock { $0.leftOutCount } }
+
     /// The content of the file at each request.
     var recordings: [Data?] { state.withLock { $0.recordings } }
     var texts: [String] { state.withLock { $0.texts } }
@@ -146,6 +163,12 @@ final class FakeKeyboardService: KeyboardSystemTranscribing, KeyboardTranscribin
     var answeredCount: Int { state.withLock { $0.answeredCount } }
 
     func prepare(_: [Locale]) async {}
+
+    func leavesOutLanguage(of _: [Locale]) async -> Bool {
+        state.withLock { $0.leftOutCount += 1 }
+        await leftOutLatch?.wait()
+        return leavesOutLanguage
+    }
 
     func transcribe(_ recording: URL, in _: [Locale]) async -> Answer {
         state.withLock { $0.recordings.append(try? Data(contentsOf: recording)) }

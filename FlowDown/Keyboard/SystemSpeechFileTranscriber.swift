@@ -82,6 +82,8 @@ enum SpeechOutcome: Equatable, Sendable {
 protocol KeyboardSystemTranscribing: Sendable {
     func prepare(_ locales: [Locale]) async
     func transcribe(_ recording: URL, in locales: [Locale]) async -> Result<String, KeyboardServiceFailure>
+    /// Whether one of them is not heard only because nobody was asked about speech recognition yet.
+    func leavesOutLanguage(of locales: [Locale]) async -> Bool
 }
 
 /// System Voice of the keyboard: hears the finished recording once per language and keeps the surer result.
@@ -101,6 +103,15 @@ struct SystemSpeechFileTranscriber: KeyboardSystemTranscribing {
     static func needsPermission(for locales: [Locale]) async -> Bool {
         guard #available(iOS 26.0, macCatalyst 26.0, *) else { return true }
         return await ModernSpeechFileRecognizer.modules(for: locales, installedOnly: true).count < locales.count
+    }
+
+    func leavesOutLanguage(of locales: [Locale]) async -> Bool {
+        await Self.leavesOutLanguage(SFSpeechRecognizer.authorizationStatus()) { await Self.needsPermission(for: locales) }
+    }
+
+    static func leavesOutLanguage(_ status: SFSpeechRecognizerAuthorizationStatus, needsPermission: () async -> Bool) async -> Bool {
+        guard status == .notDetermined else { return false }
+        return await needsPermission()
     }
 
     func transcribe(_ recording: URL, in locales: [Locale]) async -> Result<String, KeyboardServiceFailure> {

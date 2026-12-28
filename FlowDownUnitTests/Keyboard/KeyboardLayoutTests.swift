@@ -12,11 +12,11 @@ struct KeyboardLayoutTests {
     private static let snapshots: [KeyboardViewSnapshot] = {
         let states: [KeyboardVisualState] = [
             .ready, .recording, .transcribing, .editing(.tidy), .editing(.translate),
-            .retry(.offline), .retry(.timedOut), .retry(.signInExpired), .retry(.usageLimit), .retry(.nothingHeard), .retry(.failed),
+            .retry(.offline), .retry(.timedOut), .retry(.signInExpired), .retry(.usageLimit), .retry(.nothingHeard), .retry(.speechNotAllowed), .retry(.failed),
             .unfinished, .transcript, .noFullAccess, .unavailable,
         ]
         let notices: [KeyboardNotice?] = [
-            nil, .nothingHeard, .chooseModel,
+            nil, .nothingHeard, .chooseModel, .speechNotAllowed,
             .editFailed(.tidy, .offline), .editFailed(.tidy, .signInExpired), .editFailed(.translate, .usageLimit), .editFailed(.tidy, .failed),
         ]
         return states.map { KeyboardViewSnapshot(state: $0, recordingSeconds: 75, audioLevel: 1) }
@@ -35,6 +35,7 @@ struct KeyboardLayoutTests {
         "The text could not be processed.",
         "Choose a model for text actions. Tap to open Settings.",
         "Allow Full Access to speak. Tap to open Settings.",
+        "Allow Speech Recognition to speak. Tap to open Settings.",
         "Recording is unavailable here. Tap to record in FlowDown.",
     ]
 
