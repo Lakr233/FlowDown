@@ -100,7 +100,8 @@ enum KeyboardPreferences {
         guard let defaults, let former = defaults.string(forKey: formerAccountIDKey), !former.isEmpty,
               let account = accounts.first(where: { $0.id.caseInsensitiveCompare(former) == .orderedSame })
         else { return }
-        if account.provider.canTranscribe { defaults.set(account.id, forKey: transcriptionAccountIDKey) }
+        // ChatGPT was chosen for its text then.
+        if account.provider.canTranscribe, account.provider != .chatGPT { defaults.set(account.id, forKey: transcriptionAccountIDKey) }
         defaults.set(account.id, forKey: textActionAccountIDKey)
         defaults.removeObject(forKey: formerAccountIDKey)
         defaults.removeObject(forKey: formerConsentKey)

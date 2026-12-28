@@ -206,6 +206,16 @@ struct KWWKSubscriptionAPIProvider: APIProvider, APIProviderSessionLifecycle {
         }
 
         switch provider {
+        case .chatGPT:
+            let delegate = ProviderVariants.chatgptCodex(
+                client: ChatGPTHTTPClient(inner: httpClient),
+                webSocketClient: nil,
+                originator: ChatGPTHTTPClient.originator,
+            )
+            let headers = KWWKSubscriptionCatalog.chatGPTAccountID(from: credentials).map { ["chatgpt-account-id": $0] }
+            stamped.resolvedAuth = ResolvedProviderAuth(token: credentials.access, scheme: .bearer, headers: headers ?? [:])
+            return (delegate, routedModel, stamped)
+
         case .claude:
             let delegate = ProviderVariants.anthropicOAuth(accessToken: nil, client: httpClient)
             stamped.resolvedAuth = ResolvedProviderAuth(token: credentials.access, scheme: .bearer)
@@ -329,7 +339,7 @@ struct KWWKSubscriptionAPIProvider: APIProvider, APIProviderSessionLifecycle {
             stamped.resolvedAuth = ResolvedProviderAuth(token: credentials.access, scheme: .bearer)
             return (delegate, routedModel, stamped)
 
-        case .chatGPT, .openRouter, .openCodeGo:
+        case .openRouter, .openCodeGo:
             let delegate = OpenAICompletionsProvider(client: httpClient)
             stamped.resolvedAuth = ResolvedProviderAuth(token: credentials.access, scheme: .bearer)
             return (delegate, routedModel, stamped)
@@ -398,7 +408,9 @@ struct KWWKSubscriptionAPIProvider: APIProvider, APIProviderSessionLifecycle {
             param: nil,
             isErrorObject: message != nil,
         )
-        let subError = SubscriptionRequestFailure.error(status: status, details: details, provider: provider)
+        let subError = provider == .chatGPT
+            ? SubscriptionRequestFailure.codexError(status: status, details: details)
+            : SubscriptionRequestFailure.error(status: status, details: details, provider: provider)
         return SubscriptionRequestFailure.failure(
             subError,
             status: status,

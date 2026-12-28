@@ -40,9 +40,7 @@ extension ModelManager {
               let provider = SubscriptionProvider(rawValue: account.provider),
               provider.isKWWKNative
         else { return nil }
-        if provider == .kimiCode, subscriptionTokens?.hasKWWKCredentials(for: account.objectId) != true {
-            return nil
-        }
+        guard subscriptionTokens?.usesKWWK(for: account.objectId, provider: provider) ?? (provider != .kimiCode) else { return nil }
         let region = account.account.region.flatMap(SubscriptionRegion.init(rawValue:))
         return (account, provider, parsed.modelIdentifier, region)
     }

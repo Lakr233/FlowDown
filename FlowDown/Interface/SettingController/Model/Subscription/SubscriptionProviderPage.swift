@@ -78,8 +78,8 @@ private extension SubscriptionProviderPage {
             .init(icon: "key", title: "Sign-In Stays on This Device", description: "If iCloud Sync is on, your account name and model choices appear on your other devices, where you sign in again."),
         ],
         signInButton: .branded("Continue with ChatGPT"),
-        manageUsageDescription: "View your usage or adjust FlowDown's limit in \(chatGPTName) settings.",
-        modelsFooter: "Models you turn off don't appear in the model menu. The model list comes from \(chatGPTName) and updates automatically.",
+        manageUsageDescription: "View your usage or manage your subscription in \(chatGPTName) settings.",
+        modelsFooter: "Models you turn off don't appear in the model menu.",
         signOutRowDescription: "Sign out on this device. The account and its models are kept.",
         signOutConfirmMessage: "You'll need to sign in again to use these models on this device.",
     )

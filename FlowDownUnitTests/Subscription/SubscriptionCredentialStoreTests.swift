@@ -54,10 +54,9 @@ struct SubscriptionCredentialStoreTests {
     @Test
     func openAIsAddresses() {
         let endpoints = ChatGPTOAuthClient.Endpoints()
-        #expect(endpoints.issuer == "https://auth.openai.com" && endpoints.resource == "https://api.openai.com/v1")
-        #expect([endpoints.authorize, endpoints.token, endpoints.revoke, endpoints.keys, endpoints.models].map(\.absoluteString) == [
-            "https://auth.openai.com/api/accounts/authorize", "https://auth.openai.com/api/accounts/oauth/token",
-            "https://auth.openai.com/api/accounts/oauth/revoke", "https://auth.openai.com/.well-known/jwks.json", "https://api.openai.com/v1/models",
+        #expect(endpoints.resource == "https://api.openai.com/v1")
+        #expect([endpoints.token, endpoints.revoke, endpoints.revokeCodex].map(\.absoluteString) == [
+            "https://auth.openai.com/api/accounts/oauth/token", "https://auth.openai.com/api/accounts/oauth/revoke", "https://auth.openai.com/oauth/revoke",
         ])
     }
 }

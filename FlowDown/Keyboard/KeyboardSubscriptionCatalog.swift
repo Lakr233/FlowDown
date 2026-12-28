@@ -41,7 +41,7 @@ enum KeyboardSubscriptionProvider: String, CaseIterable, Sendable {
 
     /// Has an API that turns a recording into text with the same sign-in.
     var canTranscribe: Bool {
-        self == .openRouter || self == .googleAIUltra
+        self == .chatGPT || self == .openRouter || self == .googleAIUltra
     }
 
     var isRefreshingOAuth: Bool {
@@ -70,6 +70,8 @@ struct KeyboardSubscriptionAccount: Equatable, Identifiable, Sendable {
     let accountLabel: String
     let region: String?
     let models: [ManagedModelFile.Model]
+    /// Good for text, not for recordings: `SubscriptionCredential.isFormerChatGPTSignIn`.
+    var isFormerChatGPTSignIn = false
 
     var id: String { accountID }
 }
@@ -93,6 +95,7 @@ enum KeyboardSubscriptionScanner {
 
         var eligible: [(file: ManagedModelFile, provider: KeyboardSubscriptionProvider)] = []
         var hasLockedCredentials = false
+        var formerSignIns: Set<String> = []
 
         for file in allFiles {
             guard let provider = KeyboardSubscriptionProvider(rawValue: file.provider) else { continue }
@@ -101,6 +104,7 @@ enum KeyboardSubscriptionScanner {
                       credential.tokens != nil
                 else { continue }
                 eligible.append((file, provider))
+                if credential.isFormerChatGPTSignIn { formerSignIns.insert(file.objectId) }
             } catch KeyboardCredentialError.deviceLocked {
                 hasLockedCredentials = true
             } catch {
@@ -108,10 +112,16 @@ enum KeyboardSubscriptionScanner {
             }
         }
 
-        return KeyboardSubscriptionScanResult(accounts: accounts(for: eligible), hasLockedCredentials: hasLockedCredentials)
+        return KeyboardSubscriptionScanResult(
+            accounts: accounts(for: eligible) { formerSignIns.contains($0) },
+            hasLockedCredentials: hasLockedCredentials,
+        )
     }
 
-    static func accounts(for signedIn: [(file: ManagedModelFile, provider: KeyboardSubscriptionProvider)]) -> [KeyboardSubscriptionAccount] {
+    static func accounts(
+        for signedIn: [(file: ManagedModelFile, provider: KeyboardSubscriptionProvider)],
+        isFormerChatGPTSignIn: (String) -> Bool = { _ in false },
+    ) -> [KeyboardSubscriptionAccount] {
         let files = signedIn.map(\.file)
         return signedIn.map { item in
             KeyboardSubscriptionAccount(
@@ -121,6 +131,7 @@ enum KeyboardSubscriptionScanner {
                 accountLabel: accountSubtitle(for: item.file, provider: item.provider),
                 region: item.file.account.region,
                 models: item.file.models,
+                isFormerChatGPTSignIn: isFormerChatGPTSignIn(item.file.objectId),
             )
         }
     }
@@ -267,11 +278,12 @@ enum KeyboardModelRouter {
             )
 
         case .chatGPT:
+            let codexModels = hasKWWKCredentials ? ["gpt-6-luna", "gpt-5.6-luna"] : []
             let modelID = pickPreferredModel(
                 in: candidateModels,
-                exactPriority: ["gpt-5.4-nano", "gpt-5.4-mini", "gpt-5-nano", "gpt-5-mini", "gpt-4.1-nano", "gpt-4.1-mini", "gpt-4o-mini"],
+                exactPriority: codexModels + ["gpt-5.4-nano", "gpt-5.4-mini", "gpt-5-nano", "gpt-5-mini", "gpt-4.1-nano", "gpt-4.1-mini", "gpt-4o-mini"],
                 substringPriority: ["nano", "mini"],
-                fallback: candidateModels.first?.identifier ?? "gpt-5-mini",
+                fallback: candidateModels.first?.identifier ?? codexModels.first ?? "gpt-5-mini",
             )
             return KeyboardExecutionPlan(
                 provider: .chatGPT,

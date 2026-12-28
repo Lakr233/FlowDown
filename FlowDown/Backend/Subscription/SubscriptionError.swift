@@ -71,8 +71,6 @@ enum SubscriptionError: Error, LocalizedError, Equatable {
             String(localized: "Your \(provider.title) plan can't be used in FlowDown. Your plan, workspace, or region may not support it.")
         case let .usageLimitReached(provider):
             switch provider {
-            case .chatGPT:
-                String(localized: "Usage limit reached") + "\n" + String(localized: "Review your plan or this app's limit in \(provider.title) settings.")
             case .kimiCode:
                 String(localized: "Usage limit reached") + "\n" + String(localized: "Review your usage or add quota in the Kimi Code Console.")
             case .openCodeGo, .openCodeZen:

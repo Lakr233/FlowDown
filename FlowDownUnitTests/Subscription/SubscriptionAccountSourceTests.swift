@@ -38,6 +38,23 @@ struct SubscriptionAccountSourceTests {
             try await source.signIn(to: .chatGPT, accountID: accountID)
         }
 
+        /// Signed in with nothing but these models.
+        func signIn(having names: [String]) async throws -> String {
+            let id = try await signIn().accountID
+            files.edit(id: id) { $0.models = SubscriptionAccountSourceTests.models(names) }
+            return id
+        }
+
+        /// Somebody who signed in before `kwwk` did it.
+        func formerAccount(email: String = "a+b@example.com", models: [ManagedModelFile.Model] = []) async throws -> String {
+            var file = Accounts.file(email: email)
+            (file.account.subject, file.account.clientID, file.models) = ("user-1", "oaiapp_1", models)
+            try await ConvTest.runOffMain { [file, area] in try SmallFileStore.save(file, in: area) }
+            await SmallFilesCoordinator.shared.reloadNow()
+            try sessions.adopt(server.formerCredential(), for: file.objectId)
+            return file.objectId
+        }
+
         func person(_ body: @escaping ChatGPTTestBrowser.Person) { browser.use(body) }
 
         func expectSoon(_ what: Comment, sourceLocation: SourceLocation = #_sourceLocation, _ condition: @MainActor () -> Bool) async {
@@ -70,8 +87,13 @@ struct SubscriptionAccountSourceTests {
                 ID.defaultModelForConversation = ""
                 let server = ChatGPTTestServer(), credentials = SubscriptionCredentialMemoryStore()
                 let browser = ChatGPTTestBrowser { page in try await ChatGPTTestBrowser.visit(server.allow(page)) }
-                let sessions = SubscriptionSessions(store: credentials, client: server.client, signOutLimit: signOutLimit, revocationPauses: [.zero, .zero])
-                let signIn = SubscriptionSignIn(sessions: sessions, presenter: browser, timeLimit: .seconds(30), notifications: NotificationCenter())
+                let sessions = SubscriptionSessions(
+                    store: credentials, client: server.client, kwwkHTTPClient: server.kwwkClient, kwwkRefreshHTTPClient: server.kwwkClient,
+                    signOutLimit: signOutLimit, revocationPauses: [.zero, .zero],
+                )
+                let signIn = SubscriptionSignIn(
+                    sessions: sessions, presenter: browser, timeLimit: .seconds(30), notifications: NotificationCenter(), kwwkLogin: server.login,
+                )
                 let source = SubscriptionAccountSource(sessions: sessions, signIn: signIn, defaults: defaults)
                 source.connect(to: manager)
                 let area = try await device.launch()
@@ -82,12 +104,17 @@ struct SubscriptionAccountSourceTests {
         }
     }
 
-    nonisolated static func model(_ accountID: String, _ name: String = "gpt-6.2-sol") -> String { SubscriptionModelID(accountID: accountID, modelIdentifier: name).id }
+    nonisolated static func model(_ accountID: String, _ name: String = "gpt-6.1-sol") -> String { SubscriptionModelID(accountID: accountID, modelIdentifier: name).id }
+
+    nonisolated static func models(_ names: [String]) -> [ManagedModelFile.Model] {
+        names.map { .init(identifier: $0, name: $0.uppercased(), capabilities: $0 == "text" ? [.tool, .developerRole] : [.visual, .tool, .developerRole], contextLength: nil) }
+    }
 
     // MARK: Signing In
 
     @Test(.timeLimit(.minutes(1)))
     func `the first sign-in adds the account with its models and chooses the first one`() async throws {
+        let catalogCount = KWWKSubscriptionCatalog.bundledModels(for: .chatGPT, storeID: "openai-codex").count
         try await Self.with("first") { desk in
             var states: [[SubscriptionAccountInfo.State]] = []
             let following = desk.source.accounts.sink { states.append($0.map(\.state)) }
@@ -98,9 +125,9 @@ struct SubscriptionAccountSourceTests {
             #expect(result == .init(accountID: account.id, isFirst: true) && desk.source.accounts.value.count == 1)
             #expect(account.email == "a+b@example.com" && account.provider == .chatGPT && account.state == .signedIn && account.problem == nil)
             let model = Self.model(account.id)
-            #expect(account.models == [.init(id: model, name: "GPT-6.2 Sol", capabilities: [.visual, .tool, .developerRole])])
+            #expect(account.models.count == catalogCount && account.models.first == .init(id: model, name: "GPT-6.1 Sol", capabilities: [.visual, .tool, .developerRole]))
             #expect(ID.defaultModelForConversation == model && ID.availableDefaultModel == model)
-            #expect(ModelManager.shared.cloudModel(identifier: model)?.modelDisplayName == "GPT-6.2 Sol")
+            #expect(ModelManager.shared.cloudModel(identifier: model)?.modelDisplayName == "GPT-6.1 Sol")
             #expect(ModelManager.shared.subscriptionProblem(forModel: model) == nil)
             #expect(desk.signedInIDs == [account.id.lowercased()])
             #expect(states.first == [] && states.last == [.signedIn])
@@ -108,7 +135,7 @@ struct SubscriptionAccountSourceTests {
             await desk.files.waitForPendingWrites()
             let bytes = try Data(contentsOf: Accounts.url(account.id, in: desk.area))
             let file = try ManagedModelFile.decode(from: bytes)
-            #expect(file.account == .init(subject: "user-1", email: "a+b@example.com", clientID: "oaiapp_1") && file.models.map(\.identifier) == ["gpt-6.2-sol"])
+            #expect(file.account == .init(subject: "workspace-1:user-1", email: "a+b@example.com", clientID: "") && file.models.count == catalogCount)
             for secret in ["access-secret", "refresh-secret", "code-secret"] { #expect(!String(decoding: bytes, as: UTF8.self).contains(secret)) }
         }
     }
@@ -119,25 +146,18 @@ struct SubscriptionAccountSourceTests {
             let first = try await desk.signIn()
             desk.source.setModel(Self.model(first.accountID), isOn: false, accountID: first.accountID)
             ID.defaultModelForConversation = PrivateCloudComputeCenter.modelIdentifier
-            desk.server.update {
-                $0.issuedClientID = "oaiapp_2"
-                $0.email = "new@example.com"
-                $0.models = ["models": [["slug": "gpt-6.2-sol", "display_name": "Sol", "visibility": "list"], ["slug": "gpt-6.2-mini", "display_name": "Mini", "visibility": "list"]]]
-            }
+            desk.server.update { $0.email = "A+B@example.com" }
             let second = try await desk.signIn()
             #expect(second == .init(accountID: first.accountID, isFirst: false))
             let account = try #require(desk.source.account(first.accountID))
-            #expect(desk.source.accounts.value.count == 1 && account.email == "new@example.com")
-            #expect(account.models.map(\.name) == ["Sol", "Mini"] && account.models.map(\.isOn) == [false, true], "the switches stay as they were")
-            #expect(desk.files.account(id: first.accountID)?.account.clientID == "oaiapp_2")
-            #expect(try desk.credentials.credential(for: first.accountID)?.clientID == "oaiapp_2")
+            #expect(desk.source.accounts.value.count == 1 && account.email == "A+B@example.com")
+            #expect(account.models.filter { !$0.isOn }.map(\.id) == [Self.model(first.accountID)], "the switches stay as they were")
             #expect(ID.defaultModelForConversation == PrivateCloudComputeCenter.modelIdentifier)
 
-            desk.server.update { ($0.subject, $0.email) = ("user-2", nil) }
+            desk.server.update { ($0.subject, $0.email) = ("user-2", "b@example.com") }
             let other = try await desk.signIn()
             #expect(other.accountID != first.accountID && !other.isFirst)
             #expect(Set(desk.source.accounts.value.map(\.id)) == [first.accountID, other.accountID] && desk.signedInIDs.count == 2)
-            #expect(desk.source.account(other.accountID)?.listDescription == String(localized: "\(2) models"), "nothing stands for the missing address")
         }
     }
 
@@ -146,7 +166,7 @@ struct SubscriptionAccountSourceTests {
         try await Self.with("elsewhere") { desk in
             var file = Accounts.file(email: "a+b@example.com")
             file.account.subject = "user-1"
-            file.models.append(.init(identifier: "gpt-6.2-sol", name: "Old Name", capabilities: [.tool], contextLength: nil, isEnabled: false))
+            file.models.append(.init(identifier: "gpt-6.1-sol", name: "Old Name", capabilities: [.tool], contextLength: nil, isEnabled: false))
             try await ConvTest.runOffMain { [file, area = desk.area] in try SmallFileStore.save(file, in: area) }
             await SmallFilesCoordinator.shared.reloadNow()
             let account = try #require(desk.source.account(file.objectId))
@@ -156,10 +176,11 @@ struct SubscriptionAccountSourceTests {
 
             let result = try await desk.signIn(file.objectId)
             #expect(result == .init(accountID: file.objectId, isFirst: true), "the first one on this device")
-            #expect(desk.server.read { $0.authorizeQueries.last?["client_id"] } == file.account.clientID)
             #expect(desk.source.account(file.objectId)?.state == .signedIn && desk.source.accounts.value.count == 1)
-            #expect(desk.source.account(file.objectId)?.models.map(\.name) == ["GPT-6.2 Sol"] && desk.source.account(file.objectId)?.models[0].isOn == false)
-            #expect(ID.defaultModelForConversation == "", "a model that is off is not chosen")
+            #expect(desk.files.account(id: file.objectId)?.account == file.account, "a device that still has a former sign-in needs them")
+            let models = desk.source.account(file.objectId)?.models ?? []
+            #expect(models.first == .init(id: Self.model(file.objectId), name: "GPT-6.1 Sol", capabilities: [.visual, .tool, .developerRole], isOn: false))
+            #expect(models.count > 1 && ID.defaultModelForConversation == models[1].id, "a model that is off is not chosen")
 
             // "Add Model" leads to the same one.
             let signedIn = try await desk.signIn()
@@ -181,7 +202,7 @@ struct SubscriptionAccountSourceTests {
             await #expect(throws: SubscriptionError.cancelled) { try await leaving.value }
 
             desk.person { [server = desk.server] page in try await ChatGPTTestBrowser.visit(server.deny(page)) }
-            await #expect(throws: SubscriptionError.notAllowed(.chatGPT)) { try await desk.signIn() }
+            await #expect(throws: SubscriptionError.cancelled) { try await desk.signIn() }
             await desk.expectNothing()
             #expect(desk.files.removedIDs.isEmpty)
 
@@ -215,24 +236,44 @@ struct SubscriptionAccountSourceTests {
         }
     }
 
+    /// Each device signs in for itself. One that has not yet done so must not bring the former list back, and is not
+    /// signed out by the others.
     @Test(.timeLimit(.minutes(1)))
-    func `without a model list one is signed in anyway, and the list that comes later chooses the default model`() async throws {
-        try await Self.with("no-list") { desk in
-            let models = desk.server.read { $0.models }
-            desk.server.update { $0.models = ["detail": "try later"] }
-            let id = try await desk.signIn().accountID
-            #expect(desk.source.account(id)?.state == .signedIn && desk.source.account(id)?.models == [])
-            #expect(ID.defaultModelForConversation == "" && desk.source.account(id)?.listDescription.contains("0") == true)
-            await #expect(throws: (any Error).self) { try await desk.source.refreshModels(of: id) }
-
-            desk.server.update { $0.models = models }
+    func `a device with a former sign-in goes on when another one has a new sign-in`() async throws {
+        try await Self.with("two-devices") { desk in
+            let server = desk.server, id = try await desk.formerAccount(models: Self.models(["old"]))
+            let shared = try #require(desk.files.account(id: id)), mine = try desk.credentials.credential(for: id)
             try await desk.source.refreshModels(of: id)
-            #expect(desk.source.account(id)?.models.map(\.name) == ["GPT-6.2 Sol"] && ID.defaultModelForConversation == Self.model(id))
+            #expect(desk.source.account(id)?.models.map(\.name) == ["OLD"])
 
-            // Taking the choice back is a choice.
-            ID.defaultModelForConversation = ""
+            let theirs = server.formerCredential(clientID: "oaiapp_2"), store = SubscriptionCredentialMemoryStore()
+            let other = SubscriptionSessions(
+                store: store, client: server.client, kwwkHTTPClient: server.kwwkClient, kwwkRefreshHTTPClient: server.kwwkClient, revocationPauses: [],
+            )
+            try other.adopt(theirs, for: id)
+            let signIn = SubscriptionSignIn(
+                sessions: other, presenter: desk.browser, timeLimit: .seconds(30), notifications: NotificationCenter(), kwwkLogin: server.login,
+            )
+            let outcome = try await signIn.signIn(.again(accountID: id, account: shared.account))
+            await desk.expectSoon("the other device's former sign-in is ended") { server.read { !$0.revocations.isEmpty } }
+            #expect(server.read { $0.revocations.map { $0["token"] } } == [theirs.tokens?.refresh], "and only that one")
+
+            // Its list arrives here.
+            var file = shared
+            file.models = try outcome.models.get()
+            (file.modified, file.modifiedMs) = (.now.addingTimeInterval(60), Int64(Date.now.timeIntervalSince1970 * 1000) + 60000)
+            try await ConvTest.runOffMain { [file, area = desk.area] in try SmallFileStore.save(file, in: area) }
+            await SmallFilesCoordinator.shared.reloadNow()
+            try #require(desk.files.account(id: id)?.models == file.models)
             try await desk.source.refreshModels(of: id)
-            #expect(ID.defaultModelForConversation == "")
+            await desk.files.waitForPendingWrites()
+            #expect(desk.files.account(id: id)?.models == file.models && desk.files.account(id: id)?.modifiedMs == file.modifiedMs, "nothing is written")
+
+            #expect(desk.source.account(id)?.state == .signedIn && desk.sessions.isFormerChatGPTSignIn(for: id))
+            #expect(try desk.credentials.credential(for: id) == mine)
+            let renewed = try await desk.sessions.accessToken(for: id, replacing: #require(mine?.tokens?.access))
+            #expect(renewed != mine?.tokens?.access && server.read { $0.tokenRequests.last?["client_id"] } == "oaiapp_1")
+            #expect(ModelManager.shared.subscriptionProblem(forModel: Self.model(id)) == nil)
         }
     }
 
@@ -258,31 +299,29 @@ struct SubscriptionAccountSourceTests {
     @Test(.timeLimit(.minutes(1)))
     func `the switches stay with the account, and a list without news writes nothing`() async throws {
         try await Self.with("switches") { desk in
-            let list: @Sendable ([String]) -> [String: Any] = { names in ["models": names.map { ["slug": $0, "display_name": $0.uppercased(), "visibility": "list"] }] }
-            desk.server.update { $0.models = list(["one", "two", "three"]) }
             let id = try await desk.signIn().accountID
-            let two = Self.model(id, "two")
-            desk.source.setModel(two, isOn: false, accountID: id.lowercased())
-            #expect(desk.source.account(id)?.models.map(\.isOn) == [true, false, true])
-            #expect(desk.source.account(id)?.listDescription.contains(String(localized: "\(2) models")) == true, "only those that are on")
-            #expect(ModelManager.shared.subscriptionModels().map(\.model_identifier) == ["one", "three"])
+            let models = try #require(desk.files.account(id: id)?.models), second = Self.model(id, models[1].identifier)
+            desk.source.setModel(second, isOn: false, accountID: id.lowercased())
+            #expect(desk.source.account(id)?.models.filter { !$0.isOn }.map(\.id) == [second])
+            #expect(desk.source.account(id)?.listDescription.contains(String(localized: "\(models.count - 1) models")) == true, "only those that are on")
+            #expect(ModelManager.shared.subscriptionModels().map(\.model_identifier) == models.map(\.identifier).filter { $0 != models[1].identifier })
 
             await desk.files.waitForPendingWrites()
             let modified = desk.files.account(id: id)?.modifiedMs
             try await desk.source.refreshModels(of: id)
             #expect(desk.files.account(id: id)?.modifiedMs == modified)
 
-            desk.server.update { $0.models = list(["four", "two"]) }
+            desk.files.edit(id: id) { $0.models = Array($0.models[1 ... 2]) }
             try await desk.source.refreshModels(of: id)
-            #expect(desk.source.account(id)?.models.map(\.name) == ["FOUR", "TWO"] && desk.source.account(id)?.models.map(\.isOn) == [true, false])
+            #expect(desk.source.account(id)?.models.map(\.name) == models.map(\.name) && desk.source.account(id)?.models.filter { !$0.isOn }.map(\.id) == [second])
 
-            ID.defaultModelForConversation = two
-            #expect(ModelManager.shared.cloudModel(identifier: two)?.modelDisplayName == "TWO", "a chosen model has its name also while it is off")
+            ID.defaultModelForConversation = second
+            #expect(ModelManager.shared.cloudModel(identifier: second)?.modelDisplayName == models[1].name, "a chosen model has its name also while it is off")
             _ = await desk.source.signOut(accountID: id)
-            #expect(ModelManager.shared.cloudModel(identifier: two)?.modelDisplayName == "TWO" && ID.availableDefaultModel == two)
-            let requests = desk.server.read { $0.modelTokens.count }
+            #expect(ModelManager.shared.cloudModel(identifier: second)?.modelDisplayName == models[1].name && ID.availableDefaultModel == second)
+            desk.files.edit(id: id) { $0.models = Array($0.models[1 ... 2]) }
             try await desk.source.refreshModels(of: id)
-            #expect(desk.server.read { $0.modelTokens.count } == requests, "nothing is asked for somebody who is signed out")
+            #expect(desk.source.account(id)?.models.count == 2, "nothing is asked for somebody who is signed out")
         }
     }
 
@@ -312,7 +351,7 @@ struct SubscriptionAccountSourceTests {
             let id = try await desk.signIn().accountID, model = Self.model(id)
             #expect(await desk.source.signOut(accountID: id))
             let account = try #require(desk.source.account(id))
-            #expect(account.state == .notSignedInHere && account.models.count == 1 && desk.signedInIDs.isEmpty)
+            #expect(account.state == .notSignedInHere && account.models.count > 1 && desk.signedInIDs.isEmpty)
             #expect(desk.server.read { $0.revocations.count } == 1)
             #expect(ID.defaultModelForConversation == model && ModelManager.shared.subscriptionProblem(forModel: model) == .signInRequired(.chatGPT))
             let again = try await desk.signIn(id)
@@ -321,16 +360,17 @@ struct SubscriptionAccountSourceTests {
         }
     }
 
-    @Test(.timeLimit(.minutes(1)))
-    func `a sign-out OpenAI does not answer shows at once and is over here all the same`() async throws {
-        try await Self.with("sign-out-hangs", signOutLimit: .milliseconds(600)) { desk in
-            let id = try await desk.signIn().accountID
+    /// Only a former sign-in stays on the page of OpenAI until it is ended there, so only it is said to be left.
+    @Test(.timeLimit(.minutes(1)), arguments: [true, false])
+    func `a sign-out OpenAI does not answer shows at once and is over here all the same`(isFormer: Bool) async throws {
+        try await Self.with("sign-out-hangs-\(isFormer)", signOutLimit: .milliseconds(600)) { desk in
+            let id = isFormer ? try await desk.formerAccount() : try await desk.signIn().accountID
             desk.server.update { $0.revokeTrouble = [.hang, .hang] }
             let signOut = Task { await desk.source.signOut(accountID: id) }
             await desk.expectSoon("shown") { desk.source.account(id)?.state == .notSignedInHere }
             #expect(!desk.signedInIDs.isEmpty, "while OpenAI is still asked")
             async let second = desk.source.signOut(accountID: id.uppercased())
-            #expect(await (signOut.value, second) == (false, false))
+            #expect(await (signOut.value, second) == (!isFormer, !isFormer))
             #expect(desk.signedInIDs.isEmpty && desk.source.account(id)?.state == .notSignedInHere)
             #expect(desk.server.read { $0.revocations.count } == 1)
         }
@@ -414,7 +454,7 @@ struct SubscriptionAccountSourceTests {
                 try FileManager.default.createDirectory(at: area.deletedURL, withIntermediateDirectories: true)
                 for id in removed { try Data().write(to: Accounts.markerURL(id, in: area)) }
             }
-            let asked = desk.server.read { [$0.tokenRequests.count, $0.modelTokens.count, $0.keyRequests] }
+            let asked = desk.server.read { $0.tokenRequests.count }
             let credential = try desk.credentials.credential(for: id)
             await SmallFilesCoordinator.shared.reloadNow()
             try #require(desk.files.removedIDs == Set(removed.map { $0.lowercased() }))
@@ -422,7 +462,7 @@ struct SubscriptionAccountSourceTests {
             // Waits for the ones that are running.
             for id in removed { #expect(await desk.source.signOut(accountID: id)) }
 
-            #expect(desk.server.read { $0.revocations.isEmpty && [$0.tokenRequests.count, $0.modelTokens.count, $0.keyRequests] == asked })
+            #expect(desk.server.read { $0.revocations.isEmpty && $0.tokenRequests.count == asked })
             #expect(desk.source.accounts.value.map(\.state) == [.signedIn] && ID.defaultModelForConversation == model)
             #expect(try desk.credentials.credential(for: id) == credential && desk.signedInIDs == [id.lowercased()])
         }

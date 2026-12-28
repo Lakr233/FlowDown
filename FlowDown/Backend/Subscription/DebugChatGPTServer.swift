@@ -9,12 +9,19 @@
 
         static func endpoints(at url: URL) -> ChatGPTOAuthClient.Endpoints {
             var endpoints = ChatGPTOAuthClient.Endpoints()
-            endpoints.authorize = url.appending(path: "authorize")
             endpoints.token = url.appending(path: "token")
             endpoints.revoke = url.appending(path: "revoke")
-            endpoints.keys = url.appending(path: "keys")
-            endpoints.models = url.appending(path: "v1/models")
+            endpoints.revokeCodex = url.appending(path: "revoke")
             return endpoints
+        }
+
+        /// `kwwk` has OpenAI's addresses built in: the same path at the stand-in.
+        static func address(for address: URL) -> URL {
+            guard let url, address.host == "auth.openai.com" || address.host == "chatgpt.com",
+                  var components = URLComponents(url: address, resolvingAgainstBaseURL: false)
+            else { return address }
+            (components.scheme, components.host, components.port) = (url.scheme, url.host, url.port)
+            return components.url ?? address
         }
 
         static let credentials: SubscriptionCredentialKeychainStore = {

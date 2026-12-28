@@ -7,6 +7,8 @@ enum KeyboardServiceFailure: Error, Equatable, Sendable {
     case timedOut
     case signInExpired
     case usageLimit
+    /// ChatGPT does not take the request, or a check in front of it does not let it through. Trying again changes nothing.
+    case refused
     /// iOS may not recognise speech for FlowDown: the person has to allow it.
     case speechNotAllowed
     case nothingHeard
@@ -123,6 +125,9 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
         let version = (raw?.isEmpty == false) ? raw! : "6.0.6"
         return "FlowDown/\(version)"
     }
+
+    /// As the app's `ChatGPTHTTPClient` has them.
+    static var chatGPTIdentityHeaders: [String: String] { ["User-Agent": appUserAgent, "originator": "flowdown"] }
 
     private let request: KeyboardAuthorizedRequest
     private let httpExecutor: HTTPExecutor
@@ -265,13 +270,16 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
 
         case .openAIResponses:
             request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+            let isCodex = plan.provider == .chatGPT && !credential.isFormerChatGPTSignIn
+            if isCodex { request.setValue("responses=experimental", forHTTPHeaderField: "openai-beta") }
+            let content: Any = if isCodex { [["type": "input_text", "text": text]] } else { text }
             var payload: [String: Any] = [
                 "model": plan.modelIdentifier,
                 "store": false,
                 "stream": true,
                 "instructions": instructions,
                 "input": [
-                    ["type": "message", "role": "user", "content": text],
+                    ["type": "message", "role": "user", "content": content],
                 ],
             ]
             if plan.lowReasoningEffort, KeyboardModelRouter.isOpenAIReasoningModel(plan.modelIdentifier) {
@@ -354,7 +362,9 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
             // Verified against kwwk ProviderVariants.anthropicOAuth + AnthropicProvider.messagesURL (no ?beta=true).
             return URL(string: "https://api.anthropic.com/v1/messages")!
         case .chatGPT:
-            return URL(string: "https://api.openai.com/v1/responses")!
+            return URL(string: credential.isFormerChatGPTSignIn
+                ? "https://api.openai.com/v1/responses"
+                : "https://chatgpt.com/backend-api/codex/responses")!
         case .openRouter:
             return URL(string: "https://openrouter.ai/api/v1/chat/completions")!
         case .kimiCode:
@@ -463,6 +473,9 @@ final class KeyboardTextActionService: KeyboardTextActing, @unchecked Sendable {
             if plan.wireProtocol == .anthropicMessages {
                 headers["anthropic-version"] = "2023-06-01"
             }
+        case .chatGPT where !credential.isFormerChatGPTSignIn:
+            headers["chatgpt-account-id"] = trimmedExtra("accountId") ?? KeyboardCredentialManager.codexAccountID(in: token)
+            headers.merge(chatGPTIdentityHeaders) { $1 }
         case .workBuddy:
             let isChina = isChinaWorkBuddy(account: account, credential: credential)
             let reqID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()

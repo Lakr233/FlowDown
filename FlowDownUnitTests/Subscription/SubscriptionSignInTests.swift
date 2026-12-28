@@ -18,8 +18,11 @@ struct SubscriptionSignInTests {
         init(timeLimit: Duration = .seconds(30)) {
             let server = server
             browser = ChatGPTTestBrowser { page in try await ChatGPTTestBrowser.visit(server.allow(page)) }
-            sessions = SubscriptionSessions(store: store, client: server.client, signOutLimit: .seconds(2), revocationPauses: [.zero, .zero])
-            signIn = SubscriptionSignIn(sessions: sessions, presenter: browser, timeLimit: timeLimit, notifications: center)
+            sessions = SubscriptionSessions(
+                store: store, client: server.client, kwwkHTTPClient: server.kwwkClient, kwwkRefreshHTTPClient: server.kwwkClient,
+                signOutLimit: .seconds(2), revocationPauses: [.zero, .zero],
+            )
+            signIn = SubscriptionSignIn(sessions: sessions, presenter: browser, timeLimit: timeLimit, notifications: center, kwwkLogin: server.login)
         }
 
         func signInFirst(as accountID: String = "ACCOUNT-1") async throws -> SubscriptionSignIn.Outcome {
@@ -45,12 +48,12 @@ struct SubscriptionSignInTests {
         }
     }
 
-    private static let account = ManagedModelFile.Account(subject: "user-1", email: "a+b@example.com", clientID: "oaiapp_1")
+    private static let account = ManagedModelFile.Account(subject: "workspace-1:user-1", email: "a+b@example.com", clientID: "")
 
     // MARK: Requests
 
     @Test(.timeLimit(.minutes(1)))
-    func theFirstSignInRegistersAndSendsWhatOpenAIAsksFor() async throws {
+    func theFirstSignInIsTheOneOfCodex() async throws {
         let desk = Desk()
         let asked = OSAllocatedUnfairLock<ManagedModelFile.Account?>(initialState: nil)
         let outcome = try await desk.signIn.signIn(.newAccount { [store = desk.store] account in
@@ -61,79 +64,80 @@ struct SubscriptionSignInTests {
         })
 
         #expect(outcome.accountID == "ACCOUNT-1" && outcome.account == Self.account && asked.withLock { $0 } == Self.account)
-        #expect(try outcome.models.get() == [.init(identifier: "gpt-6.2-sol", name: "GPT-6.2 Sol", capabilities: [.visual, .tool, .developerRole], contextLength: nil)])
-        #expect(desk.sessions.state(for: "account-1") == .signedIn)
+        let models = try outcome.models.get()
+        #expect(models.first?.identifier == "gpt-6.1-sol" && models.count == KWWKSubscriptionCatalog.bundledModels(for: .chatGPT, storeID: "openai-codex").count)
+        #expect(desk.sessions.state(for: "account-1") == .signedIn && !desk.sessions.isFormerChatGPTSignIn(for: "ACCOUNT-1"))
         try await desk.expectClosed()
 
+        let address = try #require(desk.browser.pages.first)
+        #expect(address.absoluteString.hasPrefix("https://auth.openai.com/oauth/authorize?"))
         let page = try #require(desk.server.read { $0.authorizeQueries.first })
-        #expect(Set(page.keys) == [
-            "client_id", "agent_name_hint", "ext_agent_host_id", "response_type", "redirect_uri", "scope", "resource",
-            "state", "nonce", "code_challenge_method", "code_challenge",
-        ])
-        #expect(page["client_id"] == "dynamic_agent_client" && page["agent_name_hint"] == "FlowDown" && page["response_type"] == "code")
-        #expect(page["redirect_uri"] == "http://127.0.0.1:\(desk.browser.port)/auth/callback")
-        #expect(page["scope"] == "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct")
-        #expect(page["resource"] == "https://api.openai.com/v1" && page["code_challenge_method"] == "S256")
-        let host = try #require(page["ext_agent_host_id"])
-        #expect(host.wholeMatch(of: #/urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/#) != nil)
-        #expect(try desk.store.hostID() == host)
-        #expect((page["state"]?.count ?? 0) >= 43 && (page["nonce"]?.count ?? 0) >= 43 && page["state"] != page["nonce"])
-        let address = try #require(desk.browser.pages.first?.absoluteString)
-        #expect(address.hasPrefix("https://\(desk.server.host)/authorize?") && address.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A") && address.contains("resource=https%3A%2F%2Fapi.openai.com%2Fv1"))
+        #expect(Set(page.keys) == ["response_type", "client_id", "redirect_uri", "scope", "code_challenge", "code_challenge_method", "state"])
+        #expect(page["client_id"] == "app_EMoamEEZ73f0CkXaXp7hrann" && page["scope"] == "openid profile email offline_access")
+        #expect(page["redirect_uri"] == "http://localhost:\(desk.browser.port)/auth/callback" && page["code_challenge_method"] == "S256")
 
-        // The server checks the code, the address and PKCE itself.
-        let exchange = try #require(desk.server.read { $0.tokenRequests.first })
-        #expect(Set(exchange.keys) == ["grant_type", "client_id", "code", "code_verifier", "redirect_uri", "resource"])
-        #expect(exchange["grant_type"] == "authorization_code" && exchange["client_id"] == "oaiapp_1" && exchange["redirect_uri"] == page["redirect_uri"])
-        #expect((43 ... 128).contains(exchange["code_verifier"]?.count ?? 0))
+        // The server checks the code, the address and PKCE itself. It is told who asks.
+        let (exchanges, headers) = desk.server.read { ($0.tokenRequests, $0.tokenHeaders) }
+        try #require(exchanges.count == 1)
+        #expect(Set(exchanges[0].keys) == ["grant_type", "client_id", "code", "code_verifier", "redirect_uri"])
+        #expect(headers.first?["User-Agent"]?.hasPrefix("FlowDown/") == true && headers.first?["originator"] == "flowdown")
 
         let kept = try #require(try desk.store.credential(for: "account-1"))
-        #expect(kept.clientID == "oaiapp_1" && kept.subject == "user-1")
-        #expect(kept.idToken != nil && kept.tokens?.refresh != nil)
-        #expect(kept.tokens?.scopes.contains("chatgpt.tokens.use.direct") == true)
-        #expect(desk.server.read { $0.modelTokens } == [kept.tokens?.access])
+        #expect(kept.kwwkStoreID == "openai-codex" && kept.resolvedProvider == .chatGPT && kept.clientID == "" && kept.subject == "workspace-1:user-1")
     }
 
     @Test(.timeLimit(.minutes(1)))
-    func aRepeatedSignInKeepsTheClientAndNamesTheAccount() async throws {
+    func aRepeatedSignInReplacesTheTokens() async throws {
         let desk = Desk()
         _ = try await desk.signInFirst()
         let first = try #require(try desk.store.credential(for: "ACCOUNT-1"))
-
         let outcome = try await desk.signIn.signIn(.again(accountID: "ACCOUNT-1", account: Self.account))
         #expect(outcome.accountID == "ACCOUNT-1" && outcome.account == Self.account)
         let pages = desk.server.read { $0.authorizeQueries }
-        let page = try #require(pages.last)
-        #expect(pages.count == 2 && page["client_id"] == "oaiapp_1" && page["agent_name_hint"] == nil)
-        #expect(page["id_token_hint"] == first.idToken && page["login_hint"] == "a+b@example.com")
-        #expect(desk.browser.pages.last?.absoluteString.contains("login_hint=a%2Bb%40example.com") == true)
-        for name in ["state", "nonce", "code_challenge"] { #expect(page[name] != pages[0][name], "\(name) is fresh") }
-        #expect(page["ext_agent_host_id"] == pages[0]["ext_agent_host_id"])
+        #expect(pages.count == 2)
+        for name in ["state", "code_challenge"] { #expect(pages.last?[name] != pages.first?[name], "\(name) is fresh") }
         #expect(try desk.store.credential(for: "ACCOUNT-1")?.tokens?.refresh != first.tokens?.refresh)
+        #expect(desk.server.read { $0.revocations.isEmpty }, "it is the same sign-in, only newer")
+    }
 
-        // Signed out, the ID token is gone and the client stays.
-        #expect(await desk.sessions.signOut("ACCOUNT-1"))
-        _ = try await desk.signIn.signIn(.again(accountID: "ACCOUNT-1", account: Self.account))
-        let last = try #require(desk.server.read { $0.authorizeQueries.last })
-        #expect(last["client_id"] == "oaiapp_1" && last["login_hint"] == "a+b@example.com")
-        #expect(last["id_token_hint"] == nil && last["agent_name_hint"] == nil)
-        #expect(last["ext_agent_host_id"] == pages[0]["ext_agent_host_id"])
+    /// Somebody who signed in before `kwwk` did it, whose account and id stay.
+    @Test(.timeLimit(.minutes(1)))
+    func theNewSignInTakesThePlaceOfAFormerOneAndEndsIt() async throws {
+        let desk = Desk()
+        let former = desk.server.formerCredential()
+        try desk.sessions.adopt(former, for: "ACCOUNT-1")
+        #expect(desk.sessions.isFormerChatGPTSignIn(for: "ACCOUNT-1"))
+        let known = ManagedModelFile.Account(subject: "user-1", email: "A+B@example.com", clientID: "oaiapp_1")
+        _ = try await desk.signIn.signIn(.again(accountID: "ACCOUNT-1", account: known))
+        #expect(!desk.sessions.isFormerChatGPTSignIn(for: "ACCOUNT-1") && desk.sessions.state(for: "ACCOUNT-1") == .signedIn)
+        #expect(try desk.store.credential(for: "ACCOUNT-1")?.kwwkStoreID == "openai-codex" && desk.store.accountIDs() == ["account-1"])
+        for _ in 0 ..< 200 where desk.server.read({ $0.revocations.isEmpty }) { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(desk.server.read { $0.revocations } == [["token": former.tokens?.refresh ?? "", "token_type_hint": "refresh_token", "client_id": "oaiapp_1"]])
     }
 
     @Test(.timeLimit(.minutes(1)))
-    func aCodeThatIsWorthNothingIsAskedForOnceMoreWithTheSameClient() async throws {
+    func aFormerSignInStaysWhenTheNewOneDoesNotHappen() async throws {
+        let desk = Desk()
+        let former = desk.server.formerCredential()
+        try desk.sessions.adopt(former, for: "ACCOUNT-1")
+        let known = ManagedModelFile.Account(subject: "user-1", email: "a+b@example.com", clientID: "oaiapp_1")
+        desk.browser.use { _ in throw SubscriptionError.cancelled }
+        await #expect(throws: SubscriptionError.cancelled) { try await desk.signIn.signIn(.again(accountID: "ACCOUNT-1", account: known)) }
+        let server = desk.server
+        desk.browser.use { page in try await ChatGPTTestBrowser.visit(server.allow(page)) }
+        desk.server.update { $0.tokenTrouble = [.refusal(status: 500, code: "busy")] }
+        await #expect(throws: (any Error).self) { try await desk.signIn.signIn(.again(accountID: "ACCOUNT-1", account: known)) }
+        #expect(try desk.store.credential(for: "ACCOUNT-1") == former && desk.server.read { $0.revocations.isEmpty })
+        #expect(try await desk.sessions.accessToken(for: "ACCOUNT-1") == former.tokens?.access)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func aCodeThatIsWorthNothingEndsIt() async throws {
         let desk = Desk()
         desk.server.update { $0.tokenTrouble = [.refusal(status: 400, code: "invalid_grant")] }
-        let outcome = try await desk.signInFirst()
-        let pages = desk.server.read { $0.authorizeQueries }
-        #expect(outcome.account.clientID == "oaiapp_1" && pages.count == 2)
-        #expect(pages[1]["client_id"] == "oaiapp_1" && pages[1]["agent_name_hint"] == nil && pages[1]["state"] != pages[0]["state"])
-
-        let stubborn = Desk()
-        stubborn.server.update { $0.tokenTrouble = [.refusal(status: 400, code: "invalid_grant"), .refusal(status: 400, code: "invalid_grant")] }
-        await #expect(throws: SubscriptionError.signInFailed("invalid_grant")) { try await stubborn.signInFirst() }
-        #expect(stubborn.browser.pages.count == 2)
-        try await stubborn.expectNothingLeft()
+        await #expect { try await desk.signInFirst() } throws: { if case SubscriptionError.signInFailed = $0 { true } else { false } }
+        #expect(desk.browser.pages.count == 1)
+        try await desk.expectNothingLeft()
     }
 
     // MARK: Ways out
@@ -182,20 +186,12 @@ struct SubscriptionSignInTests {
     }
 
     @Test(.timeLimit(.minutes(1)))
-    func refusingOnThePageIsNotAllowed() async throws {
+    func refusingOnThePageIsNoError() async throws {
         let desk = Desk()
         let server = desk.server
         desk.browser.use { page in try await ChatGPTTestBrowser.visit(server.deny(page)) }
-        await #expect(throws: SubscriptionError.notAllowed(.chatGPT)) { try await desk.signInFirst() }
+        await #expect(throws: SubscriptionError.cancelled) { try await desk.signInFirst() }
         #expect(server.read { $0.tokenRequests.isEmpty })
-        try await desk.expectNothingLeft()
-    }
-
-    @Test(.timeLimit(.minutes(1)))
-    func aPageThatEndsWithoutACallbackIsReported() async throws {
-        let desk = Desk()
-        desk.browser.use { _ in }
-        await #expect(throws: SubscriptionError.signInFailed("no callback")) { try await desk.signInFirst() }
         try await desk.expectNothingLeft()
     }
 
@@ -217,167 +213,60 @@ struct SubscriptionSignInTests {
                 return "ACCOUNT-1"
             })
         }
-        #expect(desk.sessions.state(for: "ACCOUNT-1") == .signedOut && desk.server.read { $0.modelTokens.isEmpty })
+        #expect(desk.sessions.state(for: "ACCOUNT-1") == .signedOut)
         try await desk.expectNothingLeft()
     }
 
     // MARK: Callback
 
     @Test(.timeLimit(.minutes(1)))
-    func aForgedCallbackChangesNothing() async throws {
-        let desk = Desk()
-        let server = desk.server
-        let forged = OSAllocatedUnfairLock<[Int]>(initialState: [])
-        desk.browser.use { page in
-            let address = ChatGPTTestServer.query(page)["redirect_uri"]!
-            for rest in ["?code=forged&state=wrong&client_id=evil", "?code=forged&client_id=evil", "?error=access_denied&state="] {
-                let status = try await ChatGPTTestBrowser.visit(URL(string: address + rest)!).status
-                forged.withLock { $0.append(status) }
-            }
-            try await ChatGPTTestBrowser.visit(server.allow(page))
+    func aForgedCallbackSignsNobodyIn() async throws {
+        for query in ["?code=forged&state=wrong", "?code=forged"] {
+            let desk = Desk()
+            desk.browser.use { page in try await ChatGPTTestBrowser.visit(URL(string: ChatGPTTestServer.query(page)["redirect_uri"]! + query)!) }
+            await #expect(throws: SubscriptionError.signInFailed("codex OAuth state mismatch")) { try await desk.signInFirst() }
+            #expect(desk.server.read { $0.tokenRequests.isEmpty })
+            try await desk.expectNothingLeft()
         }
-        #expect(try await desk.signInFirst().account.clientID == "oaiapp_1")
-        #expect(forged.withLock { $0 } == [400, 400, 400])
-        #expect(server.read { $0.tokenRequests.count } == 1)
     }
 
     @Test(.timeLimit(.minutes(1)))
-    func aRegistrationNeedsItsClient() async throws {
-        let without = Desk()
-        without.server.update { $0.issuedClientID = nil }
-        await #expect(throws: SubscriptionError.signInFailed("no client_id")) { try await without.signInFirst() }
-        #expect(without.server.read { $0.tokenRequests.isEmpty })
-        try await without.expectNothingLeft()
-
-        let placeholder = Desk()
-        placeholder.server.update { $0.issuedClientID = "dynamic_agent_client" }
-        await #expect(throws: SubscriptionError.signInFailed("no client_id")) { try await placeholder.signInFirst() }
-        try await placeholder.expectNothingLeft()
-    }
-
-    @Test(.timeLimit(.minutes(1)))
-    func anotherClientOrIssuerIsRefused() async throws {
-        let desk = Desk()
-        _ = try await desk.signInFirst()
-        let before = try desk.store.credential(for: "ACCOUNT-1")
-        desk.answer { $0["client_id"] = "oaiapp_2" }
-        await #expect(throws: SubscriptionError.signInFailed("another client_id")) { try await desk.signIn.signIn(.again(accountID: "ACCOUNT-1", account: Self.account)) }
-        desk.answer { $0["iss"] = "https://example.com" }
-        await #expect(throws: SubscriptionError.signInFailed("issuer")) { try await desk.signIn.signIn(.again(accountID: "ACCOUNT-1", account: Self.account)) }
-        #expect(try desk.store.credential(for: "ACCOUNT-1") == before && desk.server.read { $0.tokenRequests.count } == 1)
-
-        // Named again or not at all: both are right.
-        desk.answer { $0["client_id"] = "oaiapp_1" }
-        _ = try await desk.signIn.signIn(.again(accountID: "ACCOUNT-1", account: Self.account))
-        try await desk.expectClosed()
-    }
-
-    @Test(.timeLimit(.minutes(1)))
-    func whatTheErrorSaysIsNotPassedOnUnlessItIsACode() async throws {
+    func aPageThatFailsSaysWhy() async throws {
         let desk = Desk()
         desk.answer {
             $0["code"] = nil
             $0["error"] = "server_error"
         }
-        await #expect(throws: SubscriptionError.signInFailed("server_error")) { try await desk.signInFirst() }
-        desk.answer {
-            $0["code"] = nil
-            $0["error"] = "a%20b@example.com"
-        }
-        await #expect(throws: SubscriptionError.signInFailed("error")) { try await desk.signInFirst() }
+        await #expect(throws: SubscriptionError.signInFailed("codex server_error")) { try await desk.signInFirst() }
+        #expect(desk.server.read { $0.tokenRequests.isEmpty })
+        try await desk.expectNothingLeft()
     }
 
     // MARK: Who it is
 
-    private static let wrongTokens: [(String, @Sendable (inout ChatGPTTestServer.State) -> Void)] = [
-        ("signature", {
-            $0.changeHeader = { $0["kid"] = "key-1" }
-            $0.signer = .second
-        }),
-        ("algorithm", { $0.changeHeader = { $0["alg"] = "none" } }),
-        ("issuer", { $0.changeClaims = { $0["iss"] = "https://example.com" } }),
-        ("audience", { $0.changeClaims = { $0["aud"] = "oaiapp_2" } }),
-        ("nonce", { $0.changeClaims = { $0["nonce"] = "other" } }),
-        ("expired", { $0.changeClaims = { $0["exp"] = Int(Date.now.timeIntervalSince1970) - 60 } }),
-        ("key", { $0.signer = .second }),
-    ]
-
-    @Test(.timeLimit(.minutes(1)), arguments: wrongTokens.indices)
-    func aWrongIDTokenEndsTheSignIn(_ index: Int) async throws {
-        let (name, change) = Self.wrongTokens[index]
+    /// By the address: the same person has another id in the new sign-in.
+    @Test(.timeLimit(.minutes(1)), arguments: ["b@example.com", nil])
+    func somebodyElseDoesNotTakeOverTheAccount(email: String?) async throws {
         let desk = Desk()
-        desk.server.update(change)
-        await #expect(throws: SubscriptionError.signInFailed("ID token: \(name)")) { try await desk.signInFirst() }
-        #expect(desk.server.read { $0.modelTokens.isEmpty } && desk.sessions.state(for: "ACCOUNT-1") == .signedOut)
-        try await desk.expectNothingLeft()
-    }
-
-    /// An ID token is as old as OpenAI's clock says, whatever this device shows.
-    @Test(.timeLimit(.minutes(1)), arguments: [-86400.0, 86400])
-    func aWrongClockOnThisDeviceIsNoReasonToRefuse(offset: TimeInterval) async throws {
-        let desk = Desk()
-        desk.server.update { $0.clockOffset = offset }
-        _ = try await desk.signInFirst()
-        // The token itself lasts from now on.
-        let left = try #require(try desk.store.credential(for: "ACCOUNT-1")?.tokens?.expiresAt.timeIntervalSinceNow)
-        #expect((3500 ... 3600).contains(left))
-
-        let silent = Desk()
-        silent.server.update {
-            $0.clockOffset = offset
-            $0.saysTheTime = false
-        }
-        await #expect(throws: SubscriptionError.signInFailed("ID token: \(offset < 0 ? "expired" : "issuedLater")")) { try await silent.signInFirst() }
-    }
-
-    @Test(.timeLimit(.minutes(1)))
-    func aKeyThatIsNewerThanTheListIsLookedUpOnceMore() async throws {
-        let desk = Desk()
-        desk.server.update {
-            $0.signer = .second
-            $0.publishedKeys = [[.first], [.first, .second]]
-        }
-        _ = try await desk.signInFirst()
-        #expect(desk.server.read { $0.keyRequests } == 2)
-    }
-
-    @Test(.timeLimit(.minutes(1)))
-    func somebodyElseDoesNotTakeOverTheAccount() async throws {
-        let desk = Desk()
-        _ = try await desk.signInFirst()
-        let before = try desk.store.credential(for: "ACCOUNT-1")
-        desk.server.update { $0.subject = "user-2" }
+        let former = desk.server.formerCredential()
+        try desk.sessions.adopt(former, for: "ACCOUNT-1")
+        desk.server.update { $0.email = email }
+        let known = ManagedModelFile.Account(subject: "user-1", email: "a+b@example.com", clientID: "oaiapp_1")
         await #expect(throws: SubscriptionError.otherAccount(.chatGPT, email: "a+b@example.com")) {
-            try await desk.signIn.signIn(.again(accountID: "ACCOUNT-1", account: Self.account))
+            try await desk.signIn.signIn(.again(accountID: "ACCOUNT-1", account: known))
         }
-        #expect(try desk.store.credential(for: "ACCOUNT-1") == before && desk.sessions.state(for: "ACCOUNT-1") == .signedIn)
+        #expect(try desk.store.credential(for: "ACCOUNT-1") == former && desk.sessions.state(for: "ACCOUNT-1") == .signedIn)
         try await desk.expectClosed()
     }
 
     @Test(.timeLimit(.minutes(1)))
-    func withoutThePlanNothingIsKept() async throws {
-        let desk = Desk()
-        desk.server.update { $0.scope = "openid profile email offline_access" }
-        await #expect(throws: SubscriptionError.notAllowed(.chatGPT)) { try await desk.signInFirst() }
-        #expect(desk.server.read { $0.modelTokens.isEmpty })
-        try await desk.expectNothingLeft()
-    }
-
-    @Test(.timeLimit(.minutes(1)))
-    func anAddressIsNotNeeded_andTheKnownOneStays() async throws {
+    func anAddressIsNotNeededWhenNoneIsKnown() async throws {
         let desk = Desk()
         desk.server.update { $0.email = nil }
-        #expect(try await desk.signInFirst().account.email.isEmpty)
-        #expect(try await desk.signIn.signIn(.again(accountID: "ACCOUNT-1", account: Self.account)).account == Self.account)
-    }
-
-    @Test(.timeLimit(.minutes(1)))
-    func aMissingModelListTakesNothingAway() async throws {
-        let desk = Desk()
-        desk.server.update { $0.models = ["data": []] }
-        let outcome = try await desk.signInFirst()
-        #expect(throws: SubscriptionError.temporarilyUnavailable(.chatGPT)) { try outcome.models.get() }
-        #expect(desk.sessions.state(for: "ACCOUNT-1") == .signedIn)
+        let account = try await desk.signInFirst().account
+        #expect(account.email.isEmpty && account.subject == "workspace-1:user-1")
+        desk.server.update { $0.email = "a+b@example.com" }
+        #expect(try await desk.signIn.signIn(.again(accountID: "ACCOUNT-1", account: account)).account.email == "a+b@example.com")
     }
 
     // MARK: Away and back
@@ -386,43 +275,14 @@ struct SubscriptionSignInTests {
     func leavingTheAppAndComingBackKeepsItGoing() async throws {
         let desk = Desk()
         let (server, center) = (desk.server, desk.center)
-        let listener = OSAllocatedUnfairLock<LoopbackCallbackListener?>(initialState: nil)
-        desk.signIn.didStartListening = { started in listener.withLock { $0 = started } }
         desk.browser.use { page in
-            let port = URL(string: ChatGPTTestServer.query(page)["redirect_uri"]!)!.port!
-            await listener.withLock { $0 }?.loseSocket()
-            #expect(await !ChatGPTTestBrowser.isListening(port))
-            // Two scenes come back at the same time.
-            for _ in 0 ..< 2 { center.post(name: UIScene.willEnterForegroundNotification, object: nil) }
-            for _ in 0 ..< 100 {
-                if await ChatGPTTestBrowser.isListening(port) { break }
-                try await Task.sleep(for: .milliseconds(50))
-            }
+            // Two scenes come back at the same time. Each opens the port anew.
+            for _ in 0 ..< 2 { await MainActor.run { center.post(name: UIScene.willEnterForegroundNotification, object: nil) } }
+            try await Task.sleep(for: .milliseconds(500))
             try await ChatGPTTestBrowser.visit(server.allow(page))
         }
         #expect(try await desk.signInFirst().accountID == "ACCOUNT-1")
-        listener.withLock { $0 = nil }
         try await desk.expectClosed()
-    }
-
-    @Test(.timeLimit(.minutes(1)))
-    func aPortThatIsGoneForGoodEndsIt() async throws {
-        let desk = Desk()
-        let center = desk.center
-        let listener = OSAllocatedUnfairLock<LoopbackCallbackListener?>(initialState: nil)
-        let holder = OSAllocatedUnfairLock<Int32?>(initialState: nil)
-        desk.signIn.didStartListening = { started in listener.withLock { $0 = started } }
-        desk.browser.use { page in
-            await listener.withLock { $0 }?.loseSocket()
-            let port = UInt16(URL(string: ChatGPTTestServer.query(page)["redirect_uri"]!)!.port!)
-            holder.withLock { $0 = LoopbackCallbackListenerTests.take(port) }
-            center.post(name: UIScene.willEnterForegroundNotification, object: nil)
-            try await ChatGPTTestBrowser.wait()
-        }
-        await #expect(throws: SubscriptionError.signInUnavailable) { try await desk.signInFirst() }
-        #expect(desk.browser.openPages == 0)
-        let socket = try #require(holder.withLock { $0 })
-        close(socket)
     }
 
     // MARK: Log
@@ -440,7 +300,6 @@ struct SubscriptionSignInTests {
         }
         let account = try await desk.signInFirst().account
         _ = try await desk.signIn.signIn(.again(accountID: "ACCOUNT-1", account: account))
-        let idToken = try #require(try desk.store.credential(for: "ACCOUNT-1")?.idToken)
         let used = try await desk.sessions.accessToken(for: "ACCOUNT-1")
         desk.server.update { $0.tokenTrouble = [.network(.timedOut), .refusal(status: 503, code: "busy"), .refusal(status: 400, code: email), .refusal(status: 400, code: "invalid_grant")] }
         for _ in 0 ..< 4 { _ = try? await desk.sessions.accessToken(for: "ACCOUNT-1", replacing: used) }
@@ -455,7 +314,7 @@ struct SubscriptionSignInTests {
         let written = String(log[lines...])
         #expect(written.contains("[Subscription]"))
         let queries = desk.server.read { $0.authorizeQueries }
-        let secrets = ["code-secret-", "access-secret-", "refresh-secret-", "subject-secret-", "mail-secret-", idToken, "id_token_hint", "login_hint"] + queries.flatMap { [$0["state"], $0["nonce"], $0["code_challenge"], $0["ext_agent_host_id"]].compactMap(\.self) }
+        let secrets = ["code-secret-", "access-secret-", "refresh-secret-", "subject-secret-", "mail-secret-"] + queries.flatMap { [$0["state"], $0["code_challenge"]].compactMap(\.self) } + [used]
         for secret in secrets { #expect(!written.contains(secret), "\(secret.prefix(12))") }
         // Not by accident either.
         let kept = try #require(try desk.store.credential(for: "ACCOUNT-1"))

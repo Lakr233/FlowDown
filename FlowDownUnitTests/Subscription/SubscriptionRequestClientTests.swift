@@ -41,12 +41,12 @@ struct SubscriptionRequestClientTests {
             Refusal(status: 401, body: #"{"detail":"Not signed in"}"#, error: .signInExpired(.chatGPT)),
             Refusal(status: 403, body: #"{"detail":"Not in this region"}"#, error: .notEligible(.chatGPT)),
             Refusal(status: 403, body: "<html></html>", error: .notEligible(.chatGPT)),
-            Refusal(status: 403, body: Events.errorBody(code: "model_not_allowed"), error: .requestRefused("The provider's own words.")),
+            Refusal(status: 403, body: Events.errorBody(code: "model_not_allowed"), error: .signInExpired(.chatGPT)),
             Refusal(status: 503, body: #"{"detail":"Not enabled"}"#, error: .temporarilyUnavailable(.chatGPT)),
             Refusal(status: 422, body: #"{"detail":"Not like this"}"#, error: .requestRefused("Not like this")),
             Refusal(status: 502, body: "", error: .temporarilyUnavailable(.chatGPT)),
             Refusal(status: 429, body: "", error: .temporarilyUnavailable(.chatGPT)),
-            Refusal(status: 404, body: "", error: .requestRefused("HTTP 404")),
+            Refusal(status: 404, body: "", error: .signInExpired(.chatGPT)),
         ]
     }
 

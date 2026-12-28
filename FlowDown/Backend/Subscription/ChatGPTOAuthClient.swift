@@ -1,34 +1,23 @@
 import Foundation
+import KWWKAI
 import Logger
-import Storage
 
-/// OpenAI's side of "Sign in with ChatGPT" for apps without a secret: every request FlowDown sends for the sign-in
-/// itself. https://developers.openai.com/siwc/token-sharing-open-source/sign-in
+/// What FlowDown asks OpenAI about a sign-in itself. New sign-ins come from `kwwk`, which also renews them. The ones made
+/// before that, with "Sign in with ChatGPT" for apps without a secret, are renewed and ended here for as long as they are
+/// in use. https://developers.openai.com/siwc/token-sharing-open-source/sign-in
 struct ChatGPTOAuthClient: Sendable {
     struct Endpoints: Sendable {
-        var issuer = "https://auth.openai.com"
-        var authorize = URL(string: "https://auth.openai.com/api/accounts/authorize")!
         var token = URL(string: "https://auth.openai.com/api/accounts/oauth/token")!
         var revoke = URL(string: "https://auth.openai.com/api/accounts/oauth/revoke")!
-        var keys = URL(string: "https://auth.openai.com/.well-known/jwks.json")!
+        var revokeCodex = URL(string: "https://auth.openai.com/oauth/revoke")!
         /// What the tokens are for, sent with every request for one.
         var resource = "https://api.openai.com/v1"
-        var models = URL(string: "https://api.openai.com/v1/models")!
     }
 
-    /// The client id of somebody who has none yet. OpenAI answers with the one to use from then on.
-    static let registeringClientID = "dynamic_agent_client"
-    static let agentName = "FlowDown"
+    /// The client of `kwwk`'s ChatGPT sign-in.
+    static let codexClientID = OpenAICodexOAuthProvider().clientID
     /// Without this one granted, the tokens say who somebody is and nothing more.
     static let planScope = "chatgpt.tokens.use.direct"
-    static let scopes = ["openid", "profile", "email", "offline_access", "resource.invoke", planScope]
-
-    struct Authorization: Sendable {
-        /// `nil` the first time: OpenAI registers FlowDown for this person then.
-        var clientID: String?
-        var hostID, redirectURI, state, nonce, codeChallenge: String
-        var idTokenHint, loginHint: String?
-    }
 
     struct Tokens: Sendable {
         var access: String
@@ -36,8 +25,6 @@ struct ChatGPTOAuthClient: Sendable {
         var expiresAt: Date
         var earliestRefreshAt: Date?
         var scopes: [String]?
-        /// The provider's clock, for the times in the ID token: this device's may be wrong.
-        var receivedAt: Date
     }
 
     /// An answer that is not a success.
@@ -71,38 +58,6 @@ struct ChatGPTOAuthClient: Sendable {
         session = URLSession(configuration: configuration)
     }
 
-    /// Where the browser goes. It holds the ID token of the last sign-in: never write it to a log.
-    func authorizationURL(_ authorization: Authorization) -> URL {
-        var parameters = [
-            "client_id": authorization.clientID ?? Self.registeringClientID,
-            "ext_agent_host_id": authorization.hostID,
-            "response_type": "code",
-            "redirect_uri": authorization.redirectURI,
-            "scope": Self.scopes.joined(separator: " "),
-            "resource": endpoints.resource,
-            "state": authorization.state,
-            "nonce": authorization.nonce,
-            "code_challenge_method": "S256",
-            "code_challenge": authorization.codeChallenge,
-        ]
-        if authorization.clientID == nil {
-            parameters["agent_name_hint"] = Self.agentName
-        } else {
-            parameters["id_token_hint"] = authorization.idTokenHint
-            parameters["login_hint"] = authorization.loginHint
-        }
-        var components = URLComponents(url: endpoints.authorize, resolvingAgainstBaseURL: false)!
-        components.percentEncodedQuery = SubscriptionFormEncoding.formBody(parameters)
-        return components.url!
-    }
-
-    func exchange(code: String, verifier: String, redirectURI: String, clientID: String) async throws -> Tokens {
-        try await tokens([
-            "grant_type": "authorization_code", "client_id": clientID, "code": code, "code_verifier": verifier,
-            "redirect_uri": redirectURI, "resource": endpoints.resource,
-        ])
-    }
-
     /// Without `scope`: what was granted stays granted.
     func refresh(_ refreshToken: String, clientID: String) async throws -> Tokens {
         try await tokens([
@@ -115,21 +70,21 @@ struct ChatGPTOAuthClient: Sendable {
         _ = try await send(form: ["token": refreshToken, "token_type_hint": "refresh_token", "client_id": clientID], to: endpoints.revoke)
     }
 
-    func signingKeys() async throws -> [ChatGPTIdentityToken.Key] {
-        try ChatGPTIdentityToken.keys(in: try await send(URLRequest(url: endpoints.keys)).body)
-    }
-
-    /// The models of this account, as OpenAI lists them.
-    func models(accessToken: String) async throws -> [ManagedModelFile.Model] {
-        var request = URLRequest(url: endpoints.models)
-        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-        let body = try await send(request).body
-        guard let models = ChatGPTModelList.models(in: body) else { throw SubscriptionError.temporarilyUnavailable(.chatGPT) }
-        return models
+    /// The same for a sign-in of `kwwk`'s, as `codex logout` has it.
+    func revokeCodex(_ refreshToken: String) async throws {
+        var request = URLRequest(url: endpoints.revokeCodex)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(SubscriptionIdentity.userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(ChatGPTHTTPClient.originator, forHTTPHeaderField: "originator")
+        request.httpBody = try JSONEncoder().encode([
+            "token": refreshToken, "token_type_hint": "refresh_token", "client_id": Self.codexClientID,
+        ])
+        _ = try await send(request)
     }
 
     private func tokens(_ parameters: [String: String]) async throws -> Tokens {
-        let (body, date) = try await send(form: parameters, to: endpoints.token)
+        let body = try await send(form: parameters, to: endpoints.token)
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         guard let answer = try? decoder.decode(TokenAnswer.self, from: body), !answer.accessToken.isEmpty,
@@ -138,11 +93,11 @@ struct ChatGPTOAuthClient: Sendable {
         return Tokens(
             access: answer.accessToken, refresh: answer.refreshToken?.nilIfEmpty, id: answer.idToken?.nilIfEmpty,
             expiresAt: Date.now.addingTimeInterval(answer.expiresIn ?? 3600), earliestRefreshAt: answer.earliestRefreshAt?.date,
-            scopes: answer.scope.map { $0.split(separator: " ").map(String.init) }, receivedAt: date ?? .now,
+            scopes: answer.scope.map { $0.split(separator: " ").map(String.init) },
         )
     }
 
-    private func send(form: [String: String], to url: URL) async throws -> (body: Data, date: Date?) {
+    private func send(form: [String: String], to url: URL) async throws -> Data {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
@@ -150,17 +105,17 @@ struct ChatGPTOAuthClient: Sendable {
         return try await send(request)
     }
 
-    private func send(_ request: URLRequest) async throws -> (body: Data, date: Date?) {
+    private func send(_ request: URLRequest) async throws -> Data {
         var request = request
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let (data, response) = try await session.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard status == 200 else {
+        guard (200 ..< 300).contains(status) else {
             let refusal = Refusal(status: status, code: Self.errorCode(in: data))
             Logger.network.errorFile("[Subscription] \(request.url?.lastPathComponent ?? "") answered HTTP \(status) \(refusal.code ?? "")")
             throw refusal
         }
-        return (data, (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Date").flatMap(Self.httpDate.date(from:)))
+        return data
     }
 
     /// `{"error":"code"}` as OAuth has it, or `{"error":{"code":"…"}}` as the rest of OpenAI has it.
@@ -174,14 +129,6 @@ struct ChatGPTOAuthClient: Sendable {
         guard let text, !text.isEmpty, text.count <= 64, text.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "_-.".contains($0)) }) else { return nil }
         return text
     }
-
-    private static let httpDate: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(identifier: "GMT")
-        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
-        return formatter
-    }()
 
     private struct TokenAnswer: Decodable {
         var accessToken: String

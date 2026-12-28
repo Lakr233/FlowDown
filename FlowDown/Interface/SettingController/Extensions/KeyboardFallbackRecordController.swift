@@ -307,6 +307,7 @@
                 provider.map { SubscriptionError.signInExpired($0).localizedDescription } ?? String(localized: "Sign in again to continue.")
             case .usageLimit:
                 provider.map { SubscriptionError.usageLimitReached($0).localizedDescription } ?? String(localized: "Usage limit reached")
+            case .refused: String(localized: "ChatGPT refused the request. Switch to System Voice in Settings.")
             case .speechNotAllowed: String(localized: "Speech recognizer is not authorized.")
             case .offline: String(localized: "No network. Tap to try again.")
             case .nothingHeard: String(localized: "No speech detected.")

@@ -14,11 +14,16 @@ final class FakeSubscriptionTokens: SubscriptionTokenProviding, @unchecked Senda
     private var count = 0
     /// Never answers, as a renewal on a network that does not get through.
     let hangs: Bool
+    /// Signed in before `kwwk` did it, as the requests of these tests are. The new ones are in `ChatGPTCodexTests`.
+    let isFormer: Bool
 
-    init(failures: [any Error] = [], hangs: Bool = false) {
+    init(failures: [any Error] = [], hangs: Bool = false, isFormer: Bool = true) {
         self.failures = failures
         self.hangs = hangs
+        self.isFormer = isFormer
     }
+
+    func isFormerChatGPTSignIn(for _: String) -> Bool { isFormer }
 
     /// "account" for a plain request, "account replacing token-1" for one after a refusal.
     var asked: [String] { lock.withLock { log } }
@@ -55,6 +60,8 @@ final class SubscriptionServer: HTTPClient, @unchecked Sendable {
         case status(Int, String)
         /// Sends the events, then the connection breaks.
         case lost([String])
+        /// Sends the events and never ends.
+        case hanging([String])
     }
 
     private let lock = NSLock()
@@ -70,17 +77,19 @@ final class SubscriptionServer: HTTPClient, @unchecked Sendable {
             log.append(Request(url: url, method: method, headers: headers, data: body ?? Data()))
             return answers.isEmpty ? .events(SubscriptionEvents.text("Done.")) : answers.removeFirst()
         }
-        var status = 200, chunks: [Data] = [], isLost = false
+        var status = 200, chunks: [Data] = [], isLost = false, hangs = false
         switch answer {
         case let .events(events): chunks = events.map { Data($0.utf8) }
         case let .status(code, body): (status, chunks) = (code, body.isEmpty ? [] : [Data(body.utf8)])
         case let .lost(events): (chunks, isLost) = (events.map { Data($0.utf8) }, true)
+        case let .hanging(events): (chunks, hangs) = (events.map { Data($0.utf8) }, true)
         }
         let type = status == 200 ? "text/event-stream" : "application/json"
         let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": type, "x-request-id": "req_1"])!
-        let (sent, lost) = (chunks, isLost)
+        let (sent, lost, goesOn) = (chunks, isLost, hangs)
         return (response, AsyncThrowingStream { continuation in
             for chunk in sent { continuation.yield(chunk) }
+            if goesOn { return }
             if lost { continuation.finish(throwing: URLError(.networkConnectionLost)) } else { continuation.finish() }
         })
     }
@@ -176,7 +185,7 @@ enum SubscriptionTest {
     /// Runs `body` with the account signed in in the app's model manager, its requests answered by `server`.
     @MainActor
     static func with(
-        accounts: [ManagedModelFile] = [account()], tokens: FakeSubscriptionTokens? = FakeSubscriptionTokens(), server: SubscriptionServer = SubscriptionServer(),
+        accounts: [ManagedModelFile] = [account()], tokens: (any SubscriptionTokenProviding)? = FakeSubscriptionTokens(), server: SubscriptionServer = SubscriptionServer(),
         problem: SubscriptionError? = nil, _ body: @MainActor (ModelManager) async throws -> Void,
     ) async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()

@@ -168,6 +168,18 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
         }
     }
 
+    func isFormerChatGPTSignIn(for accountID: String) -> Bool {
+        shared.withLock { state in
+            let id = Self.key(accountID)
+            return (try? state.unsaved[id] ?? store.credential(for: id))?.isFormerChatGPTSignIn == true
+        }
+    }
+
+    /// What `kwwk` signs in to `provider`, renews and asks through.
+    func namedClient(_ client: any HTTPClient, for provider: SubscriptionProvider) -> any HTTPClient {
+        provider == .chatGPT ? ChatGPTHTTPClient(inner: client) : client
+    }
+
     func reloadStates() {
         store.migrateLegacyItemsIfNeeded()
         change { state in
@@ -255,30 +267,12 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
     }
 
     /// The account's models now, in the provider's order.
-    func modelList(for accountID: String) async throws -> [ManagedModelFile.Model] {
-        try await modelList(for: accountID, provider: provider(for: accountID) ?? .chatGPT, account: nil)
-    }
-
     func modelList(
         for accountID: String,
         provider: SubscriptionProvider,
         account: ManagedModelFile.Account? = nil,
     ) async throws -> [ManagedModelFile.Model] {
         switch provider {
-        case .chatGPT:
-            do {
-                let token = try await accessToken(for: accountID, provider: .chatGPT)
-                do { return try await client.models(accessToken: token) } catch let refusal as ChatGPTOAuthClient.Refusal where refusal.status == 401 {
-                    return try await client.models(accessToken: accessToken(for: accountID, replacing: token, provider: .chatGPT))
-                }
-            } catch let refusal as ChatGPTOAuthClient.Refusal {
-                switch refusal.status {
-                case 401: throw SubscriptionError.signInExpired(.chatGPT)
-                case 403: throw SubscriptionError.notEligible(.chatGPT)
-                case _ where refusal.isTemporary: throw SubscriptionError.temporarilyUnavailable(.chatGPT)
-                default: throw SubscriptionError.requestRefused(refusal.reason)
-                }
-            }
         case .openRouter:
             let token = try await accessToken(for: accountID, provider: .openRouter)
             do {
@@ -341,7 +335,7 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
         guard let credential else { throw SubscriptionError.signInRequired(expectedProvider) }
         let provider = credential.resolvedProvider
         guard let tokens = credential.tokens else { throw SubscriptionError.signInExpired(provider) }
-        if provider == .chatGPT {
+        if credential.isFormerChatGPTSignIn {
             guard tokens.scopes.contains(ChatGPTOAuthClient.planScope) else { throw SubscriptionError.notAllowed(.chatGPT) }
         }
         return (credential, tokens, provider)
@@ -385,7 +379,7 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
                 }
                 let refreshed: OAuthCredentials
                 do {
-                    refreshed = try await refresher.refresh(kwwkCreds, using: self.kwwkRefreshHTTPClient)
+                    refreshed = try await refresher.refresh(kwwkCreds, using: self.namedClient(self.kwwkRefreshHTTPClient, for: provider))
                 } catch let error as OAuthRefreshError {
                     if error.kind == .rejected {
                         return try self.endHoldingLock(id, usedRefresh: refresh, provider: provider)
@@ -471,9 +465,6 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
 
     func hostIDForSignIn() throws -> String { try shared.withLock { _ in try store.hostIDForSignIn() } }
 
-    /// For `id_token_hint`: who signed in here last. Gone after signing out.
-    func idTokenHint(for accountID: String) -> String? { (try? store.credential(for: accountID))?.idToken }
-
     /// Keeps a sign-in that was checked. Whatever was there for this account is replaced.
     func adopt(_ credential: SubscriptionCredential, for accountID: String) throws {
         let id = Self.key(accountID)
@@ -486,8 +477,24 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
         onStatePersisted?()
     }
 
+    /// Keeps a sign-in that takes the place of an older one. A former ChatGPT sign-in is ended at OpenAI then: nothing
+    /// waits for that, and nothing comes of it when OpenAI cannot be reached.
+    func replace(with credential: SubscriptionCredential, for accountID: String) async throws {
+        let id = Self.key(accountID)
+        // A renewal that is under way brings the tokens to revoke.
+        _ = try? await shared.withLock { $0.renewals[id] }?.sharedValue
+        let previous = try await SubscriptionCrossProcessLock.withAccountLock(accountID: id, directory: lockDirectory, proceedOnTimeout: true) {
+            let previous = self.shared.withLock { (try? $0.unsaved[id] ?? self.store.credential(for: id)) ?? nil }
+            try self.adopt(credential, for: id)
+            return previous
+        }
+        guard let previous, previous.isFormerChatGPTSignIn, previous.tokens?.refresh != nil else { return }
+        Task { [self] in await withBackgroundTime { _ = await self.revoke(previous) } }
+    }
+
     /// Ends the sign-in at the provider when supported, then deletes this device's tokens whatever came of it.
-    /// `false` when remote revocation was attempted and not confirmed; always `true` for local-only providers.
+    /// `false` when remote revocation was attempted and not confirmed; always `true` for local-only providers, and for the
+    /// sign-in ChatGPT shares with Codex, which ends quietly there, too.
     @discardableResult
     func signOut(_ accountID: String) async -> Bool {
         let id = Self.key(accountID)
@@ -496,10 +503,10 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
     }
 
     private func performSignOut(_ id: String) async -> Bool {
-        let (renewal, provider): (Task<SubscriptionCredential, any Error>?, SubscriptionProvider) = shared.withLock { state in
+        let (renewal, provider, isFormer): (Task<SubscriptionCredential, any Error>?, SubscriptionProvider, Bool) = shared.withLock { state in
             state.signingOut.insert(id)
             let existing = try? state.unsaved[id] ?? store.credential(for: id)
-            return (state.renewals[id], existing?.resolvedProvider ?? .chatGPT)
+            return (state.renewals[id], existing?.resolvedProvider ?? .chatGPT, existing?.isFormerChatGPTSignIn ?? true)
         }
         let isConfirmed: Bool?
         if provider.supportsRemoteRevocation {
@@ -507,10 +514,9 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
                 // It may be bringing the token that has to be revoked.
                 _ = try? await renewal?.sharedValue
                 guard let credential = try shared.withLock({ try $0.unsaved[id] ?? store.credential(for: id) }),
-                      credential.resolvedProvider.supportsRemoteRevocation,
-                      let refresh = credential.tokens?.refresh
+                      credential.resolvedProvider.supportsRemoteRevocation
                 else { return true }
-                return await revoke(refresh, clientID: credential.clientID)
+                return await revoke(credential)
             }
         } else {
             isConfirmed = true
@@ -537,14 +543,20 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
             return true
         }
         if didSignOut { onStatePersisted?() }
-        return isConfirmed ?? false
+        // Codex says nothing about it either.
+        return isConfirmed == true || !isFormer
     }
 
-    private func revoke(_ refresh: String, clientID: String) async -> Bool {
+    private func revoke(_ credential: SubscriptionCredential) async -> Bool {
+        guard let refresh = credential.tokens?.refresh else { return true }
         for attempt in 0 ... revocationPauses.count {
             if attempt > 0, (try? await Task.sleep(for: revocationPauses[attempt - 1])) == nil { return false }
             do {
-                try await client.revoke(refresh, clientID: clientID)
+                if credential.isFormerChatGPTSignIn {
+                    try await client.revoke(refresh, clientID: credential.clientID)
+                } else {
+                    try await client.revokeCodex(refresh)
+                }
                 return true
             } catch let refusal as ChatGPTOAuthClient.Refusal where !refusal.isTemporary {
                 return false

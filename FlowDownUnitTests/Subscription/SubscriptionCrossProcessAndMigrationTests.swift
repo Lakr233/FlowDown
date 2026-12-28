@@ -527,7 +527,7 @@ struct SubscriptionCrossProcessAndMigrationTests {
             provider: SubscriptionProvider.chatGPT.rawValue,
         )
         let activeCred = SubscriptionCredential(
-            tokens: .init(access: pair.access, refresh: pair.refresh, expiresAt: .now.addingTimeInterval(3600), earliestRefreshAt: nil, scopes: ChatGPTOAuthClient.scopes),
+            tokens: .init(access: pair.access, refresh: pair.refresh, expiresAt: .now.addingTimeInterval(3600), earliestRefreshAt: nil, scopes: [ChatGPTOAuthClient.planScope]),
             idToken: "id-1",
             clientID: "oaiapp_1",
             subject: "sub-1",

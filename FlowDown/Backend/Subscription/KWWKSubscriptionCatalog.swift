@@ -82,8 +82,10 @@ enum KWWKSubscriptionCatalog {
     static func storeID(for provider: SubscriptionProvider, region: SubscriptionRegion?) -> String? {
         let resolvedRegion = region ?? .defaultRegion
         switch provider {
-        case .chatGPT, .openRouter, .openCodeGo:
+        case .openRouter, .openCodeGo:
             return nil
+        case .chatGPT:
+            return "openai-codex"
         case .claude:
             return "anthropic"
         case .githubCopilot:
@@ -129,6 +131,28 @@ enum KWWKSubscriptionCatalog {
         let storeID = storeID(for: provider, region: region) ?? provider.rawValue
         var model: KWWKAI.Model
         switch provider {
+        case .chatGPT:
+            // As `StoredProviders.registerCodex` has it.
+            let catalog = ModelsCatalog.model(provider: storeID, id: identifier)
+            var compat = ModelCompat()
+            compat.serviceTiers = catalog?.compat?.serviceTiers
+            // kwwk goes by the provider's name for this one, which is FlowDown's scope here.
+            compat.maxImagesPerRequest = 200
+            model = KWWKAI.Model(
+                id: identifier,
+                name: catalog?.name ?? identifier,
+                api: "chatgpt-codex",
+                provider: providerScope,
+                baseURL: "https://chatgpt.com",
+                reasoning: catalog?.reasoning ?? true,
+                input: catalog?.input ?? [.text, .image],
+                contextWindow: catalog?.contextWindow ?? 272_000,
+                // The endpoint refuses a limit.
+                maxTokens: 0,
+                compat: compat,
+                thinkingLevelMap: catalog?.thinkingLevelMap,
+                promptCache: catalog?.promptCache,
+            )
         case .claude:
             let catalog = ModelsCatalog.model(provider: "anthropic", id: identifier)
             let catalogMaxTokens = catalog?.maxTokens ?? 128_000
@@ -336,6 +360,11 @@ enum KWWKSubscriptionCatalog {
         return "https://api.individual.githubcopilot.com"
     }
 
+    /// Which of the person's ChatGPT workspaces the requests are for.
+    static func chatGPTAccountID(from credentials: OAuthCredentials) -> String? {
+        extraString(credentials, keys: ["accountId"]) ?? OpenAICodexOAuthProvider.extractAccountId(fromJWT: credentials.access)
+    }
+
     // MARK: Model Catalogs & Live Fetch
 
     static func bundledModels(for provider: SubscriptionProvider, storeID: String) -> [KWWKAI.Model] {
@@ -407,9 +436,9 @@ enum KWWKSubscriptionCatalog {
         case .raccoon:
             let live = try? await RaccoonModels.fetch(credentials: credentials, client: client)
             fetched = (live?.isEmpty == false ? live! : bundledModels(for: provider, storeID: storeID))
-        case .claude, .githubCopilot, .kimiCode, .xai, .googleAIUltra, .zai, .openCodeZen, .fireworksNexus:
+        case .chatGPT, .claude, .githubCopilot, .kimiCode, .xai, .googleAIUltra, .zai, .openCodeZen, .fireworksNexus:
             fetched = bundledModels(for: provider, storeID: storeID)
-        case .chatGPT, .openRouter, .openCodeGo:
+        case .openRouter, .openCodeGo:
             fetched = []
         }
 
@@ -417,7 +446,9 @@ enum KWWKSubscriptionCatalog {
         let enableAllByDefault = !provider.usesOnDemandCatalog && orderedModels.count <= 16
         return orderedModels.enumerated().map { index, model in
             let isOn = provider.usesOnDemandCatalog ? false : (enableAllByDefault || index < 8)
-            return convert(model, isEnabled: isOn)
+            var converted = convert(model, isEnabled: isOn)
+            if provider == .chatGPT { converted.capabilities.insert(.developerRole) }
+            return converted
         }
     }
 
@@ -468,9 +499,10 @@ enum KWWKSubscriptionCatalog {
             using: client,
         )
         let profile = fetchedProfile ?? OAuthAccountProfiles.localProfile(providerId: storeID, credentials: credentials)
-        let label = profile?.preferredLabel
-            ?? profile?.organization
-            ?? ""
+        // The address is what tells ChatGPT accounts apart: another name must not stand in for it.
+        let label = provider == .chatGPT
+            ? profile?.email ?? ""
+            : profile?.preferredLabel ?? profile?.organization ?? ""
         let rawSubject = profile?.dedupIdentity
             ?? profile?.identity
             ?? extraString(credentials, keys: ["uid", "userId", "user_id", "officeIdentity", "accountId"])
@@ -589,6 +621,7 @@ enum KWWKSubscriptionCatalog {
         var seen: Set<String> = []
         let unique = models.filter { seen.insert($0.id.lowercased()).inserted }
         let preferredFirst: String? = switch provider {
+        case .chatGPT: "gpt-6.1-sol"
         case .claude: "claude-opus-4-8"
         case .githubCopilot: "gpt-5.5"
         case .cursor: "default"
@@ -604,7 +637,7 @@ enum KWWKSubscriptionCatalog {
         case .zai: "glm-5.3"
         case .openCodeZen: OpenCodePlan.zen.defaultModel
         case .fireworksNexus: FireworksNexus.defaultModelId
-        case .chatGPT, .openRouter, .openCodeGo: nil
+        case .openRouter, .openCodeGo: nil
         }
         guard let preferredFirst,
               let index = unique.firstIndex(where: { $0.id.lowercased() == preferredFirst.lowercased() }),

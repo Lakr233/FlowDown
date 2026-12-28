@@ -521,7 +521,7 @@ final class KWWKBrowserPresenter: OAuthBrowserPresenter, @unchecked Sendable {
         }
         let workTask = Task { try await work() }
         let sheetTask = Task { [presenter, callbackScheme] in
-            try await presenter.present(url, callbackScheme: callbackScheme)
+            try await presenter.present(ChatGPTHTTPClient.address(for: url), callbackScheme: callbackScheme)
         }
         let watcher = Task {
             switch await sheetTask.result {

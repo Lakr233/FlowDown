@@ -21,6 +21,8 @@ protocol SubscriptionTokenProviding: AnyObject, Sendable {
     func kwwkCredentials(for accountID: String, replacing rejected: String, provider: SubscriptionProvider) async throws -> OAuthCredentials
     /// Whether this account currently holds `kwwk` OAuth credentials on this device.
     func hasKWWKCredentials(for accountID: String) -> Bool
+    /// Whether this device holds a sign-in from before ChatGPT moved to `kwwk`, expired ones included.
+    func isFormerChatGPTSignIn(for accountID: String) -> Bool
 }
 
 extension SubscriptionTokenProviding {
@@ -43,4 +45,15 @@ extension SubscriptionTokenProviding {
     }
 
     func hasKWWKCredentials(for _: String) -> Bool { false }
+    func isFormerChatGPTSignIn(for _: String) -> Bool { false }
+
+    /// Whether `kwwk` carries the requests of this account. Older sign-ins of two providers stay with the client they were
+    /// made with.
+    func usesKWWK(for accountID: String, provider: SubscriptionProvider) -> Bool {
+        switch provider {
+        case .chatGPT: !isFormerChatGPTSignIn(for: accountID)
+        case .kimiCode: hasKWWKCredentials(for: accountID)
+        default: provider.isKWWKNative
+        }
+    }
 }

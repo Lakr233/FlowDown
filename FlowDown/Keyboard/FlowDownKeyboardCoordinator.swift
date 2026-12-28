@@ -186,7 +186,7 @@ final class FlowDownKeyboardCoordinator {
             }
         case .recording: finishRecording()
         case .transcribing, .editing: break
-        case .retry(.signInExpired), .retry(.speechNotAllowed): open("flowdown://settings/keyboard")
+        case .retry(.signInExpired), .retry(.refused), .retry(.speechNotAllowed): open("flowdown://settings/keyboard")
         case .retry, .unfinished: transcribe()
         case .transcript:
             // Text that waited too long is gone, but its recording may still be there.

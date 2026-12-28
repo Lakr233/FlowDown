@@ -91,7 +91,32 @@ enum SubscriptionRequestFailure {
         case 503: return .temporarilyUnavailable(.chatGPT)
         default: break
         }
+        // The list can have models of the new sign-in, which another device put there. Signing in again gets them.
+        if status == 404 || details.param == "model" || details.code?.hasPrefix("model_not") == true { return .signInExpired(.chatGPT) }
         return fallbackError(status: status, details: details, provider: .chatGPT)
+    }
+
+    /// For somebody who signed in the way Codex does. Why ChatGPT refuses a request only its own words tell.
+    static func codexError(status: Int?, details: Details) -> SubscriptionError {
+        switch details.code ?? "" {
+        case "usage_limit_reached": return .usageLimitReached(.chatGPT)
+        case "server_is_overloaded", "slow_down": return .temporarilyUnavailable(.chatGPT)
+        default: break
+        }
+        if status == 401 { return .signInExpired(.chatGPT) }
+        if let status, status >= 500 { return .temporarilyUnavailable(.chatGPT) }
+        var details = details
+        details.message = codexWords(in: details.message)
+        return fallbackError(status: status, details: details, provider: .chatGPT)
+    }
+
+    /// kwwk hands over the whole body when it finds no message there: ChatGPT may have put one in `detail`, and a page in
+    /// front of ChatGPT is nothing to read.
+    private static func codexWords(in message: String?) -> String? {
+        guard let message, !message.hasPrefix("<") else { return nil }
+        guard message.hasPrefix("{") else { return message }
+        let body = (try? JSONSerialization.jsonObject(with: Data(message.utf8))) as? [String: Any]
+        return (body?["detail"] as? String)?.nilIfEmpty
     }
 
     private static func openRouterError(status: Int?, details: Details) -> SubscriptionError {

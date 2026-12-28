@@ -24,7 +24,7 @@ struct SubscriptionSessionsTests {
             let credential = SubscriptionCredential(
                 tokens: .init(
                     access: pair.access, refresh: pair.refresh, expiresAt: .now.addingTimeInterval(left),
-                    earliestRefreshAt: earliestRefreshAt, scopes: ChatGPTOAuthClient.scopes,
+                    earliestRefreshAt: earliestRefreshAt, scopes: ["openid", ChatGPTOAuthClient.planScope],
                 ),
                 idToken: "id-secret", clientID: clientID, subject: "user-1", savedAt: .now,
             )
@@ -159,7 +159,7 @@ struct SubscriptionSessionsTests {
             await #expect(throws: SubscriptionError.signInExpired(.chatGPT)) { try await desk.sessions.accessToken(for: "ACCOUNT-1") }
             #expect(desk.sessions.state(for: "ACCOUNT-1") == .expired && desk.sessions.states.value == ["account-1": .expired])
             // No token is left, only who it was, for the next sign-in.
-            #expect(try desk.stored() == nil && desk.sessions.idTokenHint(for: "ACCOUNT-1") == "id-secret" && desk.store.hostID() != nil)
+            #expect(try desk.stored() == nil && desk.store.credential(for: "ACCOUNT-1")?.idToken == "id-secret" && desk.store.hostID() != nil)
             await #expect(throws: SubscriptionError.signInExpired(.chatGPT)) { try await desk.sessions.accessToken(for: "ACCOUNT-1") }
             #expect(desk.refreshes == 1)
             // Also after the next launch.
@@ -335,17 +335,6 @@ struct SubscriptionSessionsTests {
         _ = try await desk.sessions.accessToken(for: "ACCOUNT-1")
         await desk.sessions.signOut("ACCOUNT-1")
         #expect(told.withLock { $0 } == [nil, .signedIn, .signedOut])
-    }
-
-    // MARK: Models
-
-    @Test(.timeLimit(.minutes(1)))
-    func theModelListUsesOneNewTokenWhenTheOldOneIsRejected() async throws {
-        let desk = Desk()
-        let old = try desk.seed(left: 3000)
-        desk.server.update { $0.accessTokens = [] }
-        #expect(try await desk.sessions.modelList(for: "ACCOUNT-1").map(\.identifier) == ["gpt-6.2-sol"])
-        #expect(try desk.server.read { $0.modelTokens } == [old.tokens?.access, desk.stored()?.access] && desk.refreshes == 1)
     }
 }
 

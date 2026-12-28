@@ -1,9 +1,12 @@
 @testable import FlowDown
 import Foundation
+import KWWKAI
 import os
-import Security
+@testable import Storage
 
-/// OpenAI's part of the sign-in, in this process. Hosts are made up, so nothing can reach the real one.
+/// OpenAI's part of the sign-in, in this process: of the one `kwwk` has (`login`, `kwwkClient`), and of the one before it,
+/// which is only renewed and ended any more (`client`, `formerCredential`). Hosts are made up, so nothing can reach the
+/// real one.
 final class ChatGPTTestServer: @unchecked Sendable {
     enum Trouble {
         case network(URLError.Code)
@@ -13,40 +16,30 @@ final class ChatGPTTestServer: @unchecked Sendable {
         case hang
     }
 
-    struct Issued { var clientID, challenge, redirectURI, nonce: String }
+    struct Issued { var challenge, redirectURI: String }
 
     struct State {
         var authorizeQueries: [[String: String]] = []
+        /// To exchange a code or to renew, of either kind.
         var tokenRequests: [[String: String]] = []
+        /// The headers of those `kwwk` sent.
+        var tokenHeaders: [[String: String]] = []
+        /// Of either kind, told apart by the client.
         var revocations: [[String: String]] = []
-        var modelTokens: [String] = []
-        var keyRequests = 0
+        var revocationHeaders: [[String: String]] = []
         var counter = 0
         var codes: [String: Issued] = [:]
         /// The one refresh token each client can use.
         var refreshTokens: [String: String] = [:]
-        var accessTokens: Set<String> = []
         /// What the next requests meet instead of an answer.
         var tokenTrouble: [Trouble] = []
         var revokeTrouble: [Trouble] = []
         var tokenDelay: TimeInterval = 0
-        /// How far the server's clock is ahead of this device's, and whether it says what time it is.
-        var clockOffset: TimeInterval = 0
-        var saysTheTime = true
         var subject = "user-1"
         var email: String? = "a+b@example.com"
         var scope = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
         var expiresIn = 3600
         var earliestRefreshAt: Any?
-        var issuedClientID: String? = "oaiapp_1"
-        var changeClaims: @Sendable (inout [String: Any]) -> Void = { _ in }
-        var changeHeader: @Sendable (inout [String: Any]) -> Void = { _ in }
-        var signer = TestSigningKey.first
-        var publishedKeys: [[TestSigningKey]] = [[.first]]
-        var models: [String: Any] = ["models": [
-            ["slug": "gpt-6.2-sol", "display_name": "GPT-6.2 Sol", "visibility": "list"],
-            ["slug": "hidden", "display_name": "Hidden", "visibility": "hide"],
-        ]]
     }
 
     let host = "chatgpt-\(UUID().uuidString.prefix(8).lowercased()).example.com"
@@ -59,33 +52,67 @@ final class ChatGPTTestServer: @unchecked Sendable {
 
     var client: ChatGPTOAuthClient {
         var endpoints = ChatGPTOAuthClient.Endpoints()
-        endpoints.authorize = url("authorize")
         endpoints.token = url("token")
         endpoints.revoke = url("revoke")
-        endpoints.keys = url("keys")
-        endpoints.models = url("models")
+        endpoints.revokeCodex = url("codex-revoke")
         return ChatGPTOAuthClient(endpoints: endpoints) { $0.protocolClasses = [ChatGPTStubProtocol.self] }
+    }
+
+    /// What `kwwk` and the keyboard ask through, whatever address they have.
+    var kwwkClient: any HTTPClient { KWWKClient(server: self) }
+
+    private struct KWWKClient: HTTPClient {
+        let server: ChatGPTTestServer
+
+        func stream(
+            url: URL, method _: String, headers: [String: String], body: Data?, cancellation _: CancellationHandle?,
+        ) async throws -> (HTTPURLResponse, AsyncThrowingStream<Data, any Error>) {
+            let form = ChatGPTTestServer.form(body ?? Data())
+            let reply = switch url.absoluteString {
+            case "https://auth.openai.com/oauth/token": server.codexToken(form, headers: headers)
+            case "https://auth.openai.com/api/accounts/oauth/token": server.state.withLockUnchecked { server.formerToken(form, &$0) }
+            default: throw URLError(.cannotFindHost)
+            }
+            switch reply {
+            case .hang:
+                try await Task.sleep(for: .seconds(600))
+                throw URLError(.timedOut)
+            case let .failure(error): throw error
+            case let .answer(status, body, delay):
+                try await Task.sleep(for: .seconds(delay))
+                let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: server.headers)!
+                return (response, AsyncThrowingStream { continuation in
+                    continuation.yield(body)
+                    continuation.finish()
+                })
+            }
+        }
     }
 
     private func url(_ path: String) -> URL { URL(string: "https://\(host)/\(path)")! }
 
     // MARK: Sign-in page
 
+    /// The sign-in the app has, on any port that is free instead of the one OpenAI has for it.
+    var login: SubscriptionSignIn.KWWKLoginHandler {
+        { storeID, callbacks, _, client in
+            guard storeID == "openai-codex" else { throw URLError(.unsupportedURL) }
+            var callbacks = callbacks
+            callbacks.loopback = { [loopback = callbacks.loopback] host, _, path in try loopback(host, 0, path) }
+            return try await OAuthLogin.loginOpenAICodex(callbacks: callbacks, client: client)
+        }
+    }
+
     /// The person allowed it: where the page sends the browser.
     func allow(_ page: URL, changing change: (inout [String: String?]) -> Void = { _ in }) -> URL {
         let query = note(page)
-        let (code, clientID): (String, String?) = state.withLockUnchecked {
+        let code: String = state.withLockUnchecked {
             $0.counter += 1
             let code = "code-secret-\($0.counter)"
-            let isNew = query["client_id"] == "dynamic_agent_client"
-            let clientID = isNew ? $0.issuedClientID : query["client_id"]
-            $0.codes[code] = Issued(clientID: clientID ?? "", challenge: query["code_challenge"] ?? "", redirectURI: query["redirect_uri"] ?? "", nonce: query["nonce"] ?? "")
-            return (code, isNew ? clientID : nil)
+            $0.codes[code] = Issued(challenge: query["code_challenge"] ?? "", redirectURI: query["redirect_uri"] ?? "")
+            return code
         }
-        var answer: [String: String?] = [
-            "code": code, "state": query["state"], "client_id": clientID, "iss": "https://auth.openai.com",
-            "scope": "chatgpt.tokens.use.direct+email+openid",
-        ]
+        var answer: [String: String?] = ["code": code, "state": query["state"]]
         change(&answer)
         return callback(query, answer)
     }
@@ -111,6 +138,25 @@ final class ChatGPTTestServer: @unchecked Sendable {
 
     // MARK: Requests
 
+    /// What somebody has who signed in before `kwwk` did it.
+    func formerCredential(clientID: String = "oaiapp_1", expiresIn: TimeInterval = 3600) -> SubscriptionCredential {
+        let pair = issue(to: clientID)
+        return SubscriptionCredential(
+            .init(access: pair.access, refresh: pair.refresh, id: nil, expiresAt: .now.addingTimeInterval(expiresIn), earliestRefreshAt: nil, scopes: read { $0.scope }.split(separator: " ").map(String.init)),
+            clientID: clientID, subject: "user-1",
+        )
+    }
+
+    /// What somebody has whom `kwwk` signed in.
+    func codexCredential(expiresIn: TimeInterval = 3600) -> SubscriptionCredential {
+        let pair = state.withLockUnchecked { Self.issueCodex(&$0) }
+        let credentials = OAuthCredentials(
+            access: pair.access, refresh: pair.refresh, expires: Int64((Date.now.timeIntervalSince1970 + expiresIn) * 1000),
+            extras: ["accountId": .string("workspace-1")],
+        )
+        return SubscriptionCredential(kwwk: credentials, provider: .chatGPT, storeID: "openai-codex", subject: "workspace-1:user-1")
+    }
+
     /// A pair this client can renew with, as if somebody had signed in before.
     func issue(to clientID: String) -> (access: String, refresh: String) {
         state.withLockUnchecked { Self.issue(to: clientID, &$0) }
@@ -119,9 +165,24 @@ final class ChatGPTTestServer: @unchecked Sendable {
     private static func issue(to clientID: String, _ state: inout State) -> (access: String, refresh: String) {
         state.counter += 1
         let pair = ("access-secret-\(state.counter)", "refresh-secret-\(state.counter)")
-        state.accessTokens.insert(pair.0)
         state.refreshTokens[clientID] = pair.1
         return pair
+    }
+
+    private static func issueCodex(_ state: inout State) -> (access: String, refresh: String) {
+        let pair = issue(to: ChatGPTOAuthClient.codexClientID, &state)
+        var claims: [String: Any] = ["jti": pair.access, "https://api.openai.com/auth": ["chatgpt_account_id": "workspace-1", "chatgpt_user_id": state.subject]]
+        claims["https://api.openai.com/profile"] = state.email.map { ["email": $0] }
+        return (jwt(claims), pair.refresh)
+    }
+
+    /// Nobody checks the signature of an access token.
+    static func jwt(_ claims: [String: Any]) -> String {
+        let parts = [["alg": "none"], claims].map { (part: [String: Any]) in
+            try! JSONSerialization.data(withJSONObject: part, options: .sortedKeys).base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        }
+        return parts.joined(separator: ".") + ".c2ln"
     }
 
     fileprivate enum Reply {
@@ -133,51 +194,30 @@ final class ChatGPTTestServer: @unchecked Sendable {
     fileprivate func reply(to request: URLRequest, body: Data) -> Reply {
         state.withLockUnchecked { state in
             switch request.url!.lastPathComponent {
-            case "token":
-                let form = Self.form(body)
-                state.tokenRequests.append(form)
-                if !state.tokenTrouble.isEmpty { return Self.reply(state.tokenTrouble.removeFirst()) }
-                return token(form, &state)
-            case "revoke":
-                state.revocations.append(Self.form(body))
+            case "token": return formerToken(Self.form(body), &state)
+            case "revoke", "codex-revoke":
+                let isCodex = request.url!.lastPathComponent == "codex-revoke"
+                state.revocations.append(isCodex ? (try? JSONDecoder().decode([String: String].self, from: body)) ?? [:] : Self.form(body))
+                state.revocationHeaders.append(request.allHTTPHeaderFields ?? [:])
                 if !state.revokeTrouble.isEmpty { return Self.reply(state.revokeTrouble.removeFirst()) }
                 return .answer(status: 200, body: Data(), delay: 0)
-            case "keys":
-                let keys = state.publishedKeys[min(state.keyRequests, state.publishedKeys.count - 1)]
-                state.keyRequests += 1
-                return Self.json(["keys": keys.map(\.jwk)])
-            case "models":
-                let token = (request.value(forHTTPHeaderField: "Authorization") ?? "").replacingOccurrences(of: "Bearer ", with: "")
-                state.modelTokens.append(token)
-                guard state.accessTokens.contains(token) else { return Self.json(["detail": "no"], status: 401) }
-                return Self.json(state.models)
             default: return Self.json([:], status: 404)
             }
         }
     }
 
     fileprivate var headers: [String: String] {
-        var headers = ["Content-Type": "application/json"]
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = .gmt
-        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
-        let time: Date? = read { $0.saysTheTime ? Date.now.addingTimeInterval($0.clockOffset) : nil }
-        headers["Date"] = time.map(formatter.string(from:))
-        return headers
+        ["Content-Type": "application/json"]
     }
 
-    private func token(_ form: [String: String], _ state: inout State) -> Reply {
+    private func formerToken(_ form: [String: String], _ state: inout State) -> Reply {
+        state.tokenRequests.append(form)
+        if !state.tokenTrouble.isEmpty { return Self.reply(state.tokenTrouble.removeFirst()) }
         let clientID = form["client_id"] ?? ""
         guard form["resource"] == "https://api.openai.com/v1" else { return Self.json(["error": "invalid_target"], status: 400) }
         var answer: [String: Any] = ["token_type": "Bearer", "expires_in": state.expiresIn, "scope": state.scope]
         if let earliest = state.earliestRefreshAt { answer["earliest_refresh_at"] = earliest }
         switch form["grant_type"] {
-        case "authorization_code":
-            guard let issued = state.codes.removeValue(forKey: form["code"] ?? ""), issued.clientID == clientID, issued.redirectURI == form["redirect_uri"],
-                  MCPOAuthTestServer.s256(form["code_verifier"] ?? "") == issued.challenge
-            else { return Self.json(["error": "invalid_grant"], status: 400) }
-            answer["id_token"] = idToken(clientID: clientID, nonce: issued.nonce, state)
         case "refresh_token":
             // Each one is good once.
             guard state.refreshTokens[clientID] == form["refresh_token"] else { return Self.json(["error": ["code": "refresh_token_reused", "message": "used"]], status: 401) }
@@ -189,16 +229,26 @@ final class ChatGPTTestServer: @unchecked Sendable {
         return Self.json(answer, delay: state.tokenDelay)
     }
 
-    private func idToken(clientID: String, nonce: String, _ state: State) -> String {
-        var claims: [String: Any] = [
-            "iss": "https://auth.openai.com", "aud": clientID, "sub": state.subject, "nonce": nonce,
-            "iat": Int(Date.now.timeIntervalSince1970 + state.clockOffset), "exp": Int(Date.now.timeIntervalSince1970 + state.clockOffset) + 3600,
-        ]
-        claims["email"] = state.email
-        state.changeClaims(&claims)
-        var header: [String: Any] = ["alg": "RS256", "kid": state.signer.id, "typ": "JWT"]
-        state.changeHeader(&header)
-        return state.signer.token(header: header, claims: claims)
+    private func codexToken(_ form: [String: String], headers: [String: String]) -> Reply {
+        state.withLockUnchecked { state in
+            state.tokenRequests.append(form)
+            state.tokenHeaders.append(headers)
+            if !state.tokenTrouble.isEmpty { return Self.reply(state.tokenTrouble.removeFirst()) }
+            guard form["client_id"] == ChatGPTOAuthClient.codexClientID else { return Self.json(["error": "invalid_client"], status: 401) }
+            switch form["grant_type"] {
+            case "authorization_code":
+                guard let issued = state.codes.removeValue(forKey: form["code"] ?? ""), issued.redirectURI == form["redirect_uri"],
+                      MCPOAuthTestServer.s256(form["code_verifier"] ?? "") == issued.challenge
+                else { return Self.json(["error": "invalid_grant"], status: 400) }
+            case "refresh_token":
+                guard state.refreshTokens[ChatGPTOAuthClient.codexClientID] == form["refresh_token"] else {
+                    return Self.json(["error": ["code": "refresh_token_reused", "message": "used"]], status: 401)
+                }
+            default: return Self.json(["error": "unsupported_grant_type"], status: 400)
+            }
+            let pair = Self.issueCodex(&state)
+            return Self.json(["access_token": pair.access, "refresh_token": pair.refresh, "expires_in": state.expiresIn], delay: state.tokenDelay)
+        }
     }
 
     private static func reply(_ trouble: Trouble) -> Reply {
@@ -262,52 +312,6 @@ final class ChatGPTStubProtocol: URLProtocol, @unchecked Sendable {
             data.append(buffer, count: count)
         }
         return data
-    }
-}
-
-/// An RSA key pair that signs ID tokens.
-final class TestSigningKey: @unchecked Sendable {
-    static let first = TestSigningKey(id: "key-1")
-    static let second = TestSigningKey(id: "key-2")
-
-    let id: String
-    let jwk: [String: Any]
-    private let privateKey: SecKey
-
-    init(id: String) {
-        self.id = id
-        privateKey = SecKeyCreateRandomKey([kSecAttrKeyType: kSecAttrKeyTypeRSA, kSecAttrKeySizeInBits: 2048] as CFDictionary, nil)!
-        var der = [UInt8](SecKeyCopyExternalRepresentation(SecKeyCopyPublicKey(privateKey)!, nil)! as Data)[...]
-        // SEQUENCE { INTEGER n, INTEGER e }
-        func content() -> ArraySlice<UInt8> {
-            der = der.dropFirst()
-            var length = Int(der.removeFirst())
-            if length > 0x80 {
-                let digits = der.prefix(length - 0x80)
-                der = der.dropFirst(length - 0x80)
-                length = digits.reduce(0) { $0 << 8 | Int($1) }
-            }
-            defer { der = der.dropFirst(length) }
-            return der.prefix(length)
-        }
-        der = content()
-        let modulus = Data(content().drop { $0 == 0 }), exponent = Data(content())
-        jwk = ["kty": "RSA", "use": "sig", "alg": "RS256", "kid": id, "n": Self.base64url(modulus), "e": Self.base64url(exponent)]
-    }
-
-    func token(header: [String: Any], claims: [String: Any]) -> String {
-        let parts = [header, claims].map { Self.base64url(try! JSONSerialization.data(withJSONObject: $0)) }.joined(separator: ".")
-        let signature = SecKeyCreateSignature(privateKey, .rsaSignatureMessagePKCS1v15SHA256, Data(parts.utf8) as CFData, nil)! as Data
-        return "\(parts).\(Self.base64url(signature))"
-    }
-
-    static func base64url(_ data: Data) -> String {
-        data.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
-    }
-
-    static func decoded(_ text: String) -> Data {
-        let base64 = text.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-        return Data(base64Encoded: base64 + String(repeating: "=", count: (4 - base64.count % 4) % 4))!
     }
 }
 

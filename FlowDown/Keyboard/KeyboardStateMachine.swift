@@ -165,6 +165,7 @@ struct KeyboardViewSnapshot: Equatable, Sendable {
         case .offline: String(localized: "No network. Tap to try again.")
         case .signInExpired: String(localized: "Sign-in has expired. Tap to open FlowDown.")
         case .usageLimit: String(localized: "The usage limit has been reached.")
+        case .refused: String(localized: "ChatGPT refused the request. Switch to System Voice in Settings.")
         case .speechNotAllowed: String(localized: "Allow Speech Recognition to speak. Tap to open Settings.")
         case .nothingHeard: String(localized: "Nothing was heard. Tap to try again.")
         case .timedOut, .failed: String(localized: "Transcription failed. Tap to try again.")
