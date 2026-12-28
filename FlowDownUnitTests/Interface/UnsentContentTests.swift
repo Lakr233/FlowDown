@@ -426,6 +426,8 @@ struct UnsentContentTests {
             editor.submitValues()
             #expect(h.rows.isEmpty && pending.pendingConversationID == h.conversation.id)
 
+            // The drop puts a job of its own in the queue. Below, only the two photos are counted.
+            await editor.importQueue.waitUntilIdle()
             // The rest of a dropped folder is still to come after the photos.
             let (photosMayArrive, letPhotosArrive) = AsyncStream.makeStream(of: Void.self)
             let (restMayArrive, letRestArrive) = AsyncStream.makeStream(of: Void.self)
