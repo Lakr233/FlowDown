@@ -2739,4 +2739,111 @@ struct FlowDownKeyboardTests {
         )
         #expect(!noActiveFallback.isKeyboardAdded)
     }
+
+    @Test
+    @MainActor
+    func `refreshEnvironment during active recording or polishing preserves in-flight recovery WAV even when recovery text is empty`() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fd-kb-refresh-wav-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let suite = "fd-kb-refresh-wav-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let recoveryStore = KeyboardRecoveryStore(directoryURL: dir)
+        let wavURL = try #require(recoveryStore.recoveryWAVURL)
+        let textURL = try #require(recoveryStore.recoveryTextURL)
+
+        let proxy = MockKeyboardTextProxy()
+        let audio = MockKeyboardAudioCapture()
+        let stt = MockKeyboardSpeechTranscriber()
+        stt.finalTextToReturn = ""
+        let polish = MockKeyboardPolishService()
+        let view = FlowDownKeyboardView()
+
+        let coordinator = FlowDownKeyboardCoordinator(
+            keyboardView: view,
+            audioCapture: audio,
+            speechTranscriber: stt,
+            polishService: polish,
+            recoveryStore: recoveryStore,
+            credentialStore: KeyboardMemoryCredentialStore(),
+            subscriptionDirectory: dir,
+            sharedDefaults: defaults,
+            textProxy: proxy,
+            hasFullAccessProvider: { true },
+            needsInputModeSwitchKeyProvider: { false },
+            openURLHandler: { _ in },
+            advanceInputModeHandler: {},
+        )
+        coordinator.attachAndRefresh()
+
+        // Start recording and write active PCM chunks before any recovery.txt is written.
+        view.callbacks.onMicTap()
+        #expect(await waitUntil { coordinator.stateMachine.snapshot.visualState == .recording })
+        audio.onPCMChunk?(Data(count: 1600), 0.4)
+        #expect(FileManager.default.fileExists(atPath: wavURL.path))
+        #expect(!FileManager.default.fileExists(atPath: textURL.path))
+
+        // Cross-process Darwin notification triggers refreshEnvironment() mid-recording:
+        // recovery.wav MUST survive untouched.
+        coordinator.refreshEnvironment(clearFallback: false)
+        #expect(coordinator.stateMachine.snapshot.visualState == .recording)
+        #expect(FileManager.default.fileExists(atPath: wavURL.path))
+
+        // Also verify polishing state preserves an in-flight recovery.wav on refreshEnvironment().
+        coordinator.stateMachine.enterPolishing(rawDraft: "")
+        coordinator.refreshEnvironment(clearFallback: false)
+        #expect(coordinator.stateMachine.snapshot.visualState == .polishing)
+        #expect(FileManager.default.fileExists(atPath: wavURL.path))
+
+        coordinator.handleWillDisappear()
+    }
+
+    @Test
+    func `CAS rejects concurrent sign-out during proactive early-refresh window instead of returning signed-out credential`() async throws {
+        let store = KeyboardMemoryCredentialStore()
+        // Expires in +60 s: unexpired yet inside the proactive early-refresh window (rejectedAccess == nil).
+        try store.save(
+            makeSampleStoredCredential(
+                provider: "anthropic",
+                access: "early-access",
+                refresh: "early-refresh",
+                expiresAt: Date.now.addingTimeInterval(60),
+            ),
+            for: "acct-early-signout",
+        )
+
+        let manager = KeyboardCredentialManager(
+            store: store,
+            lockDirectory: nil,
+            httpExecutor: { request in
+                // User signs out in main app while proactive refresh HTTP call is in flight.
+                store.removeCredential(for: "acct-early-signout")
+                let json = """
+                {"access_token":"ghost-access","refresh_token":"ghost-refresh","expires_in":3600}
+                """
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(json.utf8), resp)
+            },
+            onStatePersisted: {},
+        )
+
+        var caught: KeyboardCredentialError?
+        do {
+            _ = try await manager.validCredential(
+                for: "acct-early-signout",
+                provider: .claude,
+                region: nil,
+                replacing: nil,
+            )
+        } catch let error as KeyboardCredentialError {
+            caught = error
+        }
+
+        #expect(caught == .signInRequired)
+        #expect(try store.credential(for: "acct-early-signout") == nil)
+    }
 }

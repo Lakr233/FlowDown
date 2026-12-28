@@ -95,7 +95,14 @@ final class FlowDownKeyboardCoordinator {
             : KeyboardSubscriptionScanResult(accounts: [], hasLockedCredentials: false)
         let savedID = KeyboardPreferences.selectedAccountID(in: sharedDefaults)
         let selected = KeyboardSubscriptionScanner.resolveSelectedOption(selectedAccountID: savedID, in: scan)
-        let pending = fullAccess ? recoveryStore.loadPendingDraft() : nil
+        let isActiveSession = stateMachine.snapshot.visualState == .recording || stateMachine.snapshot.visualState == .polishing
+        let pending: KeyboardRecoveryDraft? = if !fullAccess {
+            nil
+        } else if isActiveSession {
+            stateMachine.snapshot.recoveryDraft
+        } else {
+            recoveryStore.loadPendingDraft()
+        }
 
         stateMachine.configureEnvironment(
             hasFullAccess: fullAccess,

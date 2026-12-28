@@ -1689,26 +1689,24 @@ final class FlowDownKeyboardView: UIView {
         callbacks.onBackspace()
         let delayTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self,
-                      self.backspacePressToken == token,
-                      self.isBackspacePressed,
+                guard let self, self.backspacePressToken == token else { return }
+                guard self.isBackspacePressed,
                       self.backspaceButton.isHighlighted || !self.backspaceButton.isTracking,
                       self.currentSnapshot.areBottomKeysInteractive,
                       self.window != nil
                 else {
-                    self?.stopBackspaceTimers()
+                    self.stopBackspaceTimers()
                     return
                 }
                 let repeatTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
                     Task { @MainActor [weak self] in
-                        guard let self,
-                              self.backspacePressToken == token,
-                              self.isBackspacePressed,
+                        guard let self, self.backspacePressToken == token else { return }
+                        guard self.isBackspacePressed,
                               self.backspaceButton.isHighlighted || !self.backspaceButton.isTracking,
                               self.currentSnapshot.areBottomKeysInteractive,
                               self.window != nil
                         else {
-                            self?.stopBackspaceTimers()
+                            self.stopBackspaceTimers()
                             return
                         }
                         self.callbacks.onBackspace()

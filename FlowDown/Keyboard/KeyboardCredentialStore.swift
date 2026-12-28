@@ -549,8 +549,9 @@ final class KeyboardCredentialManager: @unchecked Sendable {
                 return latest
             }
 
+            let renewed: KeyboardStoredCredential
             do {
-                let renewed = try await self.refreshCredential(
+                renewed = try await self.refreshCredential(
                     latest,
                     provider: provider,
                     region: region,
@@ -558,21 +559,6 @@ final class KeyboardCredentialManager: @unchecked Sendable {
                     deadline: deadline,
                     minimumRemaining: floor,
                 )
-                // CAS write-back verification (aligned with SubscriptionSessions.swift:427):
-                // re-read Keychain while holding the cross-process lock so we never resurrect a signed-out
-                // account or clobber a fresher login written concurrently by the main app.
-                guard let current = try self.store.credential(for: accountID) else {
-                    throw KeyboardCredentialError.signInRequired
-                }
-                guard current.tokens?.refresh == refreshToken else {
-                    guard current.tokens != nil else {
-                        throw KeyboardCredentialError.signInExpired
-                    }
-                    return current
-                }
-                try self.store.save(renewed, for: accountID)
-                self.onStatePersisted()
-                return renewed
             } catch KeyboardCredentialError.signInExpired {
                 if let newer = try self.markExpiredHoldingLock(
                     accountID: accountID,
@@ -587,11 +573,29 @@ final class KeyboardCredentialManager: @unchecked Sendable {
                 if let deadline, deadline.timeIntervalSinceNow <= floor {
                     throw URLError(.timedOut)
                 }
-                if rejectedAccess == nil, Date.now < latestTokens.expiresAt {
+                let isTransientFailure = error is URLError
+                    || (error as? KeyboardCredentialError) == .temporarilyUnavailable
+                if isTransientFailure, rejectedAccess == nil, Date.now < latestTokens.expiresAt {
                     return latest
                 }
                 throw error
             }
+
+            // CAS write-back verification (aligned with SubscriptionSessions.swift:427):
+            // Kept outside the refresh catch block so concurrent sign-out (.signInRequired) during an
+            // early-refresh window can never fall back to returning the signed-out credential.
+            guard let current = try self.store.credential(for: accountID) else {
+                throw KeyboardCredentialError.signInRequired
+            }
+            guard current.tokens?.refresh == refreshToken else {
+                guard current.tokens != nil else {
+                    throw KeyboardCredentialError.signInExpired
+                }
+                return current
+            }
+            try self.store.save(renewed, for: accountID)
+            self.onStatePersisted()
+            return renewed
         }
     }
 
@@ -1075,7 +1079,7 @@ final class KeyboardCredentialManager: @unchecked Sendable {
         let nowMs = Int64(Date.now.timeIntervalSince1970 * 1000)
         func parseWorkBuddyTimeMs(atKey: String, inKey: String) -> Int64? {
             if let at = Self.parseInt64(payload[atKey]), at > 0 {
-                return at
+                return at > 1_000_000_000_000 ? at : at * 1000
             }
             if let sec = Self.parseInt64(payload[inKey]), sec > 0 {
                 return nowMs + sec * 1000
@@ -1379,7 +1383,11 @@ final class KeyboardCredentialManager: @unchecked Sendable {
                 return nowMs + Int64(seconds * 1000.0) - expiryMarginMs
             }
         }
-        return jwtExpiryMillis(access) ?? .max
+        if let jwtExp = jwtExpiryMillis(access) {
+            return jwtExp
+        }
+        let nowMs = Int64(Date.now.timeIntervalSince1970 * 1000)
+        return nowMs + 55 * 60 * 1000
     }
 
     private static func jwtExpiryMillis(_ token: String) -> Int64? {
