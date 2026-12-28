@@ -189,10 +189,10 @@ final class FlowDownKeyboardCoordinator {
         case .retry(.signInExpired), .retry(.speechNotAllowed): open("flowdown://settings/keyboard")
         case .retry, .unfinished: transcribe()
         case .transcript:
-            if case let .transcript(text) = recoveryStore.loadPending() { stateMachine.insertSpoken(text, using: textProxy) }
+            // Text that waited too long is gone, but its recording may still be there.
+            guard case let .transcript(text) = recoveryStore.loadPending() else { return appear() }
+            stateMachine.insertSpoken(text, using: textProxy)
             recoveryStore.clear()
-            stateMachine.enter(.ready)
-            syncDocument()
         case .noFullAccess: open(UIApplication.openSettingsURLString)
         case .unavailable: open("flowdown://keyboard/record")
         }

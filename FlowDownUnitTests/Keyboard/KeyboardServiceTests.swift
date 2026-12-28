@@ -1,3 +1,4 @@
+import AVFAudio
 import CryptoKit
 @testable import FlowDown
 import Foundation
@@ -607,6 +608,28 @@ struct KeyboardSpeechLanguageTests {
         let legacy = [Self.english: SpeechOutcome.heard(spoken("Hello", 0.8)), Self.chinese: .heard(SpokenText())]
         #expect(await hear(installed: both, isAllowed: true, onDevice: failed, legacy: legacy) == .success("Hello"))
         #expect(await hear(installed: both, isAllowed: false, onDevice: failed) == .failure(.failed))
+    }
+
+    @Test
+    func `A recording that cannot be read to the end is not taken for the whole one`() throws {
+        let recording = FileManager.default.temporaryDirectory.appendingPathComponent("fd-kb-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: recording) }
+        let recorder = try KeyboardWAVRecorder(fileURL: recording)
+        recorder.appendPCM16(Data(repeating: 0x11, count: Int(KeyboardWAVRecorder.sampleRate) * 2 * 3))
+        recorder.close()
+
+        func read(_ file: AVAudioFile) -> (seconds: Int, isAtEnd: Bool) {
+            let reader = SpeechFileReader(file: file, format: file.processingFormat)
+            var seconds = 0
+            while reader.next() != nil { seconds += 1 }
+            return (seconds, reader.isAtEnd)
+        }
+        func open() throws -> AVAudioFile { try AVAudioFile(forReading: recording, commonFormat: .pcmFormatInt16, interleaved: true) }
+        #expect(try read(open()) == (3, true))
+
+        let file = try open()
+        try FileHandle(forWritingTo: recording).truncate(atOffset: UInt64(KeyboardWAVRecorder.headerByteCount))
+        #expect(!read(file).isAtEnd)
     }
 
     @Test

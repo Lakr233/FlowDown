@@ -60,6 +60,12 @@
             startRecording()
         }
 
+        /// Opened from the keyboard once more, while the page still shows the last result.
+        func recordAgainIfFinished() {
+            guard phase == .finished, isControllerActive else { return }
+            startRecording()
+        }
+
         /// Not in `viewWillDisappear`, which also comes when a swipe down is not completed.
         override func viewDidDisappear(_ animated: Bool) {
             super.viewDidDisappear(animated)
@@ -115,7 +121,6 @@
             transcriptView.backgroundColor = .secondarySystemBackground
             transcriptView.layer.cornerRadius = 14
             transcriptView.textContainerInset = UIEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
-            transcriptView.text = String(localized: "Listening...")
 
             spinner.color = .accent
             spinner.hidesWhenStopped = true
@@ -180,14 +185,14 @@
             self.phase = phase
             isModalInPresentation = phase == .recording || phase == .transcribing
             if phase == .transcribing { spinner.startAnimating() } else { spinner.stopAnimating() }
-            if phase != .recording { transcriptView.text = nil }
+            transcriptView.text = phase == .recording ? String(localized: "Listening...") : nil
             statusLabel.text = status
             if let title { actionButton.configuration?.title = title }
             actionButton.isEnabled = phase != .transcribing
         }
 
         private func startRecording() {
-            enter(.recording, status: String(localized: "Recording..."))
+            enter(.recording, status: String(localized: "Recording..."), button: String(localized: "Stop and Save"))
 
             startTask = Task { @MainActor [weak self] in
                 let granted = await AVAudioApplication.requestRecordPermission()
@@ -241,7 +246,7 @@
             }
         }
 
-        /// There is one recording per page, so whatever ends it first is the only one that gets through.
+        /// Whatever ends the recording first is the only one that gets through.
         private func finishRecording() {
             guard phase == .recording, recorder != nil else { return }
             stopRecorder()

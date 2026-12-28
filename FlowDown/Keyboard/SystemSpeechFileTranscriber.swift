@@ -275,6 +275,7 @@ enum ModernSpeechFileRecognizer {
         do {
             let reader = SpeechFileReader(file: file, format: format)
             let end = try await analyzer.analyzeSequence(AsyncStream { reader.next().map { AnalyzerInput(buffer: $0) } })
+            guard reader.isAtEnd else { throw CocoaError(.fileReadCorruptFile) }
             if let end { try await analyzer.finalizeAndFinish(through: end) } else { await analyzer.cancelAndFinishNow() }
             return try await results.value
         } catch {
@@ -285,11 +286,14 @@ enum ModernSpeechFileRecognizer {
     }
 }
 
-/// Hands out a recording a second at a time in the format the recognizer wants.
-private final class SpeechFileReader: @unchecked Sendable {
+/// Hands out a recording a second at a time in the format the recognizer wants. Stops early when it cannot be read.
+final class SpeechFileReader: @unchecked Sendable {
     private let file: AVAudioFile
     private let format: AVAudioFormat
     private let converter: AVAudioConverter?
+    private var hasFailed = false
+
+    var isAtEnd: Bool { !hasFailed && file.framePosition >= file.length }
 
     init(file: AVAudioFile, format: AVAudioFormat) {
         self.file = file
@@ -299,11 +303,15 @@ private final class SpeechFileReader: @unchecked Sendable {
 
     func next() -> AVAudioPCMBuffer? {
         let source = file.processingFormat
-        guard file.framePosition < file.length,
-              let buffer = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: AVAudioFrameCount(source.sampleRate)),
+        guard file.framePosition < file.length else { return nil }
+        hasFailed = true
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: AVAudioFrameCount(source.sampleRate)),
               (try? file.read(into: buffer)) != nil, buffer.frameLength > 0
         else { return nil }
-        guard let converter else { return buffer }
+        guard let converter else {
+            hasFailed = false
+            return buffer
+        }
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * format.sampleRate / source.sampleRate) + 32
         guard let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return nil }
         var isSupplied = false
@@ -312,7 +320,8 @@ private final class SpeechFileReader: @unchecked Sendable {
             defer { isSupplied = true }
             return isSupplied ? nil : buffer
         }
-        return status == .error ? nil : output
+        hasFailed = status == .error
+        return hasFailed ? nil : output
     }
 }
 

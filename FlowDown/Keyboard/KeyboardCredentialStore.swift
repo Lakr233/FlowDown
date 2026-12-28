@@ -432,6 +432,8 @@ enum KeyboardCrossProcessLock {
 /// Coordinates cross-process refreshes via `KeyboardCrossProcessLock` and posts Darwin state notifications.
 final class KeyboardCredentialManager: @unchecked Sendable {
     typealias HTTPExecutor = @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
+    /// Runs a block that keeps the process awake until it returns, and once more with `true` when the time is up.
+    typealias BackgroundActivity = @Sendable (@escaping @Sendable (_ isExpired: Bool) -> Void) -> Void
 
     private static let expiryMarginMs: Int64 = 5 * 60 * 1000
     private static let formAllowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
@@ -440,15 +442,20 @@ final class KeyboardCredentialManager: @unchecked Sendable {
     let lockDirectory: URL?
     let httpExecutor: HTTPExecutor
     let onStatePersisted: @Sendable () -> Void
+    private let backgroundActivity: BackgroundActivity
 
     init(
         store: any KeyboardCredentialStoring = KeyboardKeychainCredentialStore.shared,
         lockDirectory: URL? = AppGroup.sharedSubscriptionLocksURL,
         httpExecutor: HTTPExecutor? = nil,
         onStatePersisted: (@Sendable () -> Void)? = nil,
+        backgroundActivity: @escaping BackgroundActivity = {
+            ProcessInfo.processInfo.performExpiringActivity(withReason: "wiki.qaq.flowdown.subscription", using: $0)
+        },
     ) {
         self.store = store
         self.lockDirectory = lockDirectory
+        self.backgroundActivity = backgroundActivity
         if let httpExecutor {
             self.httpExecutor = httpExecutor
         } else {
@@ -596,7 +603,8 @@ final class KeyboardCredentialManager: @unchecked Sendable {
     }
 
     /// Runs `renewal` under the lock of the account. A refresh token works only once, so a renewal that has begun goes on
-    /// until its answer is saved, and keeps the lock until then. Whoever is cancelled or reaches `deadline` just stops waiting.
+    /// until its answer is saved, and keeps the lock until then. Whoever is cancelled or reaches `deadline` just stops
+    /// waiting. Only iOS can end it: a keyboard that is suspended with the lock is killed.
     private func holdingLock(
         accountID: String,
         timeout: Duration,
@@ -605,19 +613,27 @@ final class KeyboardCredentialManager: @unchecked Sendable {
     ) async throws -> KeyboardStoredCredential {
         try Task.checkCancellation()
         let (answers, answer) = AsyncThrowingStream<KeyboardStoredCredential, any Error>.makeStream()
+        let hasBegun = OSAllocatedUnfairLock(initialState: false)
+        let running = DispatchGroup()
+        running.enter()
         let work = Task { [lockDirectory] in
             do {
-                let credential = try await Self.withBackgroundTime {
-                    try await KeyboardCrossProcessLock.withAccountLock(accountID: accountID, directory: lockDirectory, timeout: timeout) {
-                        // A task of its own: cancelling `work` ends only the wait for the lock.
-                        try await Task { try await renewal() }.value
-                    }
+                let credential = try await KeyboardCrossProcessLock.withAccountLock(accountID: accountID, directory: lockDirectory, timeout: timeout) {
+                    hasBegun.withLock { $0 = true }
+                    try Task.checkCancellation()
+                    return try await renewal()
                 }
                 answer.yield(credential)
                 answer.finish()
             } catch {
                 answer.finish(throwing: error)
             }
+            running.leave()
+        }
+        backgroundActivity { isExpired in
+            // Called again when the time is up, while the first call still waits.
+            if isExpired { work.cancel() }
+            running.wait()
         }
         let clock = Task {
             guard let deadline else { return }
@@ -625,26 +641,13 @@ final class KeyboardCredentialManager: @unchecked Sendable {
             answer.finish(throwing: URLError(.timedOut))
         }
         defer {
-            work.cancel()
+            hasBegun.withLock { if !$0 { work.cancel() } }
             clock.cancel()
         }
         for try await credential in answers {
             return credential
         }
         throw CancellationError()
-    }
-
-    /// iOS suspends the keyboard soon after it is closed. This asks it to wait for `work`.
-    private static func withBackgroundTime(
-        _ work: @Sendable () async throws -> KeyboardStoredCredential,
-    ) async throws -> KeyboardStoredCredential {
-        let isDone = DispatchSemaphore(value: 0)
-        defer { isDone.signal() }
-        ProcessInfo.processInfo.performExpiringActivity(withReason: "wiki.qaq.flowdown.subscription") { isExpired in
-            // When the time is up iOS calls this again while the first call still waits.
-            if isExpired { isDone.signal() } else { isDone.wait() }
-        }
-        return try await work()
     }
 
     /// Marks the credential expired only if the current Keychain entry still matches the rejected refresh/access token.

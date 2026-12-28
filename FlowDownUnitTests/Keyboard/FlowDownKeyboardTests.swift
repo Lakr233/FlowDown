@@ -886,6 +886,43 @@ struct FlowDownKeyboardTests {
     }
 
     @Test
+    func `when iOS takes the time away, the lock is free before the keyboard may be suspended`() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fd-kb-renewal-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = KeyboardMemoryCredentialStore()
+        try store.save(makeSampleStoredCredential(provider: "anthropic", refresh: "old-refresh", expiresAt: Date.now.addingTimeInterval(-60)), for: "acct-expiring")
+        let isSent = AsyncLatch()
+        let activity = OSAllocatedUnfairLock<(@Sendable (Bool) -> Void)?>(initialState: nil)
+        let manager = KeyboardCredentialManager(
+            store: store,
+            lockDirectory: directory,
+            httpExecutor: { _ in
+                isSent.signal()
+                try await Task.sleep(for: .seconds(60))
+                throw URLError(.timedOut)
+            },
+            onStatePersisted: {},
+            backgroundActivity: { block in activity.withLock { $0 = block } },
+        )
+
+        let caller = Task { try await manager.validCredential(for: "acct-expiring", provider: .claude) }
+        await isSent.wait()
+        let expire = try #require(activity.withLock { $0 })
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().async {
+                expire(true)
+                continuation.resume()
+            }
+        }
+        try await KeyboardCrossProcessLock.withAccountLock(accountID: "acct-expiring", directory: directory, timeout: .milliseconds(1)) {}
+        await #expect(throws: (any Error).self) {
+            _ = try await caller.value
+        }
+        #expect(try store.credential(for: "acct-expiring")?.tokens?.refresh == "old-refresh")
+    }
+
+    @Test
     func `a caller that is cancelled while it waits for the lock sends no refresh token`() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("fd-kb-renewal-\(UUID().uuidString)", isDirectory: true)

@@ -259,6 +259,17 @@ struct KeyboardCoordinatorTests {
         #expect(keyboard.proxy.buffer == "Search")
         #expect(keyboard.hasRecording)
 
+        // The text expires before the recording does.
+        keyboard.store.saveTranscript("A secret", now: .now - KeyboardRecoveryStore.maxTranscriptAge - 1)
+        keyboard.tap()
+        #expect(keyboard.state == .unfinished)
+        #expect(keyboard.hasRecording)
+        #expect(keyboard.proxy.buffer == "Search")
+        keyboard.systemVoice.answers = [.success("A secret")]
+        keyboard.tap()
+        keyboard.proxy.documentIdentifier = UUID()
+        #expect(await keyboard.reaches(.transcript))
+
         keyboard.proxy.documentIdentifier = UUID()
         keyboard.proxy.buffer = ""
         keyboard.tap()
