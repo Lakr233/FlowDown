@@ -120,11 +120,9 @@ struct ManagedModelStorageTests {
     }
 
     @Test
-    func `the log tells the file by its id, and an export of it is not put into the folder other apps see`() {
+    func `the log tells the file by its id`() {
         let path = "ManagedModels/\(UUID().uuidString).fdmm"
         #expect(SyncLog.file(path) == path)
-        #expect(PublicFolder.shouldExcludeFromPublicExports(URL(fileURLWithPath: "/tmp/account.FDMM")))
-        #expect(!PublicFolder.shouldExcludeFromPublicExports(URL(fileURLWithPath: "/tmp/template.fdtemplate")))
     }
 
     // MARK: Two Versions

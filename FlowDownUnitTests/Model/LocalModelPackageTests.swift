@@ -638,6 +638,17 @@ struct LocalModelPackageTests {
     }
 
     @Test
+    func `a name already taken gets a number`() {
+        let folder = URL(fileURLWithPath: "/tmp/folder", isDirectory: true)
+        func name(_ name: String, taken: Set<String>) -> String {
+            ModelManager.uniqueURL(for: name, in: folder) { taken.contains($0.lastPathComponent) }.lastPathComponent
+        }
+        #expect(name("Model.fdlm", taken: []) == "Model.fdlm")
+        #expect(name("Model.fdlm", taken: ["Model.fdlm", "Model 2.fdlm"]) == "Model 3.fdlm")
+        #expect(name("Model", taken: ["Model"]) == "Model 2")
+    }
+
+    @Test
     func `a package that loses files on the way is not installed, and the opened copy is kept`() async throws {
         try await withManager(namesPackages: true) { manager in
             let model = ModelTest.localModel(idA, "mlx-community/Qwen3")
