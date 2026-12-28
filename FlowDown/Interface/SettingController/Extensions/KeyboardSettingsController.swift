@@ -23,7 +23,7 @@
             deinit { speechReadinessTask?.cancel() }
 
             init() {
-                super.init(title: "Keyboard")
+                super.init(title: "FlowDown Keyboard")
             }
 
             override func viewDidLoad() {
@@ -171,7 +171,7 @@
                 }
             }
 
-            private func textActionMenu() -> [UIMenuElement] {
+            func textActionMenu() -> [UIMenuElement] {
                 let accounts = signedInAccounts()
                 let selected = KeyboardServiceSelection.textActionAccount(among: accounts)
                 let services = accounts.map { account in
@@ -193,7 +193,7 @@
 
             private func manageSubscriptionsAction() -> UIAction {
                 menuAction("Manage Existing Subscriptions", icon: "person.crop.circle") { [weak self] in
-                    self?.openSubscriptionsManagement()
+                    self?.navigationController?.pushViewController(SettingController.SettingContent.ModelController(), animated: true)
                 }
             }
 
@@ -334,14 +334,6 @@
                     }
                 }
                 presentOnTop(alert, animated: true)
-            }
-
-            private func openSubscriptionsManagement() {
-                if let settings = FlowDownLinkRouter.existingSettingController(from: self) {
-                    settings.navigate(to: .modelManagement, animated: true)
-                } else {
-                    navigationController?.pushViewController(SettingController.SettingContent.ModelController(), animated: true)
-                }
             }
         }
     }

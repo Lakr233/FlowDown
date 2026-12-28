@@ -230,7 +230,8 @@ struct SettingsAndInterfaceScopeTests {
             #expect(shown == pages)
             let extensions = SettingController.SettingContent.ExtensionsController()
             extensions.loadViewIfNeeded()
-            #expect(orderedTexts(in: extensions.stackView).filter([keyboard, translation].contains) == [keyboard, translation])
+            let rows = [keyboard, String(localized: "FlowDown Keyboard"), String(localized: "Translation"), translation]
+            #expect(orderedTexts(in: extensions.stackView).filter(rows.contains) == rows)
         #endif
     }
 

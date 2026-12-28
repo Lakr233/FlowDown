@@ -211,6 +211,28 @@ struct FlowDownURLRoutingTests {
         }
     }
 
+    #if !targetEnvironment(macCatalyst)
+        @Test
+        func `Manage Existing Subscriptions goes back to Keyboard, then to Extensions`() async throws {
+            typealias Page = SettingController.SettingContent
+            try await withAsyncWindow(size: CGSize(width: 430, height: 932), makeKey: true) { _, presenter in
+                FlowDownLinkRouter.openSettings(.keyboard, from: presenter, animated: false)
+                let settings = try #require(presenter.presentedViewController as? SettingController)
+                let nav = settings.settingsNavigationController
+                let keyboard = try #require(nav.topViewController as? Page.KeyboardSettingsController)
+                let manage = try #require((keyboard.textActionMenu().last as? UIMenu)?.children.last as? UIAction)
+                #expect(manage.title == String(localized: "Manage Existing Subscriptions"))
+                manage.performWithSender(nil, target: nil)
+                try await ConvTest.waitUntil { nav.topViewController is Page.ModelController }
+                nav.popViewController(animated: false)
+                #expect(nav.topViewController === keyboard)
+                nav.popViewController(animated: false)
+                #expect(nav.topViewController is Page.ExtensionsController)
+                settings.dismiss(animated: false)
+            }
+        }
+    #endif
+
     @Test
     func `opening settings dismisses a presented non-settings modal first`() async throws {
         try await withAsyncWindow(size: CGSize(width: 430, height: 932), makeKey: true) { _, presenter in

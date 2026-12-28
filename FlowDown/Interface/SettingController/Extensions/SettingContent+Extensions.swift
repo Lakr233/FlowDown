@@ -8,16 +8,16 @@
 
             override func setupContentViews() {
                 super.setupContentViews()
-                addSeparator()
-                addRows([
-                    ConfigurableObject(
-                        icon: "keyboard",
-                        title: "Keyboard",
-                        explain: "Configure voice input for the FlowDown keyboard.",
-                        ephemeralAnnotation: .page { KeyboardSettingsController() },
-                    ),
-                    TranslationSettings.structuredTranslationConfigurableObject,
-                ])
+                addHeader("Keyboard")
+                addRows([ConfigurableObject(
+                    icon: "keyboard",
+                    title: "FlowDown Keyboard",
+                    explain: "Configure voice input for the FlowDown keyboard.",
+                    ephemeralAnnotation: .page { KeyboardSettingsController() },
+                )])
+
+                addHeader("Translation")
+                addRows([TranslationSettings.structuredTranslationConfigurableObject])
             }
         }
     }
