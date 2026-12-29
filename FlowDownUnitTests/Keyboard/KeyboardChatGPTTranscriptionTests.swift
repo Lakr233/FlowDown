@@ -338,7 +338,7 @@ struct KeyboardChatGPTTranscriptionTests {
             var files = [
                 SubscriptionAccounts.file(provider: "google-ai-ultra", creationMs: 1000),
                 SubscriptionAccounts.file(provider: "openrouter", creationMs: 2000),
-                SubscriptionAccounts.file(provider: "opencode", creationMs: 2500),
+                SubscriptionAccounts.file(provider: "opencode", creationMs: 3000), // a file keeps whole seconds
                 SubscriptionAccounts.file(provider: "anthropic", creationMs: 3000),
                 SubscriptionAccounts.file(provider: "kimi-code", creationMs: 3200),
                 SubscriptionAccounts.file(provider: "xai", creationMs: 3400),

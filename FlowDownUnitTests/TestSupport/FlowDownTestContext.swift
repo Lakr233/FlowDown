@@ -9,6 +9,9 @@ actor FlowDownTestContext {
     private var didInstallFakeKeychain = false
 
     func ensureBootstrappedEnvironment() async throws {
+        // The test host's own sidebar makes a chat whenever its list is empty, so every test with a data area of its own
+        // left one in the host's, and each later test waited until all of them were listed.
+        await MainActor.run { ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = false }
         if !AppEnvironment.isBootstrapped {
             AppEnvironment.bootstrap(try AppEnvironment.Container.live())
         }
