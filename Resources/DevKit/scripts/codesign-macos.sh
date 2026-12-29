@@ -52,6 +52,7 @@ PROFILE_GET_TASK_ALLOW=$(pb "Print :Entitlements:get-task-allow" "$PROFILE_PLIST
     -c "Add :com.apple.application-identifier string ${PROFILE_APP_ID}" \
     -c "Add :com.apple.developer.team-identifier string ${PROFILE_TEAM_ID}" \
     -c "Add :get-task-allow bool ${PROFILE_GET_TASK_ALLOW}" \
+    -c "Add :com.apple.security.files.downloads.read-write bool true" \
     "$RESOLVED_ENTITLEMENTS"
 
 # Managed entitlements the profile does not grant (e.g. PCC on Developer ID) prevent launch if signed in.
@@ -88,4 +89,7 @@ for item_path in "${FILE_CANDIDATES[@]}"; do
 done
 
 /usr/bin/codesign --verify --deep --strict "${KEYCHAIN_ARGS[@]}" "$APP_PATH"
+# macOS refuses to open an update that a sandboxed app without this entitlement has downloaded and unpacked.
+/usr/bin/codesign --display --entitlements - --xml "$APP_PATH" | /usr/bin/grep -Fq com.apple.security.files.downloads.read-write \
+    || die "the signed app lacks com.apple.security.files.downloads.read-write"
 echo "[+] codesign completed for ${APP_PATH}"

@@ -15,6 +15,9 @@ SOURCE_ENTITLEMENTS = Path(__file__).parents[3] / "FlowDown/Resources/Entitlemen
 # Entitlements the App Store build has and the Developer ID profile may lack. Signed in without the profile's
 # consent, they keep the app from launching.
 OPTIONAL_ENTITLEMENTS = {"com.apple.developer.private-cloud-compute"}
+# macOS refuses to open an update that a sandboxed app without this one has downloaded and unpacked. Not in the file,
+# because the App Store build shares it.
+UPDATE_ENTITLEMENT = "com.apple.security.files.downloads.read-write"
 
 
 def resolve_entitlements(bundle_identifier: str, granted: dict) -> dict:
@@ -39,6 +42,7 @@ def resolve_entitlements(bundle_identifier: str, granted: dict) -> dict:
         "com.apple.application-identifier": identifier,
         "com.apple.developer.team-identifier": team,
         "get-task-allow": False,
+        UPDATE_ENTITLEMENT: True,
     }
     for name in [n for n in entitlements if n.startswith("com.apple.developer.") and n not in granted]:
         if name not in OPTIONAL_ENTITLEMENTS:
@@ -72,6 +76,11 @@ def main() -> None:
         file.write(plistlib.dumps(entitlements))
         file.flush()
         subprocess.run([*command, "--entitlements-xml-file", file.name, *options, app], check=True)
+
+    executable = app / "Contents/MacOS" / info["CFBundleExecutable"]
+    signature = subprocess.run(["rcodesign", "print-signature-info", executable], capture_output=True, text=True, check=True).stdout
+    if UPDATE_ENTITLEMENT not in signature:
+        sys.exit(f"the signed app lacks {UPDATE_ENTITLEMENT}")
 
 
 if __name__ == "__main__":

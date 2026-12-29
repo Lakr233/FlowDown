@@ -21,12 +21,22 @@ private func releaseParseError() -> NSError {
 }
 
 struct GitHubRelease: Equatable, Decodable {
+    struct Asset: Equatable, Decodable {
+        let name: String
+        let size: Int64
+        /// `sha256:` and the checksum.
+        let digest: String?
+        let downloadURL: URL
+        enum CodingKeys: String, CodingKey { case name, size, digest, downloadURL = "browser_download_url" }
+    }
+
     let tagName: String
     let body: String?
     let htmlURL: String
     let draft: Bool
     let prerelease: Bool
-    enum CodingKeys: String, CodingKey { case tagName = "tag_name", body, htmlURL = "html_url", draft, prerelease }
+    let assets: [Asset]
+    enum CodingKeys: String, CodingKey { case tagName = "tag_name", body, htmlURL = "html_url", draft, prerelease, assets }
 }
 
 struct GitHubReleaseFeedClient: ReleaseFeedClient {
@@ -50,7 +60,9 @@ enum DistributionChannel: String, Equatable, Hashable {
 
     struct RemotePackage: Equatable {
         let tag: String
-        let downloadURL: URL
+        /// The web page of the release.
+        let pageURL: URL
+        let asset: GitHubRelease.Asset?
     }
 
     func getRemoteVersion(releaseFeedClient: ReleaseFeedClient = GitHubReleaseFeedClient()) async throws -> [RemotePackage] {
@@ -58,7 +70,7 @@ enum DistributionChannel: String, Equatable, Hashable {
         let release = try await releaseFeedClient.latestGitHubRelease()
         guard release.body != nil, !release.draft, !release.prerelease, let url = URL(string: release.htmlURL) else { throw releaseParseError() }
         Logger.app.infoFile("latest release version: \(release.tagName), url: \(release.htmlURL)")
-        return [.init(tag: release.tagName, downloadURL: url)]
+        return [.init(tag: release.tagName, pageURL: url, asset: release.assets.first { $0.name == "FlowDown-\(release.tagName).zip" })]
     }
 }
 
@@ -114,8 +126,9 @@ class UpdateManager: NSObject {
             await completionHandler {
                 Task { @MainActor in
                     if let package {
+                        if let folder = UpdateDownloader().downloadedFolder(for: package.tag) { return self.presentDownloaded(package, in: folder, on: controller) }
                         controller.presentConfirmation(title: "Update Available", message: "A new version \(package.tag) is available. Would you like to download it?", confirmTitle: "Download") {
-                            UIApplication.shared.open(package.downloadURL, options: [:])
+                            self.download(package, on: controller)
                         }
                     } else {
                         Indicator.present(title: "No Update Available", preset: .done, referencingView: controller.view)
@@ -123,6 +136,64 @@ class UpdateManager: NSObject {
                 }
             }
         }
+    }
+
+    @MainActor
+    private func download(_ package: DistributionChannel.RemotePackage, on controller: UIViewController) {
+        let bar = UIProgressView(progressViewStyle: .default), percent = UILabel()
+        bar.widthAnchor.constraint(equalToConstant: 240).isActive = true
+        percent.font = .monospacedDigitSystemFont(ofSize: UIFont.preferredFont(forTextStyle: .footnote).pointSize, weight: .regular)
+        let indicator = UIStackView(arrangedSubviews: [bar, percent])
+        indicator.axis = .vertical
+        indicator.alignment = .center
+        indicator.spacing = 8
+        let show: @MainActor (Double) -> Void = { progress in
+            bar.progress = Float(progress)
+            percent.text = progress.formatted(.percent.precision(.fractionLength(0)))
+        }
+        Task { @MainActor in
+            show(0)
+            let result = await Indicator.cancellable(title: "Downloading FlowDown \(package.tag)", on: controller, indicator: indicator) { _ -> Result<URL, Error> in
+                do { return try await .success(UpdateDownloader().download(package) { progress in DispatchQueue.main.async { show(progress) } }) }
+                catch { return .failure(error) }
+            }
+            switch result {
+            case let .success(folder): presentDownloaded(package, in: folder, on: controller)
+            case .failure(is CancellationError): break
+            case let .failure(error): present(error, for: package, on: controller)
+            }
+        }
+    }
+
+    @MainActor
+    private func presentDownloaded(_ package: DistributionChannel.RemotePackage, in folder: URL, on controller: UIViewController) {
+        (controller.topPresentableController ?? controller).presentConfirmation(
+            title: "Update Downloaded",
+            message: "To install FlowDown \(package.tag), drag FlowDown onto “Applications” in the folder that opens, and replace the old version. FlowDown quits when the folder opens.",
+            cancelTitle: "Not Now", confirmTitle: "Show",
+        ) {
+            #if targetEnvironment(macCatalyst)
+                (UIApplication.shared.delegate as? AppDelegate)?.requestApplicationExit {
+                    UIApplication.shared.open(folder) { isOpen in
+                        guard isOpen else { return self.present(UpdateDownloadError.notShown, for: package, on: controller) }
+                        saveDraftsThenExit { terminateApplication() }
+                    }
+                }
+            #endif
+        }
+    }
+
+    @MainActor
+    private func present(_ error: Error, for package: DistributionChannel.RemotePackage, on controller: UIViewController) {
+        (controller.topPresentableController ?? controller).presentConfirmation(
+            title: "Unable to Update", message: "\(error.localizedDescription)", cancelTitle: "OK", confirmTitle: "Open Release Page",
+        ) { UIApplication.shared.open(package.pageURL) }
+    }
+
+    /// For the launch. Not when the app runs from somewhere else than Applications: that can be the downloaded copy itself.
+    func removeOutdatedDownloads() {
+        guard canCheckForUpdates, Bundle.main.bundlePath.hasPrefix("/Applications/") else { return }
+        UpdateDownloader().removeDownloads { version in version.map { Version.compare($0, bundleVersion) <= 0 } ?? true }
     }
 
     func fetchAvailableUpdate() async throws -> DistributionChannel.RemotePackage? {

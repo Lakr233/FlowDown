@@ -69,7 +69,7 @@ Tools are off until you turn them on. You can turn off single tools under **Sett
 - **Downloading models**: Hugging Face or ModelScope receives your search terms and your downloads.
 - **HTML preview**: A page you preview can load content from the websites it refers to.
 - **Sharing models with another app**: Another app can ask FlowDown for your models. They are shared, including their keys, only after you choose them and confirm.
-- **Updates**: The Mac version from outside the App Store asks GitHub for a new version when you check for updates.
+- **Updates**: The Mac version from outside the App Store asks GitHub for a new version when you check for updates. If you choose Download, it downloads the new version from GitHub.
 
 Every service your device connects to can see your IP address.
 

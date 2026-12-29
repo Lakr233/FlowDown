@@ -60,15 +60,19 @@ enum Indicator {
         }
     }
 
-    /// Shows a progress with a Cancel while `work` runs. A tap closes it at once; this returns when `work` has ended.
+    /// Shows a progress with a Cancel while `work` runs. A tap closes it at once, and cancels the task `work` runs in; this
+    /// returns when `work` has ended. `indicator`: instead of the spinner.
     @MainActor
     static func cancellable<Value: Sendable>(
-        title: String.LocalizationValue, on controller: UIViewController, work: @escaping @Sendable (CoordinationCanceller) -> Value,
+        title: String.LocalizationValue, on controller: UIViewController, indicator: UIView? = nil,
+        work: @escaping @Sendable (CoordinationCanceller) async -> Value,
     ) async -> Value {
         let canceller = CoordinationCanceller()
+        let task = Task.detached(priority: .userInitiated) { await work(canceller) }
         let alert = AlertViewController(title: title) { context in
             context.addAction(title: "Cancel") {
                 canceller.cancel()
+                task.cancel()
                 context.dispose()
             }
         }
@@ -76,10 +80,10 @@ enum Indicator {
         if let rows = alert.contentView.subviews.flatMap(\.subviews).compactMap({ $0 as? UIStackView }).first {
             let spinner = UIActivityIndicatorView(style: .medium)
             spinner.startAnimating()
-            rows.insertArrangedSubview(spinner, at: max(0, rows.arrangedSubviews.count - 1))
+            rows.insertArrangedSubview(indicator ?? spinner, at: max(0, rows.arrangedSubviews.count - 1))
         }
         controller.presentOnTop(alert)
-        let value = await Task.detached(priority: .userInitiated) { work(canceller) }.value
+        let value = await task.value
         // Not while it comes or goes, nor before another message on top of it is closed.
         while alert.isBeingPresented || alert.isBeingDismissed || alert.presentedViewController != nil { try? await Task.sleep(for: .milliseconds(100)) }
         guard alert.presentingViewController != nil else { return value }

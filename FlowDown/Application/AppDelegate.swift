@@ -167,10 +167,11 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         @objc func terminate(_: Any?) { requestApplicationExit() }
         @objc override func performClose(_: Any?) { requestApplicationExit() }
 
-        func requestApplicationExit() {
-            guard ConversationSessionManager.shared.hasExecutingSessions else { return saveDraftsThenExit { terminateApplication() } }
+        /// `exit`: what happens after the question about a running conversation, if there has to be one.
+        func requestApplicationExit(exit: @escaping @MainActor () -> Void = { saveDraftsThenExit { terminateApplication() } }) {
+            guard ConversationSessionManager.shared.hasExecutingSessions else { return exit() }
             guard !isPresentingExitConfirmation else { return }
-            guard let rootViewController = mainWindow?.rootViewController else { return saveDraftsThenExit { terminateApplication() } }
+            guard let rootViewController = mainWindow?.rootViewController else { return exit() }
             isPresentingExitConfirmation = true
             let alert = AlertViewController(title: "Exit", message: "Exiting now will interrupt the running conversation.") { [weak self] context in
                 context.addAction(title: "Cancel") {
@@ -179,7 +180,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
                 }
                 context.addAction(title: "Exit", attribute: .accent) {
                     self?.isPresentingExitConfirmation = false
-                    context.dispose { saveDraftsThenExit { terminateApplication() } }
+                    context.dispose { exit() }
                 }
             }
             rootViewController.topMostController.present(alert, animated: true)
