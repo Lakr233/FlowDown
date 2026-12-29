@@ -107,17 +107,8 @@ final class SubscriptionAccountController: SettingPageController {
         }
         addFooter(provider.page.modelsFooter)
 
-        addHeader("Sign-In")
-        if account.state == .signedIn {
-            addActionRow(icon: "rectangle.portrait.and.arrow.right", title: "Sign Out", description: provider.page.signOutRowDescription) { controller in
-                controller.presentSettingAlert(
-                    title: "Sign Out?", message: provider.page.signOutConfirmMessage,
-                    confirmTitle: "Sign Out", cancelTitle: "Cancel",
-                    onConfirm: { SubscriptionAccountSource.shared.signOut(account, from: controller) },
-                )
-            }
-        }
-        addActionRow(icon: "trash", title: "Remove Account", description: "Remove this account and its models. Your conversations are kept.", destructive: true) { [weak self] _ in
+        addHeader("Management")
+        addActionRow(icon: "trash", title: "Remove Account", description: "Sign out and remove this account and its models. Your conversations are kept.", destructive: true) { [weak self] _ in
             self?.menuHost.execute(MenuLayout.item(.removeSubscriptionAccount), subject: account.menuSubject)
         }
     }

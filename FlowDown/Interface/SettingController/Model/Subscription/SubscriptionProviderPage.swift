@@ -21,8 +21,6 @@ struct SubscriptionProviderPage {
     let signInButton: SignInButton
     let manageUsageDescription: String.LocalizationValue
     let modelsFooter: String.LocalizationValue
-    let signOutRowDescription: String.LocalizationValue
-    let signOutConfirmMessage: String.LocalizationValue
 }
 
 extension SubscriptionProvider {
@@ -80,8 +78,6 @@ private extension SubscriptionProviderPage {
         signInButton: .branded("Continue with ChatGPT"),
         manageUsageDescription: "View your usage or manage your subscription in \(chatGPTName) settings.",
         modelsFooter: "Models you turn off don't appear in the model menu.",
-        signOutRowDescription: "Sign out on this device. The account and its models are kept.",
-        signOutConfirmMessage: "You'll need to sign in again to use these models on this device.",
     )
 
     static let openRouter = SubscriptionProviderPage(
@@ -96,8 +92,6 @@ private extension SubscriptionProviderPage {
         signInButton: .plain("Continue with OpenRouter"),
         manageUsageDescription: "View your balance, adjust limits, or revoke this authorization token in OpenRouter.",
         modelsFooter: "Models you turn off don't appear in the model menu.",
-        signOutRowDescription: "Sign out on this device. Your account and model choices are kept. You can also revoke this authorization token in OpenRouter settings.",
-        signOutConfirmMessage: "You'll need to sign in again to use these models on this device. You can also revoke this authorization token in OpenRouter settings.",
     )
 
     static let kimiCode = SubscriptionProviderPage(
@@ -112,8 +106,6 @@ private extension SubscriptionProviderPage {
         signInButton: .plain("Continue with \(SubscriptionProvider.kimiCode.title)"),
         manageUsageDescription: "View your quota or manage authorization tokens in the Kimi Code Console.",
         modelsFooter: "Models you turn off don't appear in the model menu.",
-        signOutRowDescription: "Sign out on this device. The account and its models are kept.",
-        signOutConfirmMessage: "You'll need to sign in again to use these models on this device.",
     )
 
     static let openCodeGo = SubscriptionProviderPage(
@@ -128,8 +120,6 @@ private extension SubscriptionProviderPage {
         signInButton: .plain("Continue"),
         manageUsageDescription: "View your quota or manage authorization tokens in the OpenCode Console.",
         modelsFooter: "Models you turn off don't appear in the model menu. The model list comes from \(openCodeName) and updates automatically.",
-        signOutRowDescription: "Sign out on this device. The account and its models are kept.",
-        signOutConfirmMessage: "You'll need to enter your authorization token again to use these models on this device.",
     )
 
     static func oauthPlan(
@@ -153,8 +143,6 @@ private extension SubscriptionProviderPage {
             signInButton: .plain("Continue with \(title)"),
             manageUsageDescription: "View your usage or manage your subscription in \(title) settings.",
             modelsFooter: "Models you turn off don't appear in the model menu.",
-            signOutRowDescription: "Sign out on this device. The account and its models are kept.",
-            signOutConfirmMessage: "You'll need to sign in again to use these models on this device.",
         )
     }
 
@@ -176,8 +164,6 @@ private extension SubscriptionProviderPage {
             signInButton: .plain("Continue with \(title)"),
             manageUsageDescription: "View your usage or manage your subscription in \(title) settings.",
             modelsFooter: "Models you turn off don't appear in the model menu.",
-            signOutRowDescription: "Sign out on this device. The account and its models are kept.",
-            signOutConfirmMessage: "You'll need to sign in again to use these models on this device.",
         )
     }
 
@@ -200,8 +186,6 @@ private extension SubscriptionProviderPage {
             signInButton: .plain("Continue"),
             manageUsageDescription: "View your usage or manage authorization tokens in \(consoleName).",
             modelsFooter: "Models you turn off don't appear in the model menu.",
-            signOutRowDescription: "Sign out on this device. The account and its models are kept.",
-            signOutConfirmMessage: "You'll need to enter your authorization token again to use these models on this device.",
         )
     }
 }

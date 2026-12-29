@@ -513,11 +513,12 @@ struct SubscriptionPickerTests {
                 let page = try #require((root as? UINavigationController)?.topViewController)
                 page.loadViewIfNeeded()
                 @MainActor func shows(_ text: String) -> Bool { Self.texts(page.view).contains { $0.contains(text) } }
-                #expect(shows("a+b@example.com") && shows(Self.plan) && shows("ONE") && shows(String(localized: "Sign Out")) && !shows(Self.signIn))
+                let remove = String(localized: "Remove Account")
+                #expect(shows("a+b@example.com") && shows(Self.plan) && shows("ONE") && shows(remove) && !shows(Self.signIn))
                 #expect(Self.switches(page.view).map(\.accessibilityLabel) == ["ONE"])
                 _ = await desk.source.signOut(accountID: id)
-                await desk.expectSoon("signed out") { shows(Self.signIn) && !shows(String(localized: "Sign Out")) && !shows(Self.plan) }
-                #expect(shows("ONE") && shows(String(localized: "Remove Account")))
+                await desk.expectSoon("signed out") { shows(Self.signIn) && !shows(Self.plan) }
+                #expect(shows("ONE") && shows(remove))
                 try await desk.signIn(id)
                 await desk.expectSoon("signed in") { !shows(Self.signIn) && shows(Self.plan) }
             }
