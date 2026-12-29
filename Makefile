@@ -144,6 +144,7 @@ test-unit:
 	$(BUILD_ENV) XCBUILD_LABEL=test-unit $(XCODEBUILD) \
 		-scheme $(IOS_SCHEME) \
 		-destination "$$DESTINATION" \
+		CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- \
 		$(UNIT_TEST_ARGUMENTS) \
 		test
 
