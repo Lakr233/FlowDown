@@ -23689,6 +23689,58 @@
         }
       }
     }, 
+    "Downloading FlowDown %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "FlowDown %@ wird geladen"
+          }
+        }, 
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "Downloading FlowDown %@"
+          }
+        }, 
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "Descargando FlowDown %@"
+          }
+        }, 
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "Téléchargement de FlowDown %@"
+          }
+        }, 
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "FlowDown %@ をダウンロード中"
+          }
+        }, 
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "FlowDown %@ 다운로드 중"
+          }
+        }, 
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "正在下载浮望%@"
+          }
+        }, 
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "正在下載浮望%@"
+          }
+        }
+      }
+    }, 
     "Downloading Model" : {
       "localizations" : {
         "de" : {
@@ -31313,6 +31365,58 @@
           "stringUnit" : {
             "state" : "translated", 
             "value" : "浮望"
+          }
+        }
+      }
+    }, 
+    "FlowDown %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "FlowDown %@"
+          }
+        }, 
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "FlowDown %@"
+          }
+        }, 
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "FlowDown %@"
+          }
+        }, 
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "FlowDown %@"
+          }
+        }, 
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "FlowDown %@"
+          }
+        }, 
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "FlowDown %@"
+          }
+        }, 
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "浮望%@"
+          }
+        }, 
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "浮望%@"
           }
         }
       }
@@ -40860,6 +40964,58 @@
         }
       }
     }, 
+    "macOS would not open this download, so it was not kept. Download it from the release page instead." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "macOS würde diesen Download nicht öffnen, deshalb wurde er nicht behalten. Lade die neue Version stattdessen von der Release-Seite."
+          }
+        }, 
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "macOS would not open this download, so it was not kept. Download it from the release page instead."
+          }
+        }, 
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "macOS no abriría esta descarga, por lo que no se ha conservado. Descarga la nueva versión desde la página de la versión."
+          }
+        }, 
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "macOS n’ouvrirait pas ce téléchargement, il n’a donc pas été conservé. Téléchargez plutôt la nouvelle version depuis la page de la version."
+          }
+        }, 
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "macOS ではこのダウンロードを開けないため、破棄しました。代わりにリリースページからダウンロードしてください。"
+          }
+        }, 
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "macOS에서 이 다운로드를 열 수 없어 보관하지 않았습니다. 대신 릴리스 페이지에서 다운로드하세요."
+          }
+        }, 
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "macOS 不会允许打开这次下载的文件，已经丢弃。请到发布页面下载。"
+          }
+        }, 
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "macOS 不會允許打開這次下載的檔案，已經捨棄。請到發佈頁面下載。"
+          }
+        }
+      }
+    }, 
     "MCP Integration" : {
       "localizations" : {
         "de" : {
@@ -49763,6 +49919,58 @@
           "stringUnit" : {
             "state" : "translated", 
             "value" : "打開連結"
+          }
+        }
+      }
+    }, 
+    "Open Release Page" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "Release-Seite öffnen"
+          }
+        }, 
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "Open Release Page"
+          }
+        }, 
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "Abrir la página de la versión"
+          }
+        }, 
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "Ouvrir la page de la version"
+          }
+        }, 
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "リリースページを開く"
+          }
+        }, 
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "릴리스 페이지 열기"
+          }
+        }, 
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "打开发布页面"
+          }
+        }, 
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "打開發佈頁面"
           }
         }
       }
@@ -63261,6 +63469,58 @@
         }
       }
     }, 
+    "Show" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "Anzeigen"
+          }
+        }, 
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "Show"
+          }
+        }, 
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "Mostrar"
+          }
+        }, 
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "Afficher"
+          }
+        }, 
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "表示"
+          }
+        }, 
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "표시"
+          }
+        }, 
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "显示"
+          }
+        }, 
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "顯示"
+          }
+        }
+      }
+    }, 
     "Show ${conversation}" : {
       "localizations" : {
         "de" : {
@@ -70336,6 +70596,110 @@
         }
       }
     }, 
+    "The download could not be verified, so it was not kept." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "Der Download konnte nicht überprüft werden und wurde deshalb nicht behalten."
+          }
+        }, 
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "The download could not be verified, so it was not kept."
+          }
+        }, 
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "No se pudo verificar la descarga, por lo que no se ha conservado."
+          }
+        }, 
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "Le téléchargement n’a pas pu être vérifié et n’a donc pas été conservé."
+          }
+        }, 
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "ダウンロードしたファイルを確認できなかったため、破棄しました。"
+          }
+        }, 
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "다운로드한 파일을 확인할 수 없어 보관하지 않았습니다."
+          }
+        }, 
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "下载的文件没有通过核对，已经丢弃。"
+          }
+        }, 
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "下載的檔案沒有通過核對，已經捨棄。"
+          }
+        }
+      }
+    }, 
+    "The folder with the new version could not be opened in Finder." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "Der Ordner mit der neuen Version konnte nicht im Finder geöffnet werden."
+          }
+        }, 
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "The folder with the new version could not be opened in Finder."
+          }
+        }, 
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "No se pudo abrir en el Finder la carpeta con la nueva versión."
+          }
+        }, 
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "Le dossier contenant la nouvelle version n’a pas pu être ouvert dans le Finder."
+          }
+        }, 
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "新しいバージョンのフォルダを Finder で開けませんでした。"
+          }
+        }, 
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "새 버전이 있는 폴더를 Finder에서 열 수 없습니다."
+          }
+        }, 
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "无法在访达中打开新版本所在的文件夹。"
+          }
+        }, 
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "無法在 Finder 中打開新版本所在的檔案夾。"
+          }
+        }
+      }
+    }, 
     "The MCP server reported an error." : {
       "localizations" : {
         "en" : {
@@ -70384,6 +70748,58 @@
           "stringUnit" : {
             "state" : "translated", 
             "value" : "MCP 伺服器回報了錯誤。"
+          }
+        }
+      }
+    }, 
+    "The new version could not be downloaded. Check your internet connection and try again." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "Die neue Version konnte nicht geladen werden. Überprüfe deine Internetverbindung und versuche es erneut."
+          }
+        }, 
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "The new version could not be downloaded. Check your internet connection and try again."
+          }
+        }, 
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "No se pudo descargar la nueva versión. Comprueba tu conexión a internet e inténtalo de nuevo."
+          }
+        }, 
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "La nouvelle version n’a pas pu être téléchargée. Vérifiez votre connexion Internet et réessayez."
+          }
+        }, 
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "新しいバージョンをダウンロードできませんでした。インターネット接続を確認して、もう一度お試しください。"
+          }
+        }, 
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "새 버전을 다운로드할 수 없습니다. 인터넷 연결을 확인한 후 다시 시도하세요."
+          }
+        }, 
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "新版本下载失败。请检查网络连接，然后重试。"
+          }
+        }, 
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "新版本下載失敗。請檢查網路連線，然後再試一次。"
           }
         }
       }
@@ -75381,6 +75797,58 @@
         }
       }
     }, 
+    "This release has no download for the Mac." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "Diese Version enthält keinen Download für den Mac."
+          }
+        }, 
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "This release has no download for the Mac."
+          }
+        }, 
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "Esta versión no incluye ninguna descarga para Mac."
+          }
+        }, 
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "Cette version ne propose aucun téléchargement pour Mac."
+          }
+        }, 
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "このリリースには Mac 用のダウンロードがありません。"
+          }
+        }, 
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "이 릴리스에는 Mac용 다운로드가 없습니다."
+          }
+        }, 
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "这个版本没有可供 Mac 下载的文件。"
+          }
+        }, 
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "這個版本沒有可供 Mac 下載的檔案。"
+          }
+        }
+      }
+    }, 
     "This removes the account and its models. If iCloud Sync is on, they are also removed from your other devices. Your conversations are kept." : {
       "localizations" : {
         "en" : {
@@ -77001,6 +77469,58 @@
           "stringUnit" : {
             "state" : "translated", 
             "value" : "若要更改 App 使用的語言，請前往系統設定。"
+          }
+        }
+      }
+    }, 
+    "To install FlowDown %@, drag FlowDown onto “Applications” in the folder that opens, and replace the old version. FlowDown quits when the folder opens." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "Um FlowDown %@ zu installieren, ziehe FlowDown im geöffneten Ordner auf „Applications“ und ersetze die alte Version. FlowDown wird beendet, sobald sich der Ordner öffnet."
+          }
+        }, 
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "To install FlowDown %@, drag FlowDown onto “Applications” in the folder that opens, and replace the old version. FlowDown quits when the folder opens."
+          }
+        }, 
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "Para instalar FlowDown %@, arrastra FlowDown a «Applications» en la carpeta que se abre y reemplaza la versión anterior. FlowDown se cierra al abrirse la carpeta."
+          }
+        }, 
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "Pour installer FlowDown %@, faites glisser FlowDown sur « Applications » dans le dossier qui s’ouvre et remplacez l’ancienne version. FlowDown se ferme à l’ouverture du dossier."
+          }
+        }, 
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "FlowDown %@ をインストールするには、開いたフォルダで FlowDown を「Applications」にドラッグし、古いバージョンと置き換えてください。フォルダが開くと FlowDown は終了します。"
+          }
+        }, 
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "FlowDown %@을(를) 설치하려면 열리는 폴더에서 FlowDown을 ‘Applications’로 드래그하여 이전 버전을 대치하세요. 폴더가 열리면 FlowDown이 종료됩니다."
+          }
+        }, 
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "要安装浮望%@，请在打开的文件夹里把浮望拖到“Applications”上，替换旧版本。文件夹打开后，浮望会自动退出。"
+          }
+        }, 
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "要安裝浮望%@，請在打開的檔案夾裡把浮望拖到「Applications」上，取代舊版本。檔案夾打開後，浮望會自動結束。"
           }
         }
       }
@@ -79773,6 +80293,110 @@
         }
       }, 
       "shouldTranslate" : false
+    }, 
+    "Unable to Update" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "Update nicht möglich"
+          }
+        }, 
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "Unable to Update"
+          }
+        }, 
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "No se puede actualizar"
+          }
+        }, 
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "Mise à jour impossible"
+          }
+        }, 
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "アップデートできません"
+          }
+        }, 
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "업데이트할 수 없음"
+          }
+        }, 
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "无法更新"
+          }
+        }, 
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "無法更新"
+          }
+        }
+      }
+    }, 
+    "Update Downloaded" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "Update geladen"
+          }
+        }, 
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "Update Downloaded"
+          }
+        }, 
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "Actualización descargada"
+          }
+        }, 
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "Mise à jour téléchargée"
+          }
+        }, 
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "アップデートをダウンロードしました"
+          }
+        }, 
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "업데이트 다운로드 완료"
+          }
+        }, 
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "新版本已下载"
+          }
+        }, 
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated", 
+            "value" : "新版本已下載"
+          }
+        }
+      }
     }, 
     "URL" : {
       "localizations" : {

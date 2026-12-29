@@ -44,7 +44,7 @@ private func boot() throws -> Never {
     }
 
     #if targetEnvironment(macCatalyst)
-        _ = UpdateManager.shared
+        UpdateManager.shared.removeOutdatedDownloads()
         FLDCatalystHelper.shared.install()
     #endif
 
