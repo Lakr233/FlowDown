@@ -40,7 +40,7 @@ FlowDown stores data on your device and can optionally sync it through iCloud Dr
 | Command         | Shortcut |
 | --------------- | -------- |
 | Duplicate       | ⌘D       |
-| Export Markdown | ⌘E       |
+| Export Markdown | ⇧⌘E      |
 | Rename          | ⇧⌘R      |
 | Favorite        | ⇧⌘S      |
 | Retry           | ⌘R       |

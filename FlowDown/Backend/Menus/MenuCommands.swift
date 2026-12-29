@@ -29,6 +29,7 @@ protocol MenuBarBuilder {
     func insertChild(_ childMenu: UIMenu, atEndOfMenu parentIdentifier: UIMenu.Identifier)
     func insertSibling(_ siblingMenu: UIMenu, afterMenu siblingIdentifier: UIMenu.Identifier)
     func replace(menu replacedIdentifier: UIMenu.Identifier, with replacementMenu: UIMenu)
+    func remove(menu removedIdentifier: UIMenu.Identifier)
 }
 
 @MainActor
@@ -49,6 +50,10 @@ private struct UIMenuBuilderAdapter: MenuBarBuilder {
 
     func replace(menu replacedIdentifier: UIMenu.Identifier, with replacementMenu: UIMenu) {
         builder.replace(menu: replacedIdentifier, with: replacementMenu)
+    }
+
+    func remove(menu removedIdentifier: UIMenu.Identifier) {
+        builder.remove(menu: removedIdentifier)
     }
 }
 
@@ -318,6 +323,11 @@ enum MenuCommands {
                 catalyst = false
             #endif
         }
+
+        // UIKit drops a whole section of ours if the system has one of its shortcuts.
+        // File > Duplicate has ⇧⌘S and Format > Show Fonts ⌘T, and neither menu does anything here.
+        builder.remove(menu: .document)
+        builder.remove(menu: .format)
 
         // File menu: creation, active conversation export/duplicate, and destructive delete.
         let fileConversationSection = inlineMenu(children: [

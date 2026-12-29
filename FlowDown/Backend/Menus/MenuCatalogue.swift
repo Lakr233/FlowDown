@@ -282,7 +282,7 @@ enum MenuCatalogue {
                 id: .exportConversationMarkdown,
                 title: String(localized: "Export Markdown"),
                 symbol: "doc.richtext",
-                shortcut: MenuShortcut(input: "e", modifiers: [.command]),
+                shortcut: MenuShortcut(input: "e", modifiers: [.command, .shift]),
             )
         case .exportConversationPlainText:
             MenuActionDefinition(
