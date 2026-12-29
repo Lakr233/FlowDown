@@ -85697,110 +85697,6 @@
         }
       }
     },
-    "Sign out on this device. The account and its models are kept." : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Sign out on this device. The account and its models are kept."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "在这台设备上退出，账号和模型会保留。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "在這台裝置上登出，帳號和模型會保留。"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "このデバイスでサインアウトします。アカウントとモデルは残ります。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "이 기기에서 로그아웃합니다. 계정과 모델은 유지됩니다."
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Auf diesem Gerät abmelden. Das Konto und seine Modelle bleiben erhalten."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Cierra la sesión en este dispositivo. La cuenta y sus modelos se conservan."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Déconnexion sur cet appareil. Le compte et ses modèles sont conservés."
-          }
-        }
-      }
-    },
-    "You'll need to sign in again to use these models on this device." : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "You'll need to sign in again to use these models on this device."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "退出后，要在这台设备上使用这些模型需要重新登录。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "登出後，如需在這台裝置上使用這些模型，必須重新登入。"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "このデバイスでこれらのモデルを使うには、もう一度サインインが必要になります。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "이 기기에서 이 모델을 사용하려면 다시 로그인해야 합니다."
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Um diese Modelle auf diesem Gerät zu verwenden, musst du dich erneut anmelden."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Tendrás que volver a iniciar sesión para usar estos modelos en este dispositivo."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Vous devrez vous reconnecter pour utiliser ces modèles sur cet appareil."
-          }
-        }
-      }
-    },
     "Remove Account" : {
       "localizations" : {
         "en" : {
@@ -85901,58 +85797,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Supprimer"
-          }
-        }
-      }
-    },
-    "Remove this account and its models. Your conversations are kept." : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Remove this account and its models. Your conversations are kept."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "移除此账号及其模型，对话会保留。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "移除此帳號及其模型，對話會保留。"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "このアカウントとそのモデルを削除します。会話は残ります。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "이 계정과 해당 모델을 제거합니다. 대화는 유지됩니다."
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Dieses Konto und seine Modelle entfernen. Deine Unterhaltungen bleiben erhalten."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Elimina esta cuenta y sus modelos. Tus conversaciones se conservan."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Supprimer ce compte et ses modèles. Vos conversations sont conservées."
           }
         }
       }
@@ -87829,58 +87673,6 @@
         }
       }
     },
-    "Sign out on this device. Your account and model choices are kept. You can also revoke this authorization token in OpenRouter settings." : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Sign out on this device. Your account and model choices are kept. You can also revoke this authorization token in OpenRouter settings."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "在这台设备上退出，账号和已选模型会保留。你也可以在 OpenRouter 设置中撤销此授权令牌。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "在這台裝置上登出，帳號和已選模型會保留。你也可以在 OpenRouter 設定中撤銷此授權權杖。"
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Auf diesem Gerät abmelden. Dein Konto und deine Modellauswahl bleiben erhalten. Du kannst dieses Autorisierungs-Token auch in den OpenRouter-Einstellungen widerrufen."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Cierra la sesión en este dispositivo. Tu cuenta y los modelos elegidos se conservan. También puedes revocar este token de autorización en los ajustes de OpenRouter."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Déconnexion sur cet appareil. Votre compte et vos modèles choisis sont conservés. Vous pouvez aussi révoquer ce jeton d’autorisation dans les réglages d’OpenRouter."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "このデバイスでサインアウトします。アカウントと選んだモデルは残ります。OpenRouter の設定でこの認証トークンを取り消すこともできます。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "이 기기에서 로그아웃합니다. 계정과 선택한 모델은 유지됩니다. OpenRouter 설정에서 이 인증 토큰을 해지할 수도 있습니다."
-          }
-        }
-      }
-    },
     "This authorization token wasn't accepted. Check the token and the selected region." : {
       "localizations" : {
         "en" : {
@@ -88605,110 +88397,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "OpenCode 콘솔에서 사용 한도를 확인하거나 인증 토큰을 관리합니다."
-          }
-        }
-      }
-    },
-    "You'll need to enter your authorization token again to use these models on this device." : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "You'll need to enter your authorization token again to use these models on this device."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "退出后，要在这台设备上使用这些模型需要重新填写授权令牌。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "登出後，如需在這台裝置上使用這些模型，必須重新填寫授權權杖。"
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Um diese Modelle auf diesem Gerät zu verwenden, musst du dein Autorisierungs-Token erneut eingeben."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Tendrás que volver a introducir tu token de autorización para usar estos modelos en este dispositivo."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Vous devrez saisir à nouveau votre jeton d’autorisation pour utiliser ces modèles sur cet appareil."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "このデバイスでこれらのモデルを使うには、もう一度認証トークンの入力が必要になります。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "이 기기에서 이 모델을 사용하려면 인증 토큰을 다시 입력해야 합니다."
-          }
-        }
-      }
-    },
-    "You'll need to sign in again to use these models on this device. You can also revoke this authorization token in OpenRouter settings." : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "You'll need to sign in again to use these models on this device. You can also revoke this authorization token in OpenRouter settings."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "退出后，要在这台设备上使用这些模型需要重新登录。你也可以在 OpenRouter 设置中撤销此授权令牌。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "登出後，如需在這台裝置上使用這些模型，必須重新登入。你也可以在 OpenRouter 設定中撤銷此授權權杖。"
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Um diese Modelle auf diesem Gerät zu verwenden, musst du dich erneut anmelden. Du kannst dieses Autorisierungs-Token auch in den OpenRouter-Einstellungen widerrufen."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Tendrás que volver a iniciar sesión para usar estos modelos en este dispositivo. También puedes revocar este token de autorización en los ajustes de OpenRouter."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Vous devrez vous reconnecter pour utiliser ces modèles sur cet appareil. Vous pouvez aussi révoquer ce jeton d’autorisation dans les réglages d’OpenRouter."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "このデバイスでこれらのモデルを使うには、もう一度サインインが必要になります。OpenRouter の設定でこの認証トークンを取り消すこともできます。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "이 기기에서 이 모델을 사용하려면 다시 로그인해야 합니다. OpenRouter 설정에서 이 인증 토큰을 해지할 수도 있습니다."
           }
         }
       }
@@ -92141,6 +91829,58 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "浮望需要使用麥克風進行聽寫。語音由系統處理，僅在你選擇其他服務時，才會傳送至該服務商。"
+          }
+        }
+      }
+    },
+    "Sign out and remove this account and its models. Your conversations are kept." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sign out and remove this account and its models. Your conversations are kept."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "退出登录，并移除此账号及其模型，对话会保留。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "登出，並移除此帳號及其模型，對話會保留。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "サインアウトして、このアカウントとそのモデルを削除します。会話は残ります。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "로그아웃하고 이 계정과 해당 모델을 제거합니다. 대화는 유지됩니다."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abmelden und dieses Konto samt seinen Modellen entfernen. Deine Unterhaltungen bleiben erhalten."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cierra la sesión y elimina esta cuenta y sus modelos. Tus conversaciones se conservan."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se déconnecter et supprimer ce compte et ses modèles. Vos conversations sont conservées."
           }
         }
       }

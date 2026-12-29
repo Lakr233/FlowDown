@@ -159,10 +159,6 @@ extension SubscriptionAccountSource {
         )
     }
 
-    func signOut(_ account: SubscriptionAccountInfo, from controller: UIViewController) {
-        Task { await tellUnconfirmed(signOut(accountID: account.id), of: account.provider, on: controller) }
-    }
-
     /// The page of the account closes meanwhile.
     func remove(_ account: SubscriptionAccountInfo, from controller: UIViewController) {
         let controller = controller.navigationController ?? controller
