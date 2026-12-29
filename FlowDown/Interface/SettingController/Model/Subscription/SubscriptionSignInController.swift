@@ -104,7 +104,6 @@ final class SubscriptionSignInController: SettingPageController, UITextFieldDele
         case let .branded(title):
             button.configuration?.title = title
             button.configuration?.image = provider.page.icon
-            button.configuration?.imagePadding = 8
             button.configuration?.baseBackgroundColor = UIColor { $0.userInterfaceStyle == .dark ? .white : .black }
             button.configuration?.baseForegroundColor = UIColor { $0.userInterfaceStyle == .dark ? .black : .white }
         case let .plain(title):

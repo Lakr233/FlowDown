@@ -207,6 +207,7 @@ final class WelcomeActionBar: UIView {
         primaryConfig.baseBackgroundColor = .accent
         primaryConfig.baseForegroundColor = .white
         primaryConfig.title = title
+        primaryConfig.imagePadding = 8
         primaryConfig.titleTextAttributesTransformer = .init {
             var attrs = $0
             attrs.font = .preferredFont(forTextStyle: .headline)
