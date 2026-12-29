@@ -3007,7 +3007,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated", 
-            "value" : "新版本 %@ 已准备就绪，你要前往下载吗？"
+            "value" : "有新版本 %@，要下载吗？"
           }
         }, 
         "zh-Hant" : {
