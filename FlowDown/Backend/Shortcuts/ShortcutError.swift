@@ -17,6 +17,7 @@ enum ShortcutError: LocalizedError {
     case invalidFields
     case invalidAttachment
     case inferenceFailed(String)
+    case transcriptionFailed(String)
 
     var errorDescription: String? {
         switch self {
@@ -36,6 +37,7 @@ enum ShortcutError: LocalizedError {
         case .invalidFields: String(localized: "At least one field name is required.")
         case .invalidAttachment: String(localized: "One or more provided files could not be read as text.")
         case let .inferenceFailed(message): message
+        case let .transcriptionFailed(message): message
         }
     }
 }

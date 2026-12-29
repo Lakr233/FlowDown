@@ -30,7 +30,7 @@
 	<key>NSHumanReadableCopyright</key>
 	<string>Copyright © 2025 FlowDown Team. All rights reserved.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>FlowDown Keyboard uses your microphone for dictation. Audio is processed by the system, and is sent to OpenAI only when you choose ChatGPT.</string>
+	<string>FlowDown Keyboard uses your microphone for dictation. Audio is processed by the system, and is sent to a third-party provider only when you choose one in Settings.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>FlowDown Keyboard uses speech recognition to transcribe your voice into text.</string>
 </dict>

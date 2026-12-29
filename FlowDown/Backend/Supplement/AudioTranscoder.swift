@@ -19,11 +19,17 @@ enum AudioTranscoderError: Error, LocalizedError {
 
 enum AudioTranscoder {
     enum OutputFormat {
-        case mediumQualityM4A, compressedQualityWAV
+        case mediumQualityM4A, compressedQualityWAV, speechWAV
 
         var fileType: AVFileType { self == .mediumQualityM4A ? .m4a : .wav }
         var fileExtension: String { self == .mediumQualityM4A ? "m4a" : "wav" }
-        var targetSampleRate: Double { self == .mediumQualityM4A ? 16000.0 : 8000.0 }
+        var targetSampleRate: Double {
+            switch self {
+            case .mediumQualityM4A, .speechWAV: 16000.0
+            case .compressedQualityWAV: 8000.0
+            }
+        }
+
         func targetChannelCount(from detected: Int) -> Int { self == .mediumQualityM4A ? max(1, min(detected > 0 ? detected : 1, 2)) : 1 }
 
         func readerOutputSettings(sampleRate: Double, channelCount: Int) -> [String: Any] {
@@ -57,7 +63,7 @@ enum AudioTranscoder {
         let inputURL = provided.map { directory.appendingPathComponent("input").appendingPathExtension($0) } ?? directory.appendingPathComponent("input")
         try data.write(to: inputURL, options: .atomic)
         let sourceURL = try await resolveSourceURL(for: data, originalURL: inputURL, providedExtension: provided, workingDirectory: directory)
-        if output == .compressedQualityWAV {
+        if output.fileType == .wav {
             do { return try convertToWAVInOnePass(sourceURL, sampleRate: output.targetSampleRate) } catch {
                 Logger.app.errorFile("one-pass WAV conversion failed, falling back to the asset reader: \(error.logCode)")
             }

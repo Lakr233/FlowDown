@@ -324,30 +324,51 @@ struct KeyboardChatGPTTranscriptionTests {
     }
 
     @Test(.timeLimit(.minutes(1))) @MainActor
-    func `ChatGPT comes after System Voice, also for somebody who is not signed in`() async throws {
+    func `speechMenu lists System Voice, ChatGPT, signed-in transcribing subscriptions, and Manage Existing Subscriptions`() async throws {
         let chosen = KeyboardPreferences.transcriptionAccountID()
         KeyboardPreferences.setTranscriptionAccountID(nil)
         defer { KeyboardPreferences.setTranscriptionAccountID(chosen) }
         try await SyncedDevice.with("speech-menu") { device in
             let area = try await device.launch(), controller = SettingController.SettingContent.KeyboardSettingsController()
+            let manageTitle = String(localized: "Manage Existing Subscriptions")
             let empty = Self.rows(controller.speechMenu())
-            #expect(empty.map(\.title) == [String(localized: "System Voice"), "ChatGPT"], "\(empty.map(\.title))")
-            #expect(empty.map(\.state) == [.on, .off] && empty[1].subtitle == nil)
+            #expect(empty.map(\.title) == [String(localized: "System Voice"), "ChatGPT", manageTitle], "\(empty.map(\.title))")
+            #expect(empty.map(\.state) == [.on, .off, .off] && empty[1].subtitle == nil)
 
             var files = [
-                SubscriptionAccounts.file(provider: "google-ai-ultra", creationMs: 1000), SubscriptionAccounts.file(provider: "openrouter", creationMs: 2000),
-                SubscriptionAccounts.file(provider: "anthropic", creationMs: 3000), SubscriptionAccounts.file(email: "a+b@example.com", creationMs: 4000),
+                SubscriptionAccounts.file(provider: "google-ai-ultra", creationMs: 1000),
+                SubscriptionAccounts.file(provider: "openrouter", creationMs: 2000),
+                SubscriptionAccounts.file(provider: "opencode", creationMs: 2500),
+                SubscriptionAccounts.file(provider: "anthropic", creationMs: 3000),
+                SubscriptionAccounts.file(provider: "kimi-code", creationMs: 3200),
+                SubscriptionAccounts.file(provider: "xai", creationMs: 3400),
+                SubscriptionAccounts.file(email: "a+b@example.com", creationMs: 4000),
             ]
             for index in files.indices { files[index].account.subject = "subject-\(index)" }
             try await ConvTest.runOffMain { [files] in for file in files { try SmallFileStore.save(file, in: area) } }
             await SmallFilesCoordinator.shared.reloadNow()
             let sessions = SubscriptionSessions.shared
-            for (file, provider) in zip(files, [SubscriptionProvider.googleAIUltra, .openRouter, .claude]) {
+            for (file, provider) in zip(
+                files,
+                [SubscriptionProvider.googleAIUltra, .openRouter, .openCodeZen, .claude, .kimiCode, .xai],
+            ) {
                 try sessions.adopt(.permanentToken("token", provider: provider, subject: "s"), for: file.objectId)
             }
             let all = Self.rows(controller.speechMenu())
             for file in files { _ = await sessions.signOut(file.objectId) }
-            #expect(all.map(\.title) == [String(localized: "System Voice"), "ChatGPT"], "\(all.map(\.title))")
+            let titles = all.map(\.title)
+            #expect(
+                titles == [
+                    String(localized: "System Voice"),
+                    "ChatGPT",
+                    "Google AI Ultra",
+                    "OpenRouter",
+                    "OpenCode Zen",
+                    manageTitle,
+                ],
+                "\(titles)",
+            )
+            #expect(!titles.contains("Claude") && !titles.contains("Kimi Code") && !titles.contains("xAI Grok"))
         }
     }
 
@@ -388,7 +409,7 @@ struct KeyboardChatGPTTranscriptionTests {
                     await desk.expectSoon("signed in") { Self.rows(controller.speechMenu())[1].state == .on && desk.sessions.state(for: id) == .signedIn }
                 }
                 #expect(desk.source.accounts.value.map(\.id) == [id] && !desk.sessions.isFormerChatGPTSignIn(for: id))
-                #expect(KeyboardPreferences.transcriptionAccountID() == id && Self.rows(controller.speechMenu()).count == 2)
+                #expect(KeyboardPreferences.transcriptionAccountID() == id && Self.rows(controller.speechMenu()).count == 3)
             }
         }
     }

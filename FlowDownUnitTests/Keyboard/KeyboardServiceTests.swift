@@ -181,6 +181,215 @@ struct KeyboardModelFormatTests {
         #expect(try reasoning("openai/gpt-5.5-pro") == ["effort": "medium"])
         #expect(try reasoning("anthropic/claude-haiku-4.5") == nil)
     }
+
+    @Test
+    func `canTranscribe is enabled only for the four supported transcription providers`() {
+        let supported: [KeyboardSubscriptionProvider] = [.chatGPT, .googleAIUltra, .openRouter, .openCodeZen]
+        let unsupported: [KeyboardSubscriptionProvider] = [
+            .claude, .kimiCode, .githubCopilot, .xai, .openCodeGo,
+            .zai, .workBuddy, .trae, .raccoon, .fireworksNexus,
+        ]
+        #expect(supported.count + unsupported.count == KeyboardSubscriptionProvider.allCases.count)
+        for provider in supported {
+            #expect(provider.canTranscribe, "\(provider.rawValue) should support transcription")
+        }
+        for provider in unsupported {
+            #expect(!provider.canTranscribe, "\(provider.rawValue) should not support transcription")
+        }
+    }
+
+    @Test
+    func `Google transcription model routing and thinking level avoid invalid minimal values`() {
+        let empty = makeSampleAccount(provider: .googleAIUltra, models: [])
+        #expect(KeyboardModelRouter.googleTranscriptionModel(for: empty) == "gemini-3.5-flash-lite")
+
+        let preferred = makeSampleAccount(
+            provider: .googleAIUltra,
+            models: [makeSampleModel("gemini-4-hydrogen"), makeSampleModel("gemini-4-carbon"), makeSampleModel("gemini-3.5-flash-lite")],
+        )
+        #expect(KeyboardModelRouter.googleTranscriptionModel(for: preferred) == "gemini-3.5-flash-lite")
+
+        let carbon = makeSampleAccount(
+            provider: .googleAIUltra,
+            models: [makeSampleModel("gemini-3.5-flash-lite", isEnabled: false), makeSampleModel("gemini-4-carbon"), makeSampleModel("gemini-4-neon")],
+        )
+        #expect(KeyboardModelRouter.googleTranscriptionModel(for: carbon) == "gemini-4-carbon")
+
+        let deepResearchOnly = makeSampleAccount(
+            provider: .googleAIUltra,
+            models: [makeSampleModel("gemini-deep-research-pro"), makeSampleModel("gemini-3-custom")],
+        )
+        #expect(KeyboardModelRouter.googleTranscriptionModel(for: deepResearchOnly) == "gemini-3-custom")
+
+        #expect(KeyboardModelRouter.googleThinkingLevel(for: "gemini-4-carbon") == "low")
+        #expect(KeyboardModelRouter.googleThinkingLevel(for: "gemini-4-hydrogen") == "low")
+        #expect(KeyboardModelRouter.googleThinkingLevel(for: "gemini-4-neon") == "low")
+        #expect(KeyboardModelRouter.googleThinkingLevel(for: "gemini-3.5-pro") == "low")
+        #expect(KeyboardModelRouter.googleThinkingLevel(for: "gemini-3.5-flash-lite") == "minimal")
+        #expect(KeyboardModelRouter.googleThinkingLevel(for: "gemini-2.5-flash") == nil)
+    }
+}
+
+// MARK: - Multi-provider transcription
+
+@Suite(.serialized)
+struct KeyboardTranscriptionServiceTests {
+    private func makeRecording(in directory: URL) throws -> (url: URL, data: Data) {
+        let samples = Data(repeating: 0x2A, count: 16000 * 2)
+        let wav = KeyboardWAVRecorder.makeHeader(dataByteCount: UInt32(samples.count)) + samples
+        let url = directory.appendingPathComponent("recording.wav")
+        try wav.write(to: url)
+        return (url, wav)
+    }
+
+    private func transcribe(
+        account: KeyboardSubscriptionAccount,
+        token: String,
+        server: FakeServer,
+    ) async throws -> (result: Result<String, KeyboardServiceFailure>, wav: Data) {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("fd-kb-stt-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let (recording, wav) = try makeRecording(in: directory)
+        let store = KeyboardMemoryCredentialStore()
+        try store.save(makeSampleStoredCredential(provider: account.provider.rawValue, access: token), for: account.accountID)
+        let service = KeyboardTranscriptionService(
+            credentialManager: KeyboardCredentialManager(store: store, lockDirectory: nil),
+            timeoutSeconds: 20,
+            temporaryDirectory: directory,
+            uploader: { request, file in
+                try await server.answer(request, body: Data(contentsOf: file))
+            },
+        )
+        let result = await service.transcribe(recording, using: account)
+        #expect(FileManager.default.fileExists(atPath: recording.path))
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasPrefix("transcription-") }
+        #expect(leftovers.isEmpty)
+        return (result, wav)
+    }
+
+    @Test
+    func `Google AI Ultra streams base64 audio JSON, uses low thinking for gemini-4-carbon, and parses SSE`() async throws {
+        let sse = [
+            "event: content.delta\ndata: {\"event_type\":\"content.delta\",\"delta\":{\"type\":\"text\",\"text\":\"Hello, \"}}\n\n",
+            "event: content.delta\ndata: {\"event_type\":\"content.delta\",\"delta\":{\"type\":\"text\",\"text\":\"Gemini.\"}}\n\n",
+            "event: interaction.completed\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"completed\"}}\n\n",
+        ].joined()
+        let server = FakeServer(.status(200, sse))
+        let account = makeSampleAccount(id: "acct-google", provider: .googleAIUltra, models: [makeSampleModel("gemini-4-carbon")])
+        let (result, wav) = try await transcribe(account: account, token: "google-token", server: server)
+        #expect(result == .success("Hello, Gemini."))
+
+        let request = try #require(server.requests.first)
+        #expect(request.url?.absoluteString == "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota")
+        #expect(request.httpMethod == "POST")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer google-token")
+        #expect(request.value(forHTTPHeaderField: "Accept") == "text/event-stream")
+        #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/json")
+
+        let payload = try jsonObject(try #require(server.bodies.first))
+        #expect(payload["model"] as? String == "gemini-4-carbon")
+        #expect(payload["store"] as? Bool == false && payload["stream"] as? Bool == true)
+        #expect(payload["system_instruction"] as? String == KeyboardTranscriptionService.googlePrompt)
+        let generation = try #require(payload["generation_config"] as? [String: Any])
+        #expect(generation["thinking_level"] as? String == "low")
+        #expect(generation["thinking_level"] as? String != "minimal")
+
+        let inputs = try #require(payload["input"] as? [[String: Any]])
+        let content = try #require(inputs.first?["content"] as? [[String: Any]])
+        let audio = try #require(content.first)
+        #expect(audio["type"] as? String == "audio" && audio["mime_type"] as? String == "audio/wav")
+        let decoded = try #require(Data(base64Encoded: try #require(audio["data"] as? String)))
+        #expect(decoded == wav)
+    }
+
+    @Test
+    func `Google AI Ultra reports silence on empty completed SSE and classifies embedded quota error`() async throws {
+        let silenceSSE = "event: interaction.completed\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"completed\",\"outputs\":[]}}\n\n"
+        let account = makeSampleAccount(id: "acct-google-2", provider: .googleAIUltra, models: [makeSampleModel("gemini-3.5-flash-lite")])
+        let silenceServer = FakeServer(.status(200, silenceSSE))
+        let (silenceResult, _) = try await transcribe(account: account, token: "google-token", server: silenceServer)
+        #expect(silenceResult == .failure(.nothingHeard))
+        let gen = try #require(try jsonObject(try #require(silenceServer.bodies.first))["generation_config"] as? [String: Any])
+        #expect(gen["thinking_level"] as? String == "minimal")
+
+        let errorSSE = "event: error\ndata: {\"event_type\":\"error\",\"error\":{\"code\":429,\"message\":\"Rate limit exceeded\"}}\n\n"
+        let (errorResult, _) = try await transcribe(account: account, token: "google-token", server: FakeServer(.status(200, errorSSE)))
+        #expect(errorResult == .failure(.usageLimit))
+    }
+
+    @Test
+    func `OpenRouter uploads multipart WAV with gpt-transcribe, required headers, and classifies key-limit 403`() async throws {
+        let server = FakeServer(.status(200, #"{"text":" Hello from OpenRouter. "}"#))
+        let account = makeSampleAccount(id: "acct-openrouter", provider: .openRouter)
+        let (result, wav) = try await transcribe(account: account, token: "or-token", server: server)
+        #expect(result == .success("Hello from OpenRouter."))
+
+        let request = try #require(server.requests.first)
+        let body = try #require(server.bodies.first)
+        #expect(request.url?.absoluteString == "https://openrouter.ai/api/v1/audio/transcriptions")
+        #expect(request.httpMethod == "POST")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer or-token")
+        #expect(request.value(forHTTPHeaderField: "HTTP-Referer") == "https://flowdown.ai")
+        #expect(request.value(forHTTPHeaderField: "X-OpenRouter-Title") == "FlowDown")
+        #expect(request.value(forHTTPHeaderField: "X-OpenRouter-Categories") == "general-chat,personal-agent")
+        #expect(request.value(forHTTPHeaderField: "User-Agent")?.hasPrefix("FlowDown/") == true)
+
+        let boundary = try #require(request.value(forHTTPHeaderField: "Content-Type")?.components(separatedBy: "multipart/form-data; boundary=").last)
+        let expectedHead = Data(
+            [
+                "--\(boundary)\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nopenai/gpt-transcribe\r\n",
+                "--\(boundary)\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n",
+                "--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"recording.wav\"\r\nContent-Type: audio/wav\r\n\r\n",
+            ].joined().utf8,
+        )
+        let expectedTail = Data("\r\n--\(boundary)--\r\n".utf8)
+        #expect(body == expectedHead + wav + expectedTail)
+
+        let keyLimitBody = #"{"error":{"message":"Key limit exceeded","metadata":{"limit_source":"openrouter_key_limit"}}}"#
+        let (limitResult, _) = try await transcribe(account: account, token: "or-token", server: FakeServer(.status(403, keyLimitBody)))
+        #expect(limitResult == .failure(.usageLimit))
+    }
+
+    @Test
+    func `OpenCode Zen uploads multipart WAV with whisper-large-v3-turbo, headers, and maps 402 to usageLimit`() async throws {
+        let server = FakeServer(.status(200, #"{"text":"Hello from OpenCode Zen."}"#))
+        let account = makeSampleAccount(id: "acct-opencode-zen", provider: .openCodeZen)
+        let (result, wav) = try await transcribe(account: account, token: "zen-token", server: server)
+        #expect(result == .success("Hello from OpenCode Zen."))
+
+        let request = try #require(server.requests.first)
+        let body = try #require(server.bodies.first)
+        #expect(request.url?.absoluteString == "https://opencode.ai/inference/openai/v1/audio/transcriptions")
+        #expect(request.httpMethod == "POST")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer zen-token")
+        #expect(!(request.value(forHTTPHeaderField: "x-opencode-session") ?? "").isEmpty)
+        #expect(request.value(forHTTPHeaderField: "User-Agent")?.hasPrefix("FlowDown/") == true)
+
+        let boundary = try #require(request.value(forHTTPHeaderField: "Content-Type")?.components(separatedBy: "multipart/form-data; boundary=").last)
+        let expectedHead = Data(
+            [
+                "--\(boundary)\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-large-v3-turbo\r\n",
+                "--\(boundary)\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n",
+                "--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"recording.wav\"\r\nContent-Type: audio/wav\r\n\r\n",
+            ].joined().utf8,
+        )
+        let expectedTail = Data("\r\n--\(boundary)--\r\n".utf8)
+        #expect(body == expectedHead + wav + expectedTail)
+
+        let (limitResult, _) = try await transcribe(account: account, token: "zen-token", server: FakeServer(.status(402, "{}")))
+        #expect(limitResult == .failure(.usageLimit))
+    }
+
+    @Test
+    func `Unsupported providers fail without uploading`() async throws {
+        let server = FakeServer(.status(200, #"{"text":"Should not run"}"#))
+        let claude = makeSampleAccount(id: "acct-claude", provider: .claude)
+        let (result, _) = try await transcribe(account: claude, token: "claude-token", server: server)
+        #expect(result == .failure(.failed))
+        #expect(server.requests.isEmpty)
+    }
 }
 
 // MARK: - A model of the person's own
@@ -308,6 +517,45 @@ struct KeyboardServiceSelectionTests {
             for key in KeyboardPreferences.allKeys { defaults.set("value", forKey: key) }
             KeyboardPreferences.reset(in: defaults)
             #expect(defaults.persistentDomain(forName: name)?.isEmpty ?? true)
+        }
+    }
+
+    @Test
+    func `Transcription selection supports all four transcribing providers with per-provider consent`() throws {
+        try withDefaults { defaults in
+            let supportedProviders: [KeyboardSubscriptionProvider] = [.chatGPT, .googleAIUltra, .openRouter, .openCodeZen]
+            for provider in supportedProviders {
+                KeyboardPreferences.reset(in: defaults)
+                let account = makeSampleAccount(id: "acct-\(provider.rawValue)", provider: provider)
+                KeyboardPreferences.setTranscriptionAccountID(account.accountID.uppercased(), in: defaults)
+                // Without speech consent, selection stays on System Voice.
+                #expect(KeyboardServiceSelection.transcription(among: [account], in: defaults) == .systemVoice)
+                // Text consent does not grant speech consent.
+                KeyboardPreferences.accept(provider.rawValue, for: .text, in: defaults)
+                #expect(KeyboardServiceSelection.transcription(among: [account], in: defaults) == .systemVoice)
+                // Speech consent activates the account (case-insensitive ID lookup).
+                KeyboardPreferences.accept(provider.rawValue, for: .speech, in: defaults)
+                #expect(KeyboardServiceSelection.transcription(among: [account], in: defaults) == .account(account))
+                // Missing account reports signedOut rather than falling back silently.
+                #expect(KeyboardServiceSelection.transcription(among: [], in: defaults) == .signedOut)
+            }
+
+            // Former ChatGPT sign-in is rejected even when consented.
+            KeyboardPreferences.reset(in: defaults)
+            var formerChatGPT = makeSampleAccount(id: "acct-former", provider: .chatGPT)
+            formerChatGPT.isFormerChatGPTSignIn = true
+            KeyboardPreferences.setTranscriptionAccountID(formerChatGPT.accountID, in: defaults)
+            KeyboardPreferences.accept(KeyboardSubscriptionProvider.chatGPT.rawValue, for: .speech, in: defaults)
+            #expect(KeyboardServiceSelection.transcription(among: [formerChatGPT], in: defaults) == .signedOut)
+
+            // Non-transcribing providers are ignored even if speech consent is recorded.
+            for provider in KeyboardSubscriptionProvider.allCases where !provider.canTranscribe {
+                KeyboardPreferences.reset(in: defaults)
+                let account = makeSampleAccount(id: "acct-\(provider.rawValue)", provider: provider)
+                KeyboardPreferences.setTranscriptionAccountID(account.accountID, in: defaults)
+                KeyboardPreferences.accept(provider.rawValue, for: .speech, in: defaults)
+                #expect(KeyboardServiceSelection.transcription(among: [account], in: defaults) == .systemVoice)
+            }
         }
     }
 }
