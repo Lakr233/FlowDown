@@ -237,6 +237,10 @@ struct MenuStage5CommandsAndDuoTests {
         let quitMenu = try #require(builder.replacedMenus[.quit])
         let exitCmd = try #require(collectCommands(from: [quitMenu]).first as? UIKeyCommand)
         #expect(exitCmd.input == "q" && exitCmd.modifierFlags == .command)
+        // A replaced system menu keeps its identifier, or macOS shows an empty row for the missing one.
+        for (identifier, menu) in builder.replacedMenus {
+            #expect(menu.identifier == identifier)
+        }
 
         // Empty templates produce disabled "No Chat Templates" placeholder, and non-Catalyst omits Close/Exit replacement.
         let emptyBuilder = RecordingMenuBuilder()
