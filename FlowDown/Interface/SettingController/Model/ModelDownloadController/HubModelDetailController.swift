@@ -1,20 +1,15 @@
 import ConfigurableKit
-import MarkdownParser
-import MarkdownView
 import UIEffectKit
 import UIKit
 
-class HubModelDetailController: SettingPageController {
+class HubModelDetailController: MarkdownPageController {
     let model: HubModelSummary
     let hub: any ModelHub
     let transport: HubTransport
     let card = ModelCardView()
-    let markdownContainerView = UIView()
     let indicator = UIActivityIndicatorView(style: .medium)
     var task: Task<Void, Error>?
 
-    private var requiresUpdateHeight = false
-    private var requiresMatchingWidth: CGFloat = 0
     var downloadSize: UInt64? { didSet { updateBarItems() } }
     private var sizeTask: Task<Void, Never>?
 
@@ -40,7 +35,7 @@ class HubModelDetailController: SettingPageController {
             let markdown = try? await hub.modelCard(repository: repository, transport: transport)
             guard !Task.isCancelled else { return }
             if let markdown, !markdown.isEmpty {
-                self?.setMarkdownContent(markdown)
+                self?.fadeIn(markdown)
             } else {
                 self?.indicator.stopAnimating()
             }
@@ -48,24 +43,10 @@ class HubModelDetailController: SettingPageController {
     }
 
     @MainActor
-    func setMarkdownContent(_ markdown: String) {
-        var theme = MarkdownTheme()
-        theme.align(to: UIFont.preferredFont(forTextStyle: .subheadline).pointSize)
-        let package = MarkdownContent(repairing: MarkdownParser().parse(markdown), theme: theme)
-        let markdownView = MarkdownTextView().with {
-            $0.theme = theme
-            $0.trackedScrollView = scrollView
-            $0.setContentImmediately(package)
-            $0.alpha = 0
-            $0.linkHandler = { [weak self] link, _, _ in
-                guard let self else { return }
-                MarkdownLinkTapHandler.handle(link, from: view, dismissingOnOpen: self)
-            }
-        }
-        markdownContainerView.addSubview(markdownView)
-        markdownView.snp.makeConstraints { $0.edges.equalToSuperview() }
+    func fadeIn(_ markdown: String) {
+        let markdownView = setMarkdownContent(markdown)
+        markdownView.alpha = 0
         view.doWithAnimation { [self] in
-            requiresUpdateHeight = true
             view.setNeedsLayout()
             view.layoutIfNeeded()
         } completion: { [self] in
@@ -73,19 +54,6 @@ class HubModelDetailController: SettingPageController {
             UIView.animate(withDuration: 0.3) { markdownView.alpha = 1 }
             markdownView.setNeedsLayout()
         }
-    }
-
-    override func viewWillLayoutSubviews() {
-        super.viewWillLayoutSubviews()
-        guard let markdownView = markdownContainerView.subviews.first as? MarkdownTextView else { return }
-        let width = markdownContainerView.bounds.width
-        guard requiresUpdateHeight || width != requiresMatchingWidth else { return }
-        markdownView.snp.remakeConstraints { make in
-            make.edges.equalToSuperview()
-            make.height.equalTo(markdownView.boundingSize(for: width).height).priority(.required)
-        }
-        requiresUpdateHeight = false
-        requiresMatchingWidth = width
     }
 
     override func setupContentViews() {

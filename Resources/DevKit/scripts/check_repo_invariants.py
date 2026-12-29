@@ -21,7 +21,9 @@ URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://\S+")
 EMAIL_RE = re.compile(r"\S+@\S+")
 GITHUB_RE = re.compile(r"github\.com/\S+", re.IGNORECASE)
 CODE_SPAN_RE = re.compile(r"`[^`]+`")
-FLOWDOWN_WORD_RE = re.compile(r"\bflowdown\b", re.IGNORECASE)
+FLOWDOWN_WORD_RE = re.compile(r"\bflowdown\b(?!\.ai)", re.IGNORECASE)
+# A space between the name and Chinese text. Markdown marks before it and a number or Latin word after it are fine.
+ZH_NAME_SPACED_RE = re.compile(rf"(?<=[^\s*#-]) {PRODUCT_NAME_ZH}|{PRODUCT_NAME_ZH} (?![0-9A-Za-z])")
 EMOJI_AFTER_SPACE_RE = re.compile(
     rf"{PRODUCT_NAME_ZH} (?=[\U0001F300-\U0001FAFF\u2600-\u27BF])"
 )
@@ -458,7 +460,7 @@ def check_product_name_localization(root: Path, tracked_files: list[str]) -> lis
         if not zh_privacy.is_file():
             continue
         for i, line in enumerate(zh_privacy.read_text(encoding="utf-8").splitlines(), 1):
-            if f" {PRODUCT_NAME_ZH}" in line or f"{PRODUCT_NAME_ZH} " in line:
+            if ZH_NAME_SPACED_RE.search(line):
                 violations.append(
                     f"FlowDown/BundledResources/{lang}.lproj/PrivacyPolicy.md:{i}: "
                     f"[product_name_localization] spaces around '{PRODUCT_NAME_ZH}'"

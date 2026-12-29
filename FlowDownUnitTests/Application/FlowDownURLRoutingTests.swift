@@ -110,6 +110,17 @@ struct FlowDownURLRoutingTests {
         }
     }
 
+    @Test
+    func `markdown link resolver encodes only what a link needs encoded`() {
+        for (raw, expected) in [
+            ("mailto:flowdownapp@qaq.wiki", "mailto:flowdownapp@qaq.wiki"),
+            ("https://example.com/a%20b/c?d=e#f", "https://example.com/a%20b/c?d=e#f"),
+            ("https://example.com/文 档", "https://example.com/%E6%96%87%20%E6%A1%A3"),
+        ] {
+            #expect(MarkdownLinkTapHandler.resolve(.string(raw)).url?.absoluteString == expected)
+        }
+    }
+
     // MARK: - Presentation, Stack Ordering & Reuse
 
     @Test
