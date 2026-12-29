@@ -27,11 +27,16 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
+      # macOS reads again whether iCloud Drive shows the app's folder only when the build number is higher than in
+      # every version that Mac had. So it goes on where the App Store's and TestFlight's numbers were, at 731.
+      - name: Set Build Number
+        run: echo "BUILD_NUMBER=$((GITHUB_RUN_NUMBER + 550))" >>"$GITHUB_ENV"
+
       - name: Archive
         uses: ./.github/actions/xcodebuild-linux
         with:
           destination: "generic/platform=macOS,variant=Mac Catalyst"
-          arguments: archive -archivePath BuildArtifacts/FlowDown-macos.xcarchive
+          arguments: archive -archivePath BuildArtifacts/FlowDown-macos.xcarchive CURRENT_PROJECT_VERSION=${{ env.BUILD_NUMBER }}
 
       - name: Pack Archive
         run: tar -C BuildArtifacts --zstd -cf BuildArtifacts/FlowDown-macos.xcarchive.tar.zst FlowDown-macos.xcarchive
