@@ -69,6 +69,8 @@ struct ConversationPackageSafetyTests {
             let package = h.store.packageURL
             let root = try FDConvSession.packageRoot()
             ConversationManager.shared.setRichEditorObject(identifier: id, .init(text: "not sent yet"))
+            // The conversation is on screen: without this its composer writes its own, empty text over the draft.
+            NotificationCenter.default.post(name: NSNotification.Name("RefreshRichEditor"), object: id)
             defer { ConversationManager.shared.setRichEditorObject(identifier: id, nil) }
             try await A.settle(id)
 

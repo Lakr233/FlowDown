@@ -103,6 +103,8 @@ struct FDConvSessionTests {
         let originalRoot = FDConvSession.packageRoot
         let originalDynamicInfo = manager.includeDynamicSystemInfo
         let originalConfirmation = ModelToolAuthorization.requiresConfirmation
+        let originalAutoCreate = ConversationSelectionView.autoCreatesInitialConversationWhenEmpty
+        ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = false
         FDConvSession.packageRoot = { root }
         manager.includeDynamicSystemInfo = dynamicInfo
         ModelToolAuthorization.requiresConfirmation = requiresConfirmation
@@ -113,6 +115,7 @@ struct FDConvSessionTests {
             ModelToolAuthorization.requiresConfirmation = originalConfirmation
             manager.includeDynamicSystemInfo = originalDynamicInfo
             FDConvSession.packageRoot = originalRoot
+            ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = originalAutoCreate
             DataAreaRegistry.unregisterLocalState(forConversationsRoot: root)
             DataAreaRegistry.unregister(area)
             manager.removeCloudModel(identifier: model.id)
