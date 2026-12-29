@@ -300,7 +300,8 @@ struct KeyboardTranscriptionServiceTests {
         let content = try #require(inputs.first?["content"] as? [[String: Any]])
         let audio = try #require(content.first)
         #expect(audio["type"] as? String == "audio" && audio["mime_type"] as? String == "audio/wav")
-        let decoded = try #require(Data(base64Encoded: try #require(audio["data"] as? String)))
+        let encoded = try #require(audio["data"] as? String)
+        let decoded = try #require(Data(base64Encoded: encoded))
         #expect(decoded == wav)
     }
 
@@ -311,7 +312,9 @@ struct KeyboardTranscriptionServiceTests {
         let silenceServer = FakeServer(.status(200, silenceSSE))
         let (silenceResult, _) = try await transcribe(account: account, token: "google-token", server: silenceServer)
         #expect(silenceResult == .failure(.nothingHeard))
-        let gen = try #require(try jsonObject(try #require(silenceServer.bodies.first))["generation_config"] as? [String: Any])
+        let silenceBody = try #require(silenceServer.bodies.first)
+        let silencePayload = try jsonObject(silenceBody)
+        let gen = try #require(silencePayload["generation_config"] as? [String: Any])
         #expect(gen["thinking_level"] as? String == "minimal")
 
         let errorSSE = "event: error\ndata: {\"event_type\":\"error\",\"error\":{\"code\":429,\"message\":\"Rate limit exceeded\"}}\n\n"
