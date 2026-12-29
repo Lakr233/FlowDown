@@ -32,7 +32,8 @@ final class SubscriptionSessions: SubscriptionTokenProviding, @unchecked Sendabl
 
     static var defaultLockDirectory: URL? {
         #if targetEnvironment(macCatalyst)
-            return nil
+            // No other process renews a sign-in there, but the Speech to Text shortcut does so without these sessions.
+            return FileManager.default.temporaryDirectory.appendingPathComponent("SubscriptionLocks", isDirectory: true)
         #else
             return AppGroup.sharedSubscriptionLocksURL
         #endif
