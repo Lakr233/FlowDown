@@ -362,15 +362,16 @@ enum MenuCommands {
         )
 
         if catalyst {
+            // Both keep the system identifier: without a `.quit` menu, UIKit adds an empty one below ours.
             builder.replace(
                 menu: .close,
-                with: inlineMenu(children: [
+                with: inlineMenu(identifier: .close, children: [
                     makeKeyCommand(for: .closeWindow, action: #selector(AppDelegate.requestWindowCloseFromMenu(_:))),
                 ]),
             )
             builder.replace(
                 menu: .quit,
-                with: inlineMenu(children: [
+                with: inlineMenu(identifier: .quit, children: [
                     makeKeyCommand(for: .exitApp, action: #selector(AppDelegate.requestAppExitFromMenu(_:))),
                 ]),
             )
@@ -620,8 +621,8 @@ enum MenuCommands {
     // MARK: - Private Builders
 
     @MainActor
-    private static func inlineMenu(title: String = "", children: [UIMenuElement]) -> UIMenu {
-        UIMenu(title: title, options: .displayInline, children: children)
+    private static func inlineMenu(title: String = "", identifier: UIMenu.Identifier? = nil, children: [UIMenuElement]) -> UIMenu {
+        UIMenu(title: title, identifier: identifier, options: .displayInline, children: children)
     }
 
     @MainActor
