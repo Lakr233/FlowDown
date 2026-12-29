@@ -13,6 +13,11 @@ private final class RecordingMenuBuilder: MenuBarBuilder {
     var childrenByMenu: [UIMenu.Identifier: [UIMenu]] = [:]
     var siblingsAfterMenu: [UIMenu.Identifier: [UIMenu]] = [:]
     var replacedMenus: [UIMenu.Identifier: UIMenu] = [:]
+    var removedMenus: Set<UIMenu.Identifier> = []
+
+    func remove(menu removedIdentifier: UIMenu.Identifier) {
+        removedMenus.insert(removedIdentifier)
+    }
 
     func replace(menu replacedIdentifier: UIMenu.Identifier, with replacementMenu: UIMenu) {
         replacedMenus[replacedIdentifier] = replacementMenu
@@ -161,7 +166,7 @@ struct MenuStage5CommandsAndDuoTests {
         #expect(duplicate.input == "d" && duplicate.modifierFlags == .command)
 
         let exportMD = try #require(fileCommands.first { $0.action == #selector(AppDelegate.exportConversationMarkdownFromMenu(_:)) } as? UIKeyCommand)
-        #expect(exportMD.input == "e" && exportMD.modifierFlags == .command)
+        #expect(exportMD.input == "e" && exportMD.modifierFlags == [.command, .shift])
 
         #expect(fileCommands.contains { $0.action == #selector(AppDelegate.exportConversationPlainTextFromMenu(_:)) })
         #expect(fileCommands.contains { $0.action == #selector(AppDelegate.exportConversationFileFromMenu(_:)) })
@@ -280,6 +285,44 @@ struct MenuStage5CommandsAndDuoTests {
         observer.invalidate()
         ChatTemplateManager.shared.replaceTemplates(savedTemplates)
         #expect(rebuildCount == 2)
+    }
+
+    /// The system's shortcuts in the menu bar of macOS 27.3. UIKit leaves out a whole section of ours if it repeats one, and
+    /// the recording builder does not.
+    private static let systemShortcuts: [UIMenu.Identifier: [String]] = [
+        .application: ["⌘h", "⌥⌘h"],
+        .quit: ["⌘q"],
+        .file: ["⌘o"],
+        .close: ["⌘w"],
+        .document: ["⇧⌘s"],
+        .edit: ["⌘z", "⇧⌘z", "⌘x", "⌘c", "⌘v", "⌥⇧⌘v", "⌘a", "⌘f", "⌥⌘f", "⌘g", "⇧⌘g", "⌘e", "⌘:", "⌘;"],
+        .format: ["⌘t", "⌘b", "⌘i", "⌘u", "⌘+", "⌘-", "⇧⌘c", "⌥⌘c", "⌥⌘v", "⌘{", "⌘|", "⌘}"],
+        .view: ["⌃⌘s", "⌃⌘f"],
+        .window: ["⌘m"],
+        .help: ["⌘?"],
+    ]
+
+    @Test
+    func menuBarShortcutsAreNotTakenBySystem() {
+        let builder = RecordingMenuBuilder()
+        MenuCommands.buildMainMenu(
+            into: builder,
+            templates: (1 ... 9).map { MenuChoice(id: "\($0)", title: "Template \($0)", symbol: "doc.text") },
+            canCheckForUpdates: true,
+            isMacCatalyst: true,
+        )
+        let gone = builder.removedMenus.union(builder.replacedMenus.keys)
+        var taken = Set(Self.systemShortcuts.filter { !gone.contains($0.key) }.values.joined())
+
+        let menus = Array(builder.childrenByMenu.values.joined()) + builder.siblingsAfterMenu.values.joined() + builder.replacedMenus.values
+        let commands = collectCommands(from: menus).compactMap { $0 as? UIKeyCommand }
+        #expect(commands.count > 20)
+        for command in commands {
+            let modifiers = [(UIKeyModifierFlags.control, "⌃"), (.alternate, "⌥"), (.shift, "⇧"), (.command, "⌘")]
+                .filter { command.modifierFlags.contains($0.0) }.map(\.1).joined()
+            let shortcut = modifiers + (command.input ?? "").lowercased()
+            #expect(taken.insert(shortcut).inserted, "\(shortcut) for \(command.title) is taken")
+        }
     }
 
     // MARK: - 2. Sidebar Ordering Exact Parity
