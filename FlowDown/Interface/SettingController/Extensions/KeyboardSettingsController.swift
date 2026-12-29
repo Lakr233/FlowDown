@@ -130,7 +130,7 @@
                 }
             }
 
-            /// System Voice, then ChatGPT with each of its accounts.
+            /// System Voice, ChatGPT, and any other signed-in subscription that can turn speech into text.
             func speechMenu() -> [UIMenuElement] {
                 let accounts = signedInAccounts()
                 let selection = KeyboardServiceSelection.transcription(among: accounts)
@@ -138,23 +138,40 @@
                     KeyboardPreferences.setTranscriptionAccountID(nil)
                     self?.refreshUI()
                 }
-                let actions = chatGPTAccounts(among: accounts).map { account in
+                let chatGPTActions = chatGPTAccounts(among: accounts).map { account in
                     UIAction(
                         title: account.displayName,
-                        subtitle: account.displayName == account.provider.title ? account.accountLabel.nilIfEmpty : nil,
+                        subtitle: account.menuSubtitle,
                         image: UIImage(systemName: "sparkles"),
                         state: selection == .account(account) ? .on : .off,
                     ) { [weak self] _ in
                         if selection == .account(account) {
                             self?.signInAgainIfOver(account)
                         } else if accounts.contains(account), !account.isFormerChatGPTSignIn {
-                            self?.askForChatGPT { self?.transcribe(with: account.accountID) }
+                            self?.askForChatGPT { self?.transcribe(with: account.accountID, provider: .chatGPT) }
                         } else {
                             self?.signInToChatGPT(accountID: account.accountID.nilIfEmpty)
                         }
                     }
                 }
-                return [inlineMenu([system] + actions)]
+                let otherActions = accounts
+                    .filter { $0.provider != .chatGPT && $0.provider.canTranscribe }
+                    .map { account in
+                        UIAction(
+                            title: account.displayName,
+                            subtitle: account.menuSubtitle,
+                            image: UIImage(systemName: "sparkles"),
+                            state: selection == .account(account) ? .on : .off,
+                        ) { [weak self] _ in
+                            self?.ask(account.provider.rawValue, named: account.provider.title, for: .speech) {
+                                self?.transcribe(with: account.accountID, provider: account.provider)
+                            }
+                        }
+                    }
+                let manage = menuAction("Manage Existing Subscriptions", icon: "person.crop.circle") { [weak self] in
+                    self?.navigationController?.pushViewController(SettingController.SettingContent.ModelController(), animated: true)
+                }
+                return [inlineMenu([system] + chatGPTActions + otherActions), inlineMenu([manage])]
             }
 
             /// ChatGPT can always be chosen: signed out here, or for somebody without an account, that signs in first.
@@ -256,8 +273,8 @@
                 ask(KeyboardSubscriptionProvider.chatGPT.rawValue, named: KeyboardSubscriptionProvider.chatGPT.title, for: .speech, onContinue: onContinue)
             }
 
-            private func transcribe(with accountID: String) {
-                KeyboardPreferences.accept(KeyboardSubscriptionProvider.chatGPT.rawValue, for: .speech)
+            private func transcribe(with accountID: String, provider: KeyboardSubscriptionProvider) {
+                KeyboardPreferences.accept(provider.rawValue, for: .speech)
                 KeyboardPreferences.setTranscriptionAccountID(accountID)
                 refreshUI()
             }
@@ -267,7 +284,7 @@
                 askForChatGPT {
                     Task { @MainActor [weak self] in
                         guard let self, let signedIn = await SubscriptionAccountSource.shared.signIn(to: .chatGPT, accountID: accountID, from: self) else { return }
-                        transcribe(with: signedIn.accountID)
+                        transcribe(with: signedIn.accountID, provider: .chatGPT)
                     }
                 }
             }

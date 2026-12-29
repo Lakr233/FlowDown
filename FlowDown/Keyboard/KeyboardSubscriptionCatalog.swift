@@ -39,6 +39,16 @@ enum KeyboardSubscriptionProvider: String, CaseIterable, Sendable {
         }
     }
 
+    /// Has an API that turns a recording into text with the same sign-in.
+    var canTranscribe: Bool {
+        switch self {
+        case .chatGPT, .googleAIUltra, .openRouter, .openCodeZen:
+            true
+        case .claude, .kimiCode, .githubCopilot, .xai, .openCodeGo, .zai, .workBuddy, .trae, .raccoon, .fireworksNexus:
+            false
+        }
+    }
+
     var isRefreshingOAuth: Bool {
         switch self {
         case .claude, .chatGPT, .googleAIUltra, .kimiCode, .githubCopilot, .xai, .workBuddy, .trae, .raccoon:
@@ -69,6 +79,19 @@ struct KeyboardSubscriptionAccount: Equatable, Identifiable, Sendable {
     var isFormerChatGPTSignIn = false
 
     var id: String { accountID }
+
+    /// Whether this account can currently transcribe audio recordings.
+    var canTranscribe: Bool {
+        provider.canTranscribe && !(provider == .chatGPT && isFormerChatGPTSignIn)
+    }
+
+    /// Secondary label shown in pickers when `displayName` has not already been disambiguated and `accountLabel` adds info.
+    var menuSubtitle: String? {
+        guard displayName == provider.title else { return nil }
+        let trimmed = accountLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != displayName else { return nil }
+        return trimmed
+    }
 }
 
 struct KeyboardSubscriptionScanResult: Equatable, Sendable {
@@ -268,6 +291,41 @@ enum KeyboardModelRouter {
         return false
     }
 
+    static let googleTranscriptionFallbackModel = "gemini-3.5-flash-lite"
+
+    /// Picks a fast audio-capable Gemini model for Google AI Ultra transcription.
+    static func googleTranscriptionModel(for account: KeyboardSubscriptionAccount) -> String {
+        let enabled = account.models.filter { $0.isEnabled && !$0.identifier.isEmpty }
+        let candidates = enabled.isEmpty ? account.models.filter { !$0.identifier.isEmpty } : enabled
+        let exactPriority = [
+            "gemini-3.5-flash-lite",
+            "gemini-4-carbon",
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
+            "gemini-helium",
+        ]
+        for exact in exactPriority {
+            if let match = candidates.first(where: { $0.identifier.caseInsensitiveCompare(exact) == .orderedSame }) {
+                return match.identifier
+            }
+        }
+        for token in ["flash-lite", "carbon", "flash", "hydrogen", "neon", "helium"] {
+            if let match = candidates.first(where: {
+                let lower = $0.identifier.lowercased()
+                return lower.contains(token) && !lower.contains("deep-research")
+            }) {
+                return match.identifier
+            }
+        }
+        if let gemini = candidates.first(where: {
+            let lower = $0.identifier.lowercased()
+            return lower.hasPrefix("gemini") && !lower.contains("deep-research")
+        }) {
+            return gemini.identifier
+        }
+        return googleTranscriptionFallbackModel
+    }
+
     static func supportsGoogleThinkingLevel(_ modelID: String) -> Bool {
         let lower = modelID.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         let slug = lower.split(separator: "/").last.map(String.init) ?? lower
@@ -285,7 +343,7 @@ enum KeyboardModelRouter {
         guard supportsGoogleThinkingLevel(modelID) else { return nil }
         let lower = modelID.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         let slug = lower.split(separator: "/").last.map(String.init) ?? lower
-        if slug.contains("hydrogen") || slug.contains("neon") || slug.hasSuffix("-pro") {
+        if slug.contains("carbon") || slug.contains("hydrogen") || slug.contains("neon") || slug.hasSuffix("-pro") {
             return "low"
         }
         return "minimal"

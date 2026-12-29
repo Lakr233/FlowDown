@@ -166,49 +166,49 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Die FlowDown-Tastatur verwendet dein Mikrofon zum Diktieren. Die Audiodaten werden vom System verarbeitet und nur dann an OpenAI gesendet, wenn du ChatGPT auswählst."
+            "value" : "Die FlowDown-Tastatur verwendet dein Mikrofon zum Diktieren. Die Audiodaten werden vom System verarbeitet und nur dann an einen Drittanbieter gesendet, wenn du einen in den Einstellungen auswählst."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "FlowDown Keyboard uses your microphone for dictation. Audio is processed by the system, and is sent to OpenAI only when you choose ChatGPT."
+            "value" : "FlowDown Keyboard uses your microphone for dictation. Audio is processed by the system, and is sent to a third-party provider only when you choose one in Settings."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "El teclado de FlowDown usa el micrófono para el dictado. El sistema procesa el audio, que solo se envía a OpenAI si eliges ChatGPT."
+            "value" : "El teclado de FlowDown usa el micrófono para el dictado. El sistema procesa el audio, que solo se envía a un proveedor externo si eliges uno en los ajustes."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Le clavier FlowDown utilise votre micro pour la dictée. L’audio est traité par le système et n’est envoyé à OpenAI que si vous choisissez ChatGPT."
+            "value" : "Le clavier FlowDown utilise votre micro pour la dictée. L’audio est traité par le système et n’est envoyé à un fournisseur tiers que si vous en choisissez un dans les réglages."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "FlowDown キーボードは音声入力のためにマイクを使用します。音声はシステムで処理され、ChatGPTを選択した場合にのみ、OpenAIに送信されます。"
+            "value" : "FlowDown キーボードは音声入力のためにマイクを使用します。音声はシステムで処理され、設定でサードパーティプロバイダーを選択した場合にのみ送信されます。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "FlowDown 키보드는 받아쓰기에 마이크를 사용합니다. 오디오는 시스템에서 처리되며, ChatGPT를 선택한 경우에만 OpenAI로 전송됩니다."
+            "value" : "FlowDown 키보드는 받아쓰기에 마이크를 사용합니다. 오디오는 시스템에서 처리되며, 설정에서 타사 제공업체를 선택한 경우에만 전송됩니다."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "浮望键盘需要使用麦克风进行听写。语音由系统处理，仅在你选择 ChatGPT 时，才会发送至 OpenAI。"
+            "value" : "浮望键盘需要使用麦克风进行听写。语音由系统处理，仅当你在设置中选择第三方服务商时，才会发送至该服务商。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "浮望鍵盤需要使用麥克風進行聽寫。語音由系統處理，僅在你選擇 ChatGPT 時，才會傳送至 OpenAI。"
+            "value" : "浮望鍵盤需要使用麥克風進行聽寫。語音由系統處理，僅當你在設定中選擇第三方服務商時，才會傳送至該服務商。"
           }
         }
       }
