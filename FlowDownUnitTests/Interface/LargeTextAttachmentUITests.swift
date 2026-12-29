@@ -636,6 +636,8 @@ struct LargeTextAttachmentUITests {
                 controller.view.addSubview(chatView)
                 chatView.use(conversation: conversation.id)
                 defer { ConversationManager.shared.setRichEditorObject(identifier: conversation.id, nil) }
+                // The view can outlive the test, and else opens its conversation in the data area of every later test.
+                defer { chatView.prepareForReuse() }
                 let list = try #require(chatView.currentMessageListView)
                 @MainActor func userEntry() -> MessageListView.Entry? {
                     list.entries.first { if case .userContent = $0 { true } else { false } }

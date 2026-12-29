@@ -221,7 +221,7 @@ struct KeptToolServerTests {
     }
 
     /// It said that a model has to be added.
-    @Test @MainActor
+    @available(iOS 27.0, macCatalyst 27.0, *) @Test @MainActor
     func `sending with only Private Cloud Compute to choose opens the menu of the models, and chooses nothing`() async throws {
         try await SyncedDevice.with("only-private-cloud") { device in
             try await device.open()
