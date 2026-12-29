@@ -2,6 +2,7 @@ import Combine
 import ConfigurableKit
 @testable import FlowDown
 import Foundation
+import MarkdownView
 import RunestoneEditor
 import Storage
 import Testing
@@ -215,17 +216,34 @@ struct SettingsPagesTests {
 
     // MARK: Read-only pages
 
-    @Test(arguments: ["Privacy Policy", "Open Source Licenses"])
-    func `a page to read wraps its lines and ends right below the last one`(title: String) async throws {
+    private static func withSupportPage<Page: UIViewController>(_: Page.Type, title: String.LocalizationValue, _ body: @MainActor (Page) throws -> Void) async throws {
         let support = SettingController.SettingContent.SupportController()
         let navigation = UINavigationController(rootViewController: support)
         try await withAsyncWindow(root: navigation, makeKey: true) { window, _ in
             window.layoutIfNeeded()
-            let name = String(localized: String.LocalizationValue(title))
-            try #require(Self.views(ConfigurablePageView.self, in: support.view).first { $0.titleLabel.text == name }).openItem()
-            try await ConvTest.waitUntil(timeout: .seconds(30)) { navigation.topViewController is CodeEditorController }
-            let page = try #require(navigation.topViewController as? CodeEditorController)
+            let name = String(localized: title)
+            try #require(views(ConfigurablePageView.self, in: support.view).first { $0.titleLabel.text == name }).openItem()
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { navigation.topViewController is Page }
+            let page = try #require(navigation.topViewController as? Page)
             window.layoutIfNeeded()
+            try body(page)
+        }
+    }
+
+    @Test
+    func `the privacy policy is shown formatted and ends right below its last line`() async throws {
+        try await Self.withSupportPage(MarkdownPageController.self, title: "Privacy Policy") { page in
+            let text = try #require(Self.views(MarkdownTextView.self, in: page.view).first)
+            let (width, height, content) = (text.bounds.width, text.bounds.height, page.scrollView.contentSize.height)
+            #expect(width > 250 && height > 2000)
+            #expect(abs(text.boundingSize(for: width).height - height) <= 1)
+            #expect(content > height && content - height < 200)
+        }
+    }
+
+    @Test
+    func `the open source licenses wrap their lines and end right below the last one`() async throws {
+        try await Self.withSupportPage(CodeEditorController.self, title: "Open Source Licenses") { page in
             // A failed expectation prints every value in it, and a text view prints its whole text.
             let (isEditable, isWrapped, length) = (page.textView.isEditable, page.textView.isLineWrappingEnabled, page.textView.text.count)
             let empty = Self.emptySpaceAtTheEnd(of: page.textView)

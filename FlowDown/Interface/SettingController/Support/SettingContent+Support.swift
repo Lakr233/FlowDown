@@ -1,4 +1,5 @@
 import ConfigurableKit
+import MarkdownView
 import UIKit
 
 extension SettingController.SettingContent {
@@ -21,7 +22,7 @@ extension SettingController.SettingContent {
                     .init(icon: "doc.richtext", title: "View Logs", explain: "Inspect recent application logs for troubleshooting.", ephemeralAnnotation: .page { LogViewerController() }),
                 ]),
                 ("Agreements", [
-                    .init(icon: "lock", title: "Privacy Policy", explain: "Tells you how we handle your data.", ephemeralAnnotation: .page { Self.bundledMarkdownController(resource: "PrivacyPolicy", title: "Privacy Policy") }),
+                    .init(icon: "lock", title: "Privacy Policy", explain: "Tells you how we handle your data.", ephemeralAnnotation: .page { PrivacyPolicyController() }),
                 ]),
                 ("Software Resources", [
                     .init(icon: "scroll", title: "Open Source Licenses", explain: "These are the open-source licenses for the frameworks used in this app.", ephemeralAnnotation: .page { Self.bundledMarkdownController(resource: "OpenSourceLicenses", title: "Open Source Licenses") }),
@@ -34,10 +35,13 @@ extension SettingController.SettingContent {
             }
         }
 
-        private static func bundledMarkdownController(resource: String, title: String.LocalizationValue) -> CodeEditorController {
-            let text = Bundle.main.url(forResource: resource, withExtension: "md").flatMap { try? String(contentsOf: $0) }
+        fileprivate static func bundledMarkdown(_ resource: String) -> String {
+            Bundle.main.url(forResource: resource, withExtension: "md").flatMap { try? String(contentsOf: $0) }
                 ?? String(localized: "Resource not found, please check your installation.")
-            let controller = CodeEditorController(language: "markdown", text: text)
+        }
+
+        private static func bundledMarkdownController(resource: String, title: String.LocalizationValue) -> CodeEditorController {
+            let controller = CodeEditorController(language: "markdown", text: bundledMarkdown(resource))
             controller.title = String(localized: title)
             controller.textView.isEditable = false
             return controller
@@ -49,6 +53,21 @@ extension SettingController.SettingContent {
                 guard root.presentedViewController == nil else { return }
                 WelcomeFlow.present(from: root)
             }
+        }
+    }
+
+    class PrivacyPolicyController: MarkdownPageController {
+        init() { super.init(title: "Privacy Policy") }
+
+        override func setupContentViews() {
+            super.setupContentViews()
+            addRow(markdownContainerView, separator: false)
+            setMarkdownContent(SupportController.bundledMarkdown("PrivacyPolicy"))
+        }
+
+        override func open(_ link: LinkPayload) {
+            guard let url = MarkdownLinkTapHandler.resolve(link).url, url.scheme == "mailto" else { return super.open(link) }
+            UIApplication.shared.open(url)
         }
     }
 }

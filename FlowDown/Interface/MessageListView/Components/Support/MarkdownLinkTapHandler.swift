@@ -24,17 +24,13 @@ enum MarkdownLinkTapHandler {
         }
     }
 
-    /// The tapped URL, with bare string links cleaned of surrounding quotes and their path percent-encoded.
+    /// The tapped URL, with bare string links cleaned of surrounding quotes.
     static func resolve(_ payload: LinkPayload) -> (url: URL?, rawValue: String) {
         switch payload {
         case let .url(url):
             return (url, url.absoluteString)
         case let .string(string):
-            var candidate = string.trimmingCharacters(in: CharacterSet(charactersIn: #""'“”"#).union(.whitespacesAndNewlines))
-            if var components = URLComponents(string: candidate) {
-                components.path = components.path.urlEncoded
-                if let url = components.url { candidate = url.absoluteString }
-            }
+            let candidate = string.trimmingCharacters(in: CharacterSet(charactersIn: #""'“”"#).union(.whitespacesAndNewlines))
             return (URL(string: candidate), string)
         }
     }
