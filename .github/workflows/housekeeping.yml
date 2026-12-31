@@ -175,9 +175,35 @@ jobs:
         if: steps.build.outputs.held_back != ''
         run: ALLOW_DIRTY=1 Resources/DevKit/scripts/scan.license.sh
 
-      - name: Run Unit Tests
+      # What the pull request would commit: nothing when every update was put back.
+      - name: Check for Changes to Merge
+        id: changes
         if: steps.check.outputs.has_updates == 'true' || steps.licenses.outputs.has_license_updates == 'true'
+        run: |
+          changes=$(git status --porcelain --ignore-submodules=dirty)
+          if [ -n "$changes" ]; then
+            echo "[+] to merge:"
+            echo "$changes"
+            echo "any=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "[+] nothing to merge, the unit tests are skipped"
+            echo "any=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run Unit Tests
+        if: steps.changes.outputs.any == 'true'
         run: make test-unit
+
+      - name: Upload Test Results
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: |
+            ~/Library/Developer/Xcode/DerivedData/*/Logs/Test/*.xcresult
+            /tmp/flowdown-deriveddata/Logs/Test/*.xcresult
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Remove CI-only Config
         if: steps.check.outputs.has_updates == 'true' || steps.licenses.outputs.has_license_updates == 'true'
