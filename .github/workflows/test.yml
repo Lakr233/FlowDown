@@ -41,7 +41,7 @@ jobs:
     if: ${{ github.event_name != 'pull_request' || !startsWith(github.head_ref, 'housekeeping/') }}
     name: Unit Tests
     needs: lint
-    runs-on: macos-26
+    runs-on: xcode-27
     permissions:
       contents: read
     steps:
@@ -122,7 +122,7 @@ jobs:
     if: ${{ github.event_name != 'pull_request' || !startsWith(github.head_ref, 'housekeeping/') }}
     name: Online E2E
     needs: test
-    runs-on: macos-26
+    runs-on: xcode-27
     permissions:
       contents: read
     steps:
