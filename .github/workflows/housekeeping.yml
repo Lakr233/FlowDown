@@ -37,7 +37,7 @@ jobs:
     name: Housekeeping
     needs: slot
     if: needs.slot.outputs.due == 'true'
-    runs-on: macos-26
+    runs-on: xcode-27
     permissions:
       contents: write
       pull-requests: write
