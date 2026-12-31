@@ -443,6 +443,12 @@ struct SwitchedWhileInUseTests {
             try await hold.reached()
             manager.editConversation(identifier: id) { $0.update(\.title, to: "Rye bread") }
             manager.editConversation(identifier: id) { $0.update(\.isFavorite, to: false) }
+            // Stored on the conversation's queue. Read from the file: `all(in:)` also has what is only in memory.
+            let edits = try PendingConversationEdits.fileURL(root: #require(manager.dataAreaConversationsRoot()))
+            try? await ConvTest.waitUntil(timeout: .seconds(15)) {
+                let stored = try? JSONDecoder().decode([PendingConversationEdit].self, from: Data(contentsOf: edits))
+                return stored?.contains { $0.conversationId == id.lowercased() && $0.title == "Rye bread" && $0.isFavorite == false } == true
+            }
 
             // The files as they are now, and the stored choice.
             let sandbox = device.sandbox, isSyncOn = SyncSettings.isSyncEnabled
